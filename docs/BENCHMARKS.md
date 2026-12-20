@@ -22,6 +22,17 @@ a run behind it does not go in this file or in the README.
 
 Sanity checks: **12/12** (instruction 4/4, retrieval 4/4 at 4K and 16K, tool calls 4/4).
 
+## BetterBench --quick (same benchmark as the Avalon-TP card)
+
+[Run](bench-results/2026-12-20-betterbench-quick/README.md) with [GGZ14/BetterBench](https://github.com/GGZ14/BetterBench)
+v26.12.2.2, `--quick`, corpus v1.0, T=0.7, cold prefix cache, decode + prefill phases - the settings
+behind chaples55's Avalon-TP card. Weighted decode **169.5 tok/s** (his 1x RX 7900 XT MXFP4_MOE panel:
+95.5; his 2x tensor-parallel MXFP4_MOE: 152.0), weighted TTFT p50 232 ms, and end-to-end prefill
+2,654 / 3,588 / 3,779 / 3,712 tok/s at 2k/8k/16k/32k (his: 829 / 1,172 / 1,336 / 1,327).
+Different machines (7900 XTX + 9950X3D here, 7900 XT + Threadripper 2920X there), 5 passes per
+category (BetterBench calls `--quick` too thin to publish), and no concurrency sweep - the full
+comparison table and caveats are in the run folder.
+
 ## How to read these numbers
 
 - **Read tok/s** is the server's own `prompt_n / prompt_ms`: freshly read prompt tokens only. Tokens

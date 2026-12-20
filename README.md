@@ -26,6 +26,11 @@ guessing ahead only changes the speed, never the text.
 Sanity checks 12/12 (instruction, retrieval at 4K/16K, tool calls). Decode in ordinary chats is often
 higher when the draft head and repeated-text guessing accept more per pass.
 
+Same-benchmark check: [BetterBench `--quick`](docs/bench-results/2026-12-20-betterbench-quick/README.md)
+(the benchmark behind chaples55's Avalon-TP card) gives **169.5 tok/s weighted decode** and up to
+3,779 tok/s end-to-end prefill on this PC - see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the
+comparison table and the hardware caveats.
+
 ## Building
 
 You need Windows, a Radeon RX 7900 XTX (the kernels are compiled for `gfx1100`), Rust (see

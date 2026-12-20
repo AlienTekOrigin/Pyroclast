@@ -217,7 +217,7 @@ $body = @{ messages = @(@{ role = "user"; content = "Hello! Who are you?" }) } |
 (Invoke-RestMethod http://127.0.0.1:8083/v1/chat/completions -Method Post -ContentType application/json -Body $body).choices[0].message.content
 ```
 
-The old Windows PowerShell 5 may show characters such as ’ garbled; the answer itself is fine.
+The old Windows PowerShell 5 may garble curly quotes and accents; the answer itself is fine.
 
 <details>
 <summary><b>Use it in opencode</b></summary>
@@ -293,20 +293,10 @@ Answers carry OpenAI's `usage` and llama.cpp's `timings`.
 NemoChonk is a *mixture of experts*: 14,336 small networks, of which each token needs only a few. Pyroclast uses that. All
 experts lie in RAM, and the most useful third or so is also on the graphics card, changing as the topic changes.
 
-```mermaid
-flowchart LR
-    Q["Your text<br>and pictures"] --> R["Read in blocks of up to<br>16,384 tokens"]
-    R --> L
-    subgraph L["For every layer, at the same time"]
-        direction TB
-        G["Graphics card<br>attention + popular experts"]
-        C["Processor<br>the other experts, from RAM"]
-    end
-    L --> W["Next tokens"]
-    W --> D["Draft head guesses<br>what comes next"]
-    D -- "checked in one go" --> L
-    W --> A["Answer"]
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/flow-dark.svg">
+  <img src="docs/img/flow-light.svg" width="880" alt="Diagram: your chat is read in blocks; for every layer the graphics card and the processor work at the same time; out come the next tokens for the answer; a draft head guesses what follows, and the guesses are checked in the next pass.">
+</picture>
 
 1. **Reading.** Prompts go through the graphics card in large blocks, with missing experts streamed in from RAM.
 2. **Writing.** The graphics card and the processor work on the same layer at the same time, each on the experts it holds.

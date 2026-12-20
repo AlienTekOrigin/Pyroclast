@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 300" font-family="'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" role="img" aria-label="Your text and pictures are read in blocks. For every layer the graphics card and the processor work at the same time. The result is the next tokens, which go into the answer; a draft head guesses what follows, and the guesses are checked in the next pass.">
+<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L8 4L0 8z" fill="#666666"/></marker></defs>
+<rect width="880" height="300" rx="10" fill="#ffffff"/>
+<rect x="20" y="76" width="120" height="74" rx="8" fill="#f5f5f5" stroke="#e3e3e3" stroke-width="1.5"/>
+<text x="80.0" y="109.0" font-size="15" font-weight="600" fill="#191919" text-anchor="middle">Your chat</text>
+<text x="80.0" y="128.0" font-size="13" font-weight="400" fill="#666666" text-anchor="middle">text, pictures</text>
+<rect x="172" y="76" width="134" height="74" rx="8" fill="#f5f5f5" stroke="#e3e3e3" stroke-width="1.5"/>
+<text x="239.0" y="100.0" font-size="15" font-weight="600" fill="#191919" text-anchor="middle">Read</text>
+<text x="239.0" y="119.0" font-size="13" font-weight="400" fill="#666666" text-anchor="middle">in blocks of up to</text>
+<text x="239.0" y="138.0" font-size="13" font-weight="400" fill="#666666" text-anchor="middle">16,384 tokens</text>
+<rect x="338" y="18" width="244" height="190" rx="10" fill="none" stroke="#e3e3e3" stroke-width="1.5"/>
+<text x="460" y="42" font-size="13" font-weight="400" fill="#666666" text-anchor="middle">For every layer, at the same time</text>
+<rect x="354" y="54" width="212" height="64" rx="8" fill="#f5f5f5" stroke="#f47230" stroke-width="1.5"/>
+<text x="460.0" y="82.0" font-size="15" font-weight="600" fill="#191919" text-anchor="middle">Graphics card</text>
+<text x="460.0" y="101.0" font-size="13" font-weight="400" fill="#666666" text-anchor="middle">attention, popular experts</text>
+<rect x="354" y="130" width="212" height="64" rx="8" fill="#f5f5f5" stroke="#257de0" stroke-width="1.5"/>
+<text x="460.0" y="158.0" font-size="15" font-weight="600" fill="#191919" text-anchor="middle">Processor</text>
+<text x="460.0" y="177.0" font-size="13" font-weight="400" fill="#666666" text-anchor="middle">the other experts, from RAM</text>
+<rect x="614" y="76" width="110" height="74" rx="8" fill="#f5f5f5" stroke="#e3e3e3" stroke-width="1.5"/>
+<text x="669.0" y="109.0" font-size="15" font-weight="600" fill="#191919" text-anchor="middle">Next</text>
+<text x="669.0" y="128.0" font-size="13" font-weight="400" fill="#666666" text-anchor="middle">tokens</text>
+<rect x="756" y="76" width="104" height="74" rx="8" fill="#f5f5f5" stroke="#e3e3e3" stroke-width="1.5"/>
+<text x="808.0" y="118.0" font-size="15" font-weight="600" fill="#191919" text-anchor="middle">Answer</text>
+<rect x="580" y="232" width="178" height="52" rx="8" fill="#f5f5f5" stroke="#e3e3e3" stroke-width="1.5"/>
+<text x="669.0" y="254.0" font-size="15" font-weight="600" fill="#191919" text-anchor="middle">Draft head</text>
+<text x="669.0" y="273.0" font-size="13" font-weight="400" fill="#666666" text-anchor="middle">guesses what follows</text>
+<path d="M140 113H170" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M306 113H336" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M582 113H612" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M724 113H754" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M669 150V230" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M580 258H460V210" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="508" y="251" font-size="13" font-weight="400" fill="#666666" text-anchor="middle">checked in</text>
+<text x="508" y="276" font-size="13" font-weight="400" fill="#666666" text-anchor="middle">the next pass</text>
+</svg>

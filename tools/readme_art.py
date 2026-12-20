@@ -60,7 +60,36 @@ def hero(stats):
     (OUT / "hero.svg").write_text("\n".join(o + ["</svg>\n"]), encoding="utf8", newline="\n")
 
 
+def flow():
+    """How one answer comes about."""
+    W, H = 880, 300
+    for mode, m in MODES.items():
+        fill, (hot, cool, _) = {"light": "#f5f5f5", "dark": "#262626"}[mode], m["c"]
+        o = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" {FONT} role="img" aria-label="Your text and pictures are read in blocks. For every layer the graphics card and the processor work at the same time. The result is the next tokens, which go into the answer; a draft head guesses what follows, and the guesses are checked in the next pass.">',
+             f'<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L8 4L0 8z" fill="{m["soft"]}"/></marker></defs>', f'<rect width="{W}" height="{H}" rx="10" fill="{m["bg"]}"/>']
+        def text(x, y, s, size=14, colour=m["ink"], weight=400): o.append(f'<text x="{x}" y="{y}" font-size="{size}" font-weight="{weight}" fill="{colour}" text-anchor="middle">{s}</text>')
+        def box(x, y, w, h, head, *rest, edge=m["line"]):
+            o.append(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="8" fill="{fill}" stroke="{edge}" stroke-width="1.5"/>')
+            top = y + h / 2 + 5 - 9 * len(rest)
+            text(x + w / 2, top, head, 15, weight=600)
+            for i, r in enumerate(rest): text(x + w / 2, top + 19 * (i + 1), r, 13, m["soft"])
+        def arrow(path): o.append(f'<path d="{path}" fill="none" stroke="{m["soft"]}" stroke-width="1.5" marker-end="url(#a)"/>')
+        box(20, 76, 120, 74, "Your chat", "text, pictures")
+        box(172, 76, 134, 74, "Read", "in blocks of up to", "16,384 tokens")
+        o.append(f'<rect x="338" y="18" width="244" height="190" rx="10" fill="none" stroke="{m["line"]}" stroke-width="1.5"/>')
+        text(460, 42, "For every layer, at the same time", 13, m["soft"])
+        box(354, 54, 212, 64, "Graphics card", "attention, popular experts", edge=hot)
+        box(354, 130, 212, 64, "Processor", "the other experts, from RAM", edge=cool)
+        box(614, 76, 110, 74, "Next", "tokens")
+        box(756, 76, 104, 74, "Answer")
+        box(580, 232, 178, 52, "Draft head", "guesses what follows")
+        for p in ("M140 113H170", "M306 113H336", "M582 113H612", "M724 113H754", "M669 150V230", "M580 258H460V210"): arrow(p)
+        text(508, 251, "checked in", 13, m["soft"]); text(508, 276, "the next pass", 13, m["soft"])
+        (OUT / f"flow-{mode}.svg").write_text("\n".join(o + ["</svg>\n"]), encoding="utf8", newline="\n")
+
+
 OUT.mkdir(exist_ok=True)
+flow()
 mine = {k: statistics.median(r["decode_tps"] for r in v if r["ok"]) for k, v in RUN["single_stream"].items()}
 print({k: round(v, 1) for k, v in mine.items()})
 rows = sorted(((n, mine[k], a, b) for k, (n, a, b) in WRITE.items()), key=lambda r: -r[1])

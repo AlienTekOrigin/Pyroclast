@@ -23,7 +23,9 @@ const KEYS: usize = 2304; // room for their positions and the open block
 const KV_LAYER: usize = KV_POS * 2 * (4 * 256 + 128 + 32);
 const KV_BLOCK: usize = ATTN * KV_LAYER;
 const VT: usize = 4; // most tokens in one decode pass: one real token and the guesses
-const DRAFTS: usize = 3;
+const DRAFTS: usize = 3; // guesses in a row from the draft head
+const SEEN: usize = 2048; // pairs the draft head attends to; kernels know this number too
+const SHORT: usize = 32768; // the draft head only proposes the most common tokens: the first rows of the output head
 const RING: usize = 5; // recurrent states: one before and one after every token of a pass; kernels know this number too
 const GDNS: usize = BLOCKS - ATTN;
 const CONV: usize = 8192 * 3 * 4;
@@ -46,9 +48,10 @@ const STATE: usize = PAST + 9 * WIDE * 4;
 #[repr(C)] #[derive(Clone, Copy)] struct RouteA { logits: Ptr, x: Ptr, table: Ptr, route: Ptr, mail: Ptr, seq: u32, batch: u32 }
 #[repr(C)] #[derive(Clone, Copy)] struct FfnA { arena: Ptr, route: Ptr, x: Ptr, ey: Ptr, sh: Ptr, sy: Ptr, sg: Ptr, us: Ptr, part: Ptr, scale: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PMul { w: Ptr, s: Ptr, x: Ptr, y: Ptr, t: i32, k: i32, n: i32, stride: i32, scale: f32 }
-#[repr(C)] #[derive(Clone, Copy)] struct PMix { w: Ptr, lo: Ptr, xn: Ptr, y: Ptr, t: i32, scale: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PMix { w: Ptr, lo: Ptr, xn: Ptr, y: Ptr, t: i32, scale: f32, s: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct PFirst { w: Ptr, x: Ptr, y: Ptr, t: i32, scale: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PRoute { logits: Ptr, ids: Ptr, wts: Ptr }
+#[repr(C)] #[derive(Clone, Copy)] struct Join { table: Ptr, ids: Ptr, h: Ptr, ne: Ptr, nh: Ptr, y: Ptr, eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct ExpertA { groups: Ptr, tasks: Ptr, lat: Ptr, inter: Ptr, part: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct AttnA { x: Ptr, kv: Ptr, q: Ptr, iq: Ptr, nq: Ptr, nk: Ptr, niq: Ptr, nik: Ptr, rot: Ptr, y: Ptr, score: Ptr, blocks: Ptr, list: Ptr, dots: Ptr, part: Ptr, layer: i32, pos: i32, t: i32, chunk: i32, stride: i32, eps: f32 }
 
@@ -57,9 +60,10 @@ kernels! {
     d_enter p_enter d_enter_moe p_enter_moe d_embed d_ple_rows p_ple_rows d_ple p_ple p_ple_conv d_gdn p_conv p_gdn p_gdn_norm
     d_route d_ffn1 p_mul_q8 p_low p_mul p_mix p_router p_route p_shared1 p_expert1 p_expert2
     d_attn_prep p_attn_prep p_idx_score a_list a_dot a_soft a_val d_attn_sum p_attn_sum
+    p_mix_q8 m_join m_join_many m_cast m_prep m_prep_many m_sum m_pick
 }
 // Decode kernels that exist once per number of tokens in the pass; index with T - 1.
-batch_kernels! { d_mul_2048 d_mul_4096 d_head d_low d_lin d_mix d_mix_head d_ffn_a d_ffn2 d_idx_score }
+batch_kernels! { d_mul_2048 d_mul_4096 d_mulq_4096 d_head d_low d_lin d_mix d_mix_head d_ffn_a d_ffn2 d_idx_score }
 
 /// VRAM scratch. The fixed one is just large enough for decode; while a prompt is read, a large one takes the place of
 /// some experts (see `room`).
@@ -73,6 +77,7 @@ struct Scratch {
     score: Ptr, score_len: usize, dots: Ptr, apart: Ptr, abatch: usize,
     route: Ptr, sy: Ptr, ey: Ptr, sg: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr, red: Ptr, vocab: Ptr, token: Ptr,
     past: Ptr, // every token of the sequence by position, for the n-grams
+    join: Ptr, dst: Ptr, dkv: Ptr, // draft head: input, its own four streams, keys and values
 }
 
 impl Scratch {
@@ -80,7 +85,8 @@ impl Scratch {
     fn fixed(v: &mut Vram) -> Scratch {
         Scratch {
             route: v.get(2048), sy: v.get(VT * XM * 4), ey: v.get(VT * KX * XM * 4), sg: v.get(256), hist: v.get(ABATCH * 2048 * 4), meta: v.get(ABATCH * 16), cnt: v.get(ABATCH * 1024),
-            red: v.get(2048), vocab: v.get(VT * LOGITS * 4), token: v.get(256), past: v.get((1 << 20) * 4 + 4096), ..Scratch::default()
+            red: v.get(2048), vocab: v.get(VT * LOGITS * 4), token: v.get(256), past: v.get((1 << 20) * 4 + 4096),
+            join: v.get(VT * 2 * WIDE * 4), dst: v.get(VT * WIDE * 4), dkv: v.get((KV_POS + SEEN) * 1024), ..Scratch::default()
         }
     }
     /// The same scratch with the buffers whose size depends on the number of tokens `c` in a chunk taken from `get`.
@@ -101,9 +107,11 @@ impl Scratch {
 }
 
 impl Engine {
-    fn gemv(&self, m: &Mat, x: Ptr, y: Ptr, t: usize) {
-        let (k, th, rows) = match (m.k, m.q8()) { (2048, true) => (self.kt.d_head, 64, LOGITS), (2048, false) => (self.kt.d_mul_2048, 64, m.n), (4096, false) => (self.kt.d_mul_4096, 128, m.n), _ => unreachable!() };
-        self.main.launch(k[t - 1], (groups(m.n, 4), 1), th, &Mul { w: m.w, s: m.s, x, y, rows: rows as i32, scale: m.scale });
+    fn gemv(&self, m: &Mat, x: Ptr, y: Ptr, t: usize) { self.gemv_to(m, x, y, t, if m.n == VOCAB { LOGITS } else { m.n }) }
+    /// Rows of the result lie `stride` values apart.
+    fn gemv_to(&self, m: &Mat, x: Ptr, y: Ptr, t: usize, stride: usize) {
+        let (k, th) = match (m.k, m.q8()) { (2048, true) => (self.kt.d_head, 64), (2048, false) => (self.kt.d_mul_2048, 64), (4096, true) => (self.kt.d_mulq_4096, 128), (4096, false) => (self.kt.d_mul_4096, 128), _ => unreachable!() };
+        self.main.launch(k[t - 1], (groups(m.n, 4), 1), th, &Mul { w: m.w, s: m.s, x, y, rows: stride as i32, scale: m.scale });
     }
     /// Rows of the result lie `stride` values apart.
     fn gemm(&self, m: &Mat, x: Ptr, y: Ptr, t: usize, stride: usize) {
@@ -128,7 +136,7 @@ impl Engine {
     fn mix_many(&self, m: &Mix, y: Ptr, n: usize) {
         let sc = &self.sc;
         self.squeeze(&m.down, n);
-        self.main.launch(self.k.p_mix, (groups(n, 128), groups(WIDE, 128)), 128, &PMix { w: m.up.w, lo: sc.lo, xn: sc.xn, y, t: n as i32, scale: m.up.scale });
+        self.main.launch(if m.up.q8() { self.k.p_mix_q8 } else { self.k.p_mix }, (groups(n, 128), groups(WIDE, 128)), 128, &PMix { w: m.up.w, lo: sc.lo, xn: sc.xn, y, t: n as i32, scale: m.up.scale, s: m.up.s });
     }
     /// Top-N lists for `t` rows: of logits (`top`, the best 2048) or of block scores (`top_blocks`, the best 512 of a quarter as many).
     fn top(&self, v: Ptr, out: Ptr, stride: usize, n0: usize, inc: usize, t: usize) { self.top_n([self.k.t_hist, self.k.t_pick, self.k.t_count, self.k.t_emit], 1, v, out, stride, n0, inc, t) }
@@ -170,6 +178,8 @@ impl Engine {
     }
     fn ple_args(&self, n: usize) -> PleA { let x = &self.m.ple; PleA { st: self.sc.st, kv: self.sc.proj, nk: x.nk, nq: x.nq, nc: x.nc, conv: x.conv, n: self.sc.part, from: 0, to: 0, t: n as i32, off: 0, eps: self.m.eps } }
 
+    /// Where a pass leaves what the draft head wants to see of the model: the four streams after the last block.
+    fn for_draft(&self) -> Ptr { self.sc.st }
     /// The 40 blocks for `n` tokens; their final hidden states land in sc.xa.
     fn graph(&self, ids: Ptr, pos: usize, n: usize) {
         let m = self.m.clone();
@@ -218,10 +228,125 @@ impl Engine {
     }
     fn ffn_args(&self, q: &Moe) -> FfnA { let sc = &self.sc; FfnA { arena: self.arena, route: sc.route, x: sc.lat, ey: sc.ey, sh: q.s2.w, sy: sc.sy, sg: sc.sg, us: sc.us, part: sc.part, scale: q.s2.scale } }
 
-    // no draft head yet
-    fn draft(&mut self, _input: u32, _most: usize) -> (Ptr, Vec<(u32, f32)>) { unreachable!() }
-    fn draft_catch_up(&mut self, _input: u32) {}
-    fn prompt_pairs(&mut self, _ids: &[u32], _at: usize, _t: usize) {}
+    // ------------------------------------------------------------ draft head
+    /// Shows the draft head `n` new pairs: the tokens at `ids` and the model's streams (at `hs`) for the tokens before them.
+    /// Leaves its own streams in sc.st. In all of these functions sc is the draft head's scratch, see `drafting`.
+    fn draft_in(&self, d: &Draft, ids: Ptr, hs: Ptr, n: usize, at: usize) {
+        let (k, s, sc, tn) = (self.k, self.main, &self.sc, n as u32);
+        s.launch(k.m_join, (tn, 1), 256, &Join { table: self.m.embed_dev, ids, h: hs, ne: d.ne, nh: d.nh, y: sc.join, eps: self.m.eps });
+        for i in 0..n { self.gemv(&d.join, sc.join + (i * 2 * WIDE * 4) as Ptr, sc.st + (i * WIDE * 4) as Ptr, 4); }
+        self.enter(k.d_enter, 0, n, Some(&d.amix), EnterA::default());
+        self.mix(&d.amix, sc.xa, n);
+        self.gemv_to(&d.attn.proj, sc.xa, sc.proj, n, ADIM);
+        s.launch(k.m_prep, (18, tn), 256, &self.draft_attn(d, at, n));
+    }
+    fn draft_attn(&self, d: &Draft, at: usize, n: usize) -> AttnA { AttnA { kv: self.sc.dkv + KV_BLOCK as Ptr, ..self.attn_args(&d.attn, at, n, 32) } }
+    /// One guess: takes in `n` pairs, then puts the most likely token after the last one at `out` and into `host`.
+    /// Returns where the streams are that led to it. Nothing here touches the model's own state.
+    #[allow(clippy::too_many_arguments)]
+    fn draft_step(&self, d: &Draft, ids: Ptr, hs: Ptr, n: usize, at: usize, out: Ptr, host: Ptr, mail: Ptr) -> Ptr {
+        self.draft_in(d, ids, hs, n, at);
+        let (k, kt, s, sc, o) = (self.k, self.kt, self.main, &self.sc, n - 1);
+        let keys = (at + n).min(SEEN);
+        let a = AttnA { q: sc.aq + (o * 4096 * 4) as Ptr, x: sc.proj + (o * ADIM * 4) as Ptr, pos: keys as i32 - 1, ..self.draft_attn(d, 0, 1) };
+        let g = groups(keys, 32);
+        s.launch(k.a_dot, (g, 1), 32, &a);
+        s.launch(k.a_soft, (16, 1), 256, &a);
+        s.launch(k.a_val, (g, 1), 32, &a);
+        s.launch(k.d_attn_sum, (16, 1), 256, &a);
+        self.gemv(&d.attn.out, sc.o, sc.um, 1);
+        self.enter(k.d_enter, o, 1, Some(&d.fmix), EnterA { u: sc.um, ..EnterA::default() });
+        self.mix(&d.fmix, sc.lat, 1);
+        let q = &d.moe;
+        s.launch(kt.d_ffn_a[0], (64 + 128 + 1, 1), 64, &FfnAA { router: q.router.w, sh: q.s1.w, gate: q.gate, x: sc.lat, logits: sc.logits, sy: sc.sy, sg: sc.sg, rscale: q.router.scale, sscale: q.s1.scale });
+        s.launch(k.d_route, (1, 1), 32, &RouteA { logits: sc.logits, x: sc.lat, table: self.table + (MOE * EXPERTS * 4) as Ptr, route: sc.route, mail, seq: 0, batch: 1 });
+        let f = self.ffn_args(q);
+        s.launch(k.d_ffn1, (128, 1), 256, &f);
+        s.launch(kt.d_ffn2[0], (32 + 256, 1), 128, &f);
+        // its experts that are not in VRAM are left out: the guess gets a little worse, the text does not change
+        self.enter(k.d_enter_moe, o, 1, Some(&d.head_mix), EnterA { u: sc.us, route: sc.route, part: sc.part, ..EnterA::default() });
+        self.mix(&d.head_mix, sc.xa, 1);
+        self.gemv_to(&Mat { n: SHORT, ..self.m.head }, sc.xa, sc.vocab, 1, LOGITS);
+        s.launch(k.s_max, ((SHORT / 4096) as u32, 1), 256, &SampleA { logits: sc.vocab, red: sc.red, list: 0, token: 0, out: 0, seq: 0, mode: 1, top_k: 0, inv_temp: 1.0, top_p: 1.0, min_p: 0.0, u: 0.0 });
+        let ga = Guess { logits: sc.vocab, red: sc.red, token: out, host, n: (SHORT / 4096) as i32 };
+        s.launch(k.m_sum, ((SHORT / 4096) as u32, 1), 256, &ga);
+        s.launch(k.m_pick, (1, 1), 1, &ga);
+        sc.st + (o * WIDE * 4) as Ptr
+    }
+    /// Runs `f` with the draft head's streams in place of the model's, which it needs as input.
+    fn drafting<T>(&mut self, f: impl FnOnce(&Engine) -> T) -> T {
+        let sc = std::mem::replace(&mut self.sc, Scratch { st: self.small.dst, ..self.small });
+        let r = f(self);
+        self.sc = sc;
+        r
+    }
+    /// Guesses up to `most` tokens after `input`, going on while the chance that all of them are right is good enough.
+    /// Returns where the pass finds [input, guesses], and the guesses with the draft head's own confidence.
+    fn draft(&mut self, input: u32, most: usize) -> (Ptr, Vec<(u32, f32)>) {
+        let m = self.m.clone();
+        let d = m.draft.as_ref().unwrap();
+        let c = self.new_pairs(input);
+        let gid = self.sc.token + 64;
+        self.main.launch(self.k.d_token, (1, 1), 1, &TokenA { token: gid, v: input });
+        let (mut out, mut all) = (vec![], 1.0);
+        let mut next = (p(self.h_ids), self.last_h, c, self.pairs);
+        for i in 0..most {
+            let host = unsafe { &*(self.guess_at(i) as *const [AtomicU32; 2]) };
+            host[0].store(u32::MAX, Release);
+            let (ids, hs, n, at) = next;
+            let h = self.drafting(|e| e.draft_step(d, ids, hs, n, at, gid + (i * 4 + 4) as Ptr, p(e.guess_at(i)), p(e.mails) as Ptr + ((MOE * VT + i) * MAIL) as Ptr));
+            next = (gid + (i * 4 + 4) as Ptr, h, 1, at + n);
+            self.flush();
+            spin(|| host[0].load(Acquire) != u32::MAX);
+            let (tok, prob) = (host[0].load(Acquire), f32::from_bits(host[1].load(Acquire)));
+            all *= self.trust[i][bin(prob)];
+            if all < self.opt.bar && i > 0 { break; }
+            out.push((tok, prob));
+            if all < self.opt.bar * 1.6 { break; } // the next one would hardly pass
+        }
+        self.pairs += c;
+        (gid, out)
+    }
+    /// Before a pass with guesses from the text: the draft head still has to see the pairs of the last pass.
+    fn draft_catch_up(&mut self, input: u32) {
+        if self.last_n == 0 { return; }
+        let (m, c) = (self.m.clone(), self.new_pairs(input));
+        let (ids, hs, at) = (p(self.h_ids), self.last_h, self.pairs);
+        self.drafting(|e| e.draft_in(m.draft.as_ref().unwrap(), ids, hs, c, at));
+        self.pairs += c;
+    }
+    /// After a chunk of the prompt: the draft head sees its last pairs, as far as it looks back. Only their keys and values count.
+    fn prompt_pairs(&mut self, ids: &[u32], at: usize, t: usize) {
+        let m = self.m.clone();
+        let Some(d) = &m.draft else { return };
+        let (k, s, big) = (self.k, self.main, self.sc);
+        let st = ids.len().saturating_sub(SEEN).max(at) - at;
+        const N: usize = 256;
+        // the buffers of the routed experts are free now
+        let (x, y) = (big.part, big.part + (N * 2 * WIDE * 2) as Ptr);
+        self.sc.st = y + (N * WIDE * 2) as Ptr;
+        let a = &d.attn.proj;
+        let kv = Mat { w: a.w + (8192 * H) as Ptr, s: a.s + (8192 * H / 16) as Ptr, n: 1024, ..*a };
+        for i in (st..t.saturating_sub(1)).step_by(N) {
+            let n = N.min(t - 1 - i);
+            s.launch(k.m_join_many, (n as u32, 1), 256, &Join { table: m.embed_dev, ids: p(self.h_ids) + (i * 4 + 4) as Ptr, h: big.st + (i * WIDE * 4) as Ptr, ne: d.ne, nh: d.nh, y: x, eps: m.eps });
+            self.gemm(&d.join, x, y, n * 4, H);
+            #[repr(C)] #[derive(Clone, Copy)] struct Cast { x: Ptr, y: Ptr }
+            s.launch(k.m_cast, (n as u32 * 4, 1), 256, &Cast { x: y, y: self.sc.st });
+            self.enter(k.p_enter, 0, n, Some(&d.amix), EnterA::default());
+            self.mix_many(&d.amix, big.xa, n);
+            self.gemm(&kv, big.xa, big.proj + 8192 * 2, n, ADIM);
+            s.launch(k.m_prep_many, (2, n as u32), 256, &AttnA { kv: big.dkv + KV_BLOCK as Ptr, ..self.attn_args(&d.attn, self.pairs, n, 32) });
+            self.pairs += n;
+        }
+        self.sc = big;
+        if at + t == ids.len() {
+            #[repr(C)] #[derive(Clone, Copy)] struct Cp { dst: Ptr, src: Ptr }
+            s.launch(k.d_copy, (groups(WIDE * 4, 4096), 1), 256, &Cp { dst: self.small.st, src: big.st + ((t - 1) * WIDE * 4) as Ptr });
+            (self.last_h, self.last_n) = (self.small.st, 1);
+        }
+        s.sync();
+    }
     fn place_pictures(&self, _pos: usize, _t: usize) {}
 
     /// After a conversation came back from RAM: the GPU's list of its tokens.
@@ -361,6 +486,7 @@ impl Engine {
         t("attention, choose and look up", 10, 0, &|| self.look_up(&mut at.clone(), k.d_attn_sum, |t, g| s.launch(kt.d_idx_score[0], (g, 1), 32, t)));
         t("attention, output", 10, a.out.bytes(), &|| self.gemv(&a.out, sc.o, sc.um, 1));
         t("output head", 1, m.head.bytes(), &|| self.gemv(&m.head, sc.xa, sc.vocab, 1));
+        if let Some(d) = &m.draft { t("draft head, one guess", 0, 0, &|| { self.draft_step(d, p(self.h_ids), sc.xn, 1, 2048, sc.token + 68, p(self.guess_at(0)), p(self.mails) + (MOE * VT * MAIL) as Ptr); }); }
         println!("sum {:.2} ms per token", total / 1000.0);
         self.reset();
     }
@@ -387,7 +513,7 @@ impl Engine {
         let e0 = EnterA::default();
         t("enter", 160, 0, &|| self.enter(k.p_enter, 0, n, Some(&b0.fmix), EnterA { u: sc.um, ..e0 }));
         t("mixer, squeeze", 160, mac(&b0.amix.down), &|| self.squeeze(&b0.amix.down, n));
-        t("mixer, gates", 160, mac(&b0.amix.up), &|| s.launch(k.p_mix, (groups(n, 128), 64), 128, &PMix { w: b0.amix.up.w, lo: sc.lo, xn: sc.xn, y: sc.xa, t: n as i32, scale: b0.amix.up.scale }));
+        t("mixer, gates", 160, mac(&b0.amix.up), &|| s.launch(k.p_mix, (groups(n, 128), 64), 128, &PMix { w: b0.amix.up.w, lo: sc.lo, xn: sc.xn, y: sc.xa, t: n as i32, scale: b0.amix.up.scale, s: 0 }));
         t("linear attention, projection", 60, mac(&g.proj), &|| { self.gemm(&g.proj, sc.xa, sc.proj, n, GDIM); self.gemm(&g.ba, sc.xa, sc.proj + 12288 * 2, n, GDIM); });
         let z = (GDNS * CONV) as Ptr;
         let x = PGdn { x: sc.proj, c: sc.conv, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, conv_in: self.state[1], conv_out: self.state[2], ssm_in: self.state[1] + z, ssm_out: self.state[2] + z, o: sc.o, t: n as i32, eps };

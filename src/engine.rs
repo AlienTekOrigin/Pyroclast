@@ -39,6 +39,7 @@ const CPU_TASKS: usize = 24576; // routed pairs the CPU may take per layer pass
 
 #[repr(C)] #[derive(Clone, Copy)] struct Adjust { logits: Ptr, list: Ptr, n: i32, rep: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct TokenA { token: Ptr, v: u32 }
+#[repr(C)] #[derive(Clone, Copy)] struct Guess { logits: Ptr, red: Ptr, token: Ptr, host: Ptr, n: i32 }
 
 #[repr(C)] struct Mail { seq: AtomicU32, n_cold: u32, batch: u32, ids: [u32; KX], wts: [f32; KX], slots: [i32; KX], lat: [f32; XI] }
 #[repr(C)] struct Out { seq: AtomicU32, token: u32, overflow: u32, max_logit: f32 }
@@ -433,7 +434,17 @@ impl Engine {
         self.publish();
     }
 
-    // ------------------------------------------------------------ shared launch helpers
+    // ------------------------------------------------------------ draft head
+    /// Lists the pairs of the last pass for the draft head: each processed token's hidden state and the token after it.
+    fn new_pairs(&self, input: u32) -> usize {
+        let c = self.last_n;
+        unsafe {
+            for i in 1..c { *self.h_ids.add(i - 1) = word(self.tokens[self.tokens.len() - c + i]); }
+            *self.h_ids.add(c - 1) = input;
+        }
+        c
+    }
+    fn guess_at(&self, i: usize) -> *mut u32 { unsafe { (self.outs as *mut u32).add(1024 + i * 16) } }
     // ------------------------------------------------------------ decode
     /// Queues one pass over `n` consecutive tokens (1 to VT), whose ids are at `ids` (GPU or page-locked memory), from
     /// position `pos` on. The weights are read once for all of them. With `sample`, draws the successor of every token.
@@ -461,7 +472,7 @@ impl Engine {
             }
         }
         self.ring = (self.ring + n) % RING;
-        (self.last_h, self.last_n) = (self.sc.xa, n);
+        (self.last_h, self.last_n) = (self.for_draft(), n);
         self.step += 1;
         self.svc.target.store(seq_of(self.step, 0), Release);
         s.record(self.ev[(step % 8) as usize]); // hands the pass to the GPU

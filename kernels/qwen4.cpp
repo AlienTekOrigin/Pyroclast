@@ -165,6 +165,7 @@ template <int T> DEV void lin(const LinArgs& a) {
     KERNEL WG(64) void d_mul_2048_t##T(MulArgs a) { mul<F16P, T, 2, 4>(a); }                   \
     KERNEL WG(128) void d_mul_4096_t##T(MulArgs a) { mul<F16P, T, 4, 4>(a); }                  \
     KERNEL WG(64) void d_head_t##T(MulArgs a) { mul<Q8, T, 2, 4>(a); }                         \
+    KERNEL WG(128) void d_mulq_4096_t##T(MulArgs a) { mul<Q8, T, 4, 4>(a); }                   \
     KERNEL WG(256) void d_low_t##T(LowArgs a) { low<T>(a); }                                   \
     KERNEL WG(64) void d_lin_t##T(LinArgs a) { lin<T>(a); }
 PER_T(MULS)
@@ -780,12 +781,12 @@ KERNEL WG(256) void p_low(PMulArgs a) {
 KERNEL WG(128) void p_mul(PMulArgs a) { pmul<F16P>(a); }
 
 // The second half of a mixer. A wave holds the four streams of the same 16 values.
-struct PMixArgs { const u8* w; const f16* lo; const f16* xn; f16* y; i32 T; f32 scale; };
-KERNEL WG(128) void p_mix(PMixArgs a) {
+struct PMixArgs { const u8* w; const f16* lo; const f16* xn; f16* y; i32 T; f32 scale; const u8* s; };
+template <int FMT> DEV void pmix(const PMixArgs& a) {
     LDS Tile<128, 128, 32> m;
     const int t0 = gid() * 128, g = gidy(), l = tid(), wave = l >> 5, n = l & 31;
     Acc<4, 4> c;
-    gemm<F16P, 2, 2, 4, 4, 32>(m, a.w, 0, LOW, g * 128, WIDE, a.T - t0, [&](int t) { return a.lo + (i64)(t0 + t) * LOW; }, c);
+    gemm<FMT, 2, 2, 4, 4, 32>(m, a.w, a.s, LOW, g * 128, WIDE, a.T - t0, [&](int t) { return a.lo + (i64)(t0 + t) * LOW; }, c);
     const int h = (g * 2 + (wave >> 1)) * 16 + (n & 15);
 #pragma unroll
     for (int j = 0; j < 4; ++j)
@@ -799,6 +800,8 @@ KERNEL WG(128) void p_mix(PMixArgs a) {
             a.y[t * H + h] = (f16)(v * 0.25f);
         }
 }
+KERNEL WG(128) void p_mix(PMixArgs a) { pmix<F16P>(a); }
+KERNEL WG(128) void p_mix_q8(PMixArgs a) { pmix<Q8>(a); }
 struct PRouterArgs { const u8* w; const f16* x; f32* y; i32 T; f32 scale; };
 KERNEL WG(128) void p_router(PRouterArgs a) {
     LDS Tile<128, 128, 32> m;
@@ -1078,3 +1081,65 @@ template <class F> DEV void attn_sum(const AttnArgs& a) {
 }
 KERNEL WG(256) void d_attn_sum(AttnArgs a) { attn_sum<f32>(a); }
 KERNEL WG(256) void p_attn_sum(AttnArgs a) { attn_sum<f16>(a); }
+
+// ================================================================ draft head
+// Its input: for every stream, the embedding of a token next to the model's own residual stream for the token before it, both
+// normalized. y [pair * 4 + stream][4096]. One group per pair.
+struct JoinArgs { const u8* table; const u32* ids; const f32* h; const f32* ne; const f32* nh; void* y; f32 eps; };
+template <class F> DEV void join(const JoinArgs& a) {
+    LDS f32 sums[8];
+    const int l = tid();
+    const i64 t = gid();
+    F* y = (F*)a.y + t * STREAMS * 2 * H + l * 8;
+    const u8* blk = a.table + ((u64)a.ids[t] * 64 + (l >> 2)) * 34;
+    const f32 sc = (f32) * (const f16*)blk;
+    f32 v[8], q = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const u16 b = ((const u16*)(blk + 2))[(l & 3) * 4 + i];
+        v[i * 2] = (f32)(i32)(i8)b * sc; v[i * 2 + 1] = (f32)(i32)(i8)(b >> 8) * sc;
+        q += v[i * 2] * v[i * 2] + v[i * 2 + 1] * v[i * 2 + 1];
+    }
+    q = rsqrt(group_sum(q, sums) / (f32)H + a.eps);
+#pragma unroll
+    for (int s = 0; s < STREAMS; ++s)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) y[s * 2 * H + i] = (F)(v[i] * q * a.ne[l * 8 + i]);
+#pragma unroll
+    for (int s = 0; s < STREAMS; ++s) {
+        const f32* h = a.h + t * WIDE + s * H + l * 8;
+        q = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { v[i] = h[i]; q += v[i] * v[i]; }
+        q = rsqrt(group_sum(q, sums) / (f32)H + a.eps);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) y[(s * 2 + 1) * H + i] = (F)(v[i] * q * a.nh[s * H + l * 8 + i]);
+    }
+}
+KERNEL WG(256) void m_join(JoinArgs a) { join<f32>(a); }
+KERNEL WG(256) void m_join_many(JoinArgs a) { join<f16>(a); }
+struct CastArgs { const f16* x; f32* y; };
+KERNEL WG(256) void m_cast(CastArgs a) {
+    const i64 o = (i64)gid() * H + tid();
+#pragma unroll
+    for (int i = 0; i < 8; ++i) a.y[o + i * 256] = (f32)a.x[o + i * 256];
+}
+// Queries, keys and values of its attention. It looks back on the last 2048 pairs, kept in a ring; pos counts all pairs.
+#define SEEN 2048u
+template <class F> DEV void draft_prep(const AttnArgs& a, int g) {
+    LDS f32 sums[8];
+    LDS f32 first[64];
+    const int t = gidy(), l = tid();
+    const u32 pos = a.pos + t;
+    const F* x = (const F*)a.x + (i64)t * ADIM;
+    if (g < 16) {
+        a.q[((i64)t * AH + g) * AD + l] = ready<AD>((f32)x[g * 512 + l], a.nq, a.rot, pos, a.eps, sums, first) * (1.0f / 16.0f);
+    } else {
+        const int h = g - 16;
+        const f32 v = ready<AD>((f32)x[PK + h * AD + l], a.nk, a.rot, pos, a.eps, sums, first);
+        kv_k(a.kv, 0, pos % SEEN)[h * AD + l] = (f16)v;
+        kv_v(a.kv, 0, pos % SEEN)[h * AD + l] = (f16)x[PV + h * AD + l];
+    }
+}
+KERNEL WG(256) void m_prep(AttnArgs a) { draft_prep<f32>(a, gid()); }
+KERNEL WG(256) void m_prep_many(AttnArgs a) { draft_prep<f16>(a, gid() + 16); }  // keys and values only

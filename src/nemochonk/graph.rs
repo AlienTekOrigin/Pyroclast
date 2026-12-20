@@ -43,7 +43,6 @@ const STATE: usize = 32 * (CONV + SSM);
 #[repr(C)] #[derive(Clone, Copy)] struct PGdp { x: Ptr, c: Ptr, conv: Ptr, a: Ptr, dt: Ptr, norm: Ptr, conv_in: Ptr, conv_out: Ptr, ssm_in: Ptr, ssm_out: Ptr, o: Ptr, t: i32, eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct AttnA { x: Ptr, kv: Ptr, q: Ptr, iw: Ptr, nw: Ptr, nb: Ptr, y: Ptr, score: Ptr, list: Ptr, dots: Ptr, part: Ptr, layer: i32, pos: i32, t: i32, chunk: i32, stride: i32, eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Norm { x: Ptr, u1: Ptr, u2: Ptr, n1: Ptr, o1: Ptr, n2: Ptr, o2: Ptr, xs: i32, os: i32, eps: f32 }
-#[repr(C)] #[derive(Clone, Copy)] struct Guess { logits: Ptr, red: Ptr, token: Ptr, host: Ptr, n: i32 }
 
 kernels! {
     d_wide p_wide d_embed d_route d_table
@@ -126,6 +125,8 @@ impl Engine {
         self.main.launch(self.k.t_emit, g, 256, &a);
     }
 
+    /// Where a pass leaves what the draft head wants to see of the model.
+    fn for_draft(&self) -> Ptr { self.sc.xa }
     /// The 40 blocks for `n` tokens; their final hidden states land in sc.xa.
     fn graph(&self, ids: Ptr, pos: usize, n: usize) {
         let m = self.m.clone();
@@ -194,16 +195,6 @@ impl Engine {
             }
         }
     }
-    /// Lists the pairs of the last pass for the draft head: each processed token's hidden state and the token after it.
-    fn new_pairs(&self, input: u32) -> usize {
-        let c = self.last_n;
-        unsafe {
-            for i in 1..c { *self.h_ids.add(i - 1) = word(self.tokens[self.tokens.len() - c + i]); }
-            *self.h_ids.add(c - 1) = input;
-        }
-        c
-    }
-    fn guess_at(&self, i: usize) -> *mut u32 { unsafe { (self.outs as *mut u32).add(1024 + i * 16) } }
     /// Shows the draft head `n` new pairs: the tokens at `ids` and the hidden states (at `hs`) of the tokens before them.
     /// Only writes its cache and leaves the block input in sc.res.
     fn draft_in(&self, d: &Draft, ids: Ptr, hs: Ptr, n: usize, at: usize) {

@@ -775,34 +775,6 @@ KERNEL WG(256) void m_norm(NormArgs a) {
     }
 }
 // Softmax sums of the n groups s_max looked at, for the probability of a guess.
-struct GuessArgs { const f32* logits; f32* red; u32* token; u32* host; i32 n; };
-KERNEL WG(256) void m_sum(GuessArgs a) {
-    LDS f32 r[8];
-    const int g = gid(), l = tid();
-    f32 m = -3.4e38f, z = 0;
-    for (int i = 0; i < a.n; ++i) m = a.red[i * 4] > m ? a.red[i * 4] : m;
-#pragma unroll
-    for (int i = 0; i < 16; ++i) z += __ocml_exp_f32(a.logits[g * 4096 + i * 256 + l] - m);
-    z = lane_sum<32>(z);
-    if ((l & 31) == 0) r[l >> 5] = z;
-    barrier();
-    if (l == 0) {
-        z = 0;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) z += r[i];
-        a.red[g * 4 + 2] = z;
-    }
-}
-// The best token: to the next draft step, and with its probability to the host.
-KERNEL WG(1) void m_pick(GuessArgs a) {
-    f32 m = -3.4e38f, z = 0; u32 tok = 0;
-    for (int i = 0; i < a.n; ++i) { z += a.red[i * 4 + 2]; if (a.red[i * 4] > m) { m = a.red[i * 4]; tok = ((const u32*)a.red)[i * 4 + 1]; } }
-    *a.token = tok;
-    a.host[1] = as_u32(1.0f / z);
-    __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "");
-    host_store(a.host, tok);
-}
-
 // For `pyroclast probe`: one MXFP4 expert layer per launch.
 KERNEL WG(32) void x_mx1(GemvArgs a) { gemv<MX4, 8, 3, 16, 1, true>(a.w, a.s, a.x, gid(), a.rows, [&](int r, f32 v) { a.y[r] = v; }); }
 KERNEL WG(32) void x_mx2(GemvArgs a) { gemv<MX4, 32, 4, 4, 1, false>(a.w, a.s, a.x, gid(), a.rows, [&](int r, f32 v) { a.y[r] = v; }); }

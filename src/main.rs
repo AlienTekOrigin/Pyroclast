@@ -102,7 +102,11 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     eprintln!("Pyroclast on {} ({}, {}, {card:.0} GiB) | other programs hold {others:.1} GiB of VRAM, reserving {reserve:.2}", gpu.name, gpu.chip, gpu.family());
     let qwen = tk.family == tok::Family::Qwen;
     enum Loaded { N(nemochonk::model::Model), Q(qwen4::model::Model) }
-    let (m, vram) = if qwen { let m = qwen4::model::Model::load(&g, 16)?; let v = m.vram; (Loaded::Q(m), v) } else {
+    let (m, vram) = if qwen {
+        // the draft head lies next to the model: mtp-*.gguf
+        let file = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => std::fs::read_dir(&g.dir).ok().and_then(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| { let n = n.to_string_lossy(); n.starts_with("mtp-") && n.ends_with(".gguf") }))) };
+        let dg = file.map(|f| gguf::Gguf::open(&f)).transpose()?;
+        let m = qwen4::model::Model::load(&g, dg.as_ref(), 16)?; let v = m.vram; (Loaded::Q(m), v) } else {
         // the draft head lies next to the model: models\NemoChonk-MTP
         let dir = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => g.dir.parent().map(|p| p.join("NemoChonk-MTP")).filter(|d| d.is_dir()) };
         let dg = dir.map(|d| gguf::Gguf::open(&d)).transpose()?;

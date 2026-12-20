@@ -490,7 +490,7 @@ impl Engine {
                 s.launch(k.p_gate, (groups(t, 128), 4), 128, &Gate { gate: q.gate, x: sc.xr, y: sc.logits, t: t as i32 });
                 self.gemm(&q.down, sc.xr, sc.lat, t, false);
                 s.launch(k.p_route, (t as u32, 1), 32, &PRoute { logits: sc.logits, bias: q.bias, ids: p(self.h_route), wts: p(self.h_wts) });
-                s.copy_d2h(self.h_lat as *mut u8, sc.lat, t * L * 2);
+                self.lat_to_ram(t);
                 seq = self.signal();
                 self.flush();
             }

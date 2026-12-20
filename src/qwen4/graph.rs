@@ -494,7 +494,7 @@ impl Engine {
             let q = &blk.moe;
             s.launch(k.p_router, (groups(t, 128), 2), 128, &PFirst { w: q.router.w, x: sc.lat, y: sc.logits, t: t as i32, scale: q.router.scale });
             s.launch(k.p_route, (t as u32, 1), 32, &PRoute { logits: sc.logits, ids: p(self.h_route), wts: p(self.h_wts) });
-            s.copy_d2h(self.h_lat as *mut u8, sc.lat, t * H * 2);
+            self.lat_to_ram(t);
             self.stamp();
             let seq = self.signal();
             self.flush();

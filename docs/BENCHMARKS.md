@@ -24,14 +24,90 @@ Sanity checks: **12/12** (instruction 4/4, retrieval 4/4 at 4K and 16K, tool cal
 
 ## BetterBench --quick (same benchmark as the Avalon-TP card)
 
-[Run](bench-results/2026-12-20-betterbench-quick/README.md) with [GGZ14/BetterBench](https://github.com/GGZ14/BetterBench)
-v26.12.2.2, `--quick`, corpus v1.0, T=0.7, cold prefix cache, decode + prefill phases - the settings
-behind chaples55's Avalon-TP card. Weighted decode **169.5 tok/s** (his 1x RX 7900 XT MXFP4_MOE panel:
-95.5; his 2x tensor-parallel MXFP4_MOE: 152.0), weighted TTFT p50 232 ms, and end-to-end prefill
-2,654 / 3,588 / 3,779 / 3,712 tok/s at 2k/8k/16k/32k (his: 829 / 1,172 / 1,336 / 1,327).
-Different machines (7900 XTX + 9950X3D here, 7900 XT + Threadripper 2920X there), 5 passes per
-category (BetterBench calls `--quick` too thin to publish), and no concurrency sweep - the full
-comparison table and caveats are in the run folder.
+The benchmark behind chaples55's
+[Avalon-TP card](https://github.com/chaples55/Avalon-TP/blob/main/media/nemochonk-betterbench-card.png),
+run unchanged against Pyroclast on 2026-12-20: [GGZ14/BetterBench](https://github.com/GGZ14/BetterBench)
+v26.12.2.2, `--quick` (1 warmup + 5 passes per category), corpus v1.0, T=0.7, top_p 0.95, top_k 20,
+cold prefix cache (unique nonce per prompt; measured `cached_tokens` = 0 on every decode run here),
+decode + prefill phases, MXFP4_MOE weights.
+
+| Category | Pyroclast (1x RX 7900 XTX) | Avalon-TP 1x RX 7900 XT | Avalon-TP 2x RX 7900 XT TP |
+| --- | ---: | ---: | ---: |
+| JSON | 184.0 | 111.7 | 156.5 |
+| File Edit | 183.1 | 103.3 | 159.5 |
+| Math | 185.9 | 109.0 | 167.7 |
+| Code | 167.5 | 88.3 | 166.5 |
+| Summary | 186.0 | 109.6 | 163.0 |
+| Prose | 150.6 | 84.8 | 141.4 |
+| Reasoning | 160.9 | 91.3 | 125.7 |
+| Chat | 139.1 | 82.0 | 129.4 |
+| **Weighted decode** | **169.5 tok/s** | 95.5 tok/s | 152.0 tok/s |
+
+Weights: code 30%, reasoning 20%, prose 15%, json 15%, file_edit 10%, summarization 10%
+(math and chat unweighted), identical on both cards. Weighted TTFT p50 232 ms vs his 835 ms
+(1x MXFP4_MOE). End-to-end prefill (`prompt_tokens / TTFT`, cold cache), Pyroclast:
+**2,654 / 3,588 / 3,779 / 3,712 tok/s** at 2k/8k/16k/32k; his 1x MXFP4_MOE: 829 / 1,172 / 1,336 / 1,327.
+tok/update by category here: 1.64-2.31 (his weighted: 2.56). 21 of 40 decode runs stopped at
+`max_tokens` still reasoning (52%).
+
+Evidence: [run folder](bench-results/2026-12-20-betterbench-quick/README.md) with `results.json`
+(every pass), BetterBench's `results.html`, and the [config used](bench-results/2026-12-20-betterbench-quick/config.json).
+
+### Setup: this run (Pyroclast)
+
+- PC: AMD Radeon RX 7900 XTX 24 GB (gfx1100, Windows driver 32.0.32031.5009), AMD Ryzen 9 9950X3D,
+  96 GB RAM, WD_BLACK SN850X 2 TB SSD, Windows 11 (build 26300), ROCm 10.2.0 (`..\rocm-10.2`).
+  No other engine running; the server was already up and warm (expert cache evolving normally).
+- Server: `target\release\pyroclast.exe serve` with no flags - ports 8083/8082, context 524,288,
+  prompt chunk 16,384, 16 CPU threads, 16 expert swaps, draft guessing 3, copy guessing 7,
+  `--park` 8 GiB. 4,735 of 14,336 experts in VRAM at bench start; the rest page-locked in RAM.
+- Model: `NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE` GGUF shards (29.13 + 20.58 GiB),
+  draft head auto-detected next to it: `NemoChonk-MTP\mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (3.29 GiB).
+- Client: BetterBench cloned from GGZ14/BetterBench at v26.12.2.2 (commit `a8269df`), installed with
+  `pip install -e .` (Python 3.12.8, numpy 2.5.3), run from that clone on the same PC. Corpus hash
+  recorded in `results.json`: `e332dceff176d033` (corpus v1.0). `PYTHONIOENCODING=utf-8` is needed
+  on Windows or the final markdown summary crashes on a non-cp1252 character (results are written first).
+
+Reproduce it (server already running, its own results folder as `--out`):
+
+```powershell
+git clone https://github.com/GGZ14/BetterBench.git
+cd BetterBench; pip install -e .; cd ..
+$env:PYTHONIOENCODING = 'utf-8'
+betterbench run --endpoint http://127.0.0.1:8083/v1 `
+  --model NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE `
+  --quick --decode --prefill `
+  --config ..\Pyroclast\docs\bench-results\2026-12-20-betterbench-quick\config.json `
+  --note engine=Pyroclast --note "gpu=1x RX 7900 XTX 24GB" --note "cpu=Ryzen 9 9950X3D" `
+  --note quant=MXFP4_MOE --note ctx=524288 --note draft="own MTP head + copy guessing" `
+  --no-update-check --out ..\Pyroclast\docs\bench-results\2026-12-20-betterbench-quick\results.json
+```
+
+The config file only sets `"prefill_depths": [2000, 8000, 16000, 32000]` (his card's depths);
+everything else is BetterBench's default config. Drop `--quick` for the default 20 passes.
+
+### Setup: his card (Avalon-TP, from its README)
+
+- PC: 1x or 2x AMD Radeon RX 7900 XT 20 GB (gfx1100), Threadripper 2920X, 128 GiB DDR4, ROCm 10.2.
+- Server: his `llama-server` fork with `-m NemoChonk-Nano-MXFP4_MOE.gguf` (51.0 GiB trunk),
+  `-c 262144 -ctk q8_0 -ctv q4_0 -b 4096 -ub 4096 -fa on -ngl 99 -cmoe --parallel 1`,
+  `--cache-ram 16384 --ctx-checkpoints 8 --cache-ram-park-checkpoints 2`, and native RDNA3 GPU
+  DFlash2 (`--spec-type draft-dflash`, `Q4_0_Q8cb` head 794 MiB, `LLAMA_DFLASH_HEAD_Q4=1`,
+  `LLAMA_DFLASH_CONF=0.20`, 65k Tekken draft vocab, `--spec-draft-n-max 7`); for 1x GPU the
+  tensor-parallel variables are omitted and `HIP_VISIBLE_DEVICES=0`. Dynamic RAM expert cache:
+  86.9% hit rate on the 1x MXFP4_MOE panel.
+- Client: same BetterBench v26.12.2.2 `--quick`, corpus v1.0, T=0.7, cold prefix cache.
+
+### Caveats
+
+- Different hardware (XTX vs XT: more compute units, VRAM and bandwidth; 9950X3D vs Threadripper
+  2920X) and unpaired in time. BetterBench's own warning applies: cross-machine deltas mix
+  hardware, engine and run-day drift. This says Pyroclast on this PC is faster than Avalon-TP on
+  that PC; it does not isolate the engine difference.
+- `--quick` is 5 passes per category - BetterBench calls it too thin to publish or compare stacks
+  with. The numbers above are a smoke comparison in his format, not a verdict.
+- No concurrency sweep on either card (Pyroclast serves one request at a time by design).
+- Context differs: 524,288 here vs 262k there; the swept depths (2k-32k) are the same.
 
 ## How to read these numbers
 

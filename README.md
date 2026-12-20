@@ -26,10 +26,28 @@ guessing ahead only changes the speed, never the text.
 Sanity checks 12/12 (instruction, retrieval at 4K/16K, tool calls). Decode in ordinary chats is often
 higher when the draft head and repeated-text guessing accept more per pass.
 
-Same-benchmark check: [BetterBench `--quick`](docs/bench-results/2026-12-20-betterbench-quick/README.md)
-(the benchmark behind chaples55's Avalon-TP card) gives **169.5 tok/s weighted decode** and up to
-3,779 tok/s end-to-end prefill on this PC - see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the
-comparison table and the hardware caveats.
+### BetterBench --quick comparison (Avalon-TP card benchmark)
+
+Same benchmark as in chaples55's Avalon-TP card: BetterBench v26.12.2.2 `--quick`, corpus v1.0,
+T=0.7, cold prefix cache, MXFP4_MOE, decode medians over 5 passes per category:
+
+| Category | Pyroclast (1x RX 7900 XTX) | Avalon-TP 1x RX 7900 XT | Avalon-TP 2x RX 7900 XT TP |
+| --- | ---: | ---: | ---: |
+| JSON | 184.0 | 111.7 | 156.5 |
+| File Edit | 183.1 | 103.3 | 159.5 |
+| Math | 185.9 | 109.0 | 167.7 |
+| Code | 167.5 | 88.3 | 166.5 |
+| Summary | 186.0 | 109.6 | 163.0 |
+| Prose | 150.6 | 84.8 | 141.4 |
+| Reasoning | 160.9 | 91.3 | 125.7 |
+| Chat | 139.1 | 82.0 | 129.4 |
+| **Weighted decode** | **169.5 tok/s** | 95.5 tok/s | 152.0 tok/s |
+
+Weighted TTFT p50 232 ms vs his 835 ms; end-to-end prefill 2,654 / 3,588 / 3,779 / 3,712 tok/s at
+2k/8k/16k/32k vs his 829 / 1,172 / 1,336 / 1,327. Different hardware (XTX + 9950X3D here, XT +
+Threadripper 2920X there) and only 5 passes - full setup details for both sides, reproduction
+commands and caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) ·
+[run folder](docs/bench-results/2026-12-20-betterbench-quick/README.md).
 
 ## Building
 

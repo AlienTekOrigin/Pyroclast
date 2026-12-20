@@ -55,3 +55,25 @@ Weights: code 30%, reasoning 20%, prose 15%, json 15%, file_edit 10%, summarizat
   hardware, engine and run-day drift.
 - No concurrency sweep: Pyroclast serves one request at a time by design, so there is no
   concurrency throughput to report.
+
+## Reproduce it
+
+Setup details for both sides (Pyroclast server launch and defaults, model files, his Avalon-TP
+launch config) are in [docs/BENCHMARKS.md](../../BENCHMARKS.md#betterbench---quick-same-benchmark-as-the-avalon-tp-card).
+Short version:
+
+```powershell
+# server: pyroclast.exe serve (defaults), model and draft head next to the repo under ..\models
+git clone https://github.com/GGZ14/BetterBench.git   # v26.12.2.2, commit a8269df
+cd BetterBench; pip install -e .; cd ..
+$env:PYTHONIOENCODING = 'utf-8'   # Windows console fix for the final summary print
+betterbench run --endpoint http://127.0.0.1:8083/v1 `
+  --model NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE `
+  --quick --decode --prefill --config ..\Pyroclast\docs\bench-results\2026-12-20-betterbench-quick\config.json `
+  --note engine=Pyroclast --note "gpu=1x RX 7900 XTX 24GB" --note "cpu=Ryzen 9 9950X3D" `
+  --note quant=MXFP4_MOE --note ctx=524288 --note draft="own MTP head + copy guessing" `
+  --no-update-check --out ..\Pyroclast\docs\bench-results\2026-12-20-betterbench-quick\results.json
+```
+
+Corpus hash of this run (`results.json`): `e332dceff176d033`. Drop `--quick` for the default
+20 passes per category.

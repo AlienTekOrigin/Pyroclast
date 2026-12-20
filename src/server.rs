@@ -5,7 +5,7 @@ use crate::grammar::{Rules, Words};
 use crate::json::{q, J};
 use crate::picture::{Album, Picture};
 use crate::prompt::{self, Answer, Piece};
-use crate::tok::Tokenizer;
+use crate::tok::{Family, Tokenizer};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
@@ -13,7 +13,10 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const MODEL: &str = "NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE";
+/// Name and kind of the model; programs that look for the engine know them.
+fn model(sh: &Shared) -> (&'static str, &'static str) {
+    if sh.qwen.load(SeqCst) { ("Qwen4-35B-A3B-UD-Q8_K_XL", "qwen4") } else { ("NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE", "nemochonk") }
+}
 const MAX_BODY: usize = 256 << 20;
 const MAX_CONNECTIONS: usize = 64;
 
@@ -30,10 +33,11 @@ pub struct Shared {
     serial: AtomicU64,
     memory: Mutex<prompt::Memory>,
     sees: AtomicBool, // there is a picture reader
+    qwen: AtomicBool,
     album: Album,
     words: OnceLock<Arc<Words>>,
 }
-struct Job { ids: Vec<u32>, base: usize, start: prompt::Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, max: usize, sp: Sampling, rules: Option<Rules>, pictures: Vec<(usize, Arc<Picture>)>, to: Sender<Event>, cancel: Arc<AtomicBool> }
+struct Job { begun: Vec<u32>, schemas: Vec<(String, J)>, ids: Vec<u32>, base: usize, start: prompt::Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, max: usize, sp: Sampling, rules: Option<Rules>, pictures: Vec<(usize, Arc<Picture>)>, to: Sender<Event>, cancel: Arc<AtomicBool> }
 enum Event { Piece(Piece), Done(Report), Failed(String) }
 #[derive(Clone)]
 struct Report { finish: &'static str, prompt: usize, cached: usize, written: usize, read_ms: f64, write_ms: f64 }
@@ -58,8 +62,8 @@ pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job> }
 
 impl Server {
     /// Takes the ports. Requests that come in while the model is loading wait for it.
-    pub fn open(ports: &[u16]) -> Result<Server, String> {
-        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), tokens: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), album: Album::default(), words: OnceLock::new() });
+    pub fn open(ports: &[u16], qwen: bool) -> Result<Server, String> {
+        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), tokens: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), qwen: AtomicBool::new(qwen), album: Album::default(), words: OnceLock::new() });
         let (tx, jobs) = channel();
         // this PC only: nothing is reachable from the network
         let open = ports.iter().map(|&p| TcpListener::bind(("127.0.0.1", p)).map_err(|e| format!("port {p}: {e}"))).collect::<Result<Vec<_>, _>>()?;
@@ -77,7 +81,8 @@ impl Server {
 
     /// Answers requests until the program is stopped.
     pub fn run(self, mut e: Box<dyn Engine>, tk: Tokenizer, eyes: Option<std::path::PathBuf>) {
-        self.shared.sees.store(eyes.is_some(), SeqCst);
+        self.shared.sees.store(eyes.is_some() && tk.family == Family::Tekken, SeqCst);
+        self.shared.qwen.store(tk.family == Family::Qwen, SeqCst);
         let tk = Arc::new(tk);
         self.shared.vram_experts.store(e.vram_experts(), SeqCst);
         self.shared.all_experts.store(e.all_experts(), SeqCst);
@@ -94,11 +99,11 @@ impl Server {
             let (cached, _) = e.prepare(&job.ids);
             let read_ms = t.elapsed().as_secs_f64() * 1000.0;
             if job.cancel.load(SeqCst) { println!("{} request cancelled while reading ({} tokens)", clock(), job.ids.len()); continue; }
-            let mut a = Answer::new(&job.start, job.stops, job.one_call, job.tools);
+            let mut a = if tk.family == Family::Qwen { Answer::qwen(&job.start, job.stops, job.one_call, job.tools, job.schemas, job.ids.last() == Some(&tk.c.think)) } else { Answer::new(&job.start, job.stops, job.one_call, job.tools) };
             let (mut n, mut over, mut first) = (0usize, false, Instant::now());
             let before = e.stats();
             let mut out = vec![];
-            let (mut wrote, mut said) = (vec![], (String::new(), String::new(), vec![]));
+            let (mut wrote, mut said) = (job.begun, (String::new(), String::new(), vec![]));
             {
                 let _d = Count::new(&self.shared.decoding);
                 e.generate(*job.ids.last().unwrap(), job.max, &job.sp, job.rules.as_mut(), &mut |id| {
@@ -210,7 +215,8 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
             ("GET", "/health") => {
                 // `arch` and `shim` are what opencode's engine-switch plugin and engines\nemochonk.ps1 look for
                 let (status, ctx) = sh.ready.get().map_or(("loading", 0), |x| ("ok", x.1));
-                let b = format!("{{\"status\":\"{status}\",\"engine\":\"pyroclast\",\"arch\":\"nemochonk\",\"shim\":\"nemochonk-tools\",\"tools\":true,\"vision\":{},\"max_ctx\":{ctx},\"vram_experts\":{},\"total_experts\":{}}}", sh.sees.load(SeqCst), sh.vram_experts.load(SeqCst), sh.all_experts.load(SeqCst));
+                let arch = model(sh).1;
+                let b = format!("{{\"status\":\"{status}\",\"engine\":\"pyroclast\",\"arch\":\"{arch}\",\"shim\":\"{arch}-tools\",\"tools\":true,\"vision\":{},\"max_ctx\":{ctx},\"vram_experts\":{},\"total_experts\":{}}}", sh.sees.load(SeqCst), sh.vram_experts.load(SeqCst), sh.all_experts.load(SeqCst));
                 reply(&mut s, Some(&rq), 200, &b)?
             }
             ("GET", "/stats") => {
@@ -219,11 +225,11 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
             }
             ("GET", "/models") => {
                 let ctx = sh.ready.get().map_or(0, |x| x.1);
-                reply(&mut s, Some(&rq), 200, &format!("{{\"object\":\"list\",\"data\":[{{\"id\":\"{MODEL}\",\"object\":\"model\",\"created\":0,\"owned_by\":\"pyroclast\",\"context_length\":{ctx}}}]}}"))?
+                reply(&mut s, Some(&rq), 200, &format!("{{\"object\":\"list\",\"data\":[{{\"id\":\"{}\",\"object\":\"model\",\"created\":0,\"owned_by\":\"pyroclast\",\"context_length\":{ctx}}}]}}", model(sh).0))?
             }
             ("GET", "/props") => {
                 let ctx = sh.ready.get().map_or(0, |x| x.1);
-                reply(&mut s, Some(&rq), 200, &format!("{{\"model_path\":\"{MODEL}\",\"total_slots\":1,\"default_generation_settings\":{{\"n_ctx\":{ctx}}},\"modalities\":{{\"vision\":{},\"audio\":false}}}}", sh.sees.load(SeqCst)))?
+                reply(&mut s, Some(&rq), 200, &format!("{{\"model_path\":\"{}\",\"total_slots\":1,\"default_generation_settings\":{{\"n_ctx\":{ctx}}},\"modalities\":{{\"vision\":{},\"audio\":false}}}}", model(sh).0, sh.sees.load(SeqCst)))?
             }
             ("POST", "/chat/completions") => match chat(&mut s, &rq, sh, jobs)? { true => {} false => return Ok(()) },
             (_, "/health" | "/stats" | "/models" | "/props" | "/chat/completions") => reply(&mut s, Some(&rq), 405, &fail("invalid_request_error", "wrong method"))?,
@@ -264,9 +270,11 @@ fn plan(b: &J, tk: &Arc<Tokenizer>, ctx: usize, sh: &Shared) -> Result<Plan, (&'
         frequency: number(b, "frequency_penalty", 0.0, -2.0, 2.0).map_err(bad)? as f32, presence: number(b, "presence_penalty", 0.0, -2.0, 2.0).map_err(bad)? as f32,
     };
     let fresh = now().to_bits() ^ 0x5DEE_CE66_D1CE_4E5B;
+    // what the makers of the model recommend
+    let (temp, min_p, top_k) = if tk.family == Family::Qwen { (1.0, 0.0, 20.0) } else { (0.7, 0.005, 0.0) };
     let sp = Sampling {
-        temp: number(b, "temperature", 0.7, 0.0, 10.0).map_err(bad)? as f32, top_p: number(b, "top_p", 0.95, 0.0, 1.0).map_err(bad)?.max(1e-6) as f32,
-        min_p: number(b, "min_p", 0.005, 0.0, 1.0).map_err(bad)? as f32, top_k: number(b, "top_k", 0.0, -1.0, 1e9).map_err(bad)?.max(0.0) as i32,
+        temp: number(b, "temperature", temp, 0.0, 10.0).map_err(bad)? as f32, top_p: number(b, "top_p", 0.95, 0.0, 1.0).map_err(bad)?.max(1e-6) as f32,
+        min_p: number(b, "min_p", min_p, 0.0, 1.0).map_err(bad)? as f32, top_k: number(b, "top_k", top_k, -1.0, 1e9).map_err(bad)?.max(0.0) as i32,
         seed: b.get("seed").and_then(|s| s.num()).map_or(fresh, |s| s as i64 as u64), penalty,
     };
     let stops: Vec<String> = match b.get("stop") { Some(J::Str(s)) => vec![s.clone()], Some(J::Arr(a)) => a.iter().filter_map(|s| s.str()).map(|s| s.to_string()).collect(), _ => vec![] };
@@ -277,7 +285,8 @@ fn plan(b: &J, tk: &Arc<Tokenizer>, ctx: usize, sh: &Shared) -> Result<Plan, (&'
         Some(schema) if p.start == prompt::Start::Text => {
             if b.get("messages").and_then(|m| m.arr().last()).is_some_and(|m| m.get("role").and_then(|r| r.str()) == Some("assistant")) { return Err(bad("response_format cannot be combined with an answer that is already begun".into())); }
             let words = sh.words.get_or_init(|| Arc::new(Words::new(tk.clone()))).clone();
-            Some(Rules::new(schema.as_ref(), words, !p.ids.ends_with(&[tk.c.think, tk.c.think_end]), !p.tools.is_empty()).map_err(|e| bad(format!("response_format: {e}")))?)
+            let r = Rules::new(schema.as_ref(), words, !p.ids.ends_with(&[tk.c.think, tk.c.think_end]), !p.tools.is_empty()).map_err(|e| bad(format!("response_format: {e}")))?;
+            Some(if p.ids.last() == Some(&tk.c.think) { r.thinking() } else { r })
         }
         _ => None,
     };
@@ -299,12 +308,12 @@ fn chat(s: &mut TcpStream, rq: &Request, sh: &Shared, jobs: &Sender<Job>) -> std
     let (p, sp, stops, max, rules) = match plan(&b, tk, *ctx, sh) { Ok(x) => x, Err((kind, e)) => { reply(s, Some(rq), 400, &fail(kind, &e))?; return Ok(rq.keep); } };
     let id = format!("chatcmpl-pyro{:x}-{}", now() as u64, sh.serial.fetch_add(1, SeqCst));
     let made = now() as u64;
-    let model = b.get("model").and_then(|m| m.str()).unwrap_or(MODEL).to_string();
+    let model = b.get("model").and_then(|m| m.str()).unwrap_or(model(sh).0).to_string();
     let one_call = b.get("parallel_tool_calls") == Some(&J::Bool(false));
     let cancel = Arc::new(AtomicBool::new(false));
     let (to, events) = channel();
     let stream = b.get("stream").is_some_and(|x| x.is_true());
-    if jobs.send(Job { ids: p.ids, base: p.base, start: p.start, stops, one_call, tools: p.tools, max, sp, rules, pictures: p.pictures, to, cancel: cancel.clone() }).is_err() { reply(s, Some(rq), 500, &fail("engine_error", "the engine has stopped"))?; return Ok(false); }
+    if jobs.send(Job { begun: p.begun, schemas: p.schemas, ids: p.ids, base: p.base, start: p.start, stops, one_call, tools: p.tools, max, sp, rules, pictures: p.pictures, to, cancel: cancel.clone() }).is_err() { reply(s, Some(rq), 500, &fail("engine_error", "the engine has stopped"))?; return Ok(false); }
     let r = if stream { streamed(s, rq, &b, &events, &id, made, &model) } else { whole(s, rq, &events, &id, made, &model) };
     if !matches!(r, Ok(Some(_))) { cancel.store(true, SeqCst); } // the client left or cannot be written to
     r.map(|k| k.unwrap_or(false))

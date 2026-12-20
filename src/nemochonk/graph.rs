@@ -15,6 +15,7 @@ const LOGITS: usize = VOCAB; // floats per row of logits
 const IMG: u32 = crate::tok::IMG;
 fn code() -> &'static [u8] { hip::gpu().nemochonk() }
 const AHEAD_TOKENS: usize = usize::MAX; // no experts are fetched ahead: too many are missing per layer, it made nothing faster
+const MAX_PARTS: usize = 12; // of the staging ring while a prompt is read
 const ABATCH: usize = 128; // prompt tokens per attention batch
 const SEEN: usize = 2048; // pairs the draft head attends to
 const SHORT: usize = 32768; // the draft head only proposes the most common tokens: the first rows of the output head

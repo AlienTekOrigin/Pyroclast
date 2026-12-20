@@ -29,7 +29,6 @@ const SUB: usize = 2048; // prefill tokens per mixer pass
 const TASKS: usize = 16384; // routed (token, expert) pairs per prefill batch
 const STAGE: usize = 12; // experts per part of the PCIe staging area, which is a ring of parts
 const PARTS: usize = 2; // parts while writing; a prompt borrows more, see `ring_of`
-const MAX_PARTS: usize = 12;
 const FEWEST: usize = 64; // expert slots that always stay, the staging area included
 const CPU_TASKS: usize = 24576; // routed pairs the CPU may take per layer pass
 
@@ -1024,7 +1023,9 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
             let t = (ids.len() - at).min(self.opt.chunk).min(split.unwrap_or(usize::MAX));
             self.ring_of(PARTS); // gives the borrowed slots back first: the room for this chunk may come out of them
             self.prompt_room(t);
-            self.ring_of((t / 128).min(self.n_slots / (8 * STAGE)).clamp(PARTS, MAX_PARTS)); // at most an eighth of the experts in VRAM
+            // at most an eighth of the experts in VRAM, and no more than a layer streams
+            let streamed = self.missing().saturating_sub(self.svc.cache.lock().unwrap().0.ahead.len());
+            self.ring_of((t / 128).min(self.n_slots / (8 * STAGE)).min(streamed.div_ceil(STAGE)).clamp(PARTS, MAX_PARTS));
             if self.svc.cache.lock().unwrap().0.slots.contains(&-1) { self.fill(); }
             self.last_chunk = at + t == ids.len();
             { let svc = self.svc.clone(); let g = svc.cache.lock().unwrap(); self.fetch_ahead(&g.0, 0); }
@@ -1062,9 +1063,10 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         self.room(pos, size);
         let mut at = self.kv_end - (pos.div_ceil(KV_POS).max(1) * KV_BLOCK + size) as Ptr;
         self.sc = self.small.sized(&mut |n| { let p = at; at += n.next_multiple_of(4096) as Ptr; p }, c, 0);
-        let missing = (MOE * EXPERTS).saturating_sub(self.n_slots).div_ceil(MOE);
-        self.set_ahead((t / AHEAD_TOKENS).min(missing * 4 / 3).min(self.n_slots / 8));
+        self.set_ahead((t / AHEAD_TOKENS).min(self.missing() * 4 / 3).min(self.n_slots / 8));
     }
+    /// How many experts of a layer are not in VRAM, on average.
+    fn missing(&self) -> usize { (MOE * EXPERTS).saturating_sub(self.n_slots).div_ceil(MOE) }
     /// Sets how many slots are kept for experts fetched ahead; the idlest experts give way. Only with both streams idle.
     fn set_ahead(&mut self, n: usize) {
         self.coming.clear();

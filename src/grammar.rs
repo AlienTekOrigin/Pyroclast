@@ -729,6 +729,8 @@ impl Rules {
         let m = machine(schema)?;
         Ok(Rules { at: m.start, m, phase: if think { Phase::Open } else { Phase::Json }, tools, words, redrawn: 0 })
     }
+    /// The answer begins in the middle of a thought.
+    pub fn thinking(mut self) -> Rules { self.phase = Phase::Thinking; self }
     pub fn allows(&mut self, id: u32) -> bool {
         let c = self.words.tk.c;
         match self.phase {

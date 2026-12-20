@@ -80,15 +80,14 @@ OpenAI, except that nothing leaves your computer.
 **Side by side on the same PC:** Pyroclast against [Avalon-TP](https://github.com/chaples55/Avalon-TP), a fast llama.cpp-based engine
 that also runs NemoChonk on Radeon cards. Pyroclast wrote about 1.7 times as fast and read 2.1 to 4.4 times as fast.
 
+<a href="docs/img/benchmarks-wide-dark.svg">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/img/writing-dark.svg">
-  <img src="docs/img/writing-light.svg" width="880" alt="Bar chart of writing speed for eight kinds of task. The numbers are in the table below.">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/benchmarks-dark.svg">
+  <img src="docs/img/benchmarks-light.svg" width="880" alt="Pyroclast against Avalon-TP. Writing: 189.0 tokens per second on weighted average, 1.72 times as fast. Reading: 2.15 to 4.38 times as fast. All numbers are in the tables below.">
 </picture>
-<br><br>
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/img/reading-dark.svg">
-  <img src="docs/img/reading-light.svg" width="880" alt="Bar chart of reading speed for prompts of 2K to 32K tokens. The numbers are in the table below.">
-</picture>
+</a>
+
+*Click the picture for a wide version.*
 
 > [!NOTE]
 > Same PC (RX 7900 XTX, Ryzen 9 9950X3D, 96 GB), same model file, same thinking effort, one engine after the other, using

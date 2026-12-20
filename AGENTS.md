@@ -31,5 +31,7 @@ Rules of the road:
   Test RDNA 4 code with `--features as-rdna4`: logits must be bit-identical to the normal build's.
 - Windows limits page-locked RAM per program (76 GiB with 96 GB of RAM, about 46.5 with 64). Anything big that is only copied
   must also work unlocked (`Ferry`). To test: `docs/bench-results/2026-12-20-page-lock-limit/less-page-locking.patch`.
+- An expert's second matrix lies column by column (`cpu::pack2`), because most of its inputs are exactly zero. RAM and VRAM hold the
+  same bytes: a change of layout means `pack2`, `cpu::layer2`, `columns` and `MX4C` in `kernels/engine.cpp` together.
 - Before calling a change done: `cargo test --release`, `python tools/server_test.py` against a
   running server, and `tools\run.ps1 "same --at 5000" 150` with the server stopped.

@@ -1,16 +1,17 @@
 <p align="center">
-  <img src="docs/img/hero.svg" width="880" alt="Pyroclast: a 95-billion-parameter AI model on one gaming graphics card. Writes 167.5 tokens per second, reads up to 3,768 tokens per second, 0.23 seconds to the first token, 524,288 tokens of context.">
+  <img src="docs/img/hero.svg" width="880" alt="Pyroclast: a 95-billion-parameter AI model on one Radeon graphics card. Measured on an RX 7900 XTX: writes 167.5 tokens per second, reads up to 3,768 tokens per second, 0.23 seconds to the first token, 524,288 tokens of context.">
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-noncommercial-lightgrey" alt="License: noncommercial"></a>
-  <img src="https://img.shields.io/badge/GPU-RDNA%203%20%7C%20RDNA%204%20(untested)-ED1C24?logo=amd" alt="GPU: Radeon RDNA 3, RDNA 4 untested">
+  <img src="https://img.shields.io/badge/GPU-RDNA%203%20%7C%20RDNA%204%20(experimental)-ED1C24?logo=amd" alt="GPU: Radeon RDNA 3, RDNA 4 experimental">
   <img src="https://img.shields.io/badge/OS-Windows%2011-0078D4" alt="Windows 11">
   <img src="https://img.shields.io/badge/Rust-no%20crates-orange?logo=rust" alt="Written in Rust without crates">
   <img src="https://img.shields.io/badge/API-OpenAI--compatible-412991" alt="OpenAI-compatible API">
 </p>
 
 <p align="center">
+  <a href="#supported-graphics-cards">Graphics cards</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#what-it-can-do">Features</a> ·
   <a href="#the-model">Model</a> ·
@@ -20,11 +21,42 @@
   <a href="#limits">Limits</a>
 </p>
 
-Pyroclast runs **NemoChonk Nano 95B**, a large AI model, entirely on your own PC. The model is 53 GB, more than twice what
-the graphics card can hold, so Pyroclast splits the work between the graphics card and the processor and keeps both busy.
+Pyroclast runs **NemoChonk Nano 95B**, a large AI model, entirely on your own PC with one Radeon graphics card.
+
+## Supported graphics cards
+
+| | Graphics card | Memory | Chip |
+| --- | --- | --- | --- |
+| ✅ | **RX 7900 XTX** | 24 GB | RDNA 3, `gfx1100` |
+| 🟡 | RX 7900 XT, RX 7900 GRE | 20, 16 GB | RDNA 3, `gfx1100` |
+| 🟡 | Radeon PRO W7900, W7800 | 48, 32 GB | RDNA 3, `gfx1100` |
+| 🟡 | RX 7800 XT, RX 7700 XT, RX 7700, Radeon PRO W7700 | 16, 12, 16, 16 GB | RDNA 3, `gfx1101` |
+| 🟡 | RX 7600 XT, RX 7600 | 16, 8 GB ⚠️ | RDNA 3, `gfx1102` |
+| 🧪 | RX 9070 XT, RX 9070, RX 9070 GRE | 16 GB | RDNA 4, `gfx1201` |
+| 🧪 | Radeon AI PRO R9700, R9600 | 32 GB | RDNA 4, `gfx1201` |
+| 🧪 | RX 9060 XT, RX 9060, RX 9050 | 16, 8 ⚠️, 8 GB ⚠️ | RDNA 4, `gfx1200` |
+| 🧪 | Graphics inside Ryzen processors, such as Radeon 780M, 890M, 8060S | shared with the PC | RDNA 3 and 3.5, `gfx1103`, `gfx1150` to `gfx1153` |
+| ❌ | RX 9050 with 4 GB, RX 6000 and older, NVIDIA, Intel | | |
+
+- ✅ **Tested.** Every speed on this page was measured on this card.
+- 🟡 **Should work, but nobody has tried it on such a card yet.** The GPU code for these chips gives bit-identical results on an RX 7900 XTX.
+- 🧪 **Experimental: never run on this hardware.** RDNA 4 has its own code for its matrix units, tested only by imitating them on an RX 7900 XTX.
+  For the graphics inside processors, the RDNA 3 code (`gfx1103`) gave the right results on that card too; the RDNA 3.5 code has only been compiled.
+- ⚠️ **8 GB is very tight.** It starts only if other programs use hardly any graphics memory, and may need `--reserve 2`.
+
+Pyroclast finds the card by itself. **Have one that is not tested?** Please run `pyroclast.exe probe` and open an issue with what it prints.
+It needs no model.
+
+> [!NOTE]
+> This is the branch `rdna3-rdna4`. The `main` branch supports the RX 7900 XTX only.
+
+## What it is
+
+The model is 53 GB, more than any of these cards can hold, so Pyroclast splits the work between the graphics card and the
+processor and keeps both busy.
 
 It is an *inference engine*: the program that loads a model and makes it answer. It was written from scratch for exactly one
-model and one kind of PC, which is where the speed comes from. Chat apps and coding tools connect to it as they would to
+model and tuned on one PC, which is where the speed comes from. Chat apps and coding tools connect to it as they would to
 OpenAI, except that nothing leaves your computer.
 
 ## At a glance
@@ -32,11 +64,11 @@ OpenAI, except that nothing leaves your computer.
 <table>
 <tr><td nowrap><b>Model</b></td><td>NemoChonk Nano 95B A7B (Mistral AI), "Uncensored" community version</td></tr>
 <tr><td nowrap><b>Quantization</b></td><td>MXFP4 for the experts, 8-bit (Q8_0) for nearly everything else</td></tr>
-<tr><td nowrap><b>Writes</b></td><td>137 to 187 tokens per second, depending on the task (about 100 to 140 English words per second)</td></tr>
-<tr><td nowrap><b>Reads</b></td><td>2,745 to 3,768 tokens per second</td></tr>
-<tr><td nowrap><b>Remembers</b></td><td>up to 524,288 tokens in one chat</td></tr>
+<tr><td nowrap><b>Writes</b></td><td>137 to 187 tokens per second, depending on the task (about 100 to 140 English words per second), on an RX 7900 XTX</td></tr>
+<tr><td nowrap><b>Reads</b></td><td>2,745 to 3,768 tokens per second, on an RX 7900 XTX</td></tr>
+<tr><td nowrap><b>Remembers</b></td><td>up to 524,288 tokens in one chat; less on cards with little memory</td></tr>
 <tr><td nowrap><b>Understands</b></td><td>text and pictures</td></tr>
-<tr><td nowrap><b>Needs</b></td><td>A Radeon with RDNA 3 or RDNA 4 (made for and tested on the RX 7900 XTX), a CPU with AVX-512, 96 GB RAM, Windows 11</td></tr>
+<tr><td nowrap><b>Needs</b></td><td>A <a href="#supported-graphics-cards">Radeon from the list above</a>, a processor with AVX-512, 96 GB RAM (less is untested), Windows 11</td></tr>
 <tr><td nowrap><b>Connects to</b></td><td><a href="https://opencode.ai">opencode</a> and other programs that speak the OpenAI chat API</td></tr>
 </table>
 
@@ -142,7 +174,7 @@ A built-in check (`pyroclast same`) confirms that guessing ahead leaves the text
 <tr><td nowrap><b>Made by</b></td><td><a href="https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview">Mistral AI</a>; this version is from <a href="https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF">AtomicChat</a></td></tr>
 <tr><td nowrap><b>Size</b></td><td>95 billion parameters, 49.7 GiB (53 GB) on disk, GGUF in two files</td></tr>
 <tr><td nowrap><b>Type</b></td><td>Mixture of experts: 40 layers, 28 of them with 512 experts each, 14,336 in total. Each token uses 10 per layer, about 7 billion parameters.</td></tr>
-<tr><td nowrap><b>Context</b></td><td>1,048,576 tokens by design; Pyroclast supports 524,288</td></tr>
+<tr><td nowrap><b>Context</b></td><td>1,048,576 tokens by design; Pyroclast supports 524,288, or what fits on the card</td></tr>
 <tr><td nowrap><b>License</b></td><td>Mistral 5 Ecosystem Open-Weight License (comes with the model)</td></tr>
 </table>
 
@@ -163,29 +195,17 @@ Other models, and other quantizations of this one, do not work.
 
 ## Will it run on my PC?
 
-Pyroclast is built for one PC. The further yours is from it, the less likely it works.
+Pyroclast was built and tested on one PC. The further yours is from it, the less certain it is to work.
 
 | | Tested | Others |
 | --- | --- | --- |
-| **Graphics card** | Radeon RX 7900 XTX, 24 GB | Other RDNA 3 and all RDNA 4 cards: GPU code is included, but **no one has run it on such a card yet**, see below. NVIDIA, Intel and older Radeons: no. |
-| **Processor** | Ryzen 9 9950X3D | AVX-512 is required. Other Ryzen 7000/9000 CPUs need a changed line in `.cargo/config.toml` and are untested. |
+| **Graphics card** | Radeon RX 7900 XTX, 24 GB | See [the list at the top](#supported-graphics-cards). |
+| **Processor** | Ryzen 9 9950X3D (16 cores) | AVX-512 is required. Other Ryzen 9000: untested. Ryzen 7000: set `target-cpu=znver4` in `.cargo/config.toml`, untested. With fewer than 16 cores, start with `--threads` and the number of cores. |
 | **RAM** | 96 GB | 47 GiB are locked for the experts alone, plus up to 8 GiB for parked chats. 64 GB is untested. |
 | **System** | Windows 11 | Linux and macOS: no. |
 | **GPU software** | ROCm 10.2 for Windows | Other versions are untested. |
 
-**Which Radeon?** Pyroclast recognizes the card and picks the GPU code made for its chip.
-
-| Cards | Chip | State |
-| --- | --- | --- |
-| RX 7900 XTX | `gfx1100`, RDNA 3 | **Tested.** All numbers on this page are from this card. |
-| RX 7900 XT, 7900 GRE | `gfx1100`, RDNA 3 | Same GPU code as the XTX, less memory |
-| RX 7800 XT, 7700 XT | `gfx1101`, RDNA 3 | Code gives bit-identical results on an XTX |
-| RX 7600, 7600 XT | `gfx1102`, RDNA 3 | Code gives bit-identical results on an XTX |
-| Graphics inside Ryzen processors | `gfx1103`, RDNA 3<br>`gfx1150` to `gfx1153`, RDNA 3.5 | Compiled only. They share the RAM the experts need, so expect little. |
-| RX 9070 series, Radeon AI PRO R9700 | `gfx1201`, RDNA 4 | Own code for its matrix units, **never run on a real card** |
-| RX 9060 series | `gfx1200`, RDNA 4 | Own code for its matrix units, **never run on a real card** |
-
-Less graphics memory means that more experts stay with the processor, which makes writing slower but not worse. To see how much
+**How much graphics memory?** Less graphics memory means that more experts stay with the processor, which makes writing slower but not worse. To see how much
 fits, an RX 7900 XTX was limited to the memory of smaller cards (`--card`). A real smaller card is also slower in itself:
 
 | Graphics memory | Experts on the card | Writes, on a limited XTX |
@@ -197,9 +217,6 @@ fits, an RX 7900 XTX was limited to the memory of smaller cards (`--card`). A re
 
 These are single short runs, not the benchmark above. With 8 GB it only starts if other programs use very little graphics memory.
 [How all this was checked](docs/bench-results/2026-12-20-more-radeons/README.md).
-
-**Have one of these cards?** `pyroclast.exe probe` needs no model and shows within a minute whether the matrix units behave as
-expected. Please open an issue with what it prints.
 
 **Programs that can use it**
 
@@ -231,14 +248,17 @@ hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF mtp-NemoChonk-Nano-95B-A
 hf download AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf --local-dir models\NemoChonk-llama
 ```
 
-**3. Build it.** You need [Rust](https://rustup.rs). On any CPU other than a Ryzen 9000, first change `target-cpu` in `.cargo/config.toml`.
+**3. Build it.** You need [Rust](https://rustup.rs). On any processor other than a Ryzen 9000, first change `target-cpu` in
+`.cargo/config.toml`. In the `AI` folder:
 
 ```powershell
+git clone -b rdna3-rdna4 https://github.com/AlienTekOrigin/Pyroclast
 cd Pyroclast
 cargo build --release
+target\release\pyroclast.exe probe      # is the card recognized, and does it behave as expected?
 ```
 
-**4. Start it.** It is ready after about 17 seconds. Close other programs that use a lot of graphics memory first.
+**4. Start it.** On the test PC it is ready after about 17 seconds. Close other programs that use a lot of graphics memory first.
 
 ```powershell
 target\release\pyroclast.exe serve
@@ -290,6 +310,7 @@ Add this to `opencode.json` (tested with opencode 2.5.1), then pick NemoChonk un
 | `--ctx` | 524288 | longest chat, in tokens |
 | `--reserve` | 4 or more; less on cards under 20 GB | GiB of graphics memory left for Windows and other programs |
 | `--gpu` | the largest supported card | which graphics card to use, by number |
+| `--threads` | 16 | processor threads for the experts; no more than the processor has cores |
 | `--card` | all there is | use no more graphics memory than a card with this many GiB has |
 | `--park` | 8 | GiB of RAM for keeping other chats ready (0 = off) |
 | `--port` | 8083,8082 | ports to listen on |
@@ -327,7 +348,8 @@ Answers carry OpenAI's `usage` and llama.cpp's `timings`.
 ## How it works
 
 NemoChonk is a *mixture of experts*: 14,336 small networks, of which each token needs only a few. Pyroclast uses that. All
-experts lie in RAM, and the most useful third or so is also on the graphics card, changing as the topic changes.
+experts lie in RAM, and the most useful ones are also on the graphics card, changing as the topic changes. With 24 GB of
+graphics memory that is about a third of them.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/flow-dark.svg">

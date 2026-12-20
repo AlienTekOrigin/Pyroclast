@@ -40,7 +40,7 @@ def bars(name, title, note, series, rows, top, step, unit):
 def hero(stats):
     """Name, numbers and the idea: a field of experts, some of them glowing on the graphics card (an illustration, not data)."""
     W, H, rnd = 880, 330, random.Random(7)
-    o = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" {FONT} role="img" aria-label="Pyroclast: a 95-billion-parameter AI model on one gaming graphics card. ' + ", ".join(f"{a} {b}" for a, b in stats) + '">',
+    o = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" {FONT} role="img" aria-label="Pyroclast: a 95-billion-parameter AI model on one Radeon graphics card. Measured on an RX 7900 XTX: ' + ", ".join(f"{a} {b}" for a, b in stats) + '">',
          f'<rect width="{W}" height="{H}" rx="14" fill="#17110e"/>']
     paths = {c: [] for c in ("#2e231d", "#8a3b16", "#d9581c", "#ffa04d")}
     for c in range(64):
@@ -50,10 +50,11 @@ def hero(stats):
             paths[k].append(f"M{370 + c * 7.6:.1f} {28 + r * 11.5:.1f}h4v4h-4z")
     o += [f'<path fill="{k}" d="{"".join(v)}"/>' for k, v in paths.items()]
     o += ['<text x="36" y="92" font-size="62" font-weight="700" fill="#fff4ec" letter-spacing="-1.5">Pyroclast</text>',
-          '<text x="39" y="130" font-size="20" fill="#e2cdbf">A 95-billion-parameter AI model</text>', '<text x="39" y="157" font-size="20" fill="#e2cdbf">on one gaming graphics card</text>',
+          '<text x="39" y="130" font-size="20" fill="#e2cdbf">A 95-billion-parameter AI model</text>', '<text x="39" y="157" font-size="20" fill="#e2cdbf">on one Radeon graphics card</text>',
           f'<line x1="36" x2="{W - 36}" y1="216" y2="216" stroke="#4a382e"/>']
     for i, (a, b) in enumerate(stats):
         o += [f'<text x="{36 + i * 207}" y="262" font-size="32" font-weight="600" fill="#ffffff">{a}</text>', f'<text x="{37 + i * 207}" y="290" font-size="15" fill="#c9b3a5">{b}</text>']
+    o.append('<text x="37" y="315" font-size="12" fill="#a08c80">Measured on a Radeon RX 7900 XTX with a Ryzen 9 9950X3D</text>')
     (OUT / "hero.svg").write_text("\n".join(o + ["</svg>\n"]), encoding="utf8", newline="\n")
 
 

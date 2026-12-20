@@ -251,7 +251,7 @@ impl Eyes {
         let p = floats("v.patch_embd.weight", PX * D)?;
         let mut first = vec![0f32; PX * D];
         for o in 0..D { for k in 0..PX { first[k * D + o] = p[o * PX + k]; } }
-        let module = Module::load(include_bytes!(concat!(env!("OUT_DIR"), "/engine.co")))?;
+        let module = Module::load(hip::gpu().engine())?;
         let k = |n: &str| module.get(n);
         let k = Kernels { norm: k("v_norm"), gemm: k("v_gemm"), split: k("v_split"), dot: k("v_dot"), soft: k("v_soft"), val: k("v_val"), sum: k("v_sum"), gate: k("v_gate"), fold: k("v_fold") };
         std::mem::forget(module);
@@ -365,19 +365,19 @@ impl Eyes {
 }
 
 /// `pyroclast see FILE`: the picture reader alone, without the language model.
-pub fn see(reader: &Path, file: &str, out: Option<&str>) -> Result<(), String> {
+pub fn see(reader: &Path, file: &str, out: Option<&str>, card: Option<usize>) -> Result<(), String> {
     let t = std::time::Instant::now();
     let img = open(&std::fs::read(file).map_err(|e| format!("{file}: {e}"))?)?;
     let p = Picture::new(0, &img);
     println!("{} x {} pixels -> {} x {} cells, {} tokens, prepared in {:.0} ms", img.w, img.h, p.gw, p.gh, p.tokens(), t.elapsed().as_secs_f64() * 1e3);
     if let Some(o) = out { save(&format!("{o}.patches"), &p.patches.lock().unwrap())?; }
-    hip::init()?;
-    let (t, need, free) = (std::time::Instant::now(), Eyes::room(&p), hip::mem_info().0);
+    hip::init(card)?;
+    let (t, need, (free, total)) = (std::time::Instant::now(), Eyes::room(&p), hip::mem_info());
     let g = (1u64 << 30) as f64;
     // a server may be running beside this: leave Windows some VRAM, or it starts moving things to RAM
-    let used = crate::win::vram_in_use().unwrap_or(0.0);
+    let used = crate::win::of_card(&crate::win::vram_in_use(), hip::gpu().luid).unwrap_or(0.0);
     println!("needs {:.2} GiB of VRAM for now; in use by all programs {used:.2}, free {:.2}", need as f64 / g, free as f64 / g);
-    if used + need as f64 / g > 23.4 { return Err("not enough free VRAM for this picture now".into()); }
+    if used + need as f64 / g > total as f64 / g - 0.6 { return Err("not enough free VRAM for this picture now".into()); }
     let e = Eyes::load(reader)?;
     println!("reader loaded in {:.2} s", t.elapsed().as_secs_f64());
     let (at, main, copy) = (hip::try_malloc(need)?, Stream::new(), Stream::new());

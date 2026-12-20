@@ -33,7 +33,8 @@ macro_rules! hip_api {
 hip_api! {
     hipInit: fn(u32);
     hipSetDevice: fn(i32);
-    hipDeviceGetName: fn(*mut c_char, i32, i32);
+    hipGetDeviceCount: fn(*mut i32);
+    hipGetDevicePropertiesR0600: fn(*mut c_void, i32);
     hipMemGetInfo: fn(*mut usize, *mut usize);
     hipMalloc: fn(*mut H, usize);
     hipFree: fn(H);
@@ -86,7 +87,49 @@ pub fn rocm_dir() -> Option<PathBuf> {
     exe.ancestors().map(|a| a.join("rocm-10.2")).find(|p| p.join("bin").join("amdhip64_7.dll").exists())
 }
 
-pub fn init() -> Result<(), String> {
+/// (chip, engine kernels, probe kernels), one entry per chip build.rs compiled for.
+static CODES: &[(&str, &[u8], &[u8])] = include!(concat!(env!("OUT_DIR"), "/codes.rs"));
+
+pub struct Gpu { index: i32, pub name: String, pub chip: String, pub total: usize, pub integrated: bool, pub luid: u64 }
+static GPU: OnceLock<Gpu> = OnceLock::new();
+/// The graphics card in use.
+pub fn gpu() -> &'static Gpu { GPU.get().expect("hip::init was not called") }
+impl Gpu {
+    fn all() -> Vec<Gpu> {
+        let mut n = 0;
+        if unsafe { (api().hipGetDeviceCount)(&mut n) } != 0 { return vec![]; }
+        (0..n).filter_map(|index| {
+            // hipDeviceProp_tR0600 has 1472 bytes; the places of the fields used here are from hip_runtime_api.h of ROCm 10.2
+            let mut p = [0u64; 512];
+            if unsafe { (api().hipGetDevicePropertiesR0600)(p.as_mut_ptr() as _, index) } != 0 { return None; }
+            let b = unsafe { std::slice::from_raw_parts(p.as_ptr() as *const u8, 4096) };
+            let text = |at: usize| b[at..at + 256].iter().take_while(|&&c| c != 0).map(|&c| c as char).collect::<String>();
+            let chip = text(1160).split(':').next().unwrap().to_string(); // without ":xnack-" and the like
+            Some(Gpu { index, name: text(0), chip, total: p[36] as usize, integrated: b[396..400] != [0; 4], luid: p[34] })
+        }).collect()
+    }
+    fn codes(&self) -> Option<&'static (&'static str, &'static [u8], &'static [u8])> { CODES.iter().find(|c| c.0 == self.chip) }
+    /// Whether the matrix units are of the RDNA 4 kind (or, in the test build, act like it).
+    pub fn rdna4(&self) -> bool { cfg!(feature = "as-rdna4") || self.chip.starts_with("gfx12") }
+    pub fn family(&self) -> &'static str { if self.chip.starts_with("gfx12") { "RDNA 4" } else if self.chip.starts_with("gfx115") { "RDNA 3.5" } else { "RDNA 3" } }
+    pub fn engine(&self) -> &'static [u8] { self.codes().unwrap().1 }
+    pub fn probe(&self) -> &'static [u8] { self.codes().unwrap().2 }
+}
+/// The card to use: the wanted one, else the largest supported one, graphics inside a processor last.
+fn choose(want: Option<usize>, all: Vec<Gpu>) -> Result<Gpu, String> {
+    let list = all.iter().map(|g| format!("\n  --gpu {}  {} ({}, {:.0} GiB){}", g.index, g.name, g.chip, g.total as f64 / (1u64 << 30) as f64, if g.codes().is_some() { "" } else { "  not supported" })).collect::<String>();
+    let chips = CODES.iter().map(|c| c.0).collect::<Vec<_>>().join(", ");
+    let none = || format!("no supported graphics card. This program has GPU code for {chips} (RDNA 3 and RDNA 4). Found:{}", if list.is_empty() { " no AMD card at all" } else { &list });
+    match want {
+        Some(n) => {
+            let g = all.into_iter().find(|g| g.index as usize == n).ok_or_else(|| format!("--gpu {n}: there is no such card. Found:{list}"))?;
+            if g.codes().is_some() { Ok(g) } else { Err(none()) }
+        }
+        None => all.into_iter().filter(|g| g.codes().is_some()).max_by_key(|g| (!g.integrated, g.total, -g.index)).ok_or_else(none),
+    }
+}
+
+pub fn init(want: Option<usize>) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     if API.get().is_some() { return Ok(()); }
     let dll = match rocm_dir() { Some(d) => d.join("bin").join("amdhip64_7.dll"), None => Path::new("amdhip64_7.dll").to_path_buf() };
@@ -98,20 +141,16 @@ pub fn init() -> Result<(), String> {
         let a = Api::load(m)?;
         let _ = API.set(a);
         try_ck((api().hipInit)(0), "hipInit")?;
-        try_ck((api().hipSetDevice)(0), "hipSetDevice")?;
+        let _ = GPU.set(choose(want, Gpu::all())?);
+        try_ck((api().hipSetDevice)(gpu().index), "hipSetDevice")?;
         (api().hipFree)(null_mut()); // warms up the context: the first hipMemGetInfo can fail without it
     }
     Ok(())
 }
 
 /// Every thread that calls HIP binds the device once.
-pub fn bind_thread() { ck(unsafe { (api().hipSetDevice)(0) }, "hipSetDevice"); }
+pub fn bind_thread() { ck(unsafe { (api().hipSetDevice)(gpu().index) }, "hipSetDevice"); }
 
-pub fn device_name() -> String {
-    let mut b = [0 as c_char; 256];
-    ck(unsafe { (api().hipDeviceGetName)(b.as_mut_ptr(), 256, 0) }, "hipDeviceGetName");
-    unsafe { CStr::from_ptr(b.as_ptr()) }.to_string_lossy().into_owned()
-}
 pub fn mem_info() -> (usize, usize) {
     let (mut f, mut t) = (0usize, 0usize);
     ck(unsafe { (api().hipMemGetInfo)(&mut f, &mut t) }, "hipMemGetInfo");
@@ -205,5 +244,22 @@ impl Module {
         let mut f = null_mut();
         ck(unsafe { (api().hipModuleGetFunction)(&mut f, self.0, c.as_ptr()) }, name);
         Kernel(f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn g(index: i32, chip: &str, gib: usize, integrated: bool) -> Gpu { Gpu { index, name: format!("card {index}"), chip: chip.into(), total: gib << 30, integrated, luid: 0 } }
+    #[test] fn picks_the_right_card() {
+        let pick = |want, all| choose(want, all).map(|g| g.index);
+        assert_eq!(pick(None, vec![g(0, "gfx1100", 24, false)]), Ok(0));
+        assert_eq!(pick(None, vec![g(0, "gfx1036", 48, true), g(1, "gfx1100", 16, false)]), Ok(1)); // a Ryzen's own graphics are RDNA 2
+        assert_eq!(pick(None, vec![g(0, "gfx1103", 48, true), g(1, "gfx1102", 8, false), g(2, "gfx1100", 20, false)]), Ok(2));
+        assert_eq!(pick(None, vec![g(0, "gfx1100", 24, false), g(1, "gfx1101", 24, false)]), Ok(0)); // equal: the first one
+        assert_eq!(pick(Some(1), vec![g(0, "gfx1100", 24, false), g(1, "gfx1101", 16, false)]), Ok(1));
+        assert!(pick(Some(5), vec![g(0, "gfx1100", 24, false)]).unwrap_err().contains("no such card"));
+        assert!(pick(None, vec![g(0, "gfx1030", 16, false)]).unwrap_err().contains("not supported"));
+        assert!(pick(None, vec![]).unwrap_err().contains("no AMD card"));
     }
 }

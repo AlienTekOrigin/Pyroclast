@@ -24,6 +24,7 @@ const ALL: usize = (MOE + 1) * EXPERTS; // the model's experts, then the draft h
 const DRAFT_WORTH: f32 = 0.5; // a draft expert in VRAM only makes a guess better, a main one saves the CPU its work
 const SEEN: usize = 2048; // pairs the draft head attends to
 const SHORT: usize = 32768; // the draft head only proposes the most common tokens: the first rows of the output head
+const PCIE: f64 = 128.0;
 const KV_BLOCK: usize = 8 * KV_POS * 1280;
 const TOPN: usize = 2048;
 pub const VT: usize = 8; // most tokens in one decode pass: one real token and the guesses
@@ -36,6 +37,7 @@ const STATE: usize = 32 * (CONV + SSM);
 const SUB: usize = 2048; // prefill tokens per mixer pass
 const TASKS: usize = 16384; // routed (token, expert) pairs per prefill batch
 const STAGE: usize = 12; // experts per half of the PCIe staging area
+const FEWEST: usize = 64; // expert slots that always stay, the staging area included
 const CPU_TASKS: usize = 24576; // routed pairs the CPU may take per layer pass
 
 // ---------------------------------------------------------------- kernel arguments (same layout as engine.cpp)
@@ -193,7 +195,7 @@ impl Repeats {
     }
 }
 
-pub struct Options { pub chunk: usize, pub reserve: f64, pub threads: usize, pub ctx: usize, pub swaps: usize, pub checkpoints: usize, pub park: usize, pub guess: usize, pub copy: usize, pub bar: f32, pub memory: f32, pub profile: Option<std::path::PathBuf> }
+pub struct Options { pub chunk: usize, pub reserve: f64, pub card: usize, pub threads: usize, pub ctx: usize, pub swaps: usize, pub checkpoints: usize, pub park: usize, pub guess: usize, pub copy: usize, pub bar: f32, pub memory: f32, pub profile: Option<std::path::PathBuf> }
 
 pub struct Engine {
     pub m: Arc<Model>,
@@ -259,6 +261,7 @@ pub struct Engine {
     cpu_part: Vec<f32>,
     cpu_lat: Vec<f32>,
     pub opt: Options,
+    pcie: f64, // microseconds to bring one expert into VRAM
     pub times: [f64; 6], // prefill: wait for routing, plan, launch, cpu, sync, total
 }
 unsafe impl Send for Engine {}
@@ -278,12 +281,12 @@ fn spin(f: impl Fn() -> bool) {
 }
 
 impl Engine {
-    pub fn new(m: Model, opt: Options) -> Result<Engine, String> {
-        let module = Module::load(include_bytes!(concat!(env!("OUT_DIR"), "/engine.co")))?;
+    pub fn new(m: Model, mut opt: Options) -> Result<Engine, String> {
+        if hip::gpu().rdna4() { crate::probe::matrix_units()?; } // rather no answer than a wrong one
+        let module = Module::load(hip::gpu().engine())?;
         let (k, kt) = (Kernels::new(&module), Batched::new(&module));
         std::mem::forget(module);
         let (main, copy) = (Stream::new(), Stream::new());
-        let c = opt.chunk;
         let mut v = Vram::new();
         let zero = Scratch { st: 0, xa: 0, xr: 0, um: 0, us: 0, uu: 0, logits: 0, lat: 0, inter: 0, part: 0, proj: 0, conv: 0, o: 0, iq: 0, aq: 0, aiw: 0, list: 0, groups: 0, tasks: 0, score: 0, score_len: 0, dots: 0, apart: 0, abatch: 0,
             route: v.get(2048), hid: v.get(VT * (KX * I + 12288) * 4), hist: v.get(ABATCH * 2048 * 4), meta: v.get(ABATCH * 16), cnt: v.get(ABATCH * 1024), red: v.get(2048), vocab: v.get(VT * VOCAB * 4), token: v.get(256),
@@ -297,11 +300,18 @@ impl Engine {
         main.sync();
 
         // Everything that is left, minus the reserve for Windows and other programs, is the arena.
-        let (_, total) = hip::mem_info();
+        let total = hip::mem_info().1.min(opt.card);
         let reserve = (opt.reserve * (1u64 << 30) as f64) as usize;
         let room = total.saturating_sub(reserve + m.vram + v.total);
-        if room < 2 << 30 { return Err(format!("only {:.1} GiB of VRAM is left for experts and context", room as f64 / (1u64 << 30) as f64)); }
         let arena_len = room & !((2 << 20) - 1);
+        // Big chunks read fastest, but their buffers push experts out of VRAM while a prompt is read: small cards take small ones.
+        while opt.chunk > 256 && sc.size(opt.chunk) > arena_len / 3 { opt.chunk = (opt.chunk / 2).next_multiple_of(128); }
+        let c = opt.chunk;
+        let (least, g) = (sc.size(c) + FEWEST * SLOT + 2 * KV_BLOCK, (1u64 << 30) as f64);
+        if arena_len < least {
+            return Err(format!("{:.2} GiB of VRAM is left for experts and context, at least {:.2} is needed: the card has {:.1}, the model's other weights take {:.2}, working memory {:.2}, and {:.2} stay free for Windows and other programs.\nClose programs that use the graphics card, or lower --reserve at your own risk.",
+                room as f64 / g, least as f64 / g, total as f64 / g, m.vram as f64 / g, v.total as f64 / g, opt.reserve));
+        }
         let own = m.vram + v.total + arena_len;
         let arena = hip::try_malloc(arena_len).map_err(|e| format!("{e}: expert arena of {:.1} GiB", arena_len as f64 / (1u64 << 30) as f64))?;
 
@@ -323,15 +333,23 @@ impl Engine {
             h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * L * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * L * 4) as _,
             h_groups: co(1 << 20) as _, h_tasks: co(c * KX * 4 + 4096) as _, h_table: co(ALL * 4) as _, flag: co(4096) as _, flag_seq: 0,
             h_adjust: std::ptr::null_mut(), adjust: [0; VT], free: 0, pictures: vec![], eyes: None,
-            cpu_part: vec![0.0; CPU_TASKS * L], cpu_lat: vec![0.0; c * L], opt, times: [0.0; 6], m: Arc::new(m),
+            cpu_part: vec![0.0; CPU_TASKS * L], cpu_lat: vec![0.0; c * L], opt, pcie: PCIE, times: [0.0; 6], m: Arc::new(m),
         };
         e.spare = (0..e.opt.checkpoints).map(|_| hip::host_alloc(STATE, false)).collect();
         e.fill();
         e.main.sync();
+        e.pcie = e.time_pcie();
         e.start_service();
         Ok(e)
     }
 
+    /// Cards with fewer or faster PCIe lanes than the usual x16 of generation 4 get their own measured time.
+    fn time_pcie(&self) -> f64 {
+        let run = || { let t = Instant::now(); for i in 0..2 * STAGE { self.copy.copy_h2d(self.slot(i), self.m.expert(i), SLOT); } self.copy.sync(); t.elapsed().as_secs_f64() * 1e6 / (2 * STAGE) as f64 };
+        let us = (0..4).map(|_| run()).fold(f64::MAX, f64::min); // the staging slots: nothing is kept there
+        if (90.0..180.0).contains(&us) { PCIE } else { us * 1.1 }
+    }
+    pub fn pcie(&self) -> f64 { self.pcie }
     pub fn vram_bytes(&self) -> usize { self.own }
     /// Tokens over which expert use is averaged.
     pub fn set_memory(&mut self, tokens: f32) { self.opt.memory = tokens; self.svc.memory.store(tokens.to_bits(), Relaxed); }
@@ -420,7 +438,7 @@ impl Engine {
         self.push_table(c);
     }
     /// Room for experts if the context grew to `pos`; used to refuse contexts that cannot fit.
-    pub fn max_ctx(&self) -> usize { (((self.arena_len - 64 * SLOT - self.small.size(self.opt.chunk)) / KV_BLOCK) * KV_POS).min(self.opt.ctx).min(self.m.ctx) }
+    pub fn max_ctx(&self) -> usize { (((self.arena_len - FEWEST * SLOT - self.small.size(self.opt.chunk)) / KV_BLOCK) * KV_POS).min(self.opt.ctx).min(self.m.ctx) }
 
     /// Between two tokens: keep the busiest experts in VRAM without ever stalling the GPU. A batch of swaps takes three steps:
     /// 1. the victims leave the GPU's table, in stream order; 2. once every token that could still use them has finished
@@ -1259,8 +1277,11 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         self.mark(false);
         (reused, rest.len())
     }
-    /// Loads the picture reader into RAM if it is not there yet. Needed before a prompt with pictures.
-    pub fn open_eyes(&mut self, file: Option<&std::path::Path>) -> Result<(), String> {
+    /// Loads the picture reader into RAM if it is not there yet. Needed before a prompt with these pictures (and their places).
+    pub fn open_eyes(&mut self, file: Option<&std::path::Path>, pictures: &[(usize, Arc<Picture>)]) -> Result<(), String> {
+        for (at, p) in pictures {
+            if Eyes::room(p) + at.div_ceil(KV_POS).max(1) * KV_BLOCK + FEWEST * SLOT > self.arena_len { return Err("this picture needs more VRAM than this graphics card can spare: send a smaller one".into()); }
+        }
         if self.eyes.is_none() { self.eyes = Some(Eyes::load(file.ok_or("there is no picture reader")?)?); }
         Ok(())
     }
@@ -1591,7 +1612,7 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         let (mut hot, mut cold): (Vec<usize>, Vec<usize>) = (0..EXPERTS).filter(|&e| count(e) > 0).partition(|&e| c.table[lay + e] >= 0);
         // Missing experts: the CPU takes the least used ones, PCIe the rest, so that both finish together.
         cold.sort_by_key(|&e| count(e));
-        let (pcie, read, per) = (128.0, 55.0, 2.6); // microseconds: one transfer; one expert from RAM; one token of one expert
+        let (pcie, read, per) = (self.pcie, 55.0, 2.6); // microseconds: one transfer; one expert from RAM; one token of one expert
         let mut n_cpu = 0;
         let (mut us, mut taken) = (0.0, 0);
         while n_cpu < cold.len() {

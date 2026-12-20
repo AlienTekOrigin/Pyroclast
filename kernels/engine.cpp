@@ -1,4 +1,4 @@
-// Pyroclast GPU kernels for NemoChonk on RDNA3 (gfx1100, wave32).
+// Pyroclast GPU kernels for NemoChonk on RDNA 3 and RDNA 4 (wave32).
 //
 // Decode kernels (d_*) run one token, FP32 throughout, and are queued whole tokens ahead of the GPU.
 // Prefill kernels (p_*) run many tokens with f16 activations on the WMMA matrix units, FP32 sums.
@@ -550,8 +550,7 @@ KERNEL WG(256) void d_gdp(GdpArgs a) {
 // ================================================================ prefill GEMM on the WMMA units
 // Each wave computes P*16 tokens x Q*16 weight rows in registers; TW x NW waves share one staged tile of KS columns in LDS.
 // The matrix unit does 70 T mult-adds/s, fetching operands from LDS is what limits it: big register tiles reuse each fetch.
-// v_wmma_f32_f16 layout (measured by `pyroclast probe`): operand lane n holds row n % 16; result lane n, component i
-// holds [token 2i + n / 16][weight row n % 16].
+// How operands and results lie in the lanes differs between RDNA 3 and RDNA 4: see `mmul` in prelude.h.
 // Indexed [8 columns][row], so that the lanes of a wave read adjacent 16-byte pieces: no LDS bank conflicts.
 template <int T, int N, int KS> struct Tile { f16x8 x[KS / 8][T]; f16x8 w[KS / 8][N]; };
 template <int P, int Q> struct Acc { f32x8 c[P][Q]; };
@@ -628,7 +627,14 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
         barrier();
 #pragma unroll
         for (int st = 0; st < KS / 16; ++st) {
-            f16x16 fa[P], fb[Q];
+            Operand fa[P], fb[Q];
+#if RDNA4
+            const int half = (l >> 4) & 1;                 // a lane needs only its 8 of the 16 columns
+#pragma unroll
+            for (int j = 0; j < P; ++j) fa[j] = m.x[st * 2 + half][t0 + j * 16 + n];
+#pragma unroll
+            for (int i = 0; i < Q; ++i) fb[i] = m.w[st * 2 + half][n0 + i * 16 + n];
+#else
 #pragma unroll
             for (int j = 0; j < P; ++j) {
                 fa[j].lo = m.x[st * 2][t0 + j * 16 + n];
@@ -639,12 +645,13 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                 fb[i].lo = m.w[st * 2][n0 + i * 16 + n];
                 fb[i].hi = m.w[st * 2 + 1][n0 + i * 16 + n];
             }
+#endif
 #pragma unroll
             for (int j = 0; j < P; ++j)
 #pragma unroll
                 for (int i = 0; i < Q; ++i) {
-                    if constexpr (FMT == BF16P) acc.c[j][i] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(__builtin_bit_cast(bf16x16, fa[j]), __builtin_bit_cast(bf16x16, fb[i]), acc.c[j][i]);
-                    else acc.c[j][i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fa[j], fb[i], acc.c[j][i]);
+                    if constexpr (FMT == BF16P) acc.c[j][i] = mmul_b(__builtin_bit_cast(OperandB, fa[j]), __builtin_bit_cast(OperandB, fb[i]), acc.c[j][i]);
+                    else acc.c[j][i] = mmul(fa[j], fb[i], acc.c[j][i]);
                 }
         }
         barrier();
@@ -659,7 +666,7 @@ template <int TW, int P, int Q, class Store> DEV void gemm_out(const Acc<P, Q>& 
 #pragma unroll
         for (int i = 0; i < Q; ++i)
 #pragma unroll
-            for (int q = 0; q < 8; ++q) store(t0 + j * 16 + 2 * q + (n >> 4), n0 + i * 16 + (n & 15), acc.c[j][i][q]);
+            for (int q = 0; q < 8; ++q) store(mm_token(t0 + j * 16, n, q), n0 + i * 16 + (n & 15), acc.c[j][i][q]);
 }
 
 struct GemmArgs { const u8* w; const u8* s; const f16* x; f16* y; i32 T, K, N; };

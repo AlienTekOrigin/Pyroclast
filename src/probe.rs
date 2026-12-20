@@ -3,45 +3,52 @@ use crate::hip::*;
 use std::sync::atomic::{AtomicU32, Ordering::*};
 use std::time::Instant;
 
-static CODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/probe.co"));
-
 /// kernel, threads, tokens per group, rows per group, columns, rows
 static GEMMS: &[(&str, u32, usize, usize, i32, i32)] = &[("p_gemm", 128, 128, 128, 3072, 18432), ("p_gemm", 128, 128, 128, 4096, 3072)];
 
-pub fn run() -> Result<(), String> {
-    init()?;
-    let m = Module::load(CODE)?;
-    let s = Stream::new();
-    let (free, total) = mem_info();
-    println!("GPU            {} | {:.1} of {:.1} GiB free by HIP's count", device_name(), gib(free), gib(total));
-    let ev = Event::new();
-
-    // --- WMMA operand layout. Claim: A lane l, component k = A[l % 16][k] (both halves hold a copy), B the same with
-    // B's columns as rows, C lane l, component i = C[2 * i + l / 16][l % 16]. Checked with one-hot inputs. ---
+/// Do the matrix units lay out their operands and results the way the kernels assume (see `mmul` in kernels/prelude.h)?
+/// Checked with inputs that have a single 1: A[r][k] * B[c][k] must land at result [r][c] and nowhere else.
+pub fn matrix_units() -> Result<(), String> {
+    let (m, s) = (Module::load(gpu().probe())?, Stream::new());
     let wm = m.get("p_wmma");
     let (ha, hb) = (host_alloc(1024, true) as *mut u16, host_alloc(1024, true) as *mut u16);
     let hc = host_alloc(1024, true) as *mut f32;
-    let mut ok = true;
+    let mut wrong = vec![];
     for (r, k, c) in [(0, 0, 0), (3, 5, 9), (15, 12, 2), (7, 15, 15), (10, 8, 7), (1, 9, 8)] {
         unsafe {
             std::ptr::write_bytes(ha, 0, 512);
             std::ptr::write_bytes(hb, 0, 512);
-            for half in 0..2 {
-                *ha.add((half * 16 + r) * 16 + k) = 0x3C00;
-                *hb.add((half * 16 + c) * 16 + k) = 0x3C00;
+            if gpu().rdna4() {
+                // a lane holds 8 of the 16 columns: lanes 0-15 the first half, lanes 16-31 the second
+                *ha.add((k / 8 * 16 + r) * 16 + k % 8) = 0x3C00;
+                *hb.add((k / 8 * 16 + c) * 16 + k % 8) = 0x3C00;
+            } else {
+                for half in 0..2 {
+                    *ha.add((half * 16 + r) * 16 + k) = 0x3C00;
+                    *hb.add((half * 16 + c) * 16 + k) = 0x3C00;
+                }
             }
         }
         s.launch(wm, (1, 1), 32, &(ha as Ptr, hb as Ptr, hc as Ptr));
         s.sync();
         let o = unsafe { std::slice::from_raw_parts(hc, 256) };
         let hit: Vec<(usize, usize, f32)> = (0..256).filter(|&i| o[i] != 0.0).map(|i| (i / 8, i % 8, o[i])).collect();
-        let want = (c + 16 * (r % 2), r / 2, 1.0);
-        if hit != vec![want] {
-            ok = false;
-            println!("WMMA           A[{r}][{k}] * B[{c}][{k}] lands at (lane, comp, value) {hit:?}, expected {want:?}");
-        }
+        let want = if gpu().rdna4() { (c + 16 * (r / 8), r % 8, 1.0) } else { (c + 16 * (r % 2), r / 2, 1.0) };
+        if hit != vec![want] { wrong.push(format!("A[{r}][{k}] * B[{c}][{k}] lands at (lane, component, value) {hit:?}, expected {want:?}")); }
     }
-    println!("WMMA layout    {}", if ok { "as assumed" } else { "NOT as assumed" });
+    for p in [ha as *mut u8, hb as _, hc as _] { host_free(p); }
+    if wrong.is_empty() { Ok(()) } else { Err(format!("the matrix units of this card ({}) order their data differently than expected:\n  {}", gpu().chip, wrong.join("\n  "))) }
+}
+
+pub fn run(card: Option<usize>) -> Result<(), String> {
+    init(card)?;
+    let m = Module::load(gpu().probe())?;
+    let s = Stream::new();
+    let (free, total) = mem_info();
+    println!("GPU            {} ({}, {}) | {:.1} of {:.1} GiB free by HIP's count", gpu().name, gpu().chip, gpu().family(), gib(free), gib(total));
+    let ev = Event::new();
+
+    println!("matrix units   {}", match matrix_units() { Ok(()) => "data order as assumed".into(), Err(e) => e });
     // --- one big allocation ---
     for g in [17usize, 16, 15, 12, 8, 4] {
         if let Ok(p) = try_malloc(g << 30) {
@@ -112,7 +119,7 @@ pub fn run() -> Result<(), String> {
     }
 
     // --- the engine's decode kernels on the same memory: (kernel, threads, columns, rows per group, bytes per 32 weights) ---
-    let em = Module::load(include_bytes!(concat!(env!("OUT_DIR"), "/engine.co")))?;
+    let em = Module::load(gpu().engine())?;
     let all = ((wb + sb) * mats) as usize;
     for (name, th, k, per, bb) in [("d_gemv_768_t1", 96, 768, 16, 34), ("d_gemv_768_t4", 96, 768, 16, 34), ("d_gemv_1536_t1", 96, 1536, 8, 34), ("d_gemv_1536_t4", 96, 1536, 8, 34),
                                    ("d_gemv_3072_t1", 96, 3072, 4, 34), ("d_gemv_3072_t4", 96, 3072, 4, 34), ("d_gemv_4096_t1", 128, 4096, 4, 34), ("d_gemv_4096_t4", 128, 4096, 4, 34),

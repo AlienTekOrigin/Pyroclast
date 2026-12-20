@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-noncommercial-lightgrey" alt="License: noncommercial"></a>
-  <img src="https://img.shields.io/badge/GPU-RX%207900%20XTX-ED1C24?logo=amd" alt="GPU: Radeon RX 7900 XTX">
+  <img src="https://img.shields.io/badge/GPU-RDNA%203%20%7C%20RDNA%204%20(untested)-ED1C24?logo=amd" alt="GPU: Radeon RDNA 3, RDNA 4 untested">
   <img src="https://img.shields.io/badge/OS-Windows%2011-0078D4" alt="Windows 11">
   <img src="https://img.shields.io/badge/Rust-no%20crates-orange?logo=rust" alt="Written in Rust without crates">
   <img src="https://img.shields.io/badge/API-OpenAI--compatible-412991" alt="OpenAI-compatible API">
@@ -36,7 +36,7 @@ OpenAI, except that nothing leaves your computer.
 <tr><td nowrap><b>Reads</b></td><td>2,745 to 3,768 tokens per second</td></tr>
 <tr><td nowrap><b>Remembers</b></td><td>up to 524,288 tokens in one chat</td></tr>
 <tr><td nowrap><b>Understands</b></td><td>text and pictures</td></tr>
-<tr><td nowrap><b>Needs</b></td><td>Radeon RX 7900 XTX (24 GB), a CPU with AVX-512, 96 GB RAM, Windows 11</td></tr>
+<tr><td nowrap><b>Needs</b></td><td>A Radeon with RDNA 3 or RDNA 4 (made for and tested on the RX 7900 XTX), a CPU with AVX-512, 96 GB RAM, Windows 11</td></tr>
 <tr><td nowrap><b>Connects to</b></td><td><a href="https://opencode.ai">opencode</a> and other programs that speak the OpenAI chat API</td></tr>
 </table>
 
@@ -167,11 +167,39 @@ Pyroclast is built for one PC. The further yours is from it, the less likely it 
 
 | | Tested | Others |
 | --- | --- | --- |
-| **Graphics card** | Radeon RX 7900 XTX, 24 GB | The GPU code is compiled for `gfx1100` only. The RX 7900 XT has the same chip type but 20 GB and is untested. NVIDIA, Intel and other Radeon generations: no. |
+| **Graphics card** | Radeon RX 7900 XTX, 24 GB | Other RDNA 3 and all RDNA 4 cards: GPU code is included, but **no one has run it on such a card yet**, see below. NVIDIA, Intel and older Radeons: no. |
 | **Processor** | Ryzen 9 9950X3D | AVX-512 is required. Other Ryzen 7000/9000 CPUs need a changed line in `.cargo/config.toml` and are untested. |
 | **RAM** | 96 GB | 47 GiB are locked for the experts alone, plus up to 8 GiB for parked chats. 64 GB is untested. |
 | **System** | Windows 11 | Linux and macOS: no. |
 | **GPU software** | ROCm 10.2 for Windows | Other versions are untested. |
+
+**Which Radeon?** Pyroclast recognizes the card and picks the GPU code made for its chip.
+
+| Cards | Chip | State |
+| --- | --- | --- |
+| RX 7900 XTX | `gfx1100`, RDNA 3 | **Tested.** All numbers on this page are from this card. |
+| RX 7900 XT, 7900 GRE | `gfx1100`, RDNA 3 | Same GPU code as the XTX, less memory |
+| RX 7800 XT, 7700 XT | `gfx1101`, RDNA 3 | Code gives bit-identical results on an XTX |
+| RX 7600, 7600 XT | `gfx1102`, RDNA 3 | Code gives bit-identical results on an XTX |
+| Graphics inside Ryzen processors | `gfx1103`, RDNA 3<br>`gfx1150` to `gfx1153`, RDNA 3.5 | Compiled only. They share the RAM the experts need, so expect little. |
+| RX 9070 series, Radeon AI PRO R9700 | `gfx1201`, RDNA 4 | Own code for its matrix units, **never run on a real card** |
+| RX 9060 series | `gfx1200`, RDNA 4 | Own code for its matrix units, **never run on a real card** |
+
+Less graphics memory means that more experts stay with the processor, which makes writing slower but not worse. To see how much
+fits, an RX 7900 XTX was limited to the memory of smaller cards (`--card`). A real smaller card is also slower in itself:
+
+| Graphics memory | Experts on the card | Writes, on a limited XTX |
+| --- | ---: | ---: |
+| 24 GB | 4,842 of 14,336 | 169 to 215 tok/s |
+| 16 GB | 2,360 | 110 tok/s |
+| 12 GB | 1,316 | 110 tok/s |
+| 8 GB, with `--reserve 2` | 352 | 84 tok/s |
+
+These are single short runs, not the benchmark above. With 8 GB it only starts if other programs use very little graphics memory.
+[How all this was checked](docs/bench-results/2026-12-20-more-radeons/README.md).
+
+**Have one of these cards?** `pyroclast.exe probe` needs no model and shows within a minute whether the matrix units behave as
+expected. Please open an issue with what it prints.
 
 **Programs that can use it**
 
@@ -260,7 +288,9 @@ Add this to `opencode.json` (tested with opencode 2.5.1), then pick NemoChonk un
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--ctx` | 524288 | longest chat, in tokens |
-| `--reserve` | 4 or more | GiB of graphics memory left for Windows and other programs |
+| `--reserve` | 4 or more; less on cards under 20 GB | GiB of graphics memory left for Windows and other programs |
+| `--gpu` | the largest supported card | which graphics card to use, by number |
+| `--card` | all there is | use no more graphics memory than a card with this many GiB has |
 | `--park` | 8 | GiB of RAM for keeping other chats ready (0 = off) |
 | `--port` | 8083,8082 | ports to listen on |
 | `--model` | found by itself | model folder |
@@ -314,7 +344,7 @@ experts lie in RAM, and the most useful third or so is also on the graphics card
 ## Limits
 
 - **One answer at a time.** Further requests wait their turn.
-- **One model, one quantization, one type of graphics card,** as described above.
+- **One model, one quantization, one graphics card at a time,** as described above.
 - **The answers are the model's.** It can be wrong, above all when asked for one line among thousands of nearly identical ones.
 - Not offered: several answers per request (`n` > 1), video and sound, links to pictures, access from other PCs.
 
@@ -340,8 +370,11 @@ python tools\bench.py                     # the standard benchmark, with a runni
 tools\run.ps1 "same --at 5000" 150        # guessing on and off give the same text
 tools\run.ps1 "same --json any" 150       # the same for JSON answers
 tools\run.ps1 "check --at 9000" 150       # writing one by one and reading in blocks agree
+cargo build --release --features as-rdna4 --target-dir target\as-rdna4   # RDNA 4 code on an RDNA 3 card, slow, for tests
 python tools\readme_art.py                # redraws the charts from the saved results
 ```
+
+The build contains GPU code for ten chips. `PYROCLAST_CHIPS=gfx1201` (a list with commas) builds only what you need.
 
 Stop the server before `same` and `check`: only one engine fits on the graphics card. Both use the engine's own source as
 text unless you pass `--text FILE`; compare two versions with the same file. The rules for changes are in [AGENTS.md](AGENTS.md).

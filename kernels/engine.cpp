@@ -276,7 +276,7 @@ template <class F> DEV void wide(const WideArgs<F>& a) {
 KERNEL WG(256) void d_wide(WideArgs<f32> a) { wide(a); }
 KERNEL WG(256) void p_wide(WideArgs<f16> a) { wide(a); }
 
-// Token embedding straight from the page-locked Q8_0 table in host memory (34-byte blocks: f16 scale, 32 x i8).
+// Token embedding straight from the Q8_0 table in VRAM (34-byte blocks: f16 scale, 32 x i8).
 // ids[t] is the token; decode passes the GPU-side token the sampler just wrote.
 struct EmbedArgs { const u8* table; const u32* ids; f32* st; };
 KERNEL WG(96) void d_embed(EmbedArgs a) {

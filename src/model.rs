@@ -1,4 +1,4 @@
-// Loading NemoChonk: dense weights to VRAM, all 14336 experts to page-locked RAM, and the plan of the 40 blocks.
+// Loading NemoChonk: dense weights and token embeddings to VRAM, all 14336 experts to page-locked RAM, and the plan of the 40 blocks.
 use crate::cpu::{SLOT, W_NIB, W_SCL};
 use crate::gguf::{self, f32_to_f16, Aligned, Gguf};
 use crate::hip::{self, Ptr, Stream};
@@ -47,7 +47,7 @@ pub struct Model {
     pub head: Mat,
     pub head_read: ReadOp,
     pub experts: *const u8, // page-locked, [mi * 512 + e] slots
-    pub embed_dev: Ptr,       // page-locked Q8_0 rows, 96 x 34 bytes each, as the GPU addresses them
+    pub embed_dev: Ptr,       // Q8_0 token embedding rows in VRAM, 96 x 34 bytes each
     pub eps: f32,
     pub ctx: usize,
     pub vram: usize,
@@ -145,14 +145,15 @@ impl Loader<'_> {
         Ok(())
     }
     /// Reads everything that was planned, in file order, so the drive sees long sequential runs.
-    fn run(&mut self, threads: usize, experts: *mut u8, embed: *mut u8) -> Result<(), String> {
+    /// `embed` is the VRAM address of the token embedding table (0 when loading only the draft head).
+    fn run(&mut self, threads: usize, experts: *mut u8, embed: Ptr) -> Result<(), String> {
         let g = self.g;
         let mut jobs = std::mem::take(&mut self.jobs);
         let key = |j: &Job| { let (n, f) = match j { Job::Q8 { name, from, .. } => (name.as_str(), from * 1000), Job::Experts { name, e0, .. } => (name.as_str(), *e0), Job::Embed { from, .. } => ("token_embd.weight", *from) }; let t = g.tensor(n).unwrap(); (t.file, t.off, f) };
         jobs.sort_by_key(key);
         let next = AtomicUsize::new(0);
         let err: Mutex<Option<String>> = Mutex::new(None);
-        let (ex, em) = (experts as usize, embed as usize);
+        let (ex, em) = (experts as usize, embed);
         std::thread::scope(|sc| {
             for _ in 0..threads {
                 sc.spawn(|| {
@@ -161,7 +162,7 @@ impl Loader<'_> {
                     let stage = hip::host_alloc(9 << 20, false);
                     let mut buf = Aligned::new();
                     while let Some(j) = jobs.get(next.fetch_add(1, Relaxed)) {
-                        if let Err(e) = run(g, j, &mut buf, stage, &s, ex as *mut u8, em as *mut u8) { *err.lock().unwrap() = Some(e); break; }
+                        if let Err(e) = run(g, j, &mut buf, stage, &s, ex as *mut u8, em) { *err.lock().unwrap() = Some(e); break; }
                     }
                     s.sync();
                     hip::host_free(stage);
@@ -229,14 +230,17 @@ impl Model {
         let t = std::time::Instant::now();
         let layers = MOE + draft.is_some() as usize; // the draft head's experts come last
         let (experts, _) = big_host(layers, EXPERTS * SLOT)?;
-        let (embed, embed_dev) = big_host(1, VOCAB * 96 * 34)?;
-        eprintln!("  page-locked {:.1} GiB of RAM in {:.1} s", (layers * EXPERTS * SLOT + VOCAB * 96 * 34) as f64 / (1u64 << 30) as f64, t.elapsed().as_secs_f32());
-        l.run(threads, experts, embed)?;
+        // The token embeddings are read by GPU kernels only, so they belong in VRAM. Pinned host memory is the scarce
+        // resource: on Windows with ROCm 10.2 the registration budget fits the expert layers and the engine's pinned
+        // buffers, but not the embedding table as well once the draft head is loaded.
+        let embed_dev = l.v.get(VOCAB * 96 * 34);
+        eprintln!("  page-locked {:.1} GiB of RAM in {:.1} s", (layers * EXPERTS * SLOT) as f64 / (1u64 << 30) as f64, t.elapsed().as_secs_f32());
+        l.run(threads, experts, embed_dev)?;
         let mut vram = l.v.total;
         let draft = match draft { None => None, Some(g) => { let (d, n) = Draft::load(g, threads, experts)?; vram += n; Some(d) } };
         let eps = match g.meta.get("nemochonk.attention.layer_norm_rms_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-5 };
         let ctx = g.int("nemochonk.context_length").unwrap_or(1 << 20) as usize;
-        Ok(Model { draft, blocks, head, head_read, embed_dev: embed_dev[0], experts, eps, ctx, vram })
+        Ok(Model { draft, blocks, head, head_read, embed_dev, experts, eps, ctx, vram })
     }
     pub fn expert(&self, id: usize) -> *const u8 { unsafe { self.experts.add(id * SLOT) } }
 }
@@ -251,7 +255,7 @@ impl Draft {
             attn: l.attn(b, 0)?, ffn_norm: l.floats(&n("ffn_norm"))?, moe: l.moe(b, 0, false)?, norm: l.floats(&n("nextn.shared_head_norm"))?,
         };
         l.experts(b, MOE)?;
-        l.run(threads, experts, std::ptr::null_mut())?;
+        l.run(threads, experts, 0)?;
         Ok((d, l.v.total))
     }
 }
@@ -267,7 +271,7 @@ pub fn big_host(parts: usize, each: usize) -> Result<(*mut u8, Vec<Ptr>), String
     let dev = (0..parts).map(|i| hip::host_register(unsafe { p.add(i * each) }, each).map_err(|e| format!("page-locking RAM: {e}"))).collect::<Result<_, _>>()?;
     Ok((p, dev))
 }
-fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, experts: *mut u8, embed: *mut u8) -> Result<(), String> {
+fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, experts: *mut u8, embed: Ptr) -> Result<(), String> {
     match j {
         Job::Q8 { name, from, rows, to, at } => {
             let k = to.k;
@@ -300,7 +304,8 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, experts
         }
         Job::Embed { from, rows } => {
             let d = g.read(g.tensor("token_embd.weight")?, from * H, rows * H, buf)?;
-            unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), embed.add(from * 96 * 34), d.len()) };
+            s.copy_h2d(embed + (from * 96 * 34) as Ptr, d.as_ptr(), d.len());
+            s.sync();
         }
     }
     Ok(())

@@ -138,7 +138,10 @@ struct Service { line: Mutex<Timeline>, target: AtomicU32, reset: Mutex<Option<u
 
 #[derive(Clone, Copy)]
 enum Swap { Idle, Retired(u64), Copying }
-struct Checkpoint { pos: usize, buf: *mut u8, base: bool } // base: where other conversations are likely to branch off
+// `buf` lives in ordinary pageable RAM: only the host copies it to and from VRAM (hipMemcpy, then a sync), no kernel
+// touches it. Pinned memory is reserved for what the GPU itself reads or writes, as the HIP runtime limits how much of it
+// one process can lock.
+struct Checkpoint { pos: usize, buf: Vec<u8>, base: bool } // base: where other conversations are likely to branch off
 /// A conversation set aside in RAM: its context, its recurrent state and the newest checkpoints, bit for bit.
 struct Parked { tokens: Vec<u32>, kv: Vec<u8>, state: Vec<u8>, marks: Vec<(usize, bool, Vec<u8>)>, used: u64 }
 impl Parked {
@@ -221,7 +224,7 @@ pub struct Engine {
     ring: usize, // the state after `tokens`
     pub tokens: Vec<u32>,
     marks: Vec<Checkpoint>,
-    spare: Vec<*mut u8>,
+    spare: Vec<Vec<u8>>,
     parked: Vec<Parked>,
     splits: Vec<usize>,  // positions of the next prompt to keep a checkpoint at
     clock: u64,          // counts conversation switches, to find the oldest one
@@ -325,7 +328,7 @@ impl Engine {
             h_adjust: std::ptr::null_mut(), adjust: [0; VT], free: 0, pictures: vec![], eyes: None,
             cpu_part: vec![0.0; CPU_TASKS * L], cpu_lat: vec![0.0; c * L], opt, times: [0.0; 6], m: Arc::new(m),
         };
-        e.spare = (0..e.opt.checkpoints).map(|_| hip::host_alloc(STATE, false)).collect();
+        e.spare = (0..e.opt.checkpoints).map(|_| vec![0u8; STATE]).collect();
         e.fill();
         e.main.sync();
         e.start_service();
@@ -1243,7 +1246,7 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
             let pos = self.marks.last().map_or(0, |m| m.pos);
             self.main.sync();
             match self.marks.last() {
-                Some(m) => self.main.copy_h2d(self.state[self.ring], m.buf, STATE),
+                Some(m) => self.main.copy_h2d(self.state[self.ring], m.buf.as_ptr(), STATE),
                 None => self.main.zero(self.state[self.ring], STATE),
             }
             self.main.sync();
@@ -1326,7 +1329,7 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
             let i = (0..self.parked.len()).min_by_key(|&i| self.parked[i].used).unwrap();
             self.parked.remove(i);
         }
-        let marks = keep.iter().map(|m| (m.pos, m.base, unsafe { std::slice::from_raw_parts(m.buf, STATE) }.to_vec())).collect();
+        let marks = keep.iter().map(|m| (m.pos, m.base, m.buf.clone())).collect();
         self.clock += 1;
         self.parked.push(Parked { tokens: self.tokens.clone(), kv: grab(self.kv_end - n as Ptr, n), state: grab(self.state[self.ring], STATE), marks, used: self.clock });
     }
@@ -1338,8 +1341,8 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         self.main.copy_h2d(self.state[self.ring], p.state.as_ptr(), STATE);
         self.main.sync();
         for (pos, base, v) in &p.marks {
-            let Some(buf) = self.spare.pop() else { break };
-            unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), buf, STATE) };
+            let Some(mut buf) = self.spare.pop() else { break };
+            buf.copy_from_slice(v);
             self.marks.push(Checkpoint { pos: *pos, buf, base: *base });
         }
         self.tokens = p.tokens;
@@ -1366,8 +1369,8 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
             let m = self.marks.remove(i);
             self.spare.push(m.buf);
         }
-        let buf = self.spare.pop().unwrap();
-        self.main.copy_d2h(buf, self.state[self.ring], STATE);
+        let mut buf = self.spare.pop().unwrap();
+        self.main.copy_d2h(buf.as_mut_ptr(), self.state[self.ring], STATE);
         self.main.sync();
         self.marks.push(Checkpoint { pos, buf, base });
     }

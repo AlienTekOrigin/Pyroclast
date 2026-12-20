@@ -5,7 +5,8 @@
 // is taken from the experts for good.
 use crate::gguf::{self, Aligned, Gguf};
 use crate::hip::{self, Event, Kernel, Module, Ptr, Stream};
-use crate::model::{self, H};
+use crate::mem;
+use crate::nemochonk::model::H;
 use std::collections::{hash_map::DefaultHasher, VecDeque};
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
@@ -218,7 +219,7 @@ impl Eyes {
         if (int("block_count"), int("embedding_length"), int("feed_forward_length"), int("attention.head_count"), int("patch_size"), int("spatial_merge_size"), int("projection_dim"), int("preproc_image_size")) != (LAYERS, D, F, HEADS, PATCH, 2, H, LONGEST) || text("clip.projector_type") != "pixtral" {
             return Err(format!("{} is not NemoChonk's picture reader", file.display()));
         }
-        let (w, _) = model::big_host(1, (LAYERS * LAYER + TAIL).next_multiple_of(4096))?;
+        let (w, _) = mem::big_host(1, (LAYERS * LAYER + TAIL).next_multiple_of(4096))?;
         // (tensor, elements, where it goes)
         let mut jobs: Vec<(String, usize, usize)> = vec![];
         for l in 0..LAYERS {
@@ -251,7 +252,7 @@ impl Eyes {
         let p = floats("v.patch_embd.weight", PX * D)?;
         let mut first = vec![0f32; PX * D];
         for o in 0..D { for k in 0..PX { first[k * D + o] = p[o * PX + k]; } }
-        let module = Module::load(hip::gpu().engine())?;
+        let module = Module::load(hip::gpu().nemochonk())?;
         let k = |n: &str| module.get(n);
         let k = Kernels { norm: k("v_norm"), gemm: k("v_gemm"), split: k("v_split"), dot: k("v_dot"), soft: k("v_soft"), val: k("v_val"), sum: k("v_sum"), gate: k("v_gate"), fold: k("v_fold") };
         std::mem::forget(module);

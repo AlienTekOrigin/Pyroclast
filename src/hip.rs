@@ -87,8 +87,9 @@ pub fn rocm_dir() -> Option<PathBuf> {
     exe.ancestors().map(|a| a.join("rocm-10.2")).find(|p| p.join("bin").join("amdhip64_7.dll").exists())
 }
 
-/// (chip, engine kernels, probe kernels), one entry per chip build.rs compiled for.
-static CODES: &[(&str, &[u8], &[u8])] = include!(concat!(env!("OUT_DIR"), "/codes.rs"));
+/// (chip, NemoChonk's kernels, Qwen4's, probe kernels), one entry per chip build.rs compiled for.
+type Code = (&'static str, &'static [u8], &'static [u8], &'static [u8]);
+static CODES: &[Code] = include!(concat!(env!("OUT_DIR"), "/codes.rs"));
 
 pub struct Gpu { index: i32, pub name: String, pub chip: String, pub total: usize, pub integrated: bool, pub luid: u64 }
 static GPU: OnceLock<Gpu> = OnceLock::new();
@@ -108,12 +109,13 @@ impl Gpu {
             Some(Gpu { index, name: text(0), chip, total: p[36] as usize, integrated: b[396..400] != [0; 4], luid: p[34] })
         }).collect()
     }
-    fn codes(&self) -> Option<&'static (&'static str, &'static [u8], &'static [u8])> { CODES.iter().find(|c| c.0 == self.chip) }
+    fn codes(&self) -> Option<&'static Code> { CODES.iter().find(|c| c.0 == self.chip) }
     /// Whether the matrix units are of the RDNA 4 kind (or, in the test build, act like it).
     pub fn rdna4(&self) -> bool { cfg!(feature = "as-rdna4") || self.chip.starts_with("gfx12") }
     pub fn family(&self) -> &'static str { if self.chip.starts_with("gfx12") { "RDNA 4" } else if self.chip.starts_with("gfx115") { "RDNA 3.5" } else { "RDNA 3" } }
-    pub fn engine(&self) -> &'static [u8] { self.codes().unwrap().1 }
-    pub fn probe(&self) -> &'static [u8] { self.codes().unwrap().2 }
+    pub fn nemochonk(&self) -> &'static [u8] { self.codes().unwrap().1 }
+    pub fn qwen4(&self) -> &'static [u8] { self.codes().unwrap().2 }
+    pub fn probe(&self) -> &'static [u8] { self.codes().unwrap().3 }
 }
 /// The card to use: the wanted one, else the largest supported one, graphics inside a processor last.
 fn choose(want: Option<usize>, all: Vec<Gpu>) -> Result<Gpu, String> {

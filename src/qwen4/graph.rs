@@ -1,0 +1,469 @@
+// Qwen4 on the GPU: its kernels, their buffers, and the order in which a pass (decode) and a chunk (prompt) launch them.
+// Part of engine.rs, see mod.rs.
+//
+// A block: mix the four streams into one vector, linear attention or attention, add the result back to the streams, mix again,
+// experts, add. Adding back and the next mixer's normalization are one kernel ("enter").
+
+const KX: usize = 8;
+const LOW: usize = 256; // a mixer's narrow middle
+/// Widths of a routed expert: input, middle, output; and its GPU groups per 64 tokens.
+const XI: usize = H;
+const XM: usize = 512;
+const XO: usize = H;
+const XG: (u32, u32) = (4, 8);
+const XT: (usize, u32) = (128, 256); // tokens of one expert per GPU group, and its threads
+const MAIL: usize = 16384; // bytes per mail
+const LOGITS: usize = 262144; // floats per row of logits; those past the vocabulary are never drawn
+const IMG: u32 = crate::tok::qwen::IMG;
+fn code() -> &'static [u8] { hip::gpu().qwen4() }
+const AHEAD_TOKENS: usize = 40; // of a prompt for every expert that is fetched ahead: the GPU is busy with them in other parts of a layer for as long as the transfer takes
+const ABATCH: usize = 128; // prompt tokens per attention batch
+const BEST: usize = 512; // blocks of 4 positions a token attends to
+const KEYS: usize = 2304; // room for their positions and the open block
+const KV_LAYER: usize = KV_POS * 2 * (4 * 256 + 128 + 32);
+const KV_BLOCK: usize = ATTN * KV_LAYER;
+const VT: usize = 4; // most tokens in one decode pass: one real token and the guesses
+const DRAFTS: usize = 3;
+const RING: usize = 5; // recurrent states: one before and one after every token of a pass; kernels know this number too
+const GDNS: usize = BLOCKS - ATTN;
+const CONV: usize = 8192 * 3 * 4;
+const SSM: usize = 32 * 128 * 128 * 4;
+const PAST: usize = GDNS * (CONV + SSM); // where the nine tokens the n-gram convolution looks back on begin
+const STATE: usize = PAST + 9 * WIDE * 4;
+
+#[repr(C)] #[derive(Clone, Copy)] struct Mul { w: Ptr, s: Ptr, x: Ptr, y: Ptr, rows: i32, scale: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct Low { w: Ptr, s: Ptr, x: Ptr, y: Ptr }
+#[repr(C)] #[derive(Clone, Copy)] struct Lin { w: Ptr, bw: Ptr, bs: Ptr, x: Ptr, y: Ptr, scale: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct MixA { w: Ptr, s: Ptr, lo: Ptr, xn: Ptr, y: Ptr, scale: f32 }
+#[repr(C)] #[derive(Clone, Copy, Default)] struct EnterA { st: Ptr, u: Ptr, inj: Ptr, norm: Ptr, winj: Ptr, xn: Ptr, inj2: Ptr, eps: f32, pad: i32, route: Ptr, part: Ptr, flag: Ptr, cpu: Ptr, seq: u32, wts: Ptr, on_gpu: Ptr, x: Ptr, gate: Ptr }
+#[repr(C)] #[derive(Clone, Copy)] struct Embed { table: Ptr, ids: Ptr, st: Ptr, past: Ptr }
+#[repr(C)] #[derive(Clone, Copy)] struct PleRow { table: Ptr, past: Ptr, y: Ptr, pos: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PleA { st: Ptr, kv: Ptr, nk: Ptr, nq: Ptr, nc: Ptr, conv: Ptr, n: Ptr, from: Ptr, to: Ptr, t: i32, off: i32, eps: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PleStep { p: PleA, st: [Ptr; RING], off: u64, ring: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct GdnA { x: Ptr, conv: Ptr, a: Ptr, dt: Ptr, norm: Ptr, out: Ptr, st: [Ptr; RING], c: u64, s: u64, ring: i32, t: i32, eps: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PGdn { x: Ptr, c: Ptr, conv: Ptr, a: Ptr, dt: Ptr, norm: Ptr, conv_in: Ptr, conv_out: Ptr, ssm_in: Ptr, ssm_out: Ptr, o: Ptr, t: i32, eps: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct FfnAA { router: Ptr, sh: Ptr, gate: Ptr, x: Ptr, logits: Ptr, sy: Ptr, sg: Ptr, rscale: f32, sscale: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct RouteA { logits: Ptr, x: Ptr, table: Ptr, route: Ptr, mail: Ptr, seq: u32, batch: u32 }
+#[repr(C)] #[derive(Clone, Copy)] struct FfnA { arena: Ptr, route: Ptr, x: Ptr, ey: Ptr, sh: Ptr, sy: Ptr, sg: Ptr, us: Ptr, part: Ptr, scale: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PMul { w: Ptr, s: Ptr, x: Ptr, y: Ptr, t: i32, k: i32, n: i32, stride: i32, scale: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PMix { w: Ptr, lo: Ptr, xn: Ptr, y: Ptr, t: i32, scale: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PFirst { w: Ptr, x: Ptr, y: Ptr, t: i32, scale: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PRoute { logits: Ptr, ids: Ptr, wts: Ptr }
+#[repr(C)] #[derive(Clone, Copy)] struct ExpertA { groups: Ptr, tasks: Ptr, lat: Ptr, inter: Ptr, part: Ptr }
+#[repr(C)] #[derive(Clone, Copy)] struct AttnA { x: Ptr, kv: Ptr, q: Ptr, iq: Ptr, nq: Ptr, nk: Ptr, niq: Ptr, nik: Ptr, rot: Ptr, y: Ptr, score: Ptr, blocks: Ptr, list: Ptr, dots: Ptr, part: Ptr, layer: i32, pos: i32, t: i32, chunk: i32, stride: i32, eps: f32 }
+
+kernels! {
+    d_table d_token d_copy d_flag s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit b_hist b_pick b_count b_emit
+    d_enter p_enter d_enter_moe p_enter_moe d_embed d_ple_rows p_ple_rows d_ple p_ple p_ple_conv d_gdn p_conv p_gdn p_gdn_norm
+    d_route d_ffn1 p_mul_q8 p_low p_mul p_mix p_router p_route p_shared1 p_expert1 p_expert2
+    d_attn_prep p_attn_prep p_idx_score a_list a_dot a_soft a_val d_attn_sum p_attn_sum
+}
+// Decode kernels that exist once per number of tokens in the pass; index with T - 1.
+batch_kernels! { d_mul_2048 d_mul_4096 d_head d_low d_lin d_mix d_mix_head d_ffn_a d_ffn2 d_idx_score }
+
+/// VRAM scratch. The fixed one is just large enough for decode; while a prompt is read, a large one takes the place of
+/// some experts (see `room`).
+#[derive(Clone, Copy, Default)]
+struct Scratch {
+    /// the four streams, normalized streams, a mixer's middle, how much of the next update each stream takes
+    st: Ptr, xn: Ptr, lo: Ptr, inj: Ptr,
+    /// inputs of the attentions and of the experts, results of the attentions and of the shared expert
+    xa: Ptr, lat: Ptr, um: Ptr, us: Ptr,
+    logits: Ptr, inter: Ptr, part: Ptr, proj: Ptr, conv: Ptr, o: Ptr, emb: Ptr, iq: Ptr, aq: Ptr, blocks: Ptr, list: Ptr, groups: Ptr, tasks: Ptr,
+    score: Ptr, score_len: usize, dots: Ptr, apart: Ptr, abatch: usize,
+    route: Ptr, sy: Ptr, ey: Ptr, sg: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr, red: Ptr, vocab: Ptr, token: Ptr,
+    past: Ptr, // every token of the sequence by position, for the n-grams
+}
+
+impl Scratch {
+    /// The buffers whose size is always the same.
+    fn fixed(v: &mut Vram) -> Scratch {
+        Scratch {
+            route: v.get(2048), sy: v.get(VT * XM * 4), ey: v.get(VT * KX * XM * 4), sg: v.get(256), hist: v.get(ABATCH * 2048 * 4), meta: v.get(ABATCH * 16), cnt: v.get(ABATCH * 1024),
+            red: v.get(2048), vocab: v.get(VT * LOGITS * 4), token: v.get(256), past: v.get((1 << 20) * 4 + 4096), ..Scratch::default()
+        }
+    }
+    /// The same scratch with the buffers whose size depends on the number of tokens `c` in a chunk taken from `get`.
+    fn sized(self, get: &mut dyn FnMut(usize) -> Ptr, c: usize, ctx: usize) -> Scratch {
+        let one = c <= VT; // decode: FP32 everywhere
+        let (sub, abatch, f) = (c.min(SUB), c.min(ABATCH), if one { 4 } else { 2 });
+        let (dots, apart) = (abatch * 16 * KEYS * 4, abatch * KEYS.div_ceil(if one { 32 } else { 64 }) * 4096 * 4);
+        let part = if one { (VT * KX * H * 4).max((VT + 1) * ctx) } else { (c * KX * H * 4).max(64 << 20) };
+        let (partp, interp) = (get(part), get(if one { dots + apart } else { (TASKS.min(c * KX).max(c) * XM * 2).max(dots + apart) }));
+        Scratch {
+            st: get(c * WIDE * 4), xn: get(sub * WIDE * f), lo: get(sub * LOW * f), inj: get(c * 16), xa: get(c * H * 4), lat: get(c * H * f), um: get(c * H * f), us: get(c * H * f),
+            logits: get(c * EXPERTS * 4), inter: interp, part: partp, proj: get(sub * GDIM * f), conv: get(if one { 0 } else { sub * 8192 * 2 }), o: get(sub * 4096 * f), emb: get(sub * H * f),
+            iq: get(sub * 512 * 4), aq: get(sub * 4096 * 4), blocks: get(abatch * BEST * 4), list: get(abatch * KEYS * 4), groups: get(if one { 4096 } else { 1 << 20 }), tasks: get(c * KX * 4 + 4096),
+            score: partp, score_len: part / 4, dots: interp, apart: interp + dots as Ptr, abatch, ..self
+        }
+    }
+    fn size(self, c: usize) -> usize { let mut at = 0usize; self.sized(&mut |n| { at += n.next_multiple_of(4096); 0 }, c, 0); at }
+}
+
+impl Engine {
+    fn gemv(&self, m: &Mat, x: Ptr, y: Ptr, t: usize) {
+        let (k, th, rows) = match (m.k, m.q8()) { (2048, true) => (self.kt.d_head, 64, LOGITS), (2048, false) => (self.kt.d_mul_2048, 64, m.n), (4096, false) => (self.kt.d_mul_4096, 128, m.n), _ => unreachable!() };
+        self.main.launch(k[t - 1], (groups(m.n, 4), 1), th, &Mul { w: m.w, s: m.s, x, y, rows: rows as i32, scale: m.scale });
+    }
+    /// Rows of the result lie `stride` values apart.
+    fn gemm(&self, m: &Mat, x: Ptr, y: Ptr, t: usize, stride: usize) {
+        self.main.launch(if m.q8() { self.k.p_mul_q8 } else { self.k.p_mul }, (groups(t, 128), groups(m.n, 128)), 128, &PMul { w: m.w, s: m.s, x, y, t: t as i32, k: m.k as i32, n: m.n as i32, stride: stride as i32, scale: m.scale });
+    }
+    fn squeeze(&self, m: &Mat, t: usize) {
+        self.main.launch(self.k.p_low, (groups(t, 128), groups(m.n, 64)), 256, &PMul { w: m.w, s: m.s, x: self.sc.xn, y: self.sc.lo, t: t as i32, k: m.k as i32, n: m.n as i32, stride: LOW as i32, scale: 0.25 });
+    }
+    /// Adds an update to the streams of the tokens from `o` on (if there is one: `e.u`), then normalizes them for `next`.
+    fn enter(&self, k: Kernel, o: usize, n: usize, next: Option<&Mix>, e: EnterA) {
+        let (sc, at) = (&self.sc, (o * 16) as Ptr);
+        let (norm, winj) = next.map_or((0, 0), |m| (m.norm, m.inject));
+        self.main.launch(k, (n as u32, 1), 256, &EnterA { st: sc.st + (o * WIDE * 4) as Ptr, inj: if e.u != 0 { sc.inj + at } else { 0 }, norm, winj, xn: sc.xn, inj2: sc.inj + at, eps: self.m.eps, ..e });
+    }
+    /// The normalized streams of `n` tokens become one vector each, at `y`. FP32.
+    fn mix(&self, m: &Mix, y: Ptr, n: usize) {
+        let (s, sc) = (self.main, &self.sc);
+        s.launch(self.kt.d_low[n - 1], (groups(LOW, 2), 1), 256, &Low { w: m.down.w, s: m.down.s, x: sc.xn, y: sc.lo });
+        s.launch(if m.up.q8() { self.kt.d_mix_head } else { self.kt.d_mix }[n - 1], (groups(H, 4), 1), 32, &MixA { w: m.up.w, s: m.up.s, lo: sc.lo, xn: sc.xn, y, scale: m.up.scale });
+    }
+    /// The same for many tokens, f16.
+    fn mix_many(&self, m: &Mix, y: Ptr, n: usize) {
+        let sc = &self.sc;
+        self.squeeze(&m.down, n);
+        self.main.launch(self.k.p_mix, (groups(n, 128), groups(WIDE, 128)), 128, &PMix { w: m.up.w, lo: sc.lo, xn: sc.xn, y, t: n as i32, scale: m.up.scale });
+    }
+    /// Top-N lists for `t` rows: of logits (`top`, the best 2048) or of block scores (`top_blocks`, the best 512 of a quarter as many).
+    fn top(&self, v: Ptr, out: Ptr, stride: usize, n0: usize, inc: usize, t: usize) { self.top_n([self.k.t_hist, self.k.t_pick, self.k.t_count, self.k.t_emit], 1, v, out, stride, n0, inc, t) }
+    fn top_blocks(&self, v: Ptr, out: Ptr, stride: usize, n0: usize, t: usize) { self.top_n([self.k.b_hist, self.k.b_pick, self.k.b_count, self.k.b_emit], 4, v, out, stride, n0, 1, t) }
+    #[allow(clippy::too_many_arguments)]
+    fn top_n(&self, k: [Kernel; 4], div: usize, v: Ptr, out: Ptr, stride: usize, n0: usize, inc: usize, t: usize) {
+        let mut a = Top { v, hist: self.sc.hist, meta: self.sc.meta, cnt: self.sc.cnt, out, stride: stride as i32, n0: n0 as i32, inc: inc as i32, level: 0 };
+        let g = (groups((n0 + inc * (t - 1)) / div, 8192), t as u32);
+        for level in 0..3 {
+            a.level = level;
+            self.main.launch(k[0], g, 256, &a);
+            self.main.launch(k[1], (1, t as u32), 32, &a);
+        }
+        self.main.launch(k[2], g, 256, &a);
+        self.main.launch(k[3], g, 256, &a);
+    }
+    fn attn_args(&self, a: &Attn, pos: usize, n: usize, chunk: usize) -> AttnA {
+        let sc = &self.sc;
+        AttnA { x: sc.proj, kv: self.kv_end, q: sc.aq, iq: sc.iq, nq: a.nq, nk: a.nk, niq: a.niq, nik: a.nik, rot: self.m.rot, y: sc.o, score: sc.score, blocks: sc.blocks, list: 0, dots: sc.dots, part: sc.apart,
+            layer: a.layer as i32, pos: pos as i32, t: n as i32, chunk: chunk as i32, stride: ((pos + n) / 4).max(1) as i32, eps: self.m.eps }
+    }
+    /// Keys, softmax, values for the tokens of `t`, whose queries are ready; `score` computes the scores of the blocks.
+    fn look_up(&self, t: &mut AttnA, sum: Kernel, score: impl Fn(&AttnA, u32)) {
+        let (k, s, n) = (self.k, self.main, t.t as u32);
+        let end = (t.pos + t.t) as usize;
+        let mut keys = end;
+        if end / 4 > BEST {
+            score(t, groups(end / 4, 128));
+            self.top_blocks(t.score, t.blocks, t.stride as usize, t.pos as usize + 1, t.t as usize);
+            t.list = self.sc.list;
+            s.launch(k.a_list, (n, 1), 256, t);
+            keys = BEST * 4 + 3;
+        }
+        let g = (groups(keys, t.chunk as usize), n);
+        s.launch(k.a_dot, g, 32, t);
+        s.launch(k.a_soft, (16, n), 256, t);
+        s.launch(k.a_val, g, 32, t);
+        s.launch(sum, (16, n), 256, t);
+    }
+    fn ple_args(&self, n: usize) -> PleA { let x = &self.m.ple; PleA { st: self.sc.st, kv: self.sc.proj, nk: x.nk, nq: x.nq, nc: x.nc, conv: x.conv, n: self.sc.part, from: 0, to: 0, t: n as i32, off: 0, eps: self.m.eps } }
+
+    /// The 40 blocks for `n` tokens; their final hidden states land in sc.xa.
+    fn graph(&self, ids: Ptr, pos: usize, n: usize) {
+        let m = self.m.clone();
+        let (k, kt, s, sc) = (self.k, self.kt, self.main, &self.sc);
+        let (step, eps, i, tn) = (self.step, m.eps, n - 1, n as u32);
+        s.launch(k.d_embed, (tn, 1), 64, &Embed { table: m.embed_dev, ids, st: sc.st, past: sc.past + (pos * 4) as Ptr });
+        self.enter(k.d_enter, 0, n, Some(&m.blocks[0].amix), EnterA::default());
+        let mut gi = 0;
+        for (b, blk) in m.blocks.iter().enumerate() {
+            self.mix(&blk.amix, sc.xa, n);
+            match &blk.mixer {
+                Mixer::Gdn(g) => {
+                    s.launch(kt.d_lin[i], (groups(GDIM, 4), 1), 64, &Lin { w: g.proj.w, bw: g.ba.w, bs: g.ba.s, x: sc.xa, y: sc.proj, scale: g.proj.scale });
+                    s.launch(k.d_gdn, (32, 1), 256, &GdnA { x: sc.proj, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, out: sc.o, st: self.state, c: (gi * CONV) as u64, s: (GDNS * CONV + gi * SSM) as u64, ring: self.ring as i32, t: n as i32, eps });
+                    self.gemv(&g.out, sc.o, sc.um, n);
+                    gi += 1;
+                }
+                Mixer::Attn(a) => {
+                    self.gemv(&a.proj, sc.xa, sc.proj, n);
+                    let mut t = self.attn_args(a, pos, n, 32);
+                    s.launch(k.d_attn_prep, (23, tn), 256, &t);
+                    self.look_up(&mut t, k.d_attn_sum, |t, g| s.launch(kt.d_idx_score[i], (g, 1), 32, t));
+                    self.gemv(&a.out, sc.o, sc.um, n);
+                }
+            }
+            self.enter(k.d_enter, 0, n, Some(&blk.fmix), EnterA { u: sc.um, ..EnterA::default() });
+            self.mix(&blk.fmix, sc.lat, n);
+            let q = &blk.moe;
+            let seq = seq_of(step, b);
+            s.launch(kt.d_ffn_a[i], (64 + 128 + tn, 1), 64, &FfnAA { router: q.router.w, sh: q.s1.w, gate: q.gate, x: sc.lat, logits: sc.logits, sy: sc.sy, sg: sc.sg, rscale: q.router.scale, sscale: q.s1.scale });
+            s.launch(k.d_route, (tn, 1), 32, &RouteA { logits: sc.logits, x: sc.lat, table: self.table + (b * EXPERTS * 4) as Ptr, route: sc.route, mail: p(self.mails) + (b * VT * MAIL) as Ptr, seq, batch: tn });
+            let f = self.ffn_args(q);
+            s.launch(k.d_ffn1, (tn * 128, 1), 256, &f);
+            s.launch(kt.d_ffn2[i], (32 + tn * 256, 1), 128, &f);
+            let e = EnterA { u: sc.us, route: sc.route, part: sc.part, flag: p(self.reply_flags) + (b * 64) as Ptr, cpu: p(self.replies) + (b * VT * XO * 4) as Ptr, seq, ..EnterA::default() };
+            let next = m.blocks.get(b + 1).map_or(&m.head_mix, |x| &x.amix);
+            if b == 0 {
+                self.enter(k.d_enter_moe, 0, n, None, e);
+                s.launch(k.d_ple_rows, (16, tn), 32, &PleRow { table: m.ple.table, past: sc.past, y: sc.emb, pos: pos as i32 });
+                self.gemv(&m.ple.kv, sc.emb, sc.proj, n);
+                s.launch(k.d_ple, (4, 1), 256, &PleStep { p: self.ple_args(n), st: self.state, off: PAST as u64, ring: self.ring as i32 });
+                self.enter(k.d_enter, 0, n, Some(next), EnterA::default());
+            } else { self.enter(k.d_enter_moe, 0, n, Some(next), e); }
+        }
+        self.mix(&m.head_mix, sc.xa, n);
+    }
+    fn ffn_args(&self, q: &Moe) -> FfnA { let sc = &self.sc; FfnA { arena: self.arena, route: sc.route, x: sc.lat, ey: sc.ey, sh: q.s2.w, sy: sc.sy, sg: sc.sg, us: sc.us, part: sc.part, scale: q.s2.scale } }
+
+    // no draft head yet
+    fn draft(&mut self, _input: u32, _most: usize) -> (Ptr, Vec<(u32, f32)>) { unreachable!() }
+    fn draft_catch_up(&mut self, _input: u32) {}
+    fn prompt_pairs(&mut self, _ids: &[u32], _at: usize, _t: usize) {}
+    fn place_pictures(&self, _pos: usize, _t: usize) {}
+
+    /// After a conversation came back from RAM: the GPU's list of its tokens.
+    fn restored(&self) {
+        let v: Vec<u32> = self.tokens.iter().map(|&t| word(t)).collect();
+        self.main.copy_h2d(self.sc.past, v.as_ptr() as _, v.len() * 4);
+        self.main.sync();
+    }
+
+    fn chunk(&mut self, ids: &[u32]) {
+        let m = self.m.clone();
+        let (t, pos, k, s, eps) = (ids.len(), self.tokens.len(), self.k, self.main, m.eps);
+        for (i, &id) in ids.iter().enumerate() { unsafe { *self.h_ids.add(i) = word(id) }; }
+        s.launch(k.d_embed, (t as u32, 1), 64, &Embed { table: m.embed_dev, ids: p(self.h_ids), st: self.sc.st, past: self.sc.past + (pos * 4) as Ptr });
+        self.place_pictures(pos, t);
+        let ring0 = self.ring;
+        let subs: Vec<(usize, usize)> = (0..t).step_by(SUB).map(|o| (o, SUB.min(t - o))).collect();
+        let half = |p: Ptr, o: usize| p + (o * H * 2) as Ptr;
+        let mut gi = 0;
+        for (b, blk) in m.blocks.iter().enumerate() {
+            let sc = &self.sc;
+            for (j, &(o, n)) in subs.iter().enumerate() {
+                let (from, to) = (self.state[(ring0 + j) % RING], self.state[(ring0 + j + 1) % RING]);
+                if b == 1 {
+                    s.launch(k.p_ple_rows, (16, n as u32), 32, &PleRow { table: m.ple.table, past: sc.past, y: sc.emb, pos: (pos + o) as i32 });
+                    self.gemm(&m.ple.kv, sc.emb, sc.proj, n, WIDE + H);
+                    let a = PleA { st: sc.st + (o * WIDE * 4) as Ptr, from: from + PAST as Ptr, to: to + PAST as Ptr, ..self.ple_args(n) };
+                    s.launch(k.p_ple, (4, n as u32), 256, &a);
+                    s.launch(k.p_ple_conv, (32, n as u32), 256, &a);
+                }
+                self.enter(k.p_enter, o, n, Some(&blk.amix), EnterA::default());
+                let um = half(sc.um, o);
+                self.mix_many(&blk.amix, sc.xa, n);
+                match &blk.mixer {
+                    Mixer::Gdn(g) => {
+                        self.gemm(&g.proj, sc.xa, sc.proj, n, GDIM);
+                        self.gemm(&g.ba, sc.xa, sc.proj + 12288 * 2, n, GDIM);
+                        let (c, z) = ((gi * CONV) as Ptr, (GDNS * CONV + gi * SSM) as Ptr);
+                        let a = PGdn { x: sc.proj, c: sc.conv, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, conv_in: from + c, conv_out: to + c, ssm_in: from + z, ssm_out: to + z, o: sc.o, t: n as i32, eps };
+                        s.launch(k.p_conv, (32, n as u32), 256, &a);
+                        s.launch(k.p_gdn, (32, 32), 32, &a);
+                        s.launch(k.p_gdn_norm, (32, n as u32), 32, &a);
+                        self.gemm(&g.out, sc.o, um, n, H);
+                    }
+                    Mixer::Attn(a) => self.attention(a, sc.xa, um, pos + o, n),
+                }
+                self.enter(k.p_enter, o, n, Some(&blk.fmix), EnterA { u: um, ..EnterA::default() });
+                self.mix_many(&blk.fmix, half(sc.lat, o), n);
+            }
+            if matches!(blk.mixer, Mixer::Gdn(_)) { gi += 1; }
+            let q = &blk.moe;
+            s.launch(k.p_router, (groups(t, 128), 2), 128, &PFirst { w: q.router.w, x: sc.lat, y: sc.logits, t: t as i32, scale: q.router.scale });
+            s.launch(k.p_route, (t as u32, 1), 32, &PRoute { logits: sc.logits, ids: p(self.h_route), wts: p(self.h_wts) });
+            s.copy_d2h(self.h_lat as *mut u8, sc.lat, t * H * 2);
+            let seq = self.signal();
+            self.flush();
+            let sc = &self.sc;
+            s.launch(k.p_shared1, (groups(t, 128), 8), 128, &PFirst { w: q.s1.w, x: sc.lat, y: sc.inter, t: t as i32, scale: q.s1.scale });
+            self.gemm(&q.s2, sc.inter, sc.us, t, H);
+            self.flush();
+            let cpu = self.experts(b, t, seq);
+            let sc = &self.sc;
+            self.enter(k.p_enter_moe, 0, t, None, EnterA { u: sc.us, part: sc.part, cpu: if cpu { p(self.h_cpu) } else { 0 }, wts: p(self.h_wts), on_gpu: p(self.h_on), x: sc.lat, gate: q.gate, ..EnterA::default() });
+            if b % 8 == 7 { self.flush(); }
+        }
+        self.ring = (ring0 + subs.len()) % RING;
+        let t1 = Instant::now();
+        s.sync();
+        self.times[4] += t1.elapsed().as_secs_f64();
+        let svc = self.svc.clone();
+        let g = svc.cache.lock().unwrap();
+        self.push_table(&g.0);
+    }
+    fn attention(&self, a: &Attn, x: Ptr, um: Ptr, pos: usize, n: usize) {
+        let (k, s, sc) = (self.k, self.main, &self.sc);
+        self.gemm(&a.proj, x, sc.proj, n, ADIM);
+        let base = self.attn_args(a, pos, n, 64);
+        s.launch(k.p_attn_prep, (23, n as u32), 256, &base);
+        let batch = sc.abatch.min(sc.score_len / base.stride as usize).max(1);
+        for o in (0..n).step_by(batch) {
+            let c = batch.min(n - o);
+            let off = |b: Ptr, per: usize| b + (o * per) as Ptr;
+            let mut t = AttnA { x: off(sc.proj, ADIM * 2), q: off(sc.aq, 4096 * 4), iq: off(sc.iq, 512 * 4), y: off(sc.o, 4096 * 2), pos: (pos + o) as i32, t: c as i32, ..base };
+            self.look_up(&mut t, k.p_attn_sum, |t, g| s.launch(k.p_idx_score, (g, c as u32), 32, t));
+        }
+        self.gemm(&a.out, sc.o, um, n, H);
+    }
+    /// After a chunk of the prompt: the final hidden states of all its tokens go to sc.xa.
+    fn hidden(&self, t: usize) {
+        for o in (0..t).step_by(VT) {
+            let n = VT.min(t - o);
+            self.enter(self.k.d_enter, o, n, Some(&self.m.head_mix), EnterA::default());
+            self.mix(&self.m.head_mix, self.sc.xa + (o * H * 4) as Ptr, n);
+        }
+    }
+
+    /// Times every decode kernel: many launches back to back, so launch and barrier overhead is included once each.
+    fn profile_decode(&mut self) {
+        let m = self.m.clone();
+        let (k, kt, s, sc, eps) = (self.k, self.kt, self.main, &self.sc, m.eps);
+        let (b0, b3) = (&m.blocks[0], &m.blocks[3]);
+        let (Mixer::Gdn(g), Mixer::Attn(a), q) = (&b0.mixer, &b3.mixer, &b0.moe) else { unreachable!() };
+        let mut route = [0u32; 25];
+        { let c = self.svc.cache.lock().unwrap(); let have: Vec<u32> = (0..c.0.slots.len()).filter(|&x| c.0.slots[x] >= 0).map(|x| x as u32).collect(); for i in 0..8 { route[17 + i] = have[(i + 1) * have.len() / 9]; } }
+        s.copy_h2d(sc.route, route.as_ptr() as *const u8, 100);
+        s.sync();
+        let mut total = 0.0;
+        let mut t = |name: &str, per_token: usize, bytes: usize, f: &dyn Fn()| {
+            let n = 300;
+            f(); s.sync();
+            let t0 = Instant::now();
+            for _ in 0..n { f(); }
+            s.sync();
+            let us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+            total += us * per_token as f64;
+            println!("{name:28} {us:8.1} us x {per_token:3} = {:7.0} us  {:5.0} GB/s", us * per_token as f64, bytes as f64 / us / 1000.0);
+        };
+        let e0 = EnterA::default();
+        let f = self.ffn_args(q);
+        t("enter", 41, 0, &|| self.enter(k.d_enter, 0, 1, Some(&b0.fmix), EnterA { u: sc.um, ..e0 }));
+        t("mixer, squeeze", 81, b0.amix.down.bytes(), &|| s.launch(kt.d_low[0], (128, 1), 256, &Low { w: b0.amix.down.w, s: b0.amix.down.s, x: sc.xn, y: sc.lo }));
+        t("mixer, gates", 81, b0.amix.up.bytes(), &|| s.launch(kt.d_mix[0], (512, 1), 32, &MixA { w: b0.amix.up.w, s: 0, lo: sc.lo, xn: sc.xn, y: sc.xa, scale: 1.0 }));
+        t("linear attention, projection", 30, g.proj.bytes() + g.ba.bytes(), &|| s.launch(kt.d_lin[0], (groups(GDIM, 4), 1), 64, &Lin { w: g.proj.w, bw: g.ba.w, bs: g.ba.s, x: sc.xa, y: sc.proj, scale: g.proj.scale }));
+        t("linear attention, recurrence", 30, 2 * SSM, &|| s.launch(k.d_gdn, (32, 1), 256, &GdnA { x: sc.proj, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, out: sc.o, st: self.state, c: 0, s: (GDNS * CONV) as u64, ring: 0, t: 1, eps }));
+        t("linear attention, output", 30, g.out.bytes(), &|| self.gemv(&g.out, sc.o, sc.um, 1));
+        t("router, shared expert 1", 40, q.router.bytes() + q.s1.bytes(), &|| s.launch(kt.d_ffn_a[0], (193, 1), 64, &FfnAA { router: q.router.w, sh: q.s1.w, gate: q.gate, x: sc.lat, logits: sc.logits, sy: sc.sy, sg: sc.sg, rscale: 1.0, sscale: 1.0 }));
+        t("route + mail", 40, 0, &|| s.launch(k.d_route, (1, 1), 32, &RouteA { logits: sc.logits, x: sc.lat, table: self.table, route: sc.route + 1024, mail: p(self.mails) + (MOE * VT * MAIL) as Ptr, seq: 0, batch: 1 }));
+        t("experts 1", 40, 8 * 2 * XM * H / 16 * 17, &|| s.launch(k.d_ffn1, (128, 1), 256, &f));
+        t("experts 2, shared expert 2", 40, 8 * XM * H / 16 * 17 + q.s2.bytes(), &|| s.launch(kt.d_ffn2[0], (32 + 256, 1), 128, &f));
+        t("enter after experts", 40, 0, &|| self.enter(k.d_enter_moe, 0, 1, Some(&b0.fmix), EnterA { u: sc.us, route: sc.route, part: sc.part, ..e0 }));
+        t("n-grams, rows from RAM", 1, 0, &|| s.launch(k.d_ple_rows, (16, 1), 32, &PleRow { table: m.ple.table, past: sc.past, y: sc.emb, pos: 2 }));
+        t("n-grams, key and value", 1, m.ple.kv.bytes(), &|| self.gemv(&m.ple.kv, sc.emb, sc.proj, 1));
+        t("n-grams, gate, convolution", 1, 0, &|| s.launch(k.d_ple, (4, 1), 256, &PleStep { p: self.ple_args(1), st: self.state, off: PAST as u64, ring: 0 }));
+        t("attention, projection", 10, a.proj.bytes(), &|| self.gemv(&a.proj, sc.xa, sc.proj, 1));
+        let at = self.attn_args(a, 4095, 1, 32);
+        t("attention, queries and keys", 10, 0, &|| s.launch(k.d_attn_prep, (23, 1), 256, &at));
+        t("attention, choose and look up", 10, 0, &|| self.look_up(&mut at.clone(), k.d_attn_sum, |t, g| s.launch(kt.d_idx_score[0], (g, 1), 32, t)));
+        t("attention, output", 10, a.out.bytes(), &|| self.gemv(&a.out, sc.o, sc.um, 1));
+        t("output head", 1, m.head.bytes(), &|| self.gemv(&m.head, sc.xa, sc.vocab, 1));
+        println!("sum {:.2} ms per token", total / 1000.0);
+        self.reset();
+    }
+    /// Times the prefill kernels on a full mixer pass of 2048 tokens.
+    fn profile_prefill(&mut self) {
+        self.reset();
+        self.prompt_room(2 * SUB);
+        let m = self.m.clone();
+        let (k, s, sc, eps, n) = (self.k, self.main, &self.sc, m.eps, SUB);
+        let (b0, b3) = (&m.blocks[0], &m.blocks[3]);
+        let (Mixer::Gdn(g), Mixer::Attn(a), q) = (&b0.mixer, &b3.mixer, &b0.moe) else { unreachable!() };
+        let mut total = 0.0;
+        // `times`: passes of 2048 tokens for a 4096-token prompt
+        let mut t = |name: &str, times: usize, macs: usize, f: &dyn Fn()| {
+            f(); s.sync();
+            let t0 = Instant::now();
+            for _ in 0..4 { f(); }
+            s.sync();
+            let us = t0.elapsed().as_secs_f64() * 1e6 / 4.0;
+            total += us * times as f64;
+            println!("{name:28} {us:8.0} us x {times:3} = {:7.1} ms  {:5.1} T mult-adds/s", us * times as f64 / 1000.0, (macs * n) as f64 / us / 1e6);
+        };
+        let mac = |m: &Mat| m.k * m.n;
+        let e0 = EnterA::default();
+        t("enter", 160, 0, &|| self.enter(k.p_enter, 0, n, Some(&b0.fmix), EnterA { u: sc.um, ..e0 }));
+        t("mixer, squeeze", 160, mac(&b0.amix.down), &|| self.squeeze(&b0.amix.down, n));
+        t("mixer, gates", 160, mac(&b0.amix.up), &|| s.launch(k.p_mix, (groups(n, 128), 64), 128, &PMix { w: b0.amix.up.w, lo: sc.lo, xn: sc.xn, y: sc.xa, t: n as i32, scale: b0.amix.up.scale }));
+        t("linear attention, projection", 60, mac(&g.proj), &|| { self.gemm(&g.proj, sc.xa, sc.proj, n, GDIM); self.gemm(&g.ba, sc.xa, sc.proj + 12288 * 2, n, GDIM); });
+        let z = (GDNS * CONV) as Ptr;
+        let x = PGdn { x: sc.proj, c: sc.conv, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, conv_in: self.state[1], conv_out: self.state[2], ssm_in: self.state[1] + z, ssm_out: self.state[2] + z, o: sc.o, t: n as i32, eps };
+        t("linear attention, convolution", 60, 0, &|| s.launch(k.p_conv, (32, n as u32), 256, &x));
+        t("linear attention, recurrence", 60, 0, &|| s.launch(k.p_gdn, (32, 32), 32, &x));
+        t("linear attention, norm", 60, 0, &|| s.launch(k.p_gdn_norm, (32, n as u32), 32, &x));
+        t("linear attention, output", 60, mac(&g.out), &|| self.gemm(&g.out, sc.o, sc.um, n, H));
+        t("attention, all of it", 20, 0, &|| self.attention(a, sc.xa, sc.um, 2048, n));
+        {
+            t("  projection", 0, mac(&a.proj), &|| self.gemm(&a.proj, sc.xa, sc.proj, n, ADIM));
+            let x = AttnA { t: ABATCH as i32, list: sc.list, ..self.attn_args(a, 4095 - 128, 128, 64) };
+            let (c, times) = (ABATCH as u32, SUB / ABATCH);
+            let many = |f: &dyn Fn()| for _ in 0..times { f() };
+            t("  queries and keys", 0, 0, &|| s.launch(k.p_attn_prep, (23, n as u32), 256, &AttnA { pos: 2048, t: n as i32, ..x }));
+            t("  scores", 0, 0, &|| many(&|| s.launch(k.p_idx_score, (8, c), 32, &x)));
+            t("  choice", 0, 0, &|| many(&|| { self.top_blocks(x.score, x.blocks, x.stride as usize, x.pos as usize + 1, ABATCH); s.launch(k.a_list, (c, 1), 256, &x); }));
+            t("  dot products", 0, 2051 * 4096, &|| many(&|| s.launch(k.a_dot, (33, c), 32, &x)));
+            t("  softmax", 0, 0, &|| many(&|| s.launch(k.a_soft, (16, c), 256, &x)));
+            t("  values", 0, 2051 * 4096, &|| many(&|| s.launch(k.a_val, (33, c), 32, &x)));
+            t("  sum", 0, 0, &|| many(&|| s.launch(k.p_attn_sum, (16, c), 256, &x)));
+            t("  output", 0, mac(&a.out), &|| self.gemm(&a.out, sc.o, sc.um, n, H));
+        }
+        t("router", 80, mac(&q.router), &|| s.launch(k.p_router, (groups(n, 128), 2), 128, &PFirst { w: q.router.w, x: sc.lat, y: sc.logits, t: n as i32, scale: 1.0 }));
+        t("route", 80, 0, &|| s.launch(k.p_route, (n as u32, 1), 32, &PRoute { logits: sc.logits, ids: p(self.h_route), wts: p(self.h_wts) }));
+        t("shared expert 1", 80, mac(&q.s1), &|| s.launch(k.p_shared1, (groups(n, 128), 8), 128, &PFirst { w: q.s1.w, x: sc.lat, y: sc.inter, t: n as i32, scale: 1.0 }));
+        t("shared expert 2", 80, mac(&q.s2), &|| self.gemm(&q.s2, sc.inter, sc.us, n, H));
+        // 128 experts with 128 tokens each = 16384 pairs = one chunk of 2048
+        let mut w = Lists { hg: self.h_groups, ht: self.h_tasks, ng: 0, nt: 0, g0: 0, t0: 0, cap: TASKS, batches: vec![] };
+        for e in 0..128u32 { let v: Vec<u32> = (0..128).map(|i| e * 128 + i).collect(); w.add(&v, self.slot(30 + e as usize * 7), None); }
+        w.close(None);
+        s.copy_h2d(sc.groups, self.h_groups as *const u8, w.ng * 16);
+        s.copy_h2d(sc.tasks, self.h_tasks as *const u8, w.nt * 4);
+        s.sync();
+        let x = |b: &Batch| ExpertA { groups: sc.groups + (b.g0 * 16) as Ptr, tasks: sc.tasks + (b.t0 * 4) as Ptr, lat: sc.lat, inter: sc.inter, part: sc.part };
+        t("routed experts 1", 80, KX * 2 * XM * H, &|| for b in &w.batches { s.launch(k.p_expert1, ((b.g1 - b.g0) as u32, XG.0), XT.1, &x(b)); });
+        t("routed experts 2", 80, KX * XM * H, &|| for b in &w.batches { s.launch(k.p_expert2, ((b.g1 - b.g0) as u32, XG.1), XT.1, &x(b)); });
+        t("enter after experts", 80, 0, &|| self.enter(k.p_enter_moe, 0, n, None, EnterA { u: sc.us, part: sc.part, wts: p(self.h_wts), on_gpu: p(self.h_on), x: sc.lat, gate: q.gate, ..e0 }));
+        println!("sum {:.2} s for 4096 tokens = {:.0} tok/s", total / 1e6, 4096.0 / total * 1e6);
+        self.main.sync();
+        self.sc = self.small;
+        self.fit_kv(1);
+        self.reset();
+    }
+    /// After `feed`: scores every block for the last attention layer again and compares the GPU's choice of 512 with a plain
+    /// sort, and the scores with ones computed here from the cached keys.
+    fn verify_indexer(&self) -> Result<String, String> {
+        let (n, nb) = (self.tokens.len(), self.tokens.len() / 4);
+        if nb <= BEST { return Ok("context too short for the indexer".into()); }
+        let sc = &self.sc;
+        let a = self.m.blocks.iter().rev().find_map(|b| if let Mixer::Attn(a) = &b.mixer { Some(a) } else { None }).unwrap();
+        self.main.sync();
+        let mut t = self.attn_args(a, n - 1, 1, 32);
+        self.main.launch(self.kt.d_idx_score[0], (groups(nb, 128), 1), 32, &t);
+        self.top_blocks(t.score, t.blocks, t.stride as usize, n, 1);
+        t.list = sc.list;
+        self.main.launch(self.k.a_list, (1, 1), 256, &t);
+        self.main.sync();
+        let get = |p: Ptr, bytes: usize| { let mut v = vec![0u32; bytes / 4]; self.main.copy_d2h(v.as_mut_ptr() as *mut u8, p, bytes); self.main.sync(); v };
+        let f = |v: Vec<u32>| v.into_iter().map(f32::from_bits).collect::<Vec<f32>>();
+        let score = f(get(sc.score, nb * 4));
+        let list = get(sc.list, (BEST * 4 + n % 4) * 4);
+        let mut best: Vec<u32> = (0..nb as u32).collect();
+        best.sort_by(|&x, &y| score[y as usize].total_cmp(&score[x as usize]).then(x.cmp(&y)));
+        best.truncate(BEST);
+        best.sort();
+        let want: Vec<u32> = best.iter().flat_map(|b| b * 4..b * 4 + 4).chain(nb as u32 * 4..n as u32).collect();
+        if want != list { return Err(format!("the GPU's positions differ from a plain sort in {} places", want.iter().zip(&list).filter(|(a, b)| a != b).count())); }
+        let q = f(get(sc.iq, 2048));
+        let mut worst = 0f32;
+        for j in (0..nb).step_by((nb / 400).max(1)) {
+            let at = self.kv_end - ((j * 4 / KV_POS + 1) * KV_BLOCK) as Ptr + (a.layer * KV_LAYER + KV_POS * 2 * (4 * 256 + 128) + j % (KV_POS / 4) * 256) as Ptr;
+            let k: Vec<f32> = get(at, 256).iter().flat_map(|&x| [x as u16, (x >> 16) as u16]).map(crate::gguf::f16_to_f32).collect();
+            let s: f32 = (0..4).map(|h| (0..128).map(|i| q[h * 128 + i] * k[i]).sum::<f32>().max(0.0)).sum();
+            worst = worst.max((s - score[j]).abs());
+        }
+        let top = score.iter().copied().fold(f32::MIN, f32::max);
+        Ok(format!("the {BEST} chosen of {nb} blocks match a plain sort exactly (from {} to {}); scores recomputed on the CPU differ by at most {worst:.1e} (best score {top:.2})", best[0], best[BEST - 1]))
+    }
+}

@@ -200,6 +200,22 @@ pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, look: Option<Look>) -> R
     Ok(Prompt { ids: o.ids, start, tools, base, pictures: o.pictures })
 }
 
+/// One question to Qwen4, up to where its thoughts begin.
+pub fn qwen_chat(tk: &Tokenizer, system: Option<&str>, effort: &str, text: &str) -> Result<Vec<u32>, String> {
+    use tok::qwen::*;
+    if !matches!(effort, "xhigh" | "high" | "low" | "off") { return Err(format!("--effort {effort} is unknown: use xhigh, high, low or off")); }
+    let mut ids = vec![];
+    let mut turn = |s: &str| { ids.push(START); ids.extend(tk.encode(s)); ids.push(END); ids.extend(tk.encode("\n")); };
+    turn(&format!("system\nReasoning effort is set to {effort}."));
+    if let Some(s) = system { turn(&format!("system\n{s}")); }
+    turn(&format!("user\n{text}"));
+    ids.push(START);
+    ids.extend(tk.encode("assistant\n"));
+    ids.push(THINK);
+    if effort == "off" { ids.push(THINK_END); }
+    Ok(ids)
+}
+
 // ---------------------------------------------------------------- answers
 #[derive(Debug, PartialEq, Clone)]
 pub enum Piece { Think(String), Text(String), Call { name: String, args: String } }

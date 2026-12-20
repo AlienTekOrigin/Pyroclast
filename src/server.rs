@@ -1,6 +1,6 @@
 // The OpenAI-compatible HTTP server. One thread owns the engine and answers one request after another; every connection has
 // its own thread that reads the request, builds the prompt and passes the answer on as it is written.
-use crate::engine::{Engine, Penalty, Sampling};
+use crate::run::{Engine, Penalty, Sampling};
 use crate::grammar::{Rules, Words};
 use crate::json::{q, J};
 use crate::picture::{Album, Picture};
@@ -21,6 +21,7 @@ const MAX_CONNECTIONS: usize = 64;
 pub struct Shared {
     ready: OnceLock<(Arc<Tokenizer>, usize)>, // tokenizer and longest context, once the model is loaded
     vram_experts: AtomicUsize,
+    all_experts: AtomicUsize,
     active: AtomicUsize,
     decoding: AtomicUsize,
     tokens: AtomicU64,
@@ -58,7 +59,7 @@ pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job> }
 impl Server {
     /// Takes the ports. Requests that come in while the model is loading wait for it.
     pub fn open(ports: &[u16]) -> Result<Server, String> {
-        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), tokens: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), album: Album::default(), words: OnceLock::new() });
+        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), tokens: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), album: Album::default(), words: OnceLock::new() });
         let (tx, jobs) = channel();
         // this PC only: nothing is reachable from the network
         let open = ports.iter().map(|&p| TcpListener::bind(("127.0.0.1", p)).map_err(|e| format!("port {p}: {e}"))).collect::<Result<Vec<_>, _>>()?;
@@ -75,18 +76,19 @@ impl Server {
     }
 
     /// Answers requests until the program is stopped.
-    pub fn run(self, mut e: Engine, tk: Tokenizer, eyes: Option<std::path::PathBuf>) {
+    pub fn run(self, mut e: Box<dyn Engine>, tk: Tokenizer, eyes: Option<std::path::PathBuf>) {
         self.shared.sees.store(eyes.is_some(), SeqCst);
         let tk = Arc::new(tk);
         self.shared.vram_experts.store(e.vram_experts(), SeqCst);
+        self.shared.all_experts.store(e.all_experts(), SeqCst);
         let _ = self.shared.ready.set((tk.clone(), e.max_ctx()));
         for mut job in self.jobs {
             if job.cancel.load(SeqCst) { continue; }
-            e.cancel = job.cancel.clone();
+            e.set_cancel(job.cancel.clone());
             let t = Instant::now();
             if !job.pictures.is_empty() { if let Err(x) = e.open_eyes(eyes.as_deref(), &job.pictures) { println!("{} {x}", clock()); let _ = job.to.send(Event::Failed(x)); continue; } }
             let seen = job.pictures.len();
-            e.pictures = std::mem::take(&mut job.pictures);
+            e.set_pictures(std::mem::take(&mut job.pictures));
             e.split_at(job.base);
             let swapped = e.switch_to(&job.ids);
             let (cached, _) = e.prepare(&job.ids);
@@ -104,7 +106,7 @@ impl Server {
                     n += 1;
                     self.shared.tokens.fetch_add(1, Relaxed);
                     over = !a.token(id, tk.bytes(id), tk.is_special(id), &mut out);
-                    if id != crate::tok::EOS { wrote.push(id); }
+                    if id != tk.c.eos { wrote.push(id); }
                     for p in &out { match p { Piece::Think(t) => said.0 += t, Piece::Text(t) => said.1 += t, Piece::Call { name, args } => said.2.push((name.clone(), args.clone())) } }
                     for p in out.drain(..) { if job.to.send(Event::Piece(p)).is_err() { job.cancel.store(true, SeqCst); } }
                     !over && !job.cancel.load(Relaxed)
@@ -208,7 +210,7 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
             ("GET", "/health") => {
                 // `arch` and `shim` are what opencode's engine-switch plugin and engines\nemochonk.ps1 look for
                 let (status, ctx) = sh.ready.get().map_or(("loading", 0), |x| ("ok", x.1));
-                let b = format!("{{\"status\":\"{status}\",\"engine\":\"pyroclast\",\"arch\":\"nemochonk\",\"shim\":\"nemochonk-tools\",\"tools\":true,\"vision\":{},\"max_ctx\":{ctx},\"vram_experts\":{},\"total_experts\":{}}}", sh.sees.load(SeqCst), sh.vram_experts.load(SeqCst), crate::model::MOE * crate::model::EXPERTS);
+                let b = format!("{{\"status\":\"{status}\",\"engine\":\"pyroclast\",\"arch\":\"nemochonk\",\"shim\":\"nemochonk-tools\",\"tools\":true,\"vision\":{},\"max_ctx\":{ctx},\"vram_experts\":{},\"total_experts\":{}}}", sh.sees.load(SeqCst), sh.vram_experts.load(SeqCst), sh.all_experts.load(SeqCst));
                 reply(&mut s, Some(&rq), 200, &b)?
             }
             ("GET", "/stats") => {
@@ -275,7 +277,7 @@ fn plan(b: &J, tk: &Arc<Tokenizer>, ctx: usize, sh: &Shared) -> Result<Plan, (&'
         Some(schema) if p.start == prompt::Start::Text => {
             if b.get("messages").and_then(|m| m.arr().last()).is_some_and(|m| m.get("role").and_then(|r| r.str()) == Some("assistant")) { return Err(bad("response_format cannot be combined with an answer that is already begun".into())); }
             let words = sh.words.get_or_init(|| Arc::new(Words::new(tk.clone()))).clone();
-            Some(Rules::new(schema.as_ref(), words, !p.ids.ends_with(&[crate::tok::THINK, crate::tok::THINK_END]), !p.tools.is_empty()).map_err(|e| bad(format!("response_format: {e}")))?)
+            Some(Rules::new(schema.as_ref(), words, !p.ids.ends_with(&[tk.c.think, tk.c.think_end]), !p.tools.is_empty()).map_err(|e| bad(format!("response_format: {e}")))?)
         }
         _ => None,
     };

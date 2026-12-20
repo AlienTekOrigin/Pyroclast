@@ -1,0 +1,319 @@
+// Loading Qwen4 35B-A3B: dense weights to VRAM, all 10240 experts and the n-gram table to page-locked RAM.
+use super::experts::{pair_row, place, M, S1, SLOT, W1, W2};
+use crate::gguf::{self, f16_to_f32, Aligned, Gguf};
+use crate::hip::{self, Ptr, Stream};
+use crate::mem::big_host;
+pub use crate::mem::Vram;
+use std::sync::atomic::{AtomicUsize, Ordering::*};
+use std::sync::Mutex;
+
+pub const BLOCKS: usize = 40;
+pub const H: usize = 2048;
+pub const WIDE: usize = 4 * H; // the four residual streams
+pub const VOCAB: usize = 248320;
+pub const EXPERTS: usize = 256;
+pub const MOE: usize = 40;
+pub const ATTN: usize = 10; // attention layers: blocks 3, 7, .. 39; the others are linear attention
+pub const GDIM: usize = 12352;
+pub const ADIM: usize = 9856;
+const PLE_ROWS: usize = 160003584;
+
+/// A matrix in VRAM. Q8: int8 [n][k], then one f16 scale per 32 columns. Else f16 [n][k], to be multiplied by `scale`.
+#[derive(Clone, Copy, Default)]
+pub struct Mat { pub w: Ptr, pub s: Ptr, pub k: usize, pub n: usize, pub scale: f32 }
+impl Mat {
+    pub fn q8(&self) -> bool { self.s != 0 }
+    pub fn bytes(&self) -> usize { if self.q8() { self.n * self.k / 32 * 34 } else { self.n * self.k * 2 } }
+}
+/// What turns the four streams into one vector: norm weights [8192], the rows that set how much of the result goes back into each
+/// stream (f32 [4][8192]), a squeeze to 256 numbers, and the gates made from them [8192][256].
+#[derive(Clone, Copy, Default)]
+pub struct Mix { pub norm: Ptr, pub inject: Ptr, pub down: Mat, pub up: Mat }
+#[derive(Clone, Copy, Default)]
+pub struct Gdn { pub proj: Mat, pub ba: Mat, pub out: Mat, pub conv: Ptr, pub a: Ptr, pub dt: Ptr, pub norm: Ptr }
+#[derive(Clone, Copy, Default)]
+pub struct Attn { pub layer: usize, pub proj: Mat, pub out: Mat, pub nq: Ptr, pub nk: Ptr, pub niq: Ptr, pub nik: Ptr }
+pub enum Mixer { Gdn(Gdn), Attn(Attn) }
+#[derive(Clone, Copy, Default)]
+pub struct Moe { pub router: Mat, pub gate: Ptr, pub s1: Mat, pub s2: Mat }
+pub struct Block { pub amix: Mix, pub mixer: Mixer, pub fmix: Mix, pub moe: Moe }
+#[derive(Clone, Copy, Default)]
+pub struct Ple { pub kv: Mat, pub nk: Ptr, pub nq: Ptr, pub nc: Ptr, pub conv: Ptr, /// the n-gram table, as the GPU addresses it
+    pub table: Ptr }
+
+pub struct Model {
+    pub blocks: Vec<Block>,
+    pub ple: Ple,
+    pub head_mix: Mix,
+    pub head: Mat,
+    pub rot: Ptr,             // rotations by 0..1023 positions, then by 0..1023 times 1024, 32 pairs of cos and sin each
+    pub experts: *const u8,   // page-locked, [block * 256 + e] slots
+    pub embed_dev: Ptr,       // page-locked Q8_0 rows, 64 x 34 bytes each, as the GPU addresses them
+    pub eps: f32,
+    pub ctx: usize,
+    pub vram: usize,
+    pub draft: Option<()>,    // no draft head yet
+}
+unsafe impl Send for Model {}
+unsafe impl Sync for Model {}
+impl Model {
+    pub fn expert(&self, id: usize) -> *const u8 { unsafe { self.experts.add(id * SLOT) } }
+    pub fn moe_blocks(&self) -> Vec<usize> { (0..BLOCKS).collect() }
+}
+
+/// Where row `r` of a tensor goes in its matrix, so that rows the GPU needs together lie together (see kernels/qwen4.cpp).
+#[derive(Clone, Copy)]
+enum Order { Plain, Streams, Pair(usize) }
+impl Order {
+    fn at(self, r: usize) -> usize {
+        match self { Order::Plain => r, Order::Streams => { let (s, h) = (r / H, r % H); (h >> 4) * 64 + s * 16 + (h & 15) } Order::Pair(up) => pair_row(up, r) }
+    }
+}
+enum Job {
+    /// rows of a Q8_0 tensor -> rows of a device matrix
+    Q8 { name: String, from: usize, rows: usize, to: Mat, order: Order },
+    /// bf16 tensors one under the other -> an f16 matrix; its factor goes into `scales[id]`
+    Half { parts: Vec<(String, usize)>, order: Vec<Order>, to: Ptr, k: usize, id: usize },
+    /// experts e0..e1 of one block; which = 0 gate, 1 up, 2 down
+    Experts { name: String, b: usize, e0: usize, e1: usize, which: usize },
+    /// bytes of a Q8_0 tensor as they are in the file, for tables in RAM
+    Table { name: &'static str, from: usize, rows: usize, to: usize },
+}
+
+struct Loader<'a> { g: &'a Gguf, jobs: Vec<Job>, v: Vram, s: Stream, halves: usize }
+impl Loader<'_> {
+    fn dev<T>(&mut self, v: &[T]) -> Ptr {
+        let n = std::mem::size_of_val(v);
+        let p = self.v.get(n);
+        self.s.copy_h2d(p, v.as_ptr() as _, n);
+        self.s.sync();
+        p
+    }
+    fn floats(&mut self, name: &str, n: usize) -> Result<Ptr, String> {
+        let v = self.g.floats(name)?;
+        if v.len() != n { return Err(format!("{name}: expected {n} values, found {}", v.len())); }
+        Ok(self.dev(&v))
+    }
+    fn q8(&mut self, name: &str, k: usize, n: usize, rows: usize, order: Order) -> Result<Mat, String> {
+        let t = self.g.tensor(name)?;
+        if t.ty != gguf::Q8_0 || t.dims != [k, n] { return Err(format!("{name}: expected Q8_0 {k} x {n}, found type {} {:?}", t.ty, t.dims)); }
+        let w = self.v.get(rows * k / 32 * 34);
+        let m = Mat { w, s: w + (rows * k) as Ptr, k, n: rows, scale: 1.0 };
+        let step = if let Order::Plain = order { (8 << 20) / k } else { rows };
+        for from in (0..rows).step_by(step) { self.jobs.push(Job::Q8 { name: name.into(), from, rows: step.min(rows - from), to: m, order }); }
+        Ok(m)
+    }
+    /// `scale` holds the number of the factor until `finish`.
+    fn half(&mut self, parts: &[(String, usize, Order)], k: usize) -> Result<Mat, String> {
+        let n: usize = parts.iter().map(|p| p.1).sum();
+        for (name, rows, _) in parts {
+            let t = self.g.tensor(name)?;
+            if !matches!(t.ty, gguf::BF16 | gguf::F32) || t.dims[0] != k || t.count() != k * rows { return Err(format!("{name}: expected BF16 {k} x {rows}, found type {} {:?}", t.ty, t.dims)); }
+        }
+        let w = self.v.get(n * k * 2);
+        self.jobs.push(Job::Half { parts: parts.iter().map(|p| (p.0.clone(), p.1)).collect(), order: parts.iter().map(|p| p.2).collect(), to: w, k, id: self.halves });
+        self.halves += 1;
+        Ok(Mat { w, s: 0, k, n, scale: (self.halves - 1) as f32 })
+    }
+    fn mix(&mut self, norm: &str, down: &str, up: &str, inject: bool) -> Result<Mix, String> {
+        let n = if inject { 260 } else { 256 };
+        let d = self.q8(down, WIDE, n, 256, Order::Plain)?;
+        let inj = if inject {
+            let mut b = Aligned::new();
+            let raw = self.g.read(self.g.tensor(down)?, 256 * WIDE, 4 * WIDE, &mut b)?;
+            let v: Vec<f32> = raw.chunks_exact(34).flat_map(|c| { let s = f16_to_f32(u16::from_le_bytes([c[0], c[1]])); c[2..].iter().map(move |&q| q as i8 as f32 * s) }).collect();
+            self.dev(&v)
+        } else { 0 };
+        let u = if inject { self.half(&[(up.into(), WIDE, Order::Streams)], 256)? } else { self.q8(up, 256, WIDE, WIDE, Order::Streams)? };
+        Ok(Mix { norm: self.floats(norm, WIDE)?, inject: inj, down: d, up: u })
+    }
+    /// Reads everything that was planned, in file order, so the drive sees long sequential runs. Returns the factors.
+    fn run(&mut self, threads: usize, experts: *mut u8, embed: *mut u8, ple: *mut u8) -> Result<Vec<f32>, String> {
+        let g = self.g;
+        let mut jobs = std::mem::take(&mut self.jobs);
+        jobs.sort_by_key(|j| { let (n, f) = match j { Job::Q8 { name, from, .. } => (name.as_str(), *from), Job::Half { parts, .. } => (parts[0].0.as_str(), 0), Job::Experts { name, e0, .. } => (name.as_str(), *e0), Job::Table { name, from, .. } => (*name, *from) }; let t = g.tensor(n).unwrap(); (t.file, t.off, f) });
+        let next = AtomicUsize::new(0);
+        let err: Mutex<Option<String>> = Mutex::new(None);
+        let scales = Mutex::new(vec![0f32; self.halves]);
+        let host = [experts as usize, embed as usize, ple as usize];
+        std::thread::scope(|sc| {
+            for _ in 0..threads {
+                sc.spawn(|| {
+                    hip::bind_thread();
+                    let s = Stream::new();
+                    let stage = hip::host_alloc(STAGE, false);
+                    let mut buf = Aligned::new();
+                    while let Some(j) = jobs.get(next.fetch_add(1, Relaxed)) {
+                        if let Err(e) = run(g, j, &mut buf, stage, &s, host, &scales) { *err.lock().unwrap() = Some(e); break; }
+                    }
+                    s.sync();
+                    hip::host_free(stage);
+                });
+            }
+        });
+        match err.into_inner().unwrap() { Some(e) => Err(e), None => Ok(scales.into_inner().unwrap()) }
+    }
+}
+const STAGE: usize = 9 << 20;
+
+fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, host: [usize; 3], scales: &Mutex<Vec<f32>>) -> Result<(), String> {
+    match j {
+        Job::Q8 { name, from, rows, to, order } => {
+            let k = to.k;
+            let d = g.read(g.tensor(name)?, from * k, rows * k, buf)?;
+            let (nb, sc) = (k / 32, unsafe { stage.add(rows * k) });
+            for r in 0..*rows {
+                let q = order.at(r);
+                for b in 0..nb {
+                    let x = &d[(r * nb + b) * 34..];
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(x.as_ptr(), sc.add((q * nb + b) * 2), 2);
+                        std::ptr::copy_nonoverlapping(x.as_ptr().add(2), stage.add((q * nb + b) * 32), 32);
+                    }
+                }
+            }
+            s.copy_h2d(to.w + (from * k) as Ptr, stage, rows * k);
+            s.copy_h2d(to.s + (from * k / 16) as Ptr, sc, rows * k / 16);
+            s.sync();
+        }
+        Job::Half { parts, order, to, k, id } => {
+            let n: usize = parts.iter().map(|p| p.1).sum();
+            let mut v = vec![0f32; n * k];
+            let mut at = 0;
+            for ((name, rows), o) in parts.iter().zip(order) {
+                let t = g.tensor(name)?;
+                let d = g.read(t, 0, rows * k, buf)?;
+                for r in 0..*rows {
+                    let base = if let Order::Pair(_) = o { 0 } else { at }; // pairs interleave over the whole matrix
+                    let y = &mut v[(base + o.at(r)) * k..][..*k];
+                    if t.ty == gguf::BF16 { for (y, x) in y.iter_mut().zip(d[r * k * 2..].chunks_exact(2)) { *y = f32::from_bits((u16::from_le_bytes([x[0], x[1]]) as u32) << 16); } }
+                    else { for (y, x) in y.iter_mut().zip(d[r * k * 4..].chunks_exact(4)) { *y = f32::from_le_bytes(x.try_into().unwrap()); } }
+                }
+                at += rows;
+            }
+            let (h, scale) = halves(&v).map_err(|e| format!("{}: {e}", parts[0].0))?;
+            scales.lock().unwrap()[*id] = scale;
+            for (i, c) in h.chunks(STAGE / 2).enumerate() {
+                unsafe { std::ptr::copy_nonoverlapping(c.as_ptr() as *const u8, stage, c.len() * 2) };
+                s.copy_h2d(to + (i * (STAGE / 2) * 2) as Ptr, stage, c.len() * 2);
+                s.sync();
+            }
+        }
+        Job::Experts { name, b, e0, e1, which } => {
+            let n = H * M;
+            let d = g.read(g.tensor(name)?, e0 * n, (e1 - e0) * n, buf)?;
+            let nb = if *which < 2 { H / 32 } else { M / 32 };
+            for e in *e0..*e1 {
+                let src = &d[(e - e0) * n / 32 * 34..];
+                let dst = unsafe { (host[0] as *mut u8).add((b * EXPERTS + e) * SLOT) };
+                let (w, s) = if *which < 2 { (0, W1) } else { (W1 + S1, W1 + S1 + W2) };
+                for i in 0..n / 32 {
+                    let (r, c) = (i / nb, i % nb);
+                    let q = place(if *which < 2 { pair_row(*which, r) } else { r }, c, nb);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(src.as_ptr().add(i * 34), dst.add(s + q * 2), 2);
+                        std::ptr::copy_nonoverlapping(src.as_ptr().add(i * 34 + 2), dst.add(w + q * 32), 32);
+                    }
+                }
+            }
+        }
+        Job::Table { name, from, rows, to } => {
+            let t = g.tensor(name)?;
+            let k = t.dims[0];
+            let d = g.read(t, from * k, rows * k, buf)?;
+            unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), (host[*to] as *mut u8).add(from * k / 32 * 34), d.len()) };
+        }
+    }
+    Ok(())
+}
+/// bf16 values as f16 ones times a power of two. A bf16 number has 8 significant bits and an f16 number 11, so only values some
+/// 2^32 times smaller than the largest one would lose anything; a matrix where that matters is refused.
+fn halves(v: &[f32]) -> Result<(Vec<u16>, f32), String> {
+    let top = v.iter().fold(0f32, |a, x| a.max(x.abs()));
+    let up = 2f32.powi(14 - top.log2().floor() as i32);
+    let mut h = vec![0u16; v.len()];
+    for (h, v) in h.chunks_mut(16).zip(v.chunks(16)) { for i in 0..v.len() { h[i] = gguf::f32_to_f16(v[i] * up); } }
+    let worst = h.iter().zip(v).fold(0f32, |a, (h, v)| a.max((f16_to_f32(*h) / up - v).abs()));
+    if worst > top * 1e-10 { return Err(format!("its values do not fit into f16 (error {worst:e} of {top:e})")); }
+    Ok((h, 1.0 / up))
+}
+
+impl Model {
+    pub fn load(g: &Gguf, threads: usize) -> Result<Model, String> {
+        match g.meta.get("general.architecture") {
+            Some(gguf::Value::Str(s)) if s == b"qwen4exp" => {}
+            a => return Err(format!("not a Qwen4 file: {a:?}")),
+        }
+        for (k, want) in [("embedding_length", H), ("expert_count", EXPERTS), ("expert_used_count", 8)] {
+            if g.int(&format!("qwen4exp.{k}")).is_some_and(|v| v as usize != want) { return Err(format!("qwen4exp.{k} is not {want}: only Qwen4 35B-A3B is supported")); }
+        }
+        let mut l = Loader { g, jobs: vec![], v: Vram::new(), s: Stream::new(), halves: 0 };
+        let mut blocks = vec![];
+        for b in 0..BLOCKS {
+            let n = |s: &str| format!("blk.{b}.{s}.weight");
+            let amix = l.mix(&n("hc_attn_norm"), &n("hc_attn_down_inject"), &n("hc_attn_up"), true)?;
+            let mixer = if b % 4 == 3 {
+                Mixer::Attn(Attn {
+                    layer: b / 4, proj: l.half(&[(n("attn_q"), 8192, Order::Plain), (n("attn_k"), 512, Order::Plain), (n("attn_v"), 512, Order::Plain), (n("indexer.q_proj"), 512, Order::Plain), (n("indexer.k_proj"), 128, Order::Plain)], H)?,
+                    out: l.half(&[(n("attn_output"), H, Order::Plain)], 4096)?,
+                    nq: l.floats(&n("attn_q_norm"), 256)?, nk: l.floats(&n("attn_k_norm"), 256)?, niq: l.floats(&n("indexer.q_norm"), 128)?, nik: l.floats(&n("indexer.k_norm"), 128)?,
+                })
+            } else {
+                Mixer::Gdn(Gdn {
+                    proj: l.half(&[(n("attn_qkv_gate"), 12288, Order::Plain)], H)?, ba: l.q8(&n("ssm_beta_alpha"), H, 64, 64, Order::Plain)?, out: l.half(&[(n("ssm_out"), H, Order::Plain)], 4096)?,
+                    conv: l.floats(&n("ssm_conv1d"), 4 * 8192)?, a: l.floats(&format!("blk.{b}.ssm_a"), 32)?, dt: l.floats(&format!("blk.{b}.ssm_dt.bias"), 32)?, norm: l.floats(&n("ssm_norm"), 128)?,
+                })
+            };
+            let fmix = l.mix(&n("hc_ffn_norm"), &n("hc_ffn_down_inject"), &n("hc_ffn_up"), true)?;
+            let moe = Moe {
+                router: l.half(&[(n("ffn_gate_inp"), EXPERTS, Order::Plain)], H)?, gate: l.floats(&n("ffn_gate_inp_shexp"), H)?,
+                s1: l.pair(&n("ffn_gate_shexp"), &n("ffn_up_shexp"))?, s2: l.half(&[(n("ffn_down_shexp"), H, Order::Plain)], M)?,
+            };
+            for (which, t) in ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"].iter().enumerate() {
+                let name = n(t);
+                let x = g.tensor(&name)?;
+                if x.ty != gguf::Q8_0 || x.count() != H * M * EXPERTS { return Err(format!("{name}: expected Q8_0 experts")); }
+                for e0 in (0..EXPERTS).step_by(8) { l.jobs.push(Job::Experts { name: name.clone(), b, e0, e1: e0 + 8, which }); }
+            }
+            blocks.push(Block { amix, mixer, fmix, moe });
+        }
+        let n = |s: &str| format!("blk.1.{s}.weight");
+        let mut ple = Ple {
+            kv: l.half(&[(n("ple_key"), WIDE, Order::Plain), (n("ple_value"), H, Order::Plain)], H)?, nk: l.floats(&n("ple_norm_key"), WIDE)?, nq: l.floats(&n("ple_norm_query"), WIDE)?, nc: l.floats(&n("ple_norm_conv"), WIDE)?,
+            conv: l.floats(&n("ple_conv1d"), 4 * WIDE)?, table: 0,
+        };
+        let mut head_mix = l.mix("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", false)?;
+        let head = l.q8("output.weight", H, VOCAB, VOCAB, Order::Plain)?;
+        let turn = |p: usize| (0..32).flat_map(move |i| { let a = p as f64 * 1e7f64.powf(-(i as f64) / 32.0); [a.cos() as f32, a.sin() as f32] });
+        let rot: Vec<f32> = (0..1024).flat_map(turn).chain((0..1024).flat_map(|p| turn(p * 1024))).collect();
+        let rot = l.dev(&rot);
+        for (name, k, n, step, to) in [("token_embd.weight", H, VOCAB, 4096, 1), ("per_layer_token_embd.weight", 128, PLE_ROWS, 65536, 2)] {
+            let t = g.tensor(name)?;
+            if t.ty != gguf::Q8_0 || t.dims != [k, n] { return Err(format!("{name}: expected Q8_0 {k} x {n}, found type {} {:?}", t.ty, t.dims)); }
+            for from in (0..n).step_by(step) { l.jobs.push(Job::Table { name, from, rows: step.min(n - from), to }); }
+        }
+        let t = std::time::Instant::now();
+        let (experts, _) = big_host(MOE, EXPERTS * SLOT)?;
+        let (embed, embed_dev) = big_host(1, (VOCAB * H / 32 * 34).next_multiple_of(4096))?;
+        let table = (PLE_ROWS * 128 / 32 * 34).next_multiple_of(4096);
+        let (grams, grams_dev) = big_host(1, table)?;
+        eprintln!("  page-locked {:.1} GiB of RAM in {:.1} s", (MOE * EXPERTS * SLOT + VOCAB * H / 32 * 34 + table) as f64 / (1u64 << 30) as f64, t.elapsed().as_secs_f32());
+        let scales = l.run(threads, experts, embed, grams)?;
+        let fix = |m: &mut Mat| if !m.q8() { m.scale = scales[m.scale as usize]; };
+        for b in &mut blocks {
+            for m in [&mut b.amix.up, &mut b.fmix.up, &mut b.moe.router, &mut b.moe.s1, &mut b.moe.s2] { fix(m); }
+            match &mut b.mixer { Mixer::Gdn(g) => { fix(&mut g.proj); fix(&mut g.out); } Mixer::Attn(a) => { fix(&mut a.proj); fix(&mut a.out); } }
+        }
+        fix(&mut ple.kv);
+        fix(&mut head_mix.up);
+        ple.table = grams_dev[0];
+        let eps = match g.meta.get("qwen4exp.attention.layer_norm_rms_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-6 };
+        Ok(Model { blocks, ple, head_mix, head, rot, experts, embed_dev: embed_dev[0], eps, ctx: (g.int("qwen4exp.context_length").unwrap_or(1 << 20) as usize).min(1 << 20), vram: l.v.total, draft: None })
+    }
+}
+impl Loader<'_> {
+    /// The shared expert's gate and up, laid out like a routed expert's.
+    fn pair(&mut self, gate: &str, up: &str) -> Result<Mat, String> {
+        self.half(&[(gate.into(), M, Order::Pair(0)), (up.into(), M, Order::Pair(1))], H)
+    }
+}

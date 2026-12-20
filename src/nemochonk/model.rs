@@ -1,7 +1,9 @@
 // Loading NemoChonk: dense weights to VRAM, all 14336 experts to page-locked RAM, and the plan of the 40 blocks.
-use crate::cpu::{SLOT, W_NIB, W_SCL};
+use super::experts::{SLOT, W_NIB, W_SCL};
 use crate::gguf::{self, f32_to_f16, Aligned, Gguf};
 use crate::hip::{self, Ptr, Stream};
+pub use crate::mem::Vram;
+use crate::mem::big_host;
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 use std::sync::Mutex;
 
@@ -54,21 +56,6 @@ pub struct Model {
 }
 unsafe impl Send for Model {}
 unsafe impl Sync for Model {}
-
-/// Bump allocator over 64 MiB VRAM blocks.
-pub struct Vram { cur: Ptr, left: usize, pub total: usize }
-impl Vram {
-    pub fn new() -> Vram { Vram { cur: 0, left: 0, total: 0 } }
-    pub fn get(&mut self, n: usize) -> Ptr {
-        let n = n.next_multiple_of(256);
-        if n >= 8 << 20 { self.total += n; return hip::malloc(n); }
-        if n > self.left { self.cur = hip::malloc(64 << 20); self.left = 64 << 20; self.total += 64 << 20; }
-        let p = self.cur;
-        self.cur += n as Ptr;
-        self.left -= n;
-        p
-    }
-}
 
 enum Job {
     /// rows of a Q8_0 tensor -> rows of a device matrix
@@ -238,6 +225,7 @@ impl Model {
         let ctx = g.int("nemochonk.context_length").unwrap_or(1 << 20) as usize;
         Ok(Model { draft, blocks, head, head_read, embed_dev: embed_dev[0], experts, eps, ctx, vram })
     }
+    pub fn moe_blocks(&self) -> Vec<usize> { self.blocks.iter().enumerate().filter(|b| matches!(b.1.ffn, Ffn::Moe(_))).map(|b| b.0).collect() }
     pub fn expert(&self, id: usize) -> *const u8 { unsafe { self.experts.add(id * SLOT) } }
 }
 
@@ -256,17 +244,6 @@ impl Draft {
     }
 }
 
-#[link(name = "kernel32")]
-extern "system" { fn VirtualAlloc(p: *mut u8, n: usize, kind: u32, prot: u32) -> *mut u8; }
-/// Page-locked host memory in one piece for the CPU; the GPU sees each of the `parts` at its own address.
-pub fn big_host(parts: usize, each: usize) -> Result<(*mut u8, Vec<Ptr>), String> {
-    assert!(each % 4096 == 0);
-    let n = parts * each;
-    let p = unsafe { VirtualAlloc(std::ptr::null_mut(), n, 0x3000, 4) };
-    if p.is_null() { return Err(format!("not enough RAM for {:.1} GiB", n as f64 / (1u64 << 30) as f64)); }
-    let dev = (0..parts).map(|i| hip::host_register(unsafe { p.add(i * each) }, each).map_err(|e| format!("page-locking RAM: {e}"))).collect::<Result<_, _>>()?;
-    Ok((p, dev))
-}
 fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, experts: *mut u8, embed: *mut u8) -> Result<(), String> {
     match j {
         Job::Q8 { name, from, rows, to, at } => {

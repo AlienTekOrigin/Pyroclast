@@ -569,8 +569,25 @@ KERNEL WG(256) void d_gdn(GdnArgs a) {
 // ================================================================ linear attention, prompts
 struct PGdnArgs {
     const f16* x; f16* c; const f32* conv; const f32* a_neg; const f32* dt_bias; const f32* norm;
-    const f32* conv_in; f32* conv_out; const f32* ssm_in; f32* ssm_out; f16* o; i32 T; f32 eps;
+    const f32* conv_in; f32* conv_out; const f32* ssm_in; f32* ssm_out; f16* o; f32* prep; i32 T; f32 eps;
 };
+// Per token, what every row of the state needs: normalized q and k of the 16 key heads, decay and beta of the 32 value heads.
+#define PREP 4160                                          // floats per token: q 2048 | k 2048 | decay 32 | beta 32
+// One wave per key head and kind, the same arithmetic as the decode kernel; group 32 does decay and beta.
+KERNEL WG(32) void p_gdn_prep(PGdnArgs a) {
+    const int g = gid(), t = gidy(), lane = tid();
+    f32* p = a.prep + (i64)t * PREP;
+    if (g == 32) {
+        const f16* x = a.x + (i64)t * GDIM;
+        p[4096 + lane] = __ocml_exp_f32(a.a_neg[lane] * softplus((f32)x[GALPHA + lane] + a.dt_bias[lane]));
+        p[4128 + lane] = sigmoid((f32)x[GBETA + lane]);
+        return;
+    }
+    const f16x4 r = *(const f16x4*)(a.c + (i64)t * GCONV + g * D + lane * 4);  // q heads 0-15, then k heads
+    f32x4 v = {(f32)r.x, (f32)r.y, (f32)r.z, (f32)r.w};
+    v *= rsqrt(lane_sum<32>(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w) + 1e-6f) * (g < HK ? 0.08838834764831845f : 1.0f);
+    *(f32x4*)(p + g * D + lane * 4) = v;
+}
 // Causal 4-tap convolution + SiLU, all tokens in parallel; the last token's group writes the new conv state.
 KERNEL WG(256) void p_conv(PGdnArgs a) {
     const int ch = gid() * 256 + tid(), t = gidy();
@@ -580,45 +597,44 @@ KERNEL WG(256) void p_conv(PGdnArgs a) {
     a.c[(i64)t * GCONV + ch] = (f16)silu(x0 * w[0] + x1 * w[1] + x2 * w[2] + x3 * w[3]);
     if (t == a.T - 1) { f32* d = a.conv_out + ch * 3; d[0] = x1; d[1] = x2; d[2] = x3; }
 }
-// The recurrence itself: one wave owns 4 of a head's 128 state rows and walks the tokens in order.
+// The recurrence itself: one wave owns 4 of a head's 128 state rows and walks the tokens in order. q, k, decay and beta
+// come ready from p_gdn_prep (the same numbers this kernel used to work out itself, in every one of its 32 waves per head).
 KERNEL WG(32) void p_gdn(PGdnArgs a) {
     const int h = gid(), hk = h % HK, v0 = gidy() * 4, lane = tid();
     const i64 base = ((i64)h * D + v0) * D + lane * 4;
     f32x4 s[4];
 #pragma unroll
     for (int r = 0; r < 4; ++r) s[r] = *(const f32x4*)(a.ssm_in + base + r * D);
-    const f32 an = a.a_neg[h], db = a.dt_bias[h];
     constexpr int B = 8;                                   // tokens whose inputs are fetched together: one wait instead of eight
 #pragma unroll 1
     for (int t0 = 0; t0 < a.T; t0 += B) {
-        f16x4 qs[B], ks[B], vs[B];
-        f16 al[B], be[B];
+        f32x4 qs[B], ks[B];
+        f16x4 vs[B];
+        f32 dc[B], bt[B];
 #pragma unroll
         for (int i = 0; i < B; ++i) {
             const int t = t0 + i < a.T ? t0 + i : a.T - 1;
-            const f16* x = a.x + (i64)t * GDIM;
-            const f16* c = a.c + (i64)t * GCONV;
-            qs[i] = *(const f16x4*)(c + hk * D + lane * 4); ks[i] = *(const f16x4*)(c + 2048 + hk * D + lane * 4); vs[i] = *(const f16x4*)(c + 4096 + h * D + v0);
-            al[i] = x[GALPHA + h]; be[i] = x[GBETA + h];
+            const f32* p = a.prep + (i64)t * PREP;
+            qs[i] = *(const f32x4*)(p + hk * D + lane * 4); ks[i] = *(const f32x4*)(p + 2048 + hk * D + lane * 4);
+            vs[i] = *(const f16x4*)(a.c + (i64)t * GCONV + 4096 + h * D + v0);
+            dc[i] = p[4096 + h]; bt[i] = p[4128 + h];
         }
 #pragma unroll
         for (int i = 0; i < B; ++i) {
-        const int t = t0 + i;
-        if (t >= a.T) break;
-        const f16x4 qr = qs[i], kr = ks[i], vr = vs[i];
-        const f32 decay = __ocml_exp_f32(an * softplus((f32)al[i] + db)), beta = sigmoid((f32)be[i]);
-        f32x4 k = {(f32)kr.x, (f32)kr.y, (f32)kr.z, (f32)kr.w}, q = {(f32)qr.x, (f32)qr.y, (f32)qr.z, (f32)qr.w};
-        k *= rsqrt(lane_sum<32>(k.x * k.x + k.y * k.y + k.z * k.z + k.w * k.w) + 1e-6f);
-        q *= rsqrt(lane_sum<32>(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w) + 1e-6f) * 0.08838834764831845f;
-        f16x4 y;
+            const int t = t0 + i;
+            if (t >= a.T) break;
+            const f32x4 k = ks[i], q = qs[i];
+            const f16x4 vr = vs[i];
+            const f32 decay = dc[i], beta = bt[i];
+            f16x4 y;
 #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            s[r] *= decay;
-            const f32 mem = lane_sum<32>(s[r].x * k.x + s[r].y * k.y + s[r].z * k.z + s[r].w * k.w);
-            s[r] += k * (((f32)vr[r] - mem) * beta);
-            y[r] = (f16)lane_sum<32>(s[r].x * q.x + s[r].y * q.y + s[r].z * q.z + s[r].w * q.w);
-        }
-        if (lane == 0) *(f16x4*)(a.o + ((i64)t * HV + h) * D + v0) = y;
+            for (int r = 0; r < 4; ++r) {
+                s[r] *= decay;
+                const f32 mem = lane_sum<32>(s[r].x * k.x + s[r].y * k.y + s[r].z * k.z + s[r].w * k.w);
+                s[r] += k * (((f32)vr[r] - mem) * beta);
+                y[r] = (f16)lane_sum<32>(s[r].x * q.x + s[r].y * q.y + s[r].z * q.z + s[r].w * q.w);
+            }
+            if (lane == 0) *(f16x4*)(a.o + ((i64)t * HV + h) * D + v0) = y;
         }
     }
 #pragma unroll
@@ -1143,3 +1159,7 @@ template <class F> DEV void draft_prep(const AttnArgs& a, int g) {
 }
 KERNEL WG(256) void m_prep(AttnArgs a) { draft_prep<f32>(a, gid()); }
 KERNEL WG(256) void m_prep_many(AttnArgs a) { draft_prep<f16>(a, gid() + 16); }  // keys and values only
+
+// Measuring only (PYROCLAST_STAMPS): the GPU's constant 100 MHz clock into page-locked RAM.
+struct StampArgs { u64* out; };
+KERNEL WG(1) void d_stamp(StampArgs a) { *(volatile u64*)a.out = __builtin_readsteadycounter(); }

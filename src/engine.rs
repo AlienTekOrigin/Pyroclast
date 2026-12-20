@@ -1167,18 +1167,21 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         #[repr(C)] #[derive(Clone, Copy)] struct Cp { dst: Ptr, src: Ptr }
         main.launch(k.d_copy, (groups(w.ng * 16, 4096), 1), 256, &Cp { dst: self.sc.groups, src: p(self.h_groups) });
         main.launch(k.d_copy, (groups(w.nt * 4, 4096), 1), 256, &Cp { dst: self.sc.tasks, src: p(self.h_tasks) });
+        self.stamp();
         let go = |b: &Batch| {
             let x = ExpertA { groups: self.sc.groups + (b.g0 * 16) as Ptr, tasks: self.sc.tasks + (b.t0 * 4) as Ptr, lat: self.sc.lat, inter: self.sc.inter, part: self.sc.part };
             main.launch(k.p_expert1, ((b.g1 - b.g0) as u32, XG.0), XT.1, &x);
             main.launch(k.p_expert2, ((b.g1 - b.g0) as u32, XG.1), XT.1, &x);
         };
         for b in w.batches.iter().filter(|b| b.part.is_none()) { go(b); }
+        self.stamp();
         self.flush();
         if !coming.is_empty() {
             main.wait_event(self.ahead_ready);
             for b in w.batches.iter().filter(|b| b.part == Some(usize::MAX)) { go(b); }
             self.flush();
         }
+        self.stamp();
         for (i, part) in parts.iter().enumerate() {
             let h = i % ring;
             copy.wait_event(self.part_done[h]);

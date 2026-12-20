@@ -29,6 +29,7 @@ const SEEN: usize = 2048; // pairs the draft head attends to; kernels know this 
 const SHORT: usize = 32768; // the draft head only proposes the most common tokens: the first rows of the output head
 const RING: usize = 5; // recurrent states: one before and one after every token of a pass; kernels know this number too
 const GDNS: usize = BLOCKS - ATTN;
+const PREP: usize = 4160; // floats per token from p_gdn_prep; kernels know this number too
 const CONV: usize = 8192 * 3 * 4;
 const SSM: usize = 32 * 128 * 128 * 4;
 const PAST: usize = GDNS * (CONV + SSM); // where the nine tokens the n-gram convolution looks back on begin
@@ -44,7 +45,7 @@ const STATE: usize = PAST + 9 * WIDE * 4;
 #[repr(C)] #[derive(Clone, Copy)] struct PleA { st: Ptr, kv: Ptr, nk: Ptr, nq: Ptr, nc: Ptr, conv: Ptr, n: Ptr, from: Ptr, to: Ptr, t: i32, off: i32, eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PleStep { p: PleA, st: [Ptr; RING], off: u64, ring: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct GdnA { x: Ptr, conv: Ptr, a: Ptr, dt: Ptr, norm: Ptr, out: Ptr, st: [Ptr; RING], c: u64, s: u64, ring: i32, t: i32, eps: f32 }
-#[repr(C)] #[derive(Clone, Copy)] struct PGdn { x: Ptr, c: Ptr, conv: Ptr, a: Ptr, dt: Ptr, norm: Ptr, conv_in: Ptr, conv_out: Ptr, ssm_in: Ptr, ssm_out: Ptr, o: Ptr, t: i32, eps: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PGdn { x: Ptr, c: Ptr, conv: Ptr, a: Ptr, dt: Ptr, norm: Ptr, conv_in: Ptr, conv_out: Ptr, ssm_in: Ptr, ssm_out: Ptr, o: Ptr, prep: Ptr, t: i32, eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct FfnAA { router: Ptr, sh: Ptr, gate: Ptr, x: Ptr, logits: Ptr, sy: Ptr, sg: Ptr, rscale: f32, sscale: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct RouteA { logits: Ptr, x: Ptr, table: Ptr, route: Ptr, mail: Ptr, seq: u32, batch: u32 }
 #[repr(C)] #[derive(Clone, Copy)] struct FfnA { arena: Ptr, route: Ptr, x: Ptr, ey: Ptr, sh: Ptr, sy: Ptr, sg: Ptr, us: Ptr, part: Ptr, scale: f32 }
@@ -58,11 +59,82 @@ const STATE: usize = PAST + 9 * WIDE * 4;
 
 kernels! {
     d_table d_token d_copy d_flag s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit b_hist b_pick b_count b_emit
-    d_enter p_enter d_enter_moe p_enter_moe d_embed d_ple_rows p_ple_rows d_ple p_ple p_ple_conv d_gdn p_conv p_gdn p_gdn_norm
+    d_enter p_enter d_enter_moe p_enter_moe d_embed d_ple_rows p_ple_rows d_ple p_ple p_ple_conv d_gdn p_conv p_gdn_prep p_gdn p_gdn_norm
     d_route d_ffn1 p_mul_q8 p_low p_mul p_mix p_router p_route p_shared1 p_expert1 p_expert2
     d_attn_prep p_attn_prep p_idx_score a_list a_dot a_soft a_val d_attn_sum p_attn_sum
-    p_mix_q8 m_join m_join_many m_cast m_prep m_prep_many m_sum m_pick
+    p_mix_q8 m_join m_join_many m_cast m_prep m_prep_many m_sum m_pick d_stamp
 }
+/// `pyroclast gdn-test [T]`: the prompt kernels of the linear attention alone, on made-up data for T tokens, without the model;
+/// compared with the same recurrence in f64 on the CPU. For trying a changed kernel on the card with nothing else running.
+pub fn gdn_test(t: usize) -> Result<(), String> {
+    use crate::gguf::{f16_to_f32, f32_to_f16};
+    const D: usize = 128;
+    let module = Module::load(code())?;
+    let (prep_k, gdn_k) = (module.get("p_gdn_prep"), module.get("p_gdn"));
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; ((seed >> 40) as f32 / 16777216.0) * 2.0 - 1.0 };
+    let c: Vec<u16> = (0..t * 8192).map(|_| f32_to_f16(rnd() * 1.7)).collect();
+    let x: Vec<u16> = (0..t * GDIM).map(|_| f32_to_f16(rnd() * 3.0)).collect();
+    let a_neg: Vec<f32> = (0..32).map(|_| -(rnd() * 1.5).exp()).collect();
+    let dt: Vec<f32> = (0..32).map(|_| rnd()).collect();
+    let ssm: Vec<f32> = (0..32 * D * D).map(|_| rnd() * 0.1).collect();
+    let s = Stream::new();
+    let up = |v: *const u8, n: usize| { let p = hip::malloc(n); s.copy_h2d(p, v, n); p };
+    let (dc, dx, da, ddt, din) = (up(c.as_ptr() as _, c.len() * 2), up(x.as_ptr() as _, x.len() * 2), up(a_neg.as_ptr() as _, 128), up(dt.as_ptr() as _, 128), up(ssm.as_ptr() as _, ssm.len() * 4));
+    let (dout, dprep, dco) = (hip::malloc(ssm.len() * 4), hip::malloc(t * PREP * 4), hip::malloc(t * 32 * D * 2));
+    let a = PGdn { x: dx, c: dc, conv: 0, a: da, dt: ddt, norm: 0, conv_in: 0, conv_out: 0, ssm_in: din, ssm_out: dout, o: dco, prep: dprep, t: t as i32, eps: 1e-6 };
+    let t0 = Instant::now();
+    s.launch(prep_k, (33, t as u32), 32, &a);
+    s.launch(gdn_k, (32, 32), 32, &a);
+    s.sync();
+    let gpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let mut o = vec![0u16; t * 32 * D];
+    let mut st = vec![0f32; ssm.len()];
+    s.copy_d2h(o.as_mut_ptr() as _, dco, o.len() * 2);
+    s.copy_d2h(st.as_mut_ptr() as _, dout, st.len() * 4);
+    s.sync();
+    for p in [dc, dx, da, ddt, din, dout, dprep, dco] { hip::free(p); }
+    // the same in f64
+    let mut sr: Vec<f64> = ssm.iter().map(|&v| v as f64).collect();
+    let (mut worst_o, mut big_o) = (0f64, 0f64);
+    let sp = |v: f64| if v > 20.0 { v } else { v.exp().ln_1p() };
+    for tt in 0..t {
+        let cv = |i: usize| f16_to_f32(c[tt * 8192 + i]) as f64;
+        let xv = |i: usize| f16_to_f32(x[tt * GDIM + i]) as f64;
+        for h in 0..32 {
+            let hk = h % 16;
+            let norm = |off: usize| { let n = (0..D).map(|i| cv(off + i).powi(2)).sum::<f64>(); (n + 1e-6).sqrt().recip() };
+            let (nq, nk) = (norm(hk * D) * 0.08838834764831845, norm(2048 + hk * D));
+            let decay = (a_neg[h] as f64 * sp(xv(12320 + h) + dt[h] as f64)).exp();
+            let beta = 1.0 / (1.0 + (-xv(12288 + h)).exp());
+            for r in 0..D {
+                let row = &mut sr[(h * D + r) * D..(h * D + r + 1) * D];
+                for v in row.iter_mut() { *v *= decay; }
+                let mem: f64 = (0..D).map(|i| row[i] * cv(2048 + hk * D + i) * nk).sum();
+                let u = (cv(4096 + h * D + r) - mem) * beta;
+                for i in 0..D { row[i] += cv(2048 + hk * D + i) * nk * u; }
+                let y: f64 = (0..D).map(|i| row[i] * cv(hk * D + i) * nq).sum();
+                let g = f16_to_f32(o[(tt * 32 + h) * D + r]) as f64;
+                worst_o = worst_o.max((g - y).abs());
+                big_o = big_o.max(y.abs());
+            }
+        }
+    }
+    let big_s = sr.iter().fold(0f64, |m, v| m.max(v.abs()));
+    let worst_s = st.iter().zip(&sr).fold(0f64, |m, (&g, &r)| m.max((g as f64 - r).abs()));
+    let bad = st.iter().any(|v| !v.is_finite()) || o.iter().any(|&v| !f16_to_f32(v).is_finite());
+    let (eo, es) = (worst_o / big_o, worst_s / big_s);
+    println!("{t} tokens: GPU {gpu_ms:.2} ms; output off by {eo:.1e} of its range (f16 rounding ~5e-4), state by {es:.1e}{}", if bad { "; NOT FINITE VALUES" } else { "" });
+    if bad || eo > 2e-3 || es > 1e-5 { return Err("gdn-test: FAIL".into()); }
+    println!("gdn-test: PASS");
+    Ok(())
+}
+
+/// Measuring only: with PYROCLAST_STAMPS set, the GPU writes its clock between the phases of every layer of a prompt chunk.
+static STAMPS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+static STAMP_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn stamps() -> Option<usize> { *STAMPS.get_or_init(|| std::env::var("PYROCLAST_STAMPS").ok().map(|_| hip::host_alloc(1 << 20, true) as usize)) }
+const PHASES: [&str; 8] = ["mixers (enter, mix, linear attn / attn, n-grams)", "router + route + copy", "shared expert", "waiting for the CPU's lists", "experts in VRAM", "experts fetched ahead", "experts streamed now", "enter after experts"];
 // Decode kernels that exist once per number of tokens in the pass; index with T - 1.
 batch_kernels! { d_mul_2048 d_mul_4096 d_mulq_4096 d_head d_low d_lin d_mix d_mix_head d_ffn_a d_ffn2 d_idx_score }
 
@@ -96,7 +168,7 @@ impl Scratch {
         let (sub, abatch, f) = (c.min(SUB), c.min(ABATCH), if one { 4 } else { 2 });
         let (dots, apart) = (abatch * 16 * KEYS * 4, abatch * KEYS.div_ceil(if one { 32 } else { 64 }) * 4096 * 4);
         let part = if one { (VT * KX * H * 4).max((VT + 1) * ctx) } else { (c * KX * H * 4).max(64 << 20) };
-        let (partp, interp) = (get(part), get(if one { dots + apart } else { (TASKS.min(c * KX).max(c) * XM * 2).max(dots + apart) }));
+        let (partp, interp) = (get(part), get(if one { dots + apart } else { (TASKS.min(c * KX).max(c) * XM * 2).max(dots + apart).max(SUB * PREP * 4) }));
         Scratch {
             st: get(c * WIDE * 4), xn: get(sub * WIDE * f), lo: get(sub * LOW * f), inj: get(c * 16), xa: get(c * H * 4), lat: get(c * H * f), um: get(c * H * f), us: get(c * H * f),
             logits: get(c * EXPERTS * 4), inter: interp, part: partp, proj: get(sub * GDIM * f), conv: get(if one { 0 } else { sub * 8192 * 2 }), o: get(sub * 4096 * f), emb: get(sub * H * f),
@@ -348,6 +420,23 @@ impl Engine {
         }
         s.sync();
     }
+    fn stamp(&self) {
+        let Some(h) = stamps() else { return };
+        #[repr(C)] #[derive(Clone, Copy)] struct A { out: Ptr }
+        let i = STAMP_AT.fetch_add(1, Relaxed) % (1 << 17);
+        self.main.launch(self.k.d_stamp, (1, 1), 1, &A { out: p((h + i * 8) as *mut u8) });
+    }
+    /// After a chunk: how long the GPU spent in each phase, summed over its layers.
+    fn report_stamps(&self, t: usize, host: f64) {
+        let Some(h) = stamps() else { return };
+        let n = STAMP_AT.swap(0, Relaxed);
+        let v = unsafe { std::slice::from_raw_parts(h as *const u64, n) };
+        let mut sum = [0f64; 8];
+        for l in v.chunks_exact(9) { for i in 0..8 { sum[i] += (l[i + 1] as f64 - l[i] as f64) / 100.0; } }
+        let all = (v[n - 1] - v[0]) as f64 / 100.0;
+        println!("chunk of {t} tokens: GPU {:.1} ms from first to last stamp, host {:.1} ms", all / 1000.0, host * 1000.0);
+        for i in 0..8 { println!("  {:52} {:8.1} ms  {:5.1} us per token", PHASES[i], sum[i] / 1000.0, sum[i] / t as f64); }
+    }
     fn place_pictures(&self, _pos: usize, _t: usize) {}
 
     /// After a conversation came back from RAM: the GPU's list of its tokens.
@@ -367,8 +456,10 @@ impl Engine {
         let subs: Vec<(usize, usize)> = (0..t).step_by(SUB).map(|o| (o, SUB.min(t - o))).collect();
         let half = |p: Ptr, o: usize| p + (o * H * 2) as Ptr;
         let mut gi = 0;
+        let host0 = Instant::now();
         for (b, blk) in m.blocks.iter().enumerate() {
             let sc = &self.sc;
+            self.stamp();
             for (j, &(o, n)) in subs.iter().enumerate() {
                 let (from, to) = (self.state[(ring0 + j) % RING], self.state[(ring0 + j + 1) % RING]);
                 if b == 1 {
@@ -386,8 +477,9 @@ impl Engine {
                         self.gemm(&g.proj, sc.xa, sc.proj, n, GDIM);
                         self.gemm(&g.ba, sc.xa, sc.proj + 12288 * 2, n, GDIM);
                         let (c, z) = ((gi * CONV) as Ptr, (GDNS * CONV + gi * SSM) as Ptr);
-                        let a = PGdn { x: sc.proj, c: sc.conv, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, conv_in: from + c, conv_out: to + c, ssm_in: from + z, ssm_out: to + z, o: sc.o, t: n as i32, eps };
+                        let a = PGdn { x: sc.proj, c: sc.conv, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, conv_in: from + c, conv_out: to + c, ssm_in: from + z, ssm_out: to + z, o: sc.o, prep: sc.inter, t: n as i32, eps };
                         s.launch(k.p_conv, (32, n as u32), 256, &a);
+                        s.launch(k.p_gdn_prep, (33, n as u32), 32, &a);
                         s.launch(k.p_gdn, (32, 32), 32, &a);
                         s.launch(k.p_gdn_norm, (32, n as u32), 32, &a);
                         self.gemm(&g.out, sc.o, um, n, H);
@@ -398,25 +490,31 @@ impl Engine {
                 self.mix_many(&blk.fmix, half(sc.lat, o), n);
             }
             if matches!(blk.mixer, Mixer::Gdn(_)) { gi += 1; }
+            self.stamp();
             let q = &blk.moe;
             s.launch(k.p_router, (groups(t, 128), 2), 128, &PFirst { w: q.router.w, x: sc.lat, y: sc.logits, t: t as i32, scale: q.router.scale });
             s.launch(k.p_route, (t as u32, 1), 32, &PRoute { logits: sc.logits, ids: p(self.h_route), wts: p(self.h_wts) });
             s.copy_d2h(self.h_lat as *mut u8, sc.lat, t * H * 2);
+            self.stamp();
             let seq = self.signal();
             self.flush();
             let sc = &self.sc;
             s.launch(k.p_shared1, (groups(t, 128), 8), 128, &PFirst { w: q.s1.w, x: sc.lat, y: sc.inter, t: t as i32, scale: q.s1.scale });
             self.gemm(&q.s2, sc.inter, sc.us, t, H);
+            self.stamp();
             self.flush();
             let cpu = self.experts(b, t, seq);
+            self.stamp();
             let sc = &self.sc;
             self.enter(k.p_enter_moe, 0, t, None, EnterA { u: sc.us, part: sc.part, cpu: if cpu { p(self.h_cpu) } else { 0 }, wts: p(self.h_wts), on_gpu: p(self.h_on), x: sc.lat, gate: q.gate, ..EnterA::default() });
+            self.stamp();
             if b % 8 == 7 { self.flush(); }
         }
         self.ring = (ring0 + subs.len()) % RING;
         let t1 = Instant::now();
         s.sync();
         self.times[4] += t1.elapsed().as_secs_f64();
+        self.report_stamps(t, host0.elapsed().as_secs_f64());
         let svc = self.svc.clone();
         let g = svc.cache.lock().unwrap();
         self.push_table(&g.0);
@@ -491,10 +589,11 @@ impl Engine {
         println!("sum {:.2} ms per token", total / 1000.0);
         self.reset();
     }
-    /// Times the prefill kernels on a full mixer pass of 2048 tokens.
+    /// Times the prefill kernels on a full mixer pass of 2048 tokens; attention at position PYROCLAST_PROFILE_AT (2048).
     fn profile_prefill(&mut self) {
         self.reset();
-        self.prompt_room(2 * SUB);
+        let at: usize = std::env::var("PYROCLAST_PROFILE_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(SUB);
+        self.prompt_room(at + SUB);
         let m = self.m.clone();
         let (k, s, sc, eps, n) = (self.k, self.main, &self.sc, m.eps, SUB);
         let (b0, b3) = (&m.blocks[0], &m.blocks[3]);
@@ -517,23 +616,25 @@ impl Engine {
         t("mixer, gates", 160, mac(&b0.amix.up), &|| s.launch(k.p_mix, (groups(n, 128), 64), 128, &PMix { w: b0.amix.up.w, lo: sc.lo, xn: sc.xn, y: sc.xa, t: n as i32, scale: b0.amix.up.scale, s: 0 }));
         t("linear attention, projection", 60, mac(&g.proj), &|| { self.gemm(&g.proj, sc.xa, sc.proj, n, GDIM); self.gemm(&g.ba, sc.xa, sc.proj + 12288 * 2, n, GDIM); });
         let z = (GDNS * CONV) as Ptr;
-        let x = PGdn { x: sc.proj, c: sc.conv, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, conv_in: self.state[1], conv_out: self.state[2], ssm_in: self.state[1] + z, ssm_out: self.state[2] + z, o: sc.o, t: n as i32, eps };
+        let x = PGdn { x: sc.proj, c: sc.conv, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, conv_in: self.state[1], conv_out: self.state[2], ssm_in: self.state[1] + z, ssm_out: self.state[2] + z, o: sc.o, prep: sc.inter, t: n as i32, eps };
         t("linear attention, convolution", 60, 0, &|| s.launch(k.p_conv, (32, n as u32), 256, &x));
+        t("linear attention, q k decay beta", 60, 0, &|| s.launch(k.p_gdn_prep, (33, n as u32), 32, &x));
         t("linear attention, recurrence", 60, 0, &|| s.launch(k.p_gdn, (32, 32), 32, &x));
         t("linear attention, norm", 60, 0, &|| s.launch(k.p_gdn_norm, (32, n as u32), 32, &x));
         t("linear attention, output", 60, mac(&g.out), &|| self.gemm(&g.out, sc.o, sc.um, n, H));
-        t("attention, all of it", 20, 0, &|| self.attention(a, sc.xa, sc.um, 2048, n));
+        t("attention, all of it", 20, 0, &|| self.attention(a, sc.xa, sc.um, at, n));
         {
             t("  projection", 0, mac(&a.proj), &|| self.gemm(&a.proj, sc.xa, sc.proj, n, ADIM));
-            let x = AttnA { t: ABATCH as i32, list: sc.list, ..self.attn_args(a, 4095 - 128, 128, 64) };
+            let x = AttnA { t: ABATCH as i32, list: sc.list, ..self.attn_args(a, at + SUB - 1 - 128, 128, 64) };
             let (c, times) = (ABATCH as u32, SUB / ABATCH);
             let many = |f: &dyn Fn()| for _ in 0..times { f() };
-            t("  queries and keys", 0, 0, &|| s.launch(k.p_attn_prep, (23, n as u32), 256, &AttnA { pos: 2048, t: n as i32, ..x }));
-            t("  scores", 0, 0, &|| many(&|| s.launch(k.p_idx_score, (8, c), 32, &x)));
+            let keys = if (at + SUB) / 4 > BEST { BEST * 4 + 3 } else { at + SUB };
+            t("  queries and keys", 0, 0, &|| s.launch(k.p_attn_prep, (23, n as u32), 256, &AttnA { pos: at as i32, t: n as i32, ..x }));
+            t("  scores", 0, 0, &|| many(&|| s.launch(k.p_idx_score, (groups((at + SUB) / 4, 128), c), 32, &x)));
             t("  choice", 0, 0, &|| many(&|| { self.top_blocks(x.score, x.blocks, x.stride as usize, x.pos as usize + 1, ABATCH); s.launch(k.a_list, (c, 1), 256, &x); }));
-            t("  dot products", 0, 2051 * 4096, &|| many(&|| s.launch(k.a_dot, (33, c), 32, &x)));
+            t("  dot products", 0, keys * 4096, &|| many(&|| s.launch(k.a_dot, (groups(keys, 64), c), 32, &x)));
             t("  softmax", 0, 0, &|| many(&|| s.launch(k.a_soft, (16, c), 256, &x)));
-            t("  values", 0, 2051 * 4096, &|| many(&|| s.launch(k.a_val, (33, c), 32, &x)));
+            t("  values", 0, keys * 4096, &|| many(&|| s.launch(k.a_val, (groups(keys, 64), c), 32, &x)));
             t("  sum", 0, 0, &|| many(&|| s.launch(k.p_attn_sum, (16, c), 256, &x)));
             t("  output", 0, mac(&a.out), &|| self.gemm(&a.out, sc.o, sc.um, n, H));
         }

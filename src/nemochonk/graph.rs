@@ -450,6 +450,7 @@ impl Engine {
     }
 
     /// Puts what the picture reader saw where the embeddings of the pictures' tokens would be, in a chunk from `pos` on.
+    fn stamp(&self) {}
     fn place_pictures(&self, pos: usize, t: usize) {
         let rows = t.next_multiple_of(SUB).min(self.opt.chunk) / 2; // fit into sc.um
         for (at, p) in &self.pictures {

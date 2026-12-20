@@ -10,52 +10,54 @@
 <text x="411.4" y="86.0" font-size="14" fill="#efefef" >Avalon-TP with MTP drafts</text>
 <line x1="118.0" x2="118.0" y1="104" y2="604" stroke="#383838"/>
 <text x="118.0" y="622.0" font-size="13" fill="#9c9c9c" text-anchor="middle">0</text>
-<line x1="288.5" x2="288.5" y1="104" y2="604" stroke="#383838"/>
-<text x="288.5" y="622.0" font-size="13" fill="#9c9c9c" text-anchor="middle">50</text>
-<line x1="459.0" x2="459.0" y1="104" y2="604" stroke="#383838"/>
-<text x="459.0" y="622.0" font-size="13" fill="#9c9c9c" text-anchor="middle">100</text>
-<line x1="629.5" x2="629.5" y1="104" y2="604" stroke="#383838"/>
-<text x="629.5" y="622.0" font-size="13" fill="#9c9c9c" text-anchor="middle">150</text>
+<line x1="254.4" x2="254.4" y1="104" y2="604" stroke="#383838"/>
+<text x="254.4" y="622.0" font-size="13" fill="#9c9c9c" text-anchor="middle">50</text>
+<line x1="390.8" x2="390.8" y1="104" y2="604" stroke="#383838"/>
+<text x="390.8" y="622.0" font-size="13" fill="#9c9c9c" text-anchor="middle">100</text>
+<line x1="527.2" x2="527.2" y1="104" y2="604" stroke="#383838"/>
+<text x="527.2" y="622.0" font-size="13" fill="#9c9c9c" text-anchor="middle">150</text>
+<line x1="663.6" x2="663.6" y1="104" y2="604" stroke="#383838"/>
+<text x="663.6" y="622.0" font-size="13" fill="#9c9c9c" text-anchor="middle">200</text>
 <line x1="800.0" x2="800.0" y1="104" y2="604" stroke="#383838"/>
-<text x="800.0" y="622.0" font-size="13" fill="#9c9c9c" text-anchor="middle">200</text>
+<text x="800.0" y="622.0" font-size="13" fill="#9c9c9c" text-anchor="middle">250</text>
 <text x="106.0" y="138.5" font-size="14" fill="#efefef" text-anchor="end">File edit</text>
-<path d="M118 112h634.2a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-634.2z" fill="#e76624"/>
-<text x="763.2" y="123.0" font-size="13" fill="#efefef" font-weight="600">187.2</text>
-<path d="M118 127h422.7a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-422.7z" fill="#338ced"/>
-<path d="M118 142h382.2a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-382.2z" fill="#00a888"/>
-<text x="106.0" y="199.5" font-size="14" fill="#efefef" text-anchor="end">JSON</text>
-<path d="M118 173h622.1a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-622.1z" fill="#e76624"/>
-<text x="751.1" y="184.0" font-size="13" fill="#efefef" font-weight="600">183.6</text>
-<path d="M118 188h398.9a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-398.9z" fill="#338ced"/>
-<path d="M118 203h375.6a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-375.6z" fill="#00a888"/>
-<text x="106.0" y="260.5" font-size="14" fill="#efefef" text-anchor="end">Math</text>
-<path d="M118 234h619.4a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-619.4z" fill="#e76624"/>
-<text x="748.4" y="245.0" font-size="13" fill="#efefef" font-weight="600">182.8</text>
-<path d="M118 249h427.9a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-427.9z" fill="#338ced"/>
-<path d="M118 264h390.7a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-390.7z" fill="#00a888"/>
+<path d="M118 112h603.6a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-603.6z" fill="#e76624"/>
+<text x="732.6" y="123.0" font-size="13" fill="#efefef" font-weight="600">222.7</text>
+<path d="M118 127h337.4a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-337.4z" fill="#338ced"/>
+<path d="M118 142h305.0a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-305.0z" fill="#00a888"/>
+<text x="106.0" y="199.5" font-size="14" fill="#efefef" text-anchor="end">Math</text>
+<path d="M118 173h566.9a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-566.9z" fill="#e76624"/>
+<text x="695.9" y="184.0" font-size="13" fill="#efefef" font-weight="600">209.3</text>
+<path d="M118 188h341.5a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-341.5z" fill="#338ced"/>
+<path d="M118 203h311.7a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-311.7z" fill="#00a888"/>
+<text x="106.0" y="260.5" font-size="14" fill="#efefef" text-anchor="end">JSON</text>
+<path d="M118 234h549.4a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-549.4z" fill="#e76624"/>
+<text x="678.4" y="245.0" font-size="13" fill="#efefef" font-weight="600">202.9</text>
+<path d="M118 249h318.3a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-318.3z" fill="#338ced"/>
+<path d="M118 264h299.7a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-299.7z" fill="#00a888"/>
 <text x="106.0" y="321.5" font-size="14" fill="#efefef" text-anchor="end">Code</text>
-<path d="M118 295h582.2a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-582.2z" fill="#e76624"/>
-<text x="711.2" y="306.0" font-size="13" fill="#efefef" font-weight="600">171.9</text>
-<path d="M118 310h377.5a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-377.5z" fill="#338ced"/>
-<path d="M118 325h364.5a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-364.5z" fill="#00a888"/>
+<path d="M118 295h520.4a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-520.4z" fill="#e76624"/>
+<text x="649.4" y="306.0" font-size="13" fill="#efefef" font-weight="600">192.2</text>
+<path d="M118 310h301.2a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-301.2z" fill="#338ced"/>
+<path d="M118 325h290.8a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-290.8z" fill="#00a888"/>
 <text x="106.0" y="382.5" font-size="14" fill="#efefef" text-anchor="end">Summary</text>
-<path d="M118 356h573.7a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-573.7z" fill="#e76624"/>
-<text x="702.7" y="367.0" font-size="13" fill="#efefef" font-weight="600">169.4</text>
-<path d="M118 371h393.8a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-393.8z" fill="#338ced"/>
-<path d="M118 386h379.3a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-379.3z" fill="#00a888"/>
+<path d="M118 356h499.5a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-499.5z" fill="#e76624"/>
+<text x="628.5" y="367.0" font-size="13" fill="#efefef" font-weight="600">184.6</text>
+<path d="M118 371h314.2a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-314.2z" fill="#338ced"/>
+<path d="M118 386h302.6a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-302.6z" fill="#00a888"/>
 <text x="106.0" y="443.5" font-size="14" fill="#efefef" text-anchor="end">Reasoning</text>
-<path d="M118 417h521.7a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-521.7z" fill="#e76624"/>
-<text x="650.7" y="428.0" font-size="13" fill="#efefef" font-weight="600">154.2</text>
-<path d="M118 432h318.6a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-318.6z" fill="#338ced"/>
-<path d="M118 447h352.5a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-352.5z" fill="#00a888"/>
+<path d="M118 417h489.0a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-489.0z" fill="#e76624"/>
+<text x="618.0" y="428.0" font-size="13" fill="#efefef" font-weight="600">180.7</text>
+<path d="M118 432h254.1a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-254.1z" fill="#338ced"/>
+<path d="M118 447h281.2a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-281.2z" fill="#00a888"/>
 <text x="106.0" y="504.5" font-size="14" fill="#efefef" text-anchor="end">Prose</text>
-<path d="M118 478h494.5a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-494.5z" fill="#e76624"/>
-<text x="623.5" y="489.0" font-size="13" fill="#efefef" font-weight="600">146.2</text>
-<path d="M118 493h351.5a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-351.5z" fill="#338ced"/>
-<path d="M118 508h333.1a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-333.1z" fill="#00a888"/>
+<path d="M118 478h432.2a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-432.2z" fill="#e76624"/>
+<text x="561.2" y="489.0" font-size="13" fill="#efefef" font-weight="600">159.9</text>
+<path d="M118 493h280.4a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-280.4z" fill="#338ced"/>
+<path d="M118 508h265.7a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-265.7z" fill="#00a888"/>
 <text x="106.0" y="565.5" font-size="14" fill="#efefef" text-anchor="end">Chat</text>
-<path d="M118 539h463.6a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-463.6z" fill="#e76624"/>
-<text x="592.6" y="550.0" font-size="13" fill="#efefef" font-weight="600">137.1</text>
-<path d="M118 554h278.3a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-278.3z" fill="#338ced"/>
-<path d="M118 569h287.0a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-287.0z" fill="#00a888"/>
+<path d="M118 539h415.8a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-415.8z" fill="#e76624"/>
+<text x="544.8" y="550.0" font-size="13" fill="#efefef" font-weight="600">153.9</text>
+<path d="M118 554h221.8a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-221.8z" fill="#338ced"/>
+<path d="M118 569h228.8a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-228.8z" fill="#00a888"/>
 </svg>

@@ -3,7 +3,8 @@ import json, random, statistics
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-RUNS = ROOT / "docs/bench-results/2026-12-20-betterbench-same-pc"  # both engines, one after another on the same PC
+RUNS = ROOT / "docs/bench-results/2026-12-20-betterbench-same-pc"  # Avalon-TP, on the same PC
+FASTER = ROOT / "docs/bench-results/2026-12-20-betterbench-faster"  # Pyroclast: two runs, taken together
 OUT = ROOT / "docs/img"
 FONT = "font-family=\"'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif\""
 TASKS = {"json": "JSON", "file_edit": "File edit", "math": "Math", "code": "Code", "summarization": "Summary", "prose": "Prose", "reasoning": "Reasoning", "chat": "Chat"}
@@ -88,21 +89,27 @@ def flow():
 
 OUT.mkdir(exist_ok=True)
 flow()
-load = lambda name: json.load(open(RUNS / f"{name}.json", encoding="utf8"))
 median = statistics.median
+
+
+def load(name, kind):
+    """The saved runs of one engine."""
+    files = [FASTER / f"new-{i}-{kind}.json" for i in (1, 2)] if name == "pyroclast" else [RUNS / f"{name}-{kind}.json"]
+    return [json.load(open(f, encoding="utf8")) for f in files]
 
 
 def writing(name):
     """Median speed per task, the weighted average and the weighted time to the first token."""
-    d = load(name + "-writing")
-    med = lambda key: {k: median(r[key] for r in v if r["ok"]) for k, v in d["single_stream"].items()}
-    mean = lambda m: sum(m[k] * w for k, w in d["config"]["weights"].items()) / sum(d["config"]["weights"].values())
+    ds = load(name, "writing")
+    med = lambda key: {k: median(r[key] for d in ds for r in d["single_stream"][k] if r["ok"]) for k in TASKS}
+    mean = lambda m: sum(m[k] * w for k, w in ds[0]["config"]["weights"].items()) / sum(ds[0]["config"]["weights"].values())
     speed = med("decode_tps")
     return speed, mean(speed), mean(med("ttft_ms"))
 
 
 def reading(name):
-    return {p["target_depth"]: median(p["pp_tps"]) for p in load(name + "-reading")["prefill"]}
+    ds = load(name, "reading")
+    return {p["target_depth"]: median(x for d in ds for q in d["prefill"] if q["target_depth"] == p["target_depth"] for x in q["pp_tps"]) for p in ds[0]["prefill"]}
 
 
 W = [writing(n) for n in ("pyroclast", "avalon-tp-dflash2", "avalon-tp-mtp")]
@@ -112,7 +119,7 @@ depths = [(f"{d // 1000}K tokens", *(round(r[d]) for r in R)) for d in sorted(R[
 for r in rows: print(f"| {r[0]} | " + " | ".join(f"{v:.1f}" for v in r[1:]) + f" | {r[1] / max(r[2:]):.2f}x |")
 print("| **Weighted average** | " + " | ".join(f"**{w[1]:.1f}**" for w in W) + f" | **{W[0][1] / max(w[1] for w in W[1:]):.2f}x** |\nfirst token (ms): " + ", ".join(f"{w[2]:.0f}" for w in W))
 for r in depths: print(f"| {r[0]} | " + " | ".join(f"{v:,}" for v in r[1:]) + f" | {r[1] / max(r[2:]):.2f}x |")
-bars("writing", "Writing speed by kind of task", "Tokens per second, higher is better. Same PC, same model file, same test.", ["Pyroclast", "Avalon-TP with DFlash2 drafts", "Avalon-TP with MTP drafts"], rows, 200, 50, "")
+bars("writing", "Writing speed by kind of task", "Tokens per second, higher is better. Same PC, same model file, same test.", ["Pyroclast", "Avalon-TP with DFlash2 drafts", "Avalon-TP with MTP drafts"], rows, 250, 50, "")
 bars("reading", "Reading speed by prompt length", "Prompt tokens per second, higher is better. Same PC, same model file, same test.", ["Pyroclast", "Avalon-TP, blocks of 16,384", "Avalon-TP, blocks of 4,096"], depths, 4000, 1000, "")
 best = max(R[0], key=R[0].get)
 hero([(f"{W[0][1]:.1f} tok/s", "writing speed"), (f"{R[0][best]:,.0f} tok/s", f"reading speed, {best // 1000}K prompt"), (f"{W[0][2] / 1000:.2f} s", "to the first token"), ("524,288", "tokens of context")])

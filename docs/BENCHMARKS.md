@@ -3,6 +3,35 @@
 Measured numbers only, each with the machine and settings it was measured with. A number without
 a run behind it does not go in this file or in the README.
 
+## Side by side with Avalon-TP on the same PC
+
+2026-12-20, BetterBench v26.12.2.2 `--quick`, both engines one after the other on the RX 7900 XTX / Ryzen 9 9950X3D PC, same model file,
+context 262,144, low reasoning effort. Pyroclast wrote about 1.5 times as fast and read 2.1 to 3.4 times as fast.
+[Settings, caveats and raw results](bench-results/2026-12-20-betterbench-same-pc/README.md).
+
+Writing, tokens per second (median of 5 passes):
+
+| Task | Pyroclast | Avalon-TP<br>DFlash2 drafts | Avalon-TP<br>MTP drafts | Pyroclast against<br>the faster one |
+| --- | ---: | ---: | ---: | ---: |
+| File edit | 187.2 | 125.1 | 113.3 | 1.50x |
+| JSON | 183.6 | 118.1 | 111.3 | 1.55x |
+| Math | 182.8 | 126.7 | 115.7 | 1.44x |
+| Code | 171.9 | 111.9 | 108.1 | 1.54x |
+| Summary | 169.4 | 116.6 | 112.4 | 1.45x |
+| Reasoning | 154.2 | 94.6 | 104.5 | 1.47x |
+| Prose | 146.2 | 104.2 | 98.9 | 1.40x |
+| Chat | 137.1 | 82.8 | 85.3 | 1.61x |
+| **Weighted average** | **167.5** | **110.0** | **107.4** | **1.52x** |
+
+Reading, prompt tokens per second (`prompt_tokens / TTFT`, median of 8, cold cache):
+
+| Prompt | Pyroclast | Avalon-TP<br>blocks of 16,384 | Avalon-TP<br>blocks of 4,096 | Pyroclast against<br>the faster one |
+| --- | ---: | ---: | ---: | ---: |
+| 2K tokens | 2,745 | 721 | 818 | 3.36x |
+| 8K tokens | 3,593 | 1,477 | 1,176 | 2.43x |
+| 16K tokens | 3,768 | 1,814 | 1,330 | 2.08x |
+| 32K tokens | 3,689 | 1,783 | 1,311 | 2.07x |
+
 ## Latest run: 2026-12-20, with pictures, JSON answers and penalties
 
 [Full run](bench-results/2026-12-20-pyroclast-xtx-020804/README.md) ·
@@ -123,6 +152,8 @@ everything else is BetterBench's default config. Drop `--quick` for the default 
   that PC; it does not isolate the engine difference.
 - `--quick` is 5 passes per category - BetterBench calls it too thin to publish or compare stacks
   with. The numbers above are a smoke comparison in his format, not a verdict.
+- Reasoning effort may differ: BetterBench does not set it. Pyroclast's default is low, the model's chat template
+  (which Avalon-TP uses) defaults to high, and the card does not say. In the same-PC runs above the effort made little difference.
 - No concurrency sweep on either card (Pyroclast serves one request at a time by design).
 - Context differs: 524,288 here vs 262k there; the swept depths (2k-32k) are the same.
 

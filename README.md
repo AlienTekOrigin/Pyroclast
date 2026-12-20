@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/img/hero.svg" width="880" alt="Pyroclast: a 95-billion-parameter AI model on one gaming graphics card. Writes 169.5 tokens per second, reads up to 3,779 tokens per second, 0.23 seconds to the first token, 524,288 tokens of context.">
+  <img src="docs/img/hero.svg" width="880" alt="Pyroclast: a 95-billion-parameter AI model on one gaming graphics card. Writes 167.5 tokens per second, reads up to 3,768 tokens per second, 0.23 seconds to the first token, 524,288 tokens of context.">
 </p>
 
 <p align="center">
@@ -32,8 +32,8 @@ OpenAI, except that nothing leaves your computer.
 <table>
 <tr><td nowrap><b>Model</b></td><td>NemoChonk Nano 95B A7B (Mistral AI), "Uncensored" community version</td></tr>
 <tr><td nowrap><b>Quantization</b></td><td>MXFP4 for the experts, 8-bit (Q8_0) for nearly everything else</td></tr>
-<tr><td nowrap><b>Writes</b></td><td>139 to 186 tokens per second, depending on the task (about 100 to 140 English words per second)</td></tr>
-<tr><td nowrap><b>Reads</b></td><td>2,654 to 3,779 tokens per second</td></tr>
+<tr><td nowrap><b>Writes</b></td><td>137 to 187 tokens per second, depending on the task (about 100 to 140 English words per second)</td></tr>
+<tr><td nowrap><b>Reads</b></td><td>2,745 to 3,768 tokens per second</td></tr>
 <tr><td nowrap><b>Remembers</b></td><td>up to 524,288 tokens in one chat</td></tr>
 <tr><td nowrap><b>Understands</b></td><td>text and pictures</td></tr>
 <tr><td nowrap><b>Needs</b></td><td>Radeon RX 7900 XTX (24 GB), a CPU with AVX-512, 96 GB RAM, Windows 11</td></tr>
@@ -43,6 +43,9 @@ OpenAI, except that nothing leaves your computer.
 *A token is a piece of text, on average about three quarters of an English word.*
 
 ## Benchmarks
+
+**Side by side on the same PC:** Pyroclast against [Avalon-TP](https://github.com/chaples55/Avalon-TP), a fast llama.cpp-based engine
+that also runs NemoChonk on Radeon cards. Pyroclast wrote about 1.5 times as fast and read 2.1 to 3.4 times as fast.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/writing-dark.svg">
@@ -55,37 +58,40 @@ OpenAI, except that nothing leaves your computer.
 </picture>
 
 > [!NOTE]
-> **The comparison is between two whole PCs, not just two engines.** [Avalon-TP](https://github.com/chaples55/Avalon-TP) ran on
-> slower hardware (RX 7900 XT 20 GB, Threadripper 2920X) than Pyroclast (RX 7900 XTX 24 GB, Ryzen 9 9950X3D). Both ran the
-> same model format and the same benchmark, [BetterBench](https://github.com/GGZ14/BetterBench) `--quick`, which does only five passes per task.
+> Same PC (RX 7900 XTX, Ryzen 9 9950X3D, 96 GB), same model file, same thinking effort, one engine after the other, using
+> [BetterBench](https://github.com/GGZ14/BetterBench) `--quick`. That is only five passes per task, so small differences mean nothing.
+> Avalon-TP is tuned for other hardware (RX 7900 XT) and needed a small fix to finish the test here.
+> [Exact settings and caveats](docs/bench-results/2026-12-20-betterbench-same-pc/README.md).
 
 <details>
 <summary><b>All numbers</b></summary>
 
 **Writing** (tokens per second, median of 5 passes, temperature 0.7)
 
-| Task | Pyroclast<br>1x RX 7900 XTX | Avalon-TP<br>1x RX 7900 XT | Avalon-TP<br>2x RX 7900 XT |
-| --- | ---: | ---: | ---: |
-| Summary | 186.0 | 109.6 | 163.0 |
-| Math | 185.9 | 109.0 | 167.7 |
-| JSON | 184.0 | 111.7 | 156.5 |
-| File edit | 183.1 | 103.3 | 159.5 |
-| Code | 167.5 | 88.3 | 166.5 |
-| Reasoning | 160.9 | 91.3 | 125.7 |
-| Prose | 150.6 | 84.8 | 141.4 |
-| Chat | 139.1 | 82.0 | 129.4 |
-| **Weighted average** | **169.5** | **95.5** | **152.0** |
+| Task | Pyroclast | Avalon-TP<br>DFlash2 drafts | Avalon-TP<br>MTP drafts | Pyroclast against<br>the faster one |
+| --- | ---: | ---: | ---: | ---: |
+| File edit | 187.2 | 125.1 | 113.3 | 1.50x |
+| JSON | 183.6 | 118.1 | 111.3 | 1.55x |
+| Math | 182.8 | 126.7 | 115.7 | 1.44x |
+| Code | 171.9 | 111.9 | 108.1 | 1.54x |
+| Summary | 169.4 | 116.6 | 112.4 | 1.45x |
+| Reasoning | 154.2 | 94.6 | 104.5 | 1.47x |
+| Prose | 146.2 | 104.2 | 98.9 | 1.40x |
+| Chat | 137.1 | 82.8 | 85.3 | 1.61x |
+| **Weighted average** | **167.5** | **110.0** | **107.4** | **1.52x** |
 
-**Reading** (prompt tokens per second, nothing reused from earlier chats)
+**Reading** (prompt tokens per second, median of 8, nothing reused from earlier chats)
 
-| Prompt | Pyroclast<br>1x RX 7900 XTX | Avalon-TP<br>1x RX 7900 XT |
-| --- | ---: | ---: |
-| 2K tokens | 2,654 | 829 |
-| 8K tokens | 3,588 | 1,172 |
-| 16K tokens | 3,779 | 1,336 |
-| 32K tokens | 3,712 | 1,327 |
+| Prompt | Pyroclast | Avalon-TP<br>blocks of 16,384 | Avalon-TP<br>blocks of 4,096 | Pyroclast against<br>the faster one |
+| --- | ---: | ---: | ---: | ---: |
+| 2K tokens | 2,745 | 721 | 818 | 3.36x |
+| 8K tokens | 3,593 | 1,477 | 1,176 | 2.43x |
+| 16K tokens | 3,768 | 1,814 | 1,330 | 2.08x |
+| 32K tokens | 3,689 | 1,783 | 1,311 | 2.07x |
 
-**Time to the first token:** 232 ms against 835 ms (weighted median).
+**Time to the first token:** 235 ms against 867 ms (weighted median).
+
+Avalon-TP's author measured it on one and two RX 7900 XT: [those numbers](docs/BENCHMARKS.md#betterbench---quick-same-benchmark-as-the-avalon-tp-card).
 
 **Pyroclast's own benchmark**, run on the current version with pictures, JSON and penalties (temperature 0, median of 3)
 
@@ -109,7 +115,7 @@ It also passed all 12 sanity checks: following instructions, finding a hidden va
 </table>
 
 Every number has a saved run behind it: [how they were measured](docs/BENCHMARKS.md) ·
-[BetterBench run](docs/bench-results/2026-12-20-betterbench-quick/README.md) ·
+[side by side with Avalon-TP](docs/bench-results/2026-12-20-betterbench-same-pc/README.md) ·
 [own benchmark](docs/bench-results/2026-12-20-pyroclast-xtx-020804/README.md) ·
 [pictures and long chat](docs/bench-results/2026-12-20-pictures-and-long-chat/README.md)
 

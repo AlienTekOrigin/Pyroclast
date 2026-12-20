@@ -3,13 +3,10 @@ import json, random, statistics
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-RUN = json.load(open(ROOT / "docs/bench-results/2026-12-20-betterbench-quick/results.json", encoding="utf8"))
+RUNS = ROOT / "docs/bench-results/2026-12-20-betterbench-same-pc"  # both engines, one after another on the same PC
 OUT = ROOT / "docs/img"
 FONT = "font-family=\"'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif\""
-# The other two columns are from the Avalon-TP card (docs/BENCHMARKS.md), on other hardware.
-WRITE = {"json": ("JSON", 111.7, 156.5), "file_edit": ("File edit", 103.3, 159.5), "math": ("Math", 109.0, 167.7), "code": ("Code", 88.3, 166.5),
-         "summarization": ("Summary", 109.6, 163.0), "prose": ("Prose", 84.8, 141.4), "reasoning": ("Reasoning", 91.3, 125.7), "chat": ("Chat", 82.0, 129.4)}
-READ = [("2K tokens", 2654, 829), ("8K tokens", 3588, 1172), ("16K tokens", 3779, 1336), ("32K tokens", 3712, 1327)]
+TASKS = {"json": "JSON", "file_edit": "File edit", "math": "Math", "code": "Code", "summarization": "Summary", "prose": "Prose", "reasoning": "Reasoning", "chat": "Chat"}
 MODES = {"light": dict(bg="#ffffff", ink="#191919", soft="#666666", line="#e3e3e3", c=("#f47230", "#257de0", "#00b894")),
          "dark": dict(bg="#191919", ink="#efefef", soft="#9c9c9c", line="#383838", c=("#e76624", "#338ced", "#00a888"))}
 
@@ -90,9 +87,31 @@ def flow():
 
 OUT.mkdir(exist_ok=True)
 flow()
-mine = {k: statistics.median(r["decode_tps"] for r in v if r["ok"]) for k, v in RUN["single_stream"].items()}
-print({k: round(v, 1) for k, v in mine.items()})
-rows = sorted(((n, mine[k], a, b) for k, (n, a, b) in WRITE.items()), key=lambda r: -r[1])
-bars("writing", "Writing speed by kind of task", "Tokens per second, higher is better. Different PCs: see the note below the chart.", ["Pyroclast, one RX 7900 XTX", "Avalon-TP, one RX 7900 XT", "Avalon-TP, two RX 7900 XT"], rows, 200, 50, "")
-bars("reading", "Reading speed by prompt length", "Prompt tokens per second, higher is better. Different PCs: see the note below the chart.", ["Pyroclast, one RX 7900 XTX", "Avalon-TP, one RX 7900 XT"], READ, 4000, 1000, "")
-hero([("169.5 tok/s", "writing speed"), ("3,779 tok/s", "reading speed, 16K prompt"), ("0.23 s", "to the first token"), ("524,288", "tokens of context")])
+load = lambda name: json.load(open(RUNS / f"{name}.json", encoding="utf8"))
+median = statistics.median
+
+
+def writing(name):
+    """Median speed per task, the weighted average and the weighted time to the first token."""
+    d = load(name + "-writing")
+    med = lambda key: {k: median(r[key] for r in v if r["ok"]) for k, v in d["single_stream"].items()}
+    mean = lambda m: sum(m[k] * w for k, w in d["config"]["weights"].items()) / sum(d["config"]["weights"].values())
+    speed = med("decode_tps")
+    return speed, mean(speed), mean(med("ttft_ms"))
+
+
+def reading(name):
+    return {p["target_depth"]: median(p["pp_tps"]) for p in load(name + "-reading")["prefill"]}
+
+
+W = [writing(n) for n in ("pyroclast", "avalon-tp-dflash2", "avalon-tp-mtp")]
+R = [reading(n) for n in ("pyroclast", "avalon-tp-dflash2-ub16384", "avalon-tp-dflash2")]
+rows = sorted(((n, *(w[0][k] for w in W)) for k, n in TASKS.items()), key=lambda r: -r[1])
+depths = [(f"{d // 1000}K tokens", *(round(r[d]) for r in R)) for d in sorted(R[0])]
+for r in rows: print(f"| {r[0]} | " + " | ".join(f"{v:.1f}" for v in r[1:]) + f" | {r[1] / max(r[2:]):.2f}x |")
+print("| **Weighted average** | " + " | ".join(f"**{w[1]:.1f}**" for w in W) + f" | **{W[0][1] / max(w[1] for w in W[1:]):.2f}x** |\nfirst token (ms): " + ", ".join(f"{w[2]:.0f}" for w in W))
+for r in depths: print(f"| {r[0]} | " + " | ".join(f"{v:,}" for v in r[1:]) + f" | {r[1] / max(r[2:]):.2f}x |")
+bars("writing", "Writing speed by kind of task", "Tokens per second, higher is better. Same PC, same model file, same test.", ["Pyroclast", "Avalon-TP with DFlash2 drafts", "Avalon-TP with MTP drafts"], rows, 200, 50, "")
+bars("reading", "Reading speed by prompt length", "Prompt tokens per second, higher is better. Same PC, same model file, same test.", ["Pyroclast", "Avalon-TP, blocks of 16,384", "Avalon-TP, blocks of 4,096"], depths, 4000, 1000, "")
+best = max(R[0], key=R[0].get)
+hero([(f"{W[0][1]:.1f} tok/s", "writing speed"), (f"{R[0][best]:,.0f} tok/s", f"reading speed, {best // 1000}K prompt"), (f"{W[0][2] / 1000:.2f} s", "to the first token"), ("524,288", "tokens of context")])

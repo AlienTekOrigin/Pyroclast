@@ -46,7 +46,8 @@ pub struct Model {
     pub blocks: Vec<Block>,
     pub head: Mat,
     pub head_read: ReadOp,
-    pub experts: *const u8, // page-locked, [mi * 512 + e] slots
+    pub experts: *const u8, // [mi * 512 + e] slots
+    pub locked: usize,      // so many of them, from the first on, are page-locked: the GPU fetches those by itself
     pub embed_dev: Ptr,       // page-locked Q8_0 rows, 96 x 34 bytes each, as the GPU addresses them
     pub eps: f32,
     pub ctx: usize,
@@ -228,15 +229,22 @@ impl Model {
 
         let t = std::time::Instant::now();
         let layers = MOE + draft.is_some() as usize; // the draft head's experts come last
-        let (experts, _) = big_host(layers, EXPERTS * SLOT)?;
-        let (embed, embed_dev) = big_host(1, VOCAB * 96 * 34)?;
-        eprintln!("  page-locked {:.1} GiB of RAM in {:.1} s", (layers * EXPERTS * SLOT + VOCAB * 96 * 34) as f64 / (1u64 << 30) as f64, t.elapsed().as_secs_f32());
+        // Windows limits how much RAM one program may page-lock (76 GiB on a PC with 96, about 46.5 on one with 64). What the GPU
+        // reads directly comes first, then the experts: they are only ever copied. If not all fit, the draft head's stay behind,
+        // which reading a prompt never needs.
+        let n = VOCAB * 96 * 34;
+        let embed = big_host(n)?;
+        let embed_dev = hip::host_register(embed, n).map_err(|e| format!("page-locking RAM: {e}"))?;
+        let experts = big_host(layers * EXPERTS * SLOT)?;
+        let locked = lock(experts, layers, EXPERTS * SLOT, ENGINE_PINS) * EXPERTS;
+        eprintln!("  page-locked {:.1} GiB of RAM in {:.1} s{}", (locked * SLOT + n) as f64 / (1u64 << 30) as f64, t.elapsed().as_secs_f32(),
+            if locked < layers * EXPERTS { format!("; Windows allows no more, {} experts take a detour", layers * EXPERTS - locked) } else { String::new() });
         l.run(threads, experts, embed)?;
         let mut vram = l.v.total;
         let draft = match draft { None => None, Some(g) => { let (d, n) = Draft::load(g, threads, experts)?; vram += n; Some(d) } };
         let eps = match g.meta.get("nemochonk.attention.layer_norm_rms_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-5 };
         let ctx = g.int("nemochonk.context_length").unwrap_or(1 << 20) as usize;
-        Ok(Model { draft, blocks, head, head_read, embed_dev: embed_dev[0], experts, eps, ctx, vram })
+        Ok(Model { draft, blocks, head, head_read, embed_dev, experts, locked, eps, ctx, vram })
     }
     pub fn expert(&self, id: usize) -> *const u8 { unsafe { self.experts.add(id * SLOT) } }
 }
@@ -257,15 +265,24 @@ impl Draft {
 }
 
 #[link(name = "kernel32")]
-extern "system" { fn VirtualAlloc(p: *mut u8, n: usize, kind: u32, prot: u32) -> *mut u8; }
-/// Page-locked host memory in one piece for the CPU; the GPU sees each of the `parts` at its own address.
-pub fn big_host(parts: usize, each: usize) -> Result<(*mut u8, Vec<Ptr>), String> {
-    assert!(each % 4096 == 0);
-    let n = parts * each;
+extern "system" { fn VirtualAlloc(p: *mut u8, n: usize, kind: u32, prot: u32) -> *mut u8; fn VirtualFree(p: *mut u8, n: usize, kind: u32) -> i32; }
+const ENGINE_PINS: usize = 1 << 30; // more than the loader's and the engine's own page-locked buffers take
+/// RAM in whole pages, to be page-locked.
+pub fn big_host(n: usize) -> Result<*mut u8, String> {
     let p = unsafe { VirtualAlloc(std::ptr::null_mut(), n, 0x3000, 4) };
     if p.is_null() { return Err(format!("not enough RAM for {:.1} GiB", n as f64 / (1u64 << 30) as f64)); }
-    let dev = (0..parts).map(|i| hip::host_register(unsafe { p.add(i * each) }, each).map_err(|e| format!("page-locking RAM: {e}"))).collect::<Result<_, _>>()?;
-    Ok((p, dev))
+    Ok(p)
+}
+/// Page-locks `parts` pieces of `each` bytes from `p` on, as long as Windows allows it and would allow `spare` bytes more.
+/// Returns how many it got.
+pub fn lock(p: *mut u8, parts: usize, each: usize, spare: usize) -> usize {
+    assert!(each % 4096 == 0);
+    let Ok(hold) = big_host(spare) else { return 0 };
+    let held = hip::host_register(hold, spare).is_ok();
+    let n = if held { (0..parts).take_while(|i| hip::host_register(unsafe { p.add(i * each) }, each).is_ok()).count() } else { 0 };
+    if held { hip::host_unregister(hold); }
+    unsafe { VirtualFree(hold, 0, 0x8000) };
+    n
 }
 fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, experts: *mut u8, embed: *mut u8) -> Result<(), String> {
     match j {

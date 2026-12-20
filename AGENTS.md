@@ -29,5 +29,7 @@ Rules of the road:
 - Only the RX 7900 XTX is tested. Never claim that another card works, or how fast it is, without a run on that card.
 - RDNA 4 changes must not touch RDNA 3: compare the disassembly of the gfx1100 code object before and after.
   Test RDNA 4 code with `--features as-rdna4`: logits must be bit-identical to the normal build's.
+- Windows limits page-locked RAM per program (76 GiB with 96 GB of RAM, about 46.5 with 64). Anything big that is only copied
+  must also work unlocked (`Ferry`). To test: `docs/bench-results/2026-12-20-page-lock-limit/less-page-locking.patch`.
 - Before calling a change done: `cargo test --release`, `python tools/server_test.py` against a
   running server, and `tools\run.ps1 "same --at 5000" 150` with the server stopped.

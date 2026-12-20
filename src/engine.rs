@@ -7,7 +7,7 @@
 // VRAM arena:  [expert slots ->            <- KV blocks of 4096 positions]
 use crate::cpu::{self, Pool, SLOT};
 use crate::grammar::Rules;
-use crate::hip::{self, Event, Kernel, Module, Ptr, Stream};
+use crate::hip::{self, Event, Ferry, Kernel, Module, Ptr, Stream};
 use crate::model::*;
 use crate::picture::{Eyes, Picture};
 use std::collections::HashMap;
@@ -211,6 +211,7 @@ pub struct Engine {
     pairs: usize,        // (token, hidden state) pairs the draft head has seen
     main: Stream,
     copy: Stream,
+    ferry: Ferry,   // for `copy`, from RAM that is not page-locked
     sc: Scratch,    // what the kernels use now: `small`, or a large one while a prompt is read
     small: Scratch,
     arena: Ptr,
@@ -327,7 +328,7 @@ impl Engine {
             cache: Mutex::new((cache, Stats::default())),
         });
         let mut e = Engine {
-            own, k, kt, small: sc, look: Lookup::default(), pace: [(1.0, 8.5), (1.6, 10.5)], rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, sc, arena, arena_len, kv_end: arena + arena_len as Ptr, table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)),
+            own, k, kt, small: sc, look: Lookup::default(), pace: [(1.0, 8.5), (1.6, 10.5)], rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)),
             svc, pool: Pool::new(opt.threads), mails: co((MOE + 1) * VT * 4096) as _, replies: co(MOE * VT * L * 4) as _, reply_flags: co(MOE * 64) as _, outs: co(8192) as _,
             step: 0, ev: (0..8).map(|_| Event::new()).collect(), half_done: [Event::new(), Event::new()], swap: Swap::Idle, swap_ev: Event::new(), moving: vec![], half_ready: [Event::new(), Event::new()],
             h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * L * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * L * 4) as _,
@@ -335,7 +336,8 @@ impl Engine {
             h_adjust: std::ptr::null_mut(), adjust: [0; VT], free: 0, pictures: vec![], eyes: None,
             cpu_part: vec![0.0; CPU_TASKS * L], cpu_lat: vec![0.0; c * L], opt, pcie: PCIE, times: [0.0; 6], m: Arc::new(m),
         };
-        e.spare = (0..e.opt.checkpoints).map(|_| hip::host_alloc(STATE, false)).collect();
+        // only ever copied: ordinary RAM will do if Windows allows no more page-locked RAM
+        e.spare = (0..e.opt.checkpoints).map(|_| hip::try_host_alloc(STATE, false).unwrap_or_else(|_| Box::leak(vec![0u8; STATE].into_boxed_slice()).as_mut_ptr())).collect();
         e.fill();
         e.main.sync();
         e.pcie = e.time_pcie();
@@ -345,7 +347,7 @@ impl Engine {
 
     /// Cards with fewer or faster PCIe lanes than the usual x16 of generation 4 get their own measured time.
     fn time_pcie(&self) -> f64 {
-        let run = || { let t = Instant::now(); for i in 0..2 * STAGE { self.copy.copy_h2d(self.slot(i), self.m.expert(i), SLOT); } self.copy.sync(); t.elapsed().as_secs_f64() * 1e6 / (2 * STAGE) as f64 };
+        let run = || { let t = Instant::now(); for i in 0..2 * STAGE { self.bring(i, self.slot(i)); } self.copy.sync(); t.elapsed().as_secs_f64() * 1e6 / (2 * STAGE) as f64 };
         let us = (0..4).map(|_| run()).fold(f64::MAX, f64::min); // the staging slots: nothing is kept there
         if (90.0..180.0).contains(&us) { PCIE } else { us * 1.1 }
     }
@@ -370,7 +372,7 @@ impl Engine {
         for s in 0..c.slots.len() {
             if c.slots[s] != -1 { continue; }
             let Some(e) = w.next() else { break };
-            self.copy.copy_h2d(self.slot(s), self.m.expert(e), SLOT);
+            self.bring(e, self.slot(s));
             c.slots[s] = e as i32;
             c.table[e] = s as i32;
         }
@@ -391,7 +393,7 @@ impl Engine {
         for ((hot, e), (low, s)) in want.into_iter().zip(have).take(n) {
             if hot < low * 1.1 + 0.002 { break; }
             if c.slots[s] >= 0 { let old = c.slots[s] as usize; c.table[old] = -1; }
-            self.copy.copy_h2d(self.slot(s), self.m.expert(e), SLOT);
+            self.bring(e, self.slot(s));
             c.slots[s] = e as i32;
             c.table[e] = s as i32;
             st.swaps += 1;
@@ -405,6 +407,10 @@ impl Engine {
         self.main.sync();
     }
     fn slot(&self, s: usize) -> Ptr { self.arena + (s * SLOT) as Ptr }
+    /// Queues the copy of an expert from RAM into VRAM.
+    fn bring(&self, e: usize, to: Ptr) {
+        if e < self.m.locked { self.copy.copy_h2d(to, self.m.expert(e), SLOT); } else { self.ferry.copy_h2d(&self.copy, to, self.m.expert(e), SLOT); }
+    }
 
     /// Makes room for KV up to `pos` positions (experts at that end of the arena give way), or hands it back.
     fn fit_kv(&mut self, pos: usize) { self.room(pos, 0) }
@@ -446,7 +452,7 @@ impl Engine {
     fn swap_in(&mut self, launched: u64, seen: u64) {
         match self.swap {
             Swap::Retired(at) if seen >= at => {
-                for &(e, s) in &self.moving { self.copy.copy_h2d(self.slot(s), self.m.expert(e), SLOT); }
+                for &(e, s) in &self.moving { self.bring(e, self.slot(s)); }
                 self.copy.record(self.swap_ev);
                 self.swap = Swap::Copying;
             }
@@ -498,7 +504,7 @@ impl Engine {
     fn finish_swap(&mut self) {
         if self.moving.is_empty() { return; }
         self.main.sync();
-        if let Swap::Retired(_) = self.swap { for &(e, s) in &self.moving { self.copy.copy_h2d(self.slot(s), self.m.expert(e), SLOT); } }
+        if let Swap::Retired(_) = self.swap { for &(e, s) in &self.moving { self.bring(e, self.slot(s)); } }
         self.copy.sync();
         self.publish();
     }
@@ -1290,7 +1296,7 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         let (pos, size) = (self.tokens.len(), Eyes::room(p));
         self.main.sync();
         self.room(pos, size);
-        self.eyes.as_ref().expect("open_eyes comes first").read(p, self.kv_end - (pos.div_ceil(KV_POS).max(1) * KV_BLOCK + size) as Ptr, self.main, self.copy);
+        self.eyes.as_ref().expect("open_eyes comes first").read(p, self.kv_end - (pos.div_ceil(KV_POS).max(1) * KV_BLOCK + size) as Ptr, self.main, self.copy, &self.ferry);
     }
     /// Puts what the picture reader saw where the embeddings of the pictures' tokens would be, in a chunk from `pos` on.
     fn place_pictures(&self, pos: usize, t: usize) {
@@ -1652,7 +1658,7 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         for (i, part) in parts.iter().enumerate() {
             let h = i % 2;
             copy.wait_event(self.half_done[h]);
-            for (j, &e) in part.iter().enumerate() { copy.copy_h2d(self.slot(c.stage[h][j] as usize), self.m.expert(lay + e), SLOT); }
+            for (j, &e) in part.iter().enumerate() { self.bring(lay + e, self.slot(c.stage[h][j] as usize)); }
             copy.record(self.half_ready[h]);
             main.wait_event(self.half_ready[h]);
             for b in w.batches.iter().filter(|b| b.part == Some(i)) { go(b); }

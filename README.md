@@ -201,7 +201,7 @@ Pyroclast was built and tested on one PC. The further yours is from it, the less
 | --- | --- | --- |
 | **Graphics card** | Radeon RX 7900 XTX, 24 GB | See [the list at the top](#supported-graphics-cards). |
 | **Processor** | Ryzen 9 9950X3D (16 cores) | AVX-512 is required. Other Ryzen 9000: untested. Ryzen 7000: set `target-cpu=znver4` in `.cargo/config.toml`, untested. With fewer than 16 cores, start with `--threads` and the number of cores. |
-| **RAM** | 96 GB | 47 GiB are locked for the experts alone, plus up to 8 GiB for parked chats. 64 GB is untested. |
+| **RAM** | 96 GB | The model takes 47 GiB, parked chats up to 8 GiB more (`--park`). With 64 GB Windows lets a program lock less RAM; Pyroclast then locks what it may. That is [tested with the limit lowered](docs/bench-results/2026-12-20-page-lock-limit/README.md), not on a PC with 64 GB. |
 | **System** | Windows 11 | Linux and macOS: no. |
 | **GPU software** | ROCm 10.2 for Windows | Other versions are untested. |
 

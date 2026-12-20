@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 // The slice of the HIP runtime Pyroclast uses, loaded from amdhip64_7.dll at run time (nothing is linked).
+use std::cell::Cell;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
@@ -165,11 +166,12 @@ pub fn malloc(n: usize) -> Ptr { try_malloc(n).unwrap_or_else(|e| panic!("{e} ({
 pub fn free(p: Ptr) { ck(unsafe { (api().hipFree)(p as H) }, "hipFree"); }
 
 /// Page-locked host memory. `coherent`: GPU and CPU see each other's writes while a kernel runs.
-pub fn host_alloc(n: usize, coherent: bool) -> *mut u8 {
+pub fn host_alloc(n: usize, coherent: bool) -> *mut u8 { try_host_alloc(n, coherent).unwrap_or_else(|e| panic!("{e} ({:.1} MiB)", n as f64 / 1048576.0)) }
+pub fn try_host_alloc(n: usize, coherent: bool) -> Result<*mut u8, String> {
     let mut p = null_mut();
-    ck(unsafe { (api().hipHostMalloc)(&mut p, n, if coherent { 0x4000_0000 } else { 0x8000_0000 }) }, "hipHostMalloc");
+    try_ck(unsafe { (api().hipHostMalloc)(&mut p, n, if coherent { 0x4000_0000 } else { 0x8000_0000 }) }, "hipHostMalloc")?;
     unsafe { std::ptr::write_bytes(p as *mut u8, 0, n) };
-    p as *mut u8
+    Ok(p as *mut u8)
 }
 pub fn host_free(p: *mut u8) { ck(unsafe { (api().hipHostFree)(p as H) }, "hipHostFree"); }
 pub fn host_register(p: *mut u8, n: usize) -> Result<Ptr, String> {
@@ -177,6 +179,28 @@ pub fn host_register(p: *mut u8, n: usize) -> Result<Ptr, String> {
     let mut d = null_mut();
     try_ck(unsafe { (api().hipHostGetDevicePointer)(&mut d, p as H, 0) }, "hipHostGetDevicePointer")?;
     Ok(d as Ptr)
+}
+pub fn host_unregister(p: *mut u8) { ck(unsafe { (api().hipHostUnregister)(p as H) }, "hipHostUnregister"); }
+
+/// The way into VRAM for RAM that Windows did not let us page-lock: piece by piece through a small page-locked ring.
+/// Always for the same stream: a half of the ring is free again once that stream has passed the event at its end.
+pub struct Ferry { ring: *mut u8, passed: [Event; 2], at: Cell<usize> }
+impl Ferry {
+    const PIECE: usize = 4 << 20;
+    const HALF: usize = 4; // pieces
+    pub fn new() -> Ferry { Ferry { ring: host_alloc(2 * Self::HALF * Self::PIECE, false), passed: [Event::new(), Event::new()], at: Cell::new(0) } }
+    pub fn copy_h2d(&self, s: &Stream, dst: Ptr, src: *const u8, n: usize) {
+        for from in (0..n).step_by(Self::PIECE) {
+            let (i, n) = (self.at.get(), Self::PIECE.min(n - from));
+            let half = i / Self::HALF;
+            if i % Self::HALF == 0 { self.passed[half].wait(); } // returns at once the first time round
+            let p = unsafe { self.ring.add(i * Self::PIECE) };
+            unsafe { std::ptr::copy_nonoverlapping(src.add(from), p, n) };
+            s.copy_h2d(dst + from as Ptr, p, n);
+            if i % Self::HALF == Self::HALF - 1 { s.record(self.passed[half]); }
+            self.at.set((i + 1) % (2 * Self::HALF));
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

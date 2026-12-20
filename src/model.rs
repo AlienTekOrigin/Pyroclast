@@ -1,5 +1,5 @@
 // Loading NemoChonk: dense weights to VRAM, all 14336 experts to page-locked RAM, and the plan of the 40 blocks.
-use crate::cpu::{SLOT, W_NIB, W_SCL};
+use crate::cpu::{pack2, SLOT, W_NIB, W_SCL};
 use crate::gguf::{self, f32_to_f16, Aligned, Gguf};
 use crate::hip::{self, Ptr, Stream};
 use std::sync::atomic::{AtomicUsize, Ordering::*};
@@ -307,6 +307,7 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, experts
             for e in *e0..*e1 {
                 let src = &d[(e - e0) * (W_NIB + W_SCL)..];
                 let dst = unsafe { experts.add((mi * EXPERTS + e) * SLOT + which * (W_NIB + W_SCL)) };
+                if *which == 1 { unsafe { pack2(src.as_ptr(), dst) }; continue; }
                 for b in 0..W_SCL {
                     unsafe {
                         *dst.add(W_NIB + b) = src[b * 17];

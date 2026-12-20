@@ -18,7 +18,7 @@ enum {
 #define CLAMP 16.0f
 #define ROUTED_SCALE 3.16f
 
-// One expert slot: [W1 nibbles][W1 scales][W2 nibbles][W2 scales]
+// One expert slot: [W1 nibbles][W1 scales][W2 nibbles][W2 scales]. W2 lies column by column, see cpu.rs.
 #define W_NIB (4096u * 768u / 2u)
 #define W_SCL (4096u * 768u / 32u)
 #define SLOT_BYTES (2u * (W_NIB + W_SCL))
@@ -34,7 +34,7 @@ DEV f32 act(f32 x) {                                       // clamped squared Re
 }
 
 // ================================================================ weight formats
-enum { Q8, MX4, F16P, BF16P };
+enum { Q8, MX4, F16P, BF16P, MX4C };                       // MX4C: MXFP4 by columns, the second matrix of an expert
 
 // MXFP4 block: 16 bytes, byte j = element j (low nibble) and element j + 16 (high nibble).
 // 2*|value| as f16 has a zero low byte for all 8 codes, so one v_perm looks up four weights.
@@ -408,18 +408,68 @@ template <int T> DEV void ffn1(const FfnArgs& a) {
     const u8* p = a.arena + (u64)slot * SLOT_BYTES;
     gemv<MX4, 8, 3, 16, 1, true>(p, p + W_NIB, a.ex + t * L, unit % 64, I, [&](int r, f32 v) { a.ey[e * I + r] = v; });
 }
+// Rows q * 128 .. + 128 of an expert's second layer, from the columns whose input is not zero: usually one in six. Each of the
+// four waves takes a quarter of the columns. Waiting for memory is what takes long here, so 32 columns are fetched at a time,
+// without a branch in between: the list ends with columns times zero.
+DEV void columns(const u8* w, const f32* x, int q, f32* y) {
+    constexpr int PART = I / 4;
+    LDS f32 val[4][PART + 32]; LDS u32 col[4][PART + 32]; LDS f32 part[4][32][4];
+    const int lane = tid() & 31, wave = tid() >> 5;
+    const u8* wq = w + q * (I * 64);
+    const u8* sq = w + W_NIB + q * (I / 32 * 128);
+    int n = 0;
+#pragma unroll 1
+    for (int i = 0; i < PART; i += 16 * 32) {
+        f32 v[16];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) v[j] = x[wave * PART + i + j * 32 + lane];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const u32 m = __builtin_amdgcn_ballot_w32(v[j] != 0.0f);
+            const int at = n + __builtin_amdgcn_mbcnt_lo(m, 0);
+            if (v[j] != 0.0f) { val[wave][at] = v[j]; col[wave][at] = wave * PART + i + j * 32 + lane; }
+            n += __builtin_popcount(m);
+        }
+    }
+    val[wave][n + lane] = 0; col[wave][n + lane] = 0;
+    f32 a[4] = {0, 0, 0, 0};
+#pragma unroll 1
+    for (int i = 0; i < n; i += 32) {
+        const u32 cv = col[wave][i + lane], xv = as_u32(0.5f * val[wave][i + lane]);
+        u32 b[32], s[32];
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const u32 c = __builtin_amdgcn_readlane(cv, j);
+            b[j] = *(const u16*)(wq + c * 64 + (u64)(u32)(lane * 2));
+            s[j] = *(const u32*)(sq + (c >> 5) * 128 + (u64)(u32)(lane * 4));
+        }
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const f32 v = as_f32(__builtin_amdgcn_readlane(xv, j));
+            const u32 d = (b[j] & 0x0F0Fu) | ((b[j] & 0xF0F0u) << 12), h = mx_hi(d, d << 4);
+            const f16x2 p0 = pair_lo(h), p1 = pair_hi(h);
+            a[0] += (f32)p0.x * (v * e8m0((u8)s[j])); a[1] += (f32)p0.y * (v * e8m0((u8)(s[j] >> 8)));
+            a[2] += (f32)p1.x * (v * e8m0((u8)(s[j] >> 16))); a[3] += (f32)p1.y * (v * e8m0((u8)(s[j] >> 24)));
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) part[wave][lane][j] = a[j];
+    barrier();
+    if (wave != 0) return;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) a[j] = (part[0][lane][j] + part[1][lane][j]) + (part[2][lane][j] + part[3][lane][j]);
+    f32* o = y + q * 128 + lane * 2;
+    o[0] = a[0]; o[1] = a[1]; o[64] = a[2]; o[65] = a[3];
+}
 template <int T> DEV void ffn2(const FfnArgs& a) {
-    const int g = gid();
-    if (g < 768) {
-        gemvt<Q8, T, 32, 4, 4, false>(a.sw, a.ss, a.sx, g, H, [&](int t, int r, f32 v) { a.sy[t * H + r] = v; });
+    const int g = gid(), e = g / 6, t = e / KX, k = e % KX;
+    if (t >= T) {                                          // the experts come first: their waves take longest
+        gemvt<Q8, T, 32, 4, 4, false>(a.sw, a.ss, a.sx, g - T * KX * 6, H, [&](int t, int r, f32 v) { a.sy[t * H + r] = v; });
         return;
     }
-    const int unit = (g - 768) * 4 + (tid() >> 5), e = unit / 192, t = e / KX, k = e % KX;
-    if (t >= T) return;
     const i32 slot = a.route[t].slots[k];
     if (slot < 0) return;
-    const u8* p = a.arena + (u64)slot * SLOT_BYTES + W_NIB + W_SCL;
-    gemv<MX4, 32, 4, 4, 1, false>(p, p + W_NIB, a.ex + e * I, unit % 192, L, [&](int r, f32 v) { a.ey[e * L + r] = v; });
+    columns(a.arena + (u64)slot * SLOT_BYTES + W_NIB + W_SCL, a.ex + e * I, g % 6, a.ey + e * L);
 }
 #define FFN(T)                                                  \
     KERNEL WG(96) void d_ffn1_t##T(FfnArgs a) { ffn1<T>(a); }   \
@@ -615,6 +665,30 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
 #pragma unroll
                 for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
             }
+        } else if constexpr (FMT == MX4C) {                // a lane turns 8 columns x 16 rows; whole tiles of 128 rows only
+#pragma unroll
+            for (int q = l; q < NN / 16 * (KS / 8); q += NT) {
+                const int cg = q % (KS / 8), bg = q / (KS / 8), piece = row0 / 128 + (bg >> 3), at = (bg & 7) * 8, c0 = k0 + cg * 8;
+                const u32x4 sv = *(const u32x4*)(s + (i64)piece * (K / 32 * 128) + (c0 >> 5) * 128 + at * 2);
+                u32x2 v[8];
+#pragma unroll
+                for (int c = 0; c < 8; ++c) v[c] = *(const u32x2*)(w + (i64)piece * (K * 64) + (c0 + c) * 64 + at);
+                f16x8 e[16];
+#pragma unroll
+                for (int c = 0; c < 8; ++c)
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const u32 lo = mx_hi(v[c][h], v[c][h] << 4), hi = mx_hi(v[c][h] >> 4, v[c][h]);
+                        const f16x2 p0 = pair_lo(lo), p1 = pair_hi(lo), p2 = pair_lo(hi), p3 = pair_hi(hi);
+                        e[h * 4][c] = p0.x; e[h * 4 + 1][c] = p0.y; e[h * 4 + 2][c] = p1.x; e[h * 4 + 3][c] = p1.y;
+                        e[8 + h * 4][c] = p2.x; e[9 + h * 4][c] = p2.y; e[10 + h * 4][c] = p3.x; e[11 + h * 4][c] = p3.y;
+                    }
+#pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    const f16 sc = (f16)(0.5f * e8m0((u8)(sv[(i & 7) >> 1] >> ((i & 1) * 8 + (i >> 3) * 16))));
+                    m.w[cg][(bg >> 3) * 128 + at + (i & 7) + (i >> 3) * 64] = e[i] * sc;
+                }
+            }
         } else {
 #pragma unroll
             for (int q = l; q < NN * (KS / 8); q += NT) {
@@ -725,7 +799,7 @@ KERNEL WG(128) void p_expert2(ExpertArgs a) {
     const int r0 = gidy() * 256;
     const u8* w = g.expert + W_NIB + W_SCL;
     Acc<4, 4> c;
-    gemm<MX4, 1, 4, 4, 4, 64>(m, w, w + W_NIB, I, r0, L, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
+    gemm<MX4C, 1, 4, 4, 4, 64>(m, w, w + W_NIB, I, r0, L, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
     gemm_out<1>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * L + r0 + r] = v; });
 }
 

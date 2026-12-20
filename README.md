@@ -47,10 +47,6 @@ Pyroclast runs **NemoChonk Nano 95B**, a large AI model, entirely on your own PC
 Pyroclast finds the card by itself. **Have one that is not tested?** Please run `pyroclast.exe probe` and open an issue with what it prints.
 It needs no model.
 
-> [!NOTE]
-> This is the branch `rdna3-rdna4`. The `main` branch supports the RX 7900 XTX only, is slower, and may not
-> start on a PC with 64 GB of RAM.
-
 ## What it is
 
 The model is 53 GB, more than any of these cards can hold, so Pyroclast splits the work between the graphics card and the
@@ -258,7 +254,7 @@ hf download AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF mmproj-NemoChonk-N
 `.cargo/config.toml`. In the `AI` folder:
 
 ```powershell
-git clone -b rdna3-rdna4 https://github.com/AlienTekOrigin/Pyroclast
+git clone https://github.com/AlienTekOrigin/Pyroclast
 cd Pyroclast
 cargo build --release
 target\release\pyroclast.exe probe      # is the card recognized, and does it behave as expected?

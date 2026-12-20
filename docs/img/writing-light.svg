@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 634" font-family="'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" role="img" aria-label="Writing speed by kind of task. Tokens per second, higher is better. Different PCs: see the note below the chart.">
+<rect width="880" height="634" rx="10" fill="#ffffff"/>
+<text x="24.0" y="34.0" font-size="20" fill="#191919" font-weight="600">Writing speed by kind of task</text>
+<text x="24.0" y="57.0" font-size="14" fill="#666666" >Tokens per second, higher is better. Different PCs: see the note below the chart.</text>
+<rect x="24" y="75" width="12" height="12" rx="3" fill="#f47230"/>
+<text x="42.0" y="86.0" font-size="14" fill="#191919" >Pyroclast, one RX 7900 XTX</text>
+<rect x="259.79999999999995" y="75" width="12" height="12" rx="3" fill="#257de0"/>
+<text x="277.8" y="86.0" font-size="14" fill="#191919" >Avalon-TP, one RX 7900 XT</text>
+<rect x="488.29999999999995" y="75" width="12" height="12" rx="3" fill="#00b894"/>
+<text x="506.3" y="86.0" font-size="14" fill="#191919" >Avalon-TP, two RX 7900 XT</text>
+<line x1="118.0" x2="118.0" y1="104" y2="604" stroke="#e3e3e3"/>
+<text x="118.0" y="622.0" font-size="13" fill="#666666" text-anchor="middle">0</text>
+<line x1="288.5" x2="288.5" y1="104" y2="604" stroke="#e3e3e3"/>
+<text x="288.5" y="622.0" font-size="13" fill="#666666" text-anchor="middle">50</text>
+<line x1="459.0" x2="459.0" y1="104" y2="604" stroke="#e3e3e3"/>
+<text x="459.0" y="622.0" font-size="13" fill="#666666" text-anchor="middle">100</text>
+<line x1="629.5" x2="629.5" y1="104" y2="604" stroke="#e3e3e3"/>
+<text x="629.5" y="622.0" font-size="13" fill="#666666" text-anchor="middle">150</text>
+<line x1="800.0" x2="800.0" y1="104" y2="604" stroke="#e3e3e3"/>
+<text x="800.0" y="622.0" font-size="13" fill="#666666" text-anchor="middle">200</text>
+<text x="106.0" y="138.5" font-size="14" fill="#191919" text-anchor="end">Summary</text>
+<path d="M118 112h630.3a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-630.3z" fill="#f47230"/>
+<text x="759.3" y="123.0" font-size="13" fill="#191919" font-weight="600">186.0</text>
+<path d="M118 127h369.7a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-369.7z" fill="#257de0"/>
+<path d="M118 142h551.8a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-551.8z" fill="#00b894"/>
+<text x="106.0" y="199.5" font-size="14" fill="#191919" text-anchor="end">Math</text>
+<path d="M118 173h630.0a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-630.0z" fill="#f47230"/>
+<text x="759.0" y="184.0" font-size="13" fill="#191919" font-weight="600">185.9</text>
+<path d="M118 188h367.7a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-367.7z" fill="#257de0"/>
+<path d="M118 203h567.9a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-567.9z" fill="#00b894"/>
+<text x="106.0" y="260.5" font-size="14" fill="#191919" text-anchor="end">JSON</text>
+<path d="M118 234h623.6a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-623.6z" fill="#f47230"/>
+<text x="752.6" y="245.0" font-size="13" fill="#191919" font-weight="600">184.0</text>
+<path d="M118 249h376.9a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-376.9z" fill="#257de0"/>
+<path d="M118 264h529.7a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-529.7z" fill="#00b894"/>
+<text x="106.0" y="321.5" font-size="14" fill="#191919" text-anchor="end">File edit</text>
+<path d="M118 295h620.3a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-620.3z" fill="#f47230"/>
+<text x="749.3" y="306.0" font-size="13" fill="#191919" font-weight="600">183.1</text>
+<path d="M118 310h348.3a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-348.3z" fill="#257de0"/>
+<path d="M118 325h539.9a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-539.9z" fill="#00b894"/>
+<text x="106.0" y="382.5" font-size="14" fill="#191919" text-anchor="end">Code</text>
+<path d="M118 356h567.1a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-567.1z" fill="#f47230"/>
+<text x="696.1" y="367.0" font-size="13" fill="#191919" font-weight="600">167.5</text>
+<path d="M118 371h297.1a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-297.1z" fill="#257de0"/>
+<path d="M118 386h563.8a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-563.8z" fill="#00b894"/>
+<text x="106.0" y="443.5" font-size="14" fill="#191919" text-anchor="end">Reasoning</text>
+<path d="M118 417h544.6a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-544.6z" fill="#f47230"/>
+<text x="673.6" y="428.0" font-size="13" fill="#191919" font-weight="600">160.9</text>
+<path d="M118 432h307.3a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-307.3z" fill="#257de0"/>
+<path d="M118 447h424.6a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-424.6z" fill="#00b894"/>
+<text x="106.0" y="504.5" font-size="14" fill="#191919" text-anchor="end">Prose</text>
+<path d="M118 478h509.7a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-509.7z" fill="#f47230"/>
+<text x="638.7" y="489.0" font-size="13" fill="#191919" font-weight="600">150.6</text>
+<path d="M118 493h285.2a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-285.2z" fill="#257de0"/>
+<path d="M118 508h478.2a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-478.2z" fill="#00b894"/>
+<text x="106.0" y="565.5" font-size="14" fill="#191919" text-anchor="end">Chat</text>
+<path d="M118 539h470.5a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-470.5z" fill="#f47230"/>
+<text x="599.5" y="550.0" font-size="13" fill="#191919" font-weight="600">139.1</text>
+<path d="M118 554h275.6a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-275.6z" fill="#257de0"/>
+<path d="M118 569h437.3a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-437.3z" fill="#00b894"/>
+</svg>

@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 330" font-family="'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" role="img" aria-label="Reading speed by prompt length. Prompt tokens per second, higher is better. Different PCs: see the note below the chart.">
+<rect width="880" height="330" rx="10" fill="#ffffff"/>
+<text x="24.0" y="34.0" font-size="20" fill="#191919" font-weight="600">Reading speed by prompt length</text>
+<text x="24.0" y="57.0" font-size="14" fill="#666666" >Prompt tokens per second, higher is better. Different PCs: see the note below the chart.</text>
+<rect x="24" y="75" width="12" height="12" rx="3" fill="#f47230"/>
+<text x="42.0" y="86.0" font-size="14" fill="#191919" >Pyroclast, one RX 7900 XTX</text>
+<rect x="259.79999999999995" y="75" width="12" height="12" rx="3" fill="#257de0"/>
+<text x="277.8" y="86.0" font-size="14" fill="#191919" >Avalon-TP, one RX 7900 XT</text>
+<line x1="118.0" x2="118.0" y1="104" y2="300" stroke="#e3e3e3"/>
+<text x="118.0" y="318.0" font-size="13" fill="#666666" text-anchor="middle">0</text>
+<line x1="288.5" x2="288.5" y1="104" y2="300" stroke="#e3e3e3"/>
+<text x="288.5" y="318.0" font-size="13" fill="#666666" text-anchor="middle">1,000</text>
+<line x1="459.0" x2="459.0" y1="104" y2="300" stroke="#e3e3e3"/>
+<text x="459.0" y="318.0" font-size="13" fill="#666666" text-anchor="middle">2,000</text>
+<line x1="629.5" x2="629.5" y1="104" y2="300" stroke="#e3e3e3"/>
+<text x="629.5" y="318.0" font-size="13" fill="#666666" text-anchor="middle">3,000</text>
+<line x1="800.0" x2="800.0" y1="104" y2="300" stroke="#e3e3e3"/>
+<text x="800.0" y="318.0" font-size="13" fill="#666666" text-anchor="middle">4,000</text>
+<text x="106.0" y="131.0" font-size="14" fill="#191919" text-anchor="end">2K tokens</text>
+<path d="M118 112h448.5a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-448.5z" fill="#f47230"/>
+<text x="577.5" y="123.0" font-size="13" fill="#191919" font-weight="600">2,654</text>
+<path d="M118 127h137.3a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-137.3z" fill="#257de0"/>
+<text x="106.0" y="177.0" font-size="14" fill="#191919" text-anchor="end">8K tokens</text>
+<path d="M118 158h607.8a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-607.8z" fill="#f47230"/>
+<text x="736.8" y="169.0" font-size="13" fill="#191919" font-weight="600">3,588</text>
+<path d="M118 173h195.8a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-195.8z" fill="#257de0"/>
+<text x="106.0" y="223.0" font-size="14" fill="#191919" text-anchor="end">16K tokens</text>
+<path d="M118 204h640.3a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-640.3z" fill="#f47230"/>
+<text x="769.3" y="215.0" font-size="13" fill="#191919" font-weight="600">3,779</text>
+<path d="M118 219h223.8a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-223.8z" fill="#257de0"/>
+<text x="106.0" y="269.0" font-size="14" fill="#191919" text-anchor="end">32K tokens</text>
+<path d="M118 250h628.9a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-628.9z" fill="#f47230"/>
+<text x="757.9" y="261.0" font-size="13" fill="#191919" font-weight="600">3,712</text>
+<path d="M118 265h222.3a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-222.3z" fill="#257de0"/>
+</svg>

@@ -3,7 +3,24 @@
 Measured numbers only, each with the machine and settings it was measured with. A number without
 a run behind it does not go in this file or in the README.
 
-## Latest run: 2026-12-20
+## Latest run: 2026-12-20, with pictures, JSON answers and penalties
+
+[Full run](bench-results/2026-12-20-pyroclast-xtx-020804/README.md) ·
+[results.json](bench-results/2026-12-20-pyroclast-xtx-020804/results.json) ·
+[outputs.jsonl](bench-results/2026-12-20-pyroclast-xtx-020804/outputs.jsonl)
+
+Same machine, model and settings as the earlier run below; 4,746 of 14,336 experts in VRAM at start.
+
+| Case | Prompt tokens | Read tok/s (median, min-max) | Decode tok/s (median, min-max) | TTFT s (median) | Capped | n |
+| --- | ---: | --- | --- | ---: | ---: | ---: |
+| short | 45 | 230.8 (223.5-282.7) | 153.8 (137.1-154.4) | 0.23 | 2/3 | 3 |
+| prompt-4k | 4,097 | 3,442.3 (3,433.6-3,473.5) | 146.0 (139.3-147.5) | 1.22 | 0/3 | 3 |
+| prompt-16k | 16,361 | 3,734.0 (3,609.8-3,753.2) | 133.8 (126.0-134.4) | 4.41 | 2/3 | 3 |
+
+Sanity checks: **12/12**. Pictures and a 250K-token chat were measured by hand:
+[notes](bench-results/2026-12-20-pictures-and-long-chat/README.md).
+
+## Earlier run: 2026-12-20, before pictures, JSON answers and penalties
 
 [Full run](bench-results/2026-12-20-pyroclast-xtx-010720/README.md) ·
 [results.json](bench-results/2026-12-20-pyroclast-xtx-010720/results.json) ·

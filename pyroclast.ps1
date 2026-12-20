@@ -1,4 +1,4 @@
-# Start or stop the Pyroclast server (NemoChonk Nano 95B, text and tools).
+# Start or stop the Pyroclast server (NemoChonk Nano 95B: text, pictures, tools).
 #   start    http://127.0.0.1:8083/v1 (also 8082, where opencode's engine-switch plugin looks whether NemoChonk is running)
 #   stop     stop whatever engine is running
 #   status   print what is running

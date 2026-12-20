@@ -22,11 +22,13 @@ typedef f32 f32x8 __attribute__((ext_vector_type(8)));
 typedef f16 f16x4 __attribute__((ext_vector_type(4)));
 typedef f16 f16x8 __attribute__((ext_vector_type(8)));
 typedef f16 f16x16 __attribute__((ext_vector_type(16)));
+typedef __bf16 bf16x16 __attribute__((ext_vector_type(16)));
 
 extern "C" __attribute__((device)) float __ocml_tanh_f32(float);
 extern "C" __attribute__((device)) float __ocml_log1p_f32(float);
 extern "C" __attribute__((device)) float __ocml_exp_f32(float);
 extern "C" __attribute__((device)) float __ocml_log_f32(float);
+extern "C" __attribute__((device)) float __ocml_erfc_f32(float);
 
 DEV u32 tid() { return __builtin_amdgcn_workitem_id_x(); }                 // thread in the workgroup
 DEV u32 gid() { return __builtin_amdgcn_workgroup_id_x(); }

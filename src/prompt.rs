@@ -1,13 +1,18 @@
 // OpenAI chat messages -> NemoChonk's prompt, and the model's answer -> text, reasoning and tool calls.
 // The layout follows Mistral's full chat template for this model (the one inside the GGUF file has no tools).
 use crate::json::J;
+use crate::picture::Picture;
 use crate::tok::{self, Tokenizer};
+use std::sync::Arc;
 
 /// What the answer starts with.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Start { Text, ToolName, ToolArgs(String) }
 pub struct Prompt { pub ids: Vec<u32>, pub start: Start, pub tools: Vec<String>, /// tokens before the first user message
-    pub base: usize }
+    pub base: usize, /// where each picture starts
+    pub pictures: Vec<(usize, Arc<Picture>)> }
+/// Opens the picture behind a data: URL.
+pub type Look<'a> = &'a dyn Fn(&str) -> Result<Arc<Picture>, String>;
 
 /// The model's own answers, by what they say. Clients send an answer back with small changes that mean nothing, such as other
 /// spaces in the arguments of a tool call; written out again it would be other tokens, and everything from there on would have
@@ -36,7 +41,7 @@ fn meaning_of(m: &J) -> Option<String> {
 }
 
 
-struct Out<'a> { tk: &'a Tokenizer, ids: Vec<u32>, buf: String }
+struct Out<'a> { tk: &'a Tokenizer, ids: Vec<u32>, buf: String, look: Option<Look<'a>>, pictures: Vec<(usize, Arc<Picture>)> }
 impl Out<'_> {
     fn text(&mut self, s: &str) { self.buf.push_str(s); }
     /// Control tokens only come from here: the same letters inside a message stay ordinary text.
@@ -44,7 +49,12 @@ impl Out<'_> {
     fn flush(&mut self) { if !self.buf.is_empty() { self.ids.extend(self.tk.encode(&self.buf)); self.buf.clear(); } }
 }
 
-const PICTURE: &str = "[A picture was attached here, but this engine cannot read pictures.]";
+const PICTURE: &str = "[A picture was attached here, but the picture reader is not installed.]";
+/// The data of a picture part in the spellings clients use: image_url as a text or with a url inside, image, source.data.
+fn url(p: &J) -> Option<&str> {
+    let u = |k: &str| p.get(k).and_then(|x| x.str().or_else(|| x.get("url")?.str()));
+    u("image_url").or(u("image")).or(u("url")).or(p.get("source").and_then(|s| s.get("data")?.str()))
+}
 
 /// Appends a message's text. `text`: whether text of the same block stands before it.
 fn content(m: &J, text: &mut bool, o: &mut Out) -> Result<(), String> {
@@ -57,7 +67,20 @@ fn content(m: &J, text: &mut bool, o: &mut Out) -> Result<(), String> {
             let s = match kind {
                 _ if p.str().is_some() => p.str().unwrap(),
                 "text" | "input_text" | "output_text" => p.get("text").and_then(|t| t.str()).unwrap_or(""),
-                "image" | "image_url" | "input_image" => PICTURE,
+                "image" | "image_url" | "input_image" => match o.look {
+                    None => PICTURE,
+                    Some(look) => {
+                        if !matches!(role(m), "user" | "tool") { return Err(format!("a picture cannot stand in a message with the role '{}'", role(m))); }
+                        let pic = look(url(p).ok_or("a picture part has no picture")?)?;
+                        o.flush();
+                        let at = o.ids.len();
+                        o.ids.extend(pic.ids());
+                        o.ids.push(tok::IMG_END);
+                        o.pictures.push((at, pic));
+                        (sep, *text) = ("", false);
+                        ""
+                    }
+                },
                 "thinking" | "reasoning" => {
                     o.special(tok::THINK);
                     o.text(p.get("thinking").or(p.get("text")).and_then(|t| t.str()).unwrap_or(""));
@@ -78,11 +101,11 @@ fn role(m: &J) -> &str {
     match m.get("role").and_then(|r| r.str()).unwrap_or("user") { "developer" => "system", "function" => "tool", r => r }
 }
 
-pub fn build(body: &J, tk: &Tokenizer, memory: &Memory) -> Result<Prompt, String> {
+pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, look: Option<Look>) -> Result<Prompt, String> {
     let mut base = 0;
     let msgs = body.get("messages").ok_or("'messages' is missing")?.arr();
     if msgs.is_empty() { return Err("'messages' is empty".into()); }
-    let mut o = Out { tk, ids: vec![], buf: String::new() };
+    let mut o = Out { tk, ids: vec![], buf: String::new(), look, pictures: vec![] };
     // none | low | high | max are the model's own levels; the others are OpenAI's names
     let effort = body.get("reasoning_effort").or_else(|| body.get("reasoning").and_then(|r| r.get("effort"))).and_then(|e| e.str()).unwrap_or("low");
     let effort = match effort { "none" | "off" => "none", "minimal" | "low" => "low", "medium" | "high" => "high", "xhigh" | "max" => "max", e => return Err(format!("reasoning_effort '{e}' is unknown: use none, low, high or max")) };
@@ -174,7 +197,7 @@ pub fn build(body: &J, tk: &Tokenizer, memory: &Memory) -> Result<Prompt, String
     } else if effort == "none" && role(msgs.last().unwrap()) != "assistant" { o.special(tok::THINK); o.special(tok::THINK_END); }
     o.flush();
     let tools = tools.iter().filter_map(|t| t.get("function")?.get("name")?.str().map(|s| s.to_string())).collect();
-    Ok(Prompt { ids: o.ids, start, tools, base })
+    Ok(Prompt { ids: o.ids, start, tools, base, pictures: o.pictures })
 }
 
 // ---------------------------------------------------------------- answers

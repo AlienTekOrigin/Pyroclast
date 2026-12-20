@@ -34,7 +34,7 @@ DEV f32 act(f32 x) {                                       // clamped squared Re
 }
 
 // ================================================================ weight formats
-enum { Q8, MX4, F16P };
+enum { Q8, MX4, F16P, BF16P };
 
 // MXFP4 block: 16 bytes, byte j = element j (low nibble) and element j + 16 (high nibble).
 // 2*|value| as f16 has a zero low byte for all 8 codes, so one v_perm looks up four weights.
@@ -556,8 +556,9 @@ KERNEL WG(256) void d_gdp(GdpArgs a) {
 template <int T, int N, int KS> struct Tile { f16x8 x[KS / 8][T]; f16x8 w[KS / 8][N]; };
 template <int P, int Q> struct Acc { f32x8 c[P][Q]; };
 
+// `len`: columns to multiply, if not all K.
 template <int FMT, int TW, int NW, int P, int Q, int KS, class XRow>
-DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, int K, int row0, int rows, int cnt, XRow xrow, Acc<P, Q>& acc) {
+DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, int K, int row0, int rows, int cnt, XRow xrow, Acc<P, Q>& acc, int len = 0) {
     constexpr int NT = TW * NW * 32, TT = TW * P * 16, NN = NW * Q * 16;
     const int l = tid(), wave = l >> 5, n = l & 15;
     const int t0 = (wave % TW) * P * 16, n0 = (wave / TW) * Q * 16;
@@ -566,12 +567,15 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
 #pragma unroll
         for (int i = 0; i < Q; ++i) acc.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll 1
-    for (int k0 = 0; k0 < K; k0 += KS) {
+    for (int k0 = 0; k0 < (len ? len : K); k0 += KS) {
 #pragma unroll
         for (int q = l; q < TT * (KS / 8); q += NT) {
             const int t = q / (KS / 8), off = (q % (KS / 8)) * 8;
             f16x8 v = {0, 0, 0, 0, 0, 0, 0, 0};
-            if (t < cnt) v = *(const f16x8*)(xrow(t) + k0 + off);
+            if (t < cnt) {
+                if constexpr (FMT == BF16P) v = xrow(t, k0 + off);
+                else v = *(const f16x8*)(xrow(t) + k0 + off);
+            }
             m.x[off / 8][t] = v;
         }
         if constexpr (FMT == Q8) {
@@ -638,7 +642,10 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
 #pragma unroll
             for (int j = 0; j < P; ++j)
 #pragma unroll
-                for (int i = 0; i < Q; ++i) acc.c[j][i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fa[j], fb[i], acc.c[j][i]);
+                for (int i = 0; i < Q; ++i) {
+                    if constexpr (FMT == BF16P) acc.c[j][i] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(__builtin_bit_cast(bf16x16, fa[j]), __builtin_bit_cast(bf16x16, fb[i]), acc.c[j][i]);
+                    else acc.c[j][i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fa[j], fb[i], acc.c[j][i]);
+                }
         }
         barrier();
     }
@@ -1165,6 +1172,17 @@ struct SampleArgs {
     u32 seq; i32 mode, top_k; f32 inv_temp, top_p, min_p, u;
 };
 #define VOCAB 262144
+// Repetition penalties, before anything is drawn. Each entry: token (top bit: also divide by `rep`), amount to subtract.
+struct AdjustArgs { f32* logits; const u32* list; i32 n; f32 rep; };
+KERNEL WG(64) void s_adjust(AdjustArgs a) {
+    const int i = gid() * 64 + tid();
+    if (i >= a.n) return;
+    const u32 e = a.list[i * 2];
+    f32* l = a.logits + (e & 0x7FFFFFFFu);
+    f32 v = *l;
+    if (e >> 31) v = v > 0 ? v / a.rep : v * a.rep;
+    *l = v - as_f32(a.list[i * 2 + 1]);
+}
 KERNEL WG(256) void s_max(SampleArgs a) {                  // 64 groups of 4096: red[g] = {max, argmax}
     LDS f32 r[8]; LDS u32 ri[8];
     const int g = gid(), l = tid();
@@ -1365,3 +1383,169 @@ KERNEL WG(1) void m_pick(GuessArgs a) {
 // For `pyroclast probe`: one MXFP4 expert layer per launch.
 KERNEL WG(32) void x_mx1(GemvArgs a) { gemv<MX4, 8, 3, 16, 1, true>(a.w, a.s, a.x, gid(), a.rows, [&](int r, f32 v) { a.y[r] = v; }); }
 KERNEL WG(32) void x_mx2(GemvArgs a) { gemv<MX4, 32, 4, 4, 1, false>(a.w, a.s, a.x, gid(), a.rows, [&](int r, f32 v) { a.y[r] = v; }); }
+
+// ================================================================ picture reader
+// Patches are tokens here; all of them see each other. The reader amplifies rounding errors a lot (with bf16 values between the
+// layers single patches end up somewhere else entirely), so everything stays in f32, and what enters the matrix units is split
+// into two numbers, the rounded one and what the rounding left over.
+DEV u16 to_bf16(f32 v) { const u32 u = as_u32(v); return (u + 0x7FFFu + ((u >> 16) & 1)) >> 16; }
+struct VNormArgs { const f32* x; const f32* w; f32* y; i32 n; f32 eps; };
+KERNEL WG(256) void v_norm(VNormArgs a) {
+    LDS f32 sums[8];
+    const int l = tid();
+    const i64 o = (i64)gid() * a.n;
+    f32 s = 0;
+    for (int i = l; i < a.n; i += 256) s += a.x[o + i] * a.x[o + i];
+    s = lane_sum<32>(s);
+    if ((l & 31) == 0) sums[l >> 5] = s;
+    barrier();
+    s = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) s += sums[i];
+    const f32 r = rsqrt(s / a.n + a.eps);
+    for (int i = l; i < a.n; i += 256) a.y[o + i] = a.x[o + i] * r * a.w[i];
+}
+template <int P, int Q> DEV void plus(Acc<P, Q>& a, const Acc<P, Q>& b) {
+#pragma unroll
+    for (int j = 0; j < P; ++j)
+#pragma unroll
+        for (int i = 0; i < Q; ++i) a.c[j][i] += b.c[j][i];
+}
+struct VGemmArgs { const u16* w; const f32* x; f32* add; f32* y; i32 T, K, N, gelu; };
+KERNEL WG(128) void v_gemm(VGemmArgs a) {
+    LDS Tile<128, 128, 32> m;
+    const int t0 = gid() * 128, r0 = gidy() * 128;
+    Acc<4, 4> c, rest;
+    auto part = [&](int t, int k, bool left) {
+        const f32x8 v = *(const f32x8*)(a.x + (i64)(t0 + t) * a.K + k);
+        typedef u16 u16x8 __attribute__((ext_vector_type(8)));
+        u16x8 o;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { const u16 h = to_bf16(v[i]); o[i] = left ? to_bf16(v[i] - as_f32((u32)h << 16)) : h; }
+        return __builtin_bit_cast(f16x8, o);
+    };
+    gemm<BF16P, 2, 2, 4, 4, 32>(m, (const u8*)a.w, 0, a.K, r0, a.N, a.T - t0, [&](int t, int k) { return part(t, k, false); }, c);
+    gemm<BF16P, 2, 2, 4, 4, 32>(m, (const u8*)a.w, 0, a.K, r0, a.N, a.T - t0, [&](int t, int k) { return part(t, k, true); }, rest);
+    plus(c, rest);
+    gemm_out<2>(c, [&](int t, int r, f32 v) {
+        if (t0 + t >= a.T || r0 + r >= a.N) return;
+        const i64 i = (i64)(t0 + t) * a.N + r0 + r;
+        if (a.gelu) v *= 0.5f * __ocml_erfc_f32(v * -0.70710678118654752f);
+        if (a.add) a.add[i] += v; else a.y[i] = v;
+    });
+}
+// Splits into 16 heads of 128. Queries and keys [head][patch][128] are turned by their place (row: first half, column: second
+// half); values lie the other way round, [head][128][patch]. What the rounding to f16 left over follows behind each of them.
+struct VSplitArgs { const f32* x; const f32* rot; f16* y; i32 n, np, gw, v; };
+KERNEL WG(256) void v_split(VSplitArgs a) {
+    const int t = gid(), l = tid();
+    const f32* x = a.x + (i64)t * 2048;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int p = j * 256 + l, h = p >> 6, i = p & 63;
+        const f32 u = x[p * 2], v = x[p * 2 + 1];
+        if (a.v) {
+            f16* y = a.y + (i64)(h * 128 + i * 2) * a.np + t;
+            const i64 left = (i64)a.np * 2048;
+            y[0] = (f16)u; y[left] = (f16)(u - (f32)(f16)u);
+            y[a.np] = (f16)v; y[a.np + left] = (f16)(v - (f32)(f16)v);
+        } else {
+            const f32* r = a.rot + (i < 32 ? t / a.gw : t % a.gw) * 128 + i * 2;
+            f16* y = a.y + ((i64)h * a.n + t) * 128 + i * 2;
+            const i64 left = (i64)a.n * 2048;
+            const f32 c = u * r[0] - v * r[1], s = u * r[1] + v * r[0];
+            y[0] = (f16)c; y[left] = (f16)(c - (f32)(f16)c);
+            y[1] = (f16)s; y[left + 1] = (f16)(s - (f32)(f16)s);
+        }
+    }
+}
+// Up to 256 patches look at all `n`: scores s[head][query][np], weights p, sums of weights z, partial results part.
+struct VLookArgs { const f16* q; const f16* k; const f16* v; f32* s; f16* p; f32* z; f32* part; f32* o; i32 n, np, q0, cnt, parts; };
+// (a + a') * (b + b') without a' * b', which is below what f32 resolves
+
+KERNEL WG(128) void v_dot(VLookArgs a) {
+    LDS Tile<128, 128, 32> m;
+    const int h = gid() >> 1, t0 = (gid() & 1) * 128, r0 = gidy() * 128;
+    Acc<4, 4> c, rest;
+    const f16* q = a.q + ((i64)h * a.n + a.q0) * 128;
+    const f16* k = a.k + (i64)h * a.n * 128;
+    const i64 left = (i64)a.n * 2048;
+    auto xr = [&](int t) { return q + (i64)(t0 + t) * 128; };
+    auto xl = [&](int t) { return q + left + (i64)(t0 + t) * 128; };
+    gemm<F16P, 2, 2, 4, 4, 32>(m, (const u8*)k, 0, 128, r0, a.n, a.cnt - t0, xr, c);
+    gemm<F16P, 2, 2, 4, 4, 32>(m, (const u8*)(k + left), 0, 128, r0, a.n, a.cnt - t0, xr, rest);
+    plus(c, rest);
+    gemm<F16P, 2, 2, 4, 4, 32>(m, (const u8*)k, 0, 128, r0, a.n, a.cnt - t0, xl, rest);
+    plus(c, rest);
+    gemm_out<2>(c, [&](int t, int r, f32 v) { if (t0 + t < a.cnt && r0 + r < a.n) a.s[(i64)(h * 256 + t0 + t) * a.np + r0 + r] = v * 0.08838834764831845f; });
+}
+KERNEL WG(256) void v_soft(VLookArgs a) {
+    LDS f32 r[8];
+    const int l = tid(), row = gidy() * 256 + gid();
+    const f32* s = a.s + (i64)row * a.np;
+    f16* p = a.p + (i64)row * a.np;
+    f32 m = -3.4e38f;
+    for (int i = l; i < a.n; i += 256) m = s[i] > m ? s[i] : m;
+    auto mg = [&](u32 o) { const f32 f = as_f32(o); m = f > m ? f : m; };
+    mg(xmask<1>(as_u32(m))); mg(xmask<2>(as_u32(m))); mg(xmask<4>(as_u32(m))); mg(xmask<8>(as_u32(m))); mg(swap16(as_u32(m)));
+    if ((l & 31) == 0) r[l >> 5] = m;
+    barrier();
+#pragma unroll
+    for (int i = 0; i < 8; ++i) m = r[i] > m ? r[i] : m;
+    barrier();
+    f32 z = 0;
+    for (int i = l; i < a.np; i += 256) {                  // relative to the best one: as exact as f16 can be
+        const f32 e = i < a.n ? __ocml_exp_f32(s[i] - m) : 0.0f;
+        z += e;
+        p[i] = (f16)e;
+        p[i + (i64)4096 * a.np] = (f16)(e - (f32)(f16)e);
+    }
+    z = lane_sum<32>(z);
+    if ((l & 31) == 0) r[l >> 5] = z;
+    barrier();
+    if (l == 0) { z = 0; for (int i = 0; i < 8; ++i) z += r[i]; a.z[row] = 1.0f / z; }
+}
+KERNEL WG(128) void v_val(VLookArgs a) {
+    LDS Tile<128, 128, 32> m;
+    const int h = gid() >> 1, t0 = (gid() & 1) * 128, k0 = gidy() * 1024, len = a.np - k0 < 1024 ? a.np - k0 : 1024;
+    Acc<4, 4> c, rest;
+    const f16* p = a.p + (i64)(h * 256 + t0) * a.np + k0;
+    const f16* v = a.v + (i64)h * 128 * a.np + k0;
+    auto xr = [&](int t) { return p + (i64)t * a.np; };
+    auto xl = [&](int t) { return p + (i64)(4096 + t) * a.np; };
+    gemm<F16P, 2, 2, 4, 4, 32>(m, (const u8*)v, 0, a.np, 0, 128, a.cnt - t0, xr, c, len);
+    gemm<F16P, 2, 2, 4, 4, 32>(m, (const u8*)(v + (i64)2048 * a.np), 0, a.np, 0, 128, a.cnt - t0, xr, rest, len);
+    plus(c, rest);
+    gemm<F16P, 2, 2, 4, 4, 32>(m, (const u8*)v, 0, a.np, 0, 128, a.cnt - t0, xl, rest, len);
+    plus(c, rest);
+    gemm_out<2>(c, [&](int t, int r, f32 v) { if (t0 + t < a.cnt) a.part[((i64)(h * 256 + t0 + t) * a.parts + gidy()) * 128 + r] = v; });
+}
+KERNEL WG(128) void v_sum(VLookArgs a) {
+    const int h = gidy(), t = gid(), l = tid();
+    f32 v = 0;
+    for (int i = 0; i < a.parts; ++i) v += a.part[((i64)(h * 256 + t) * a.parts + i) * 128 + l];
+    a.o[(i64)(a.q0 + t) * 2048 + h * 128 + l] = v * a.z[h * 256 + t];
+}
+struct VGateArgs { const f32* a; const f32* b; f32* y; };
+KERNEL WG(256) void v_gate(VGateArgs a) { const i64 i = (i64)gid() * 256 + tid(); a.y[i] = silu(a.a[i]) * a.b[i]; }
+// 2 x 2 patches side by side: [cell][channel][row][column]
+struct VFoldArgs { const f32* x; f32* y; i32 gw; };
+KERNEL WG(256) void v_fold(VFoldArgs a) {
+    const int m = gid(), w = a.gw / 2, l = tid();
+    const i64 at = (i64)(m / w * 2) * a.gw + m % w * 2;
+#pragma unroll
+    for (int c = l; c < 2048; c += 256)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) a.y[((i64)m * 2048 + c) * 4 + i] = a.x[(at + (i >> 1) * a.gw + (i & 1)) * 2048 + c];
+}
+// What was seen takes the place of token embeddings.
+struct VPutArgs { const f32* x; f32* st; };
+KERNEL WG(256) void v_put(VPutArgs a) {
+    const int t = gid();
+#pragma unroll
+    for (int i = tid(); i < H; i += 256) {
+        const f32 v = a.x[(i64)t * H + i];
+        f32* st = a.st + (i64)t * 3 * H + i;
+        st[0] = st[H] = st[2 * H] = v;
+    }
+}

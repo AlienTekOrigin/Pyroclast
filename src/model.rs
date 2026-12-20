@@ -259,7 +259,7 @@ impl Draft {
 #[link(name = "kernel32")]
 extern "system" { fn VirtualAlloc(p: *mut u8, n: usize, kind: u32, prot: u32) -> *mut u8; }
 /// Page-locked host memory in one piece for the CPU; the GPU sees each of the `parts` at its own address.
-fn big_host(parts: usize, each: usize) -> Result<(*mut u8, Vec<Ptr>), String> {
+pub fn big_host(parts: usize, each: usize) -> Result<(*mut u8, Vec<Ptr>), String> {
     assert!(each % 4096 == 0);
     let n = parts * each;
     let p = unsafe { VirtualAlloc(std::ptr::null_mut(), n, 0x3000, 4) };

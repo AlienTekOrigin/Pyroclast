@@ -12,6 +12,8 @@ pub const TOOLS_END: u32 = 6;
 pub const RESULTS: u32 = 7;
 pub const RESULTS_END: u32 = 8;
 pub const CALLS: u32 = 9;
+pub const IMG: u32 = 10;
+pub const IMG_END: u32 = 13;
 pub const SYS: u32 = 17;
 pub const SYS_END: u32 = 18;
 pub const ARGS: u32 = 32;
@@ -51,6 +53,7 @@ impl Tokenizer {
     }
     pub fn bytes(&self, id: u32) -> &[u8] { self.bytes.get(id as usize).map_or(&[], |b| b) }
     pub fn is_special(&self, id: u32) -> bool { id < self.specials }
+    pub fn specials(&self) -> u32 { self.specials }
     fn cls(&self, c: char) -> u8 { if (c as u32) < 128 { self.ascii[c as usize] } else { class(c) } }
 
     pub fn encode(&self, text: &str) -> Vec<u32> {

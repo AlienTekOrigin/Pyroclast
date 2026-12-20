@@ -1,7 +1,9 @@
 // The OpenAI-compatible HTTP server. One thread owns the engine and answers one request after another; every connection has
 // its own thread that reads the request, builds the prompt and passes the answer on as it is written.
-use crate::engine::{Engine, Sampling};
+use crate::engine::{Engine, Penalty, Sampling};
+use crate::grammar::{Rules, Words};
 use crate::json::{q, J};
+use crate::picture::{Album, Picture};
 use crate::prompt::{self, Answer, Piece};
 use crate::tok::Tokenizer;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -26,9 +28,12 @@ pub struct Shared {
     connections: AtomicUsize,
     serial: AtomicU64,
     memory: Mutex<prompt::Memory>,
+    sees: AtomicBool, // there is a picture reader
+    album: Album,
+    words: OnceLock<Arc<Words>>,
 }
-struct Job { ids: Vec<u32>, base: usize, start: prompt::Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, max: usize, sp: Sampling, to: Sender<Event>, cancel: Arc<AtomicBool> }
-enum Event { Piece(Piece), Done(Report) }
+struct Job { ids: Vec<u32>, base: usize, start: prompt::Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, max: usize, sp: Sampling, rules: Option<Rules>, pictures: Vec<(usize, Arc<Picture>)>, to: Sender<Event>, cancel: Arc<AtomicBool> }
+enum Event { Piece(Piece), Done(Report), Failed(String) }
 #[derive(Clone)]
 struct Report { finish: &'static str, prompt: usize, cached: usize, written: usize, read_ms: f64, write_ms: f64 }
 impl Report {
@@ -53,7 +58,7 @@ pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job> }
 impl Server {
     /// Takes the ports. Requests that come in while the model is loading wait for it.
     pub fn open(ports: &[u16]) -> Result<Server, String> {
-        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), tokens: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default() });
+        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), tokens: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), album: Album::default(), words: OnceLock::new() });
         let (tx, jobs) = channel();
         // this PC only: nothing is reachable from the network
         let open = ports.iter().map(|&p| TcpListener::bind(("127.0.0.1", p)).map_err(|e| format!("port {p}: {e}"))).collect::<Result<Vec<_>, _>>()?;
@@ -70,14 +75,18 @@ impl Server {
     }
 
     /// Answers requests until the program is stopped.
-    pub fn run(self, mut e: Engine, tk: Tokenizer) {
+    pub fn run(self, mut e: Engine, tk: Tokenizer, eyes: Option<std::path::PathBuf>) {
+        self.shared.sees.store(eyes.is_some(), SeqCst);
         let tk = Arc::new(tk);
         self.shared.vram_experts.store(e.vram_experts(), SeqCst);
         let _ = self.shared.ready.set((tk.clone(), e.max_ctx()));
-        for job in self.jobs {
+        for mut job in self.jobs {
             if job.cancel.load(SeqCst) { continue; }
             e.cancel = job.cancel.clone();
             let t = Instant::now();
+            if !job.pictures.is_empty() { if let Err(x) = e.open_eyes(eyes.as_deref()) { println!("{} {x}", clock()); let _ = job.to.send(Event::Failed(x)); continue; } }
+            let seen = job.pictures.len();
+            e.pictures = std::mem::take(&mut job.pictures);
             e.split_at(job.base);
             let swapped = e.switch_to(&job.ids);
             let (cached, _) = e.prepare(&job.ids);
@@ -90,7 +99,7 @@ impl Server {
             let (mut wrote, mut said) = (vec![], (String::new(), String::new(), vec![]));
             {
                 let _d = Count::new(&self.shared.decoding);
-                e.generate(*job.ids.last().unwrap(), job.max, &job.sp, &mut |id| {
+                e.generate(*job.ids.last().unwrap(), job.max, &job.sp, job.rules.as_mut(), &mut |id| {
                     if n == 0 { first = Instant::now(); }
                     n += 1;
                     self.shared.tokens.fetch_add(1, Relaxed);
@@ -108,9 +117,10 @@ impl Server {
             *self.shared.last.lock().unwrap() = r.timings();
             self.shared.vram_experts.store(e.vram_experts(), SeqCst);
             let s = e.stats();
-            println!("{} read {} of {} tokens in {:.2} s{} | wrote {n} at {:.1} tok/s, {:.2} per pass, {:.0}% of experts in VRAM | {}", clock(), r.prompt - cached, r.prompt, read_ms / 1000.0,
+            println!("{} read {} of {} tokens in {:.2} s{} | wrote {n} at {:.1} tok/s, {:.2} per pass, {:.0}% of experts in VRAM{}{} | {}", clock(), r.prompt - cached, r.prompt, read_ms / 1000.0,
                 if swapped { " (conversation restored)" } else { "" }, n.saturating_sub(1) as f64 / (r.write_ms / 1000.0).max(1e-9), n as f64 / (s.passes - before.passes).max(1) as f64,
-                100.0 * (1.0 - (s.cold - before.cold) as f64 / (s.lookups - before.lookups).max(1) as f64), if job.cancel.load(SeqCst) { "cancelled" } else { finish });
+                100.0 * (1.0 - (s.cold - before.cold) as f64 / (s.lookups - before.lookups).max(1) as f64),
+                if seen > 0 { format!(" | {seen} picture(s)") } else { String::new() }, job.rules.as_ref().map_or(String::new(), |r| format!(" | JSON, {} tokens redrawn", r.redrawn)), if job.cancel.load(SeqCst) { "cancelled" } else { finish });
             let _ = job.to.send(Event::Done(r));
         }
     }
@@ -198,7 +208,7 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
             ("GET", "/health") => {
                 // `arch` and `shim` are what opencode's engine-switch plugin and engines\nemochonk.ps1 look for
                 let (status, ctx) = sh.ready.get().map_or(("loading", 0), |x| ("ok", x.1));
-                let b = format!("{{\"status\":\"{status}\",\"engine\":\"pyroclast\",\"arch\":\"nemochonk\",\"shim\":\"nemochonk-tools\",\"tools\":true,\"vision\":false,\"max_ctx\":{ctx},\"vram_experts\":{},\"total_experts\":{}}}", sh.vram_experts.load(SeqCst), crate::model::MOE * crate::model::EXPERTS);
+                let b = format!("{{\"status\":\"{status}\",\"engine\":\"pyroclast\",\"arch\":\"nemochonk\",\"shim\":\"nemochonk-tools\",\"tools\":true,\"vision\":{},\"max_ctx\":{ctx},\"vram_experts\":{},\"total_experts\":{}}}", sh.sees.load(SeqCst), sh.vram_experts.load(SeqCst), crate::model::MOE * crate::model::EXPERTS);
                 reply(&mut s, Some(&rq), 200, &b)?
             }
             ("GET", "/stats") => {
@@ -211,7 +221,7 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
             }
             ("GET", "/props") => {
                 let ctx = sh.ready.get().map_or(0, |x| x.1);
-                reply(&mut s, Some(&rq), 200, &format!("{{\"model_path\":\"{MODEL}\",\"total_slots\":1,\"default_generation_settings\":{{\"n_ctx\":{ctx}}},\"modalities\":{{\"vision\":false,\"audio\":false}}}}"))?
+                reply(&mut s, Some(&rq), 200, &format!("{{\"model_path\":\"{MODEL}\",\"total_slots\":1,\"default_generation_settings\":{{\"n_ctx\":{ctx}}},\"modalities\":{{\"vision\":{},\"audio\":false}}}}", sh.sees.load(SeqCst)))?
             }
             ("POST", "/chat/completions") => match chat(&mut s, &rq, sh, jobs)? { true => {} false => return Ok(()) },
             (_, "/health" | "/stats" | "/models" | "/props" | "/chat/completions") => reply(&mut s, Some(&rq), 405, &fail("invalid_request_error", "wrong method"))?,
@@ -226,22 +236,53 @@ fn number(b: &J, key: &str, d: f64, min: f64, max: f64) -> Result<f64, String> {
     v.num().filter(|x| (min..=max).contains(x)).ok_or_else(|| format!("'{key}' must be a number from {min} to {max}"))
 }
 
-fn plan(b: &J, tk: &Tokenizer, ctx: usize, memory: &Mutex<prompt::Memory>) -> Result<(prompt::Prompt, Sampling, Vec<String>, usize), (&'static str, String)> {
+/// The JSON the answer has to be: None = free text, Some(None) = any object, Some(schema).
+fn form(b: &J) -> Result<Option<Option<J>>, String> {
+    if b.get("grammar").is_some() { return Err("'grammar' is not supported: use response_format with a json_schema".into()); }
+    let Some(f) = b.get("response_format") else { return Ok(b.get("json_schema").map(|s| Some(s.clone()))) };
+    match f.get("type").and_then(|t| t.str()) {
+        Some("text") => Ok(None),
+        Some("json_object") => Ok(Some(f.get("schema").cloned())),
+        Some("json_schema") => f.get("json_schema").and_then(|s| s.get("schema")).or(f.get("schema")).map(|s| Some(Some(s.clone()))).ok_or_else(|| "response_format has no json_schema.schema".into()),
+        t => Err(format!("response_format '{}' is unknown: use text, json_object or json_schema", t.unwrap_or(""))),
+    }
+}
+
+type Plan = (prompt::Prompt, Sampling, Vec<String>, usize, Option<Rules>);
+fn plan(b: &J, tk: &Arc<Tokenizer>, ctx: usize, sh: &Shared) -> Result<Plan, (&'static str, String)> {
     let bad = |e: String| ("invalid_request_error", e);
     if b.get("n").and_then(|n| n.num()).is_some_and(|n| n != 1.0) { return Err(bad("only n = 1 is supported".into())); }
-    if b.get("response_format").and_then(|f| f.get("type")).and_then(|t| t.str()).is_some_and(|t| t != "text") { return Err(bad("response_format is not supported: the answer's form cannot be guaranteed".into())); }
+    let form = form(b).map_err(bad)?;
+    // `repeat_penalty` is llama.cpp's name and looks back 64 tokens, `repetition_penalty` is vLLM's and looks at everything
+    let all = b.get("repeat_penalty").is_none() && b.get("repetition_penalty").is_some();
+    let back = number(b, "repeat_last_n", if all { -1.0 } else { 64.0 }, -1.0, 1e9).map_err(bad)?;
+    let penalty = Penalty {
+        repeat: if back == 0.0 { 1.0 } else { number(b, if all { "repetition_penalty" } else { "repeat_penalty" }, 1.0, 0.1, 10.0).map_err(bad)? as f32 },
+        window: if back < 1.0 { 1 << 16 } else { (back as usize).min(1 << 16) },
+        frequency: number(b, "frequency_penalty", 0.0, -2.0, 2.0).map_err(bad)? as f32, presence: number(b, "presence_penalty", 0.0, -2.0, 2.0).map_err(bad)? as f32,
+    };
     let fresh = now().to_bits() ^ 0x5DEE_CE66_D1CE_4E5B;
     let sp = Sampling {
         temp: number(b, "temperature", 0.7, 0.0, 10.0).map_err(bad)? as f32, top_p: number(b, "top_p", 0.95, 0.0, 1.0).map_err(bad)?.max(1e-6) as f32,
         min_p: number(b, "min_p", 0.005, 0.0, 1.0).map_err(bad)? as f32, top_k: number(b, "top_k", 0.0, -1.0, 1e9).map_err(bad)?.max(0.0) as i32,
-        seed: b.get("seed").and_then(|s| s.num()).map_or(fresh, |s| s as i64 as u64),
+        seed: b.get("seed").and_then(|s| s.num()).map_or(fresh, |s| s as i64 as u64), penalty,
     };
     let stops: Vec<String> = match b.get("stop") { Some(J::Str(s)) => vec![s.clone()], Some(J::Arr(a)) => a.iter().filter_map(|s| s.str()).map(|s| s.to_string()).collect(), _ => vec![] };
-    let p = prompt::build(b, tk, &memory.lock().unwrap()).map_err(bad)?;
+    let look = |url: &str| sh.album.get(url);
+    let p = prompt::build(b, tk, &sh.memory.lock().unwrap(), if sh.sees.load(SeqCst) { Some(&look) } else { None }).map_err(bad)?;
+    let rules = match form {
+        // an answer that has to be a tool call is no JSON answer
+        Some(schema) if p.start == prompt::Start::Text => {
+            if b.get("messages").and_then(|m| m.arr().last()).is_some_and(|m| m.get("role").and_then(|r| r.str()) == Some("assistant")) { return Err(bad("response_format cannot be combined with an answer that is already begun".into())); }
+            let words = sh.words.get_or_init(|| Arc::new(Words::new(tk.clone()))).clone();
+            Some(Rules::new(schema.as_ref(), words, !p.ids.ends_with(&[crate::tok::THINK, crate::tok::THINK_END]), !p.tools.is_empty()).map_err(|e| bad(format!("response_format: {e}")))?)
+        }
+        _ => None,
+    };
     // room for at least a short answer; the wording is the one clients know from llama.cpp
     if p.ids.len() + 64 > ctx { return Err(("exceed_context_size_error", format!("request ({} tokens) exceeds the available context size ({ctx} tokens), try increasing it", p.ids.len()))); }
     let max = match b.get("max_completion_tokens").or(b.get("max_tokens")) { None => usize::MAX, Some(v) => v.num().filter(|&n| n >= 1.0).ok_or_else(|| bad("'max_tokens' must be at least 1".into()))? as usize };
-    Ok((p, sp, stops.into_iter().filter(|s| !s.is_empty()).collect(), max))
+    Ok((p, sp, stops.into_iter().filter(|s| !s.is_empty()).collect(), max, rules))
 }
 
 /// Returns whether the connection can be used again.
@@ -253,7 +294,7 @@ fn chat(s: &mut TcpStream, rq: &Request, sh: &Shared, jobs: &Sender<Job>) -> std
         if gone(s) { return Ok(false); }
         std::thread::sleep(Duration::from_millis(100));
     };
-    let (p, sp, stops, max) = match plan(&b, tk, *ctx, &sh.memory) { Ok(x) => x, Err((kind, e)) => { reply(s, Some(rq), 400, &fail(kind, &e))?; return Ok(rq.keep); } };
+    let (p, sp, stops, max, rules) = match plan(&b, tk, *ctx, sh) { Ok(x) => x, Err((kind, e)) => { reply(s, Some(rq), 400, &fail(kind, &e))?; return Ok(rq.keep); } };
     let id = format!("chatcmpl-pyro{:x}-{}", now() as u64, sh.serial.fetch_add(1, SeqCst));
     let made = now() as u64;
     let model = b.get("model").and_then(|m| m.str()).unwrap_or(MODEL).to_string();
@@ -261,7 +302,7 @@ fn chat(s: &mut TcpStream, rq: &Request, sh: &Shared, jobs: &Sender<Job>) -> std
     let cancel = Arc::new(AtomicBool::new(false));
     let (to, events) = channel();
     let stream = b.get("stream").is_some_and(|x| x.is_true());
-    if jobs.send(Job { ids: p.ids, base: p.base, start: p.start, stops, one_call, tools: p.tools, max, sp, to, cancel: cancel.clone() }).is_err() { reply(s, Some(rq), 500, &fail("engine_error", "the engine has stopped"))?; return Ok(false); }
+    if jobs.send(Job { ids: p.ids, base: p.base, start: p.start, stops, one_call, tools: p.tools, max, sp, rules, pictures: p.pictures, to, cancel: cancel.clone() }).is_err() { reply(s, Some(rq), 500, &fail("engine_error", "the engine has stopped"))?; return Ok(false); }
     let r = if stream { streamed(s, rq, &b, &events, &id, made, &model) } else { whole(s, rq, &events, &id, made, &model) };
     if !matches!(r, Ok(Some(_))) { cancel.store(true, SeqCst); } // the client left or cannot be written to
     r.map(|k| k.unwrap_or(false))
@@ -294,6 +335,7 @@ fn streamed(s: &mut TcpStream, rq: &Request, b: &J, ev: &Receiver<Event>, id: &s
                 Event::Piece(Piece::Think(t)) => o += &chunk(&format!("{{\"reasoning_content\":{}}}", q(&t)), "null", ""),
                 Event::Piece(Piece::Text(t)) => o += &chunk(&format!("{{\"content\":{}}}", q(&t)), "null", ""),
                 Event::Piece(Piece::Call { name, args }) => { o += &chunk(&format!("{{\"tool_calls\":[{}]}}", call_json(Some(n), id, n, &name, &args)), "null", ""); n += 1; }
+                Event::Failed(x) => { s.write_all(format!("{o}data: {}\n\n", fail("engine_error", &x)).as_bytes())?; return Ok(Some(false)); }
                 Event::Done(r) => {
                     o += &chunk("{}", &q(r.finish), &format!(",\"timings\":{}", r.timings()));
                     if b.get("stream_options").and_then(|x| x.get("include_usage")).is_some_and(|x| x.is_true()) { o += &format!("data: {head},\"choices\":[],\"usage\":{}}}\n\n", r.usage()); }
@@ -317,6 +359,7 @@ fn whole(s: &mut TcpStream, rq: &Request, ev: &Receiver<Event>, id: &str, made: 
             Some(Event::Piece(Piece::Think(t))) => think += &t,
             Some(Event::Piece(Piece::Text(t))) => text += &t,
             Some(Event::Piece(Piece::Call { name, args })) => calls.push(call_json(None, id, calls.len(), &name, &args)),
+            Some(Event::Failed(x)) => { reply(s, Some(rq), 500, &fail("engine_error", &x))?; return Ok(Some(rq.keep)); }
             Some(Event::Done(r)) => {
                 let mut m = format!("{{\"role\":\"assistant\",\"content\":{}", if text.is_empty() && !calls.is_empty() { "null".into() } else { q(&text) });
                 if !think.is_empty() { m += &format!(",\"reasoning_content\":{}", q(&think)); }

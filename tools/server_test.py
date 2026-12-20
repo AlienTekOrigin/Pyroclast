@@ -1,5 +1,5 @@
 """Tests a running Pyroclast server from outside, the way opencode uses it. Prints one line per check."""
-import http.client, json, socket, sys, threading, time, urllib.error, urllib.request
+import base64, http.client, json, socket, struct, sys, threading, time, urllib.error, urllib.request, zlib
 
 B = "http://127.0.0.1:8083"
 bad = 0
@@ -78,12 +78,65 @@ c, r = post({"messages": [u("Count from 1 to 50, separated by spaces.")], "stop"
 check("stop string", r["choices"][0]["message"]["content"].rstrip().endswith("11") and r["choices"][0]["finish_reason"] == "stop", r["choices"][0]["message"]["content"][-12:])
 c, r = post({"messages": [u("Tell me a story.")], "max_tokens": 20})
 check("length limit", r["choices"][0]["finish_reason"] == "length" and r["usage"]["completion_tokens"] == 20)
-check("wrong requests get error 400", [post(x)[0] for x in ({}, {"messages": []}, {"messages": [u("x")], "temperature": "hot"}, {"messages": [{"role": "alien", "content": "x"}]}, {"messages": [u("x")], "n": 2}, {"messages": [u("x")], "response_format": {"type": "json_object"}})] == [400] * 6)
+check("wrong requests get error 400", [post(x)[0] for x in ({}, {"messages": []}, {"messages": [u("x")], "temperature": "hot"}, {"messages": [{"role": "alien", "content": "x"}]}, {"messages": [u("x")], "n": 2}, {"messages": [u("x")], "response_format": {"type": "xml"}},
+    {"messages": [u("x")], "response_format": {"type": "json_schema", "json_schema": {"schema": {"type": "array", "uniqueItems": True}}}}, {"messages": [u("x")], "frequency_penalty": 9})] == [400] * 8)
 check("web pages from elsewhere are refused", post({"messages": [u("x")]}, {"Origin": "https://example.com"})[0] == 403 and post({"messages": [u("x")]}, {"Host": "evil.example"})[0] == 403)
 c, r = post({"messages": [u("word " * 600000)]})
 check("too long a prompt", c == 400 and "exceeds the available context size" in r["error"]["message"], r["error"]["message"][:80])
-c, r = post({"messages": [{"role": "user", "content": [{"type": "text", "text": "What is in the picture?"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}], "temperature": 0})
-check("a picture gives an honest answer, not an error", c == 200, r["choices"][0]["message"]["content"][:110].replace("\n", " "))
+# answers that must be JSON
+text = lambda r: r["choices"][0]["message"]["content"]
+def form(schema): return {"type": "json_schema", "json_schema": {"name": "x", "strict": True, "schema": schema}}
+def fits(v, s):
+    """Just enough of JSON Schema for the schemas below."""
+    if "enum" in s: return v in s["enum"]
+    t = s["type"]
+    if t == "object": return isinstance(v, dict) and all(k in v for k in s["required"]) and all(k in s["properties"] and fits(x, s["properties"][k]) for k, x in v.items())
+    if t == "array": return isinstance(v, list) and s.get("minItems", 0) <= len(v) <= s.get("maxItems", 1e9) and all(fits(x, s["items"]) for x in v)
+    if t == "string": return isinstance(v, str) and len(v) <= s.get("maxLength", 1e9)
+    return isinstance(v, int if t == "integer" else (int, float)) and s.get("minimum", -1e99) <= v <= s.get("maximum", 1e99)
+person = {"type": "object", "properties": {"name": {"type": "string"}, "age": {"type": "integer"}, "city": {"type": "string"}}, "required": ["name", "age", "city"], "additionalProperties": False}
+odd = {"type": "object", "properties": {"mood": {"enum": ["calm", "wild"]}, "score": {"type": "number", "minimum": 0.5, "maximum": 2}, "lines": {"type": "array", "minItems": 3, "maxItems": 4, "items": {"type": "string", "maxLength": 25}}, "year": {"type": "integer", "minimum": 1990, "maximum": 1999}}, "required": ["mood", "score", "lines", "year"], "additionalProperties": False}
+c, r = post({"messages": [u("Ada Lovelace was 36 years old and lived in London. Put that into the fields name, age and city.")], "temperature": 0, "response_format": form(person)})
+check("JSON by a schema", c == 200 and json.loads(text(r)) == {"name": "Ada Lovelace", "age": 36, "city": "London"}, text(r).replace("\n", " "))
+out = []
+for i, (t, e) in enumerate([(0, "none"), (0.7, "none"), (1.0, "low"), (1.5, "none"), (0.7, "low")]):
+    s = stream({"messages": [u("Write a short poem about the sea. No JSON, just the poem!")], "temperature": t, "seed": i, "reasoning_effort": e, "response_format": form(odd), "max_tokens": 3000})
+    try: v = json.loads(s["text"])
+    except ValueError: v = None
+    out.append(v is not None and fits(v, odd) and s["finish"] == "stop" and (e == "none") == (not s["think"]))
+check("the schema holds even against the wish for a poem", all(out), s["text"].replace("\n", " ")[:150])
+c, r = post({"messages": [u("List three fruits with their colours.")], "temperature": 0.7, "seed": 5, "response_format": {"type": "json_object"}})
+check("any JSON object", c == 200 and isinstance(json.loads(text(r)), dict), text(r).replace("\n", " ")[:100])
+s = stream({"messages": [u("What is the weather in Oslo? Use the tool.")], "tools": T, "temperature": 0, "response_format": form(person)})
+check("a tool call is still possible instead", s["finish"] == "tool_calls" and json.loads(s["calls"][0]["function"]["arguments"]) == {"city": "Oslo"})
+
+# penalties
+echo = {"messages": [u("Write the word echo 150 times, separated by spaces. Nothing else.")], "temperature": 0, "max_tokens": 200, "reasoning_effort": "none"}
+n = {k: text(post({**echo, **x})[1]).split().count("echo") for k, x in {"none": {}, "zero": {"frequency_penalty": 0, "repeat_penalty": 1}, "frequency": {"frequency_penalty": 1.5}, "presence": {"presence_penalty": 2}, "repeat": {"repeat_penalty": 1.8}, "vllm": {"repetition_penalty": 1.8}}.items()}
+check("penalties stop repetition, zero changes nothing", n["none"] == n["zero"] > 80 and n["frequency"] < 60 and n["repeat"] < 60 and n["vllm"] < 60, str(n))
+
+# pictures
+def picture(w, h, colour):
+    rows = b"".join(b"\0" + b"".join(bytes(colour(x, y)) for x in range(w)) for y in range(h))
+    part = lambda k, d: struct.pack(">I", len(d)) + k + d + struct.pack(">I", zlib.crc32(k + d))
+    return {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + part(b"IDAT", zlib.compress(rows)) + part(b"IEND", b"")).decode()}}
+say = lambda *p: {"role": "user", "content": [{"type": "text", "text": x} if isinstance(x, str) else x for x in p]}
+RED, BLUE, GREEN, WHITE = (220, 20, 20), (20, 20, 220), (20, 160, 40), (255, 255, 255)
+if h["vision"]:
+    halves = picture(280, 280, lambda x, y: RED if x < 140 else BLUE)
+    disc = picture(280, 280, lambda x, y: GREEN if (x - 140) ** 2 + (y - 140) ** 2 < 8100 else WHITE)
+    ask1 = say(halves, "Which colour is the left half and which the right half? Answer as: left, right")
+    a = stream({"messages": [ask1], "temperature": 0}); t = a["text"].lower()
+    check("sees a picture", "red" in t and "blue" in t and t.index("red") < t.index("blue"), f"{a['usage']['prompt_tokens']} tokens in {a['timings']['prompt_ms']:.0f} ms: " + a["text"][:80].replace("\n", " "))
+    a2 = stream({"messages": [ask1, {"role": "assistant", "content": a["text"], "reasoning_content": a["think"]}, u("And which colour is missing to have red, green and blue?")], "temperature": 0})
+    check("goes on talking about a picture without reading it again", "green" in a2["text"].lower() and unread(a2) < 40, f"read {unread(a2)} of {a2['usage']['prompt_tokens']} tokens")
+    b = stream({"messages": [say(disc, "Which shape and colour is in the picture?")], "temperature": 0}); t = b["text"].lower()
+    check("another picture of the same size is not mixed up with it", "green" in t and ("circle" in t or "disc" in t or "dot" in t), b["text"][:80].replace("\n", " "))
+    both = stream({"messages": [say("First:", halves, "Second:", disc, "In which of the two pictures, first or second, is there something round? One word.")], "temperature": 0})
+    check("two pictures in one message", "second" in both["text"].lower(), both["text"][:60])
+    s = stream({"messages": [u("Take a screenshot with the tool."), {"role": "assistant", "tool_calls": [{"id": "s1", "type": "function", "function": {"name": "screenshot", "arguments": "{}"}}]}, {"role": "tool", "tool_call_id": "s1", "content": [{"type": "text", "text": "Done."}, disc]}, u("Which colour is the shape on it? One word.")], "temperature": 0})
+    check("a picture from a tool", "green" in s["text"].lower(), s["text"][:60])
+check("damaged pictures and links get error 400", not h["vision"] or [post({"messages": [say({"type": "image_url", "image_url": {"url": x}}, "?")]})[0] for x in ("data:image/png;base64,AAAA", "https://example.com/a.png")] == [400] * 2)
 
 # a client that leaves: while writing, and while a long prompt is read
 def leave(body, wait):

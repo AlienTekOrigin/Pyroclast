@@ -7,10 +7,11 @@ See [README.md](README.md) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 Layout:
 
 - `src/main.rs` commands: `serve`, `chat`, `bench`, `logits`, `check`, `same`, `tune`, `profile`,
-  `tokens`, `probe`, `prompt`
+  `tokens`, `see`, `probe`, `prompt`
 - `src/engine.rs` the engine (prefill/decode, expert cache, draft guessing); `src/model.rs` shapes and weight loading
 - `src/server.rs` OpenAI-compatible HTTP server (`/v1/chat/completions`, `/health`, `/stats`, `/props`);
   `src/prompt.rs` chat layout and tool calls; `src/tok.rs` tokenizer; `src/json.rs` JSON
+- `src/grammar.rs` answers that must be JSON (schema to byte rules); `src/picture.rs` pictures: opening, cutting up, the picture reader
 - `kernels/engine.cpp`, `kernels/probe.cpp` HIP kernels for gfx1100, compiled by `build.rs` with the
   ROCm 10.2 in `..\rocm-10.2` (override with `PYROCLAST_ROCM`)
 - `tools/server_test.py` checks a running server from outside; `tools/bench.py` the standard benchmark

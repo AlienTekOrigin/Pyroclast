@@ -6,8 +6,11 @@
 //
 // VRAM arena:  [expert slots ->            <- KV blocks of 4096 positions]
 use crate::cpu::{self, Pool, SLOT};
+use crate::grammar::Rules;
 use crate::hip::{self, Event, Kernel, Module, Ptr, Stream};
 use crate::model::*;
+use crate::picture::{Eyes, Picture};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -57,6 +60,7 @@ const CPU_TASKS: usize = 24576; // routed pairs the CPU may take per layer pass
 #[repr(C)] #[derive(Clone, Copy)] struct SampleA { logits: Ptr, red: Ptr, list: Ptr, token: Ptr, out: Ptr, seq: u32, mode: i32, top_k: i32, inv_temp: f32, top_p: f32, min_p: f32, u: f32 }
 
 #[repr(C)] #[derive(Clone, Copy)] struct Norm { x: Ptr, u1: Ptr, u2: Ptr, n1: Ptr, o1: Ptr, n2: Ptr, o2: Ptr, xs: i32, os: i32, eps: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct Adjust { logits: Ptr, list: Ptr, n: i32, rep: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct TokenA { token: Ptr, v: u32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Guess { logits: Ptr, red: Ptr, token: Ptr, host: Ptr, n: i32 }
 
@@ -67,7 +71,7 @@ macro_rules! kernels { ($($n:ident)*) => { #[derive(Clone, Copy)] struct Kernels
 kernels! {
     d_wide p_wide d_embed d_route d_table
     d_merge d_gdp p_gemm p_gemm_act p_gate p_route p_expert1 p_expert2 p_merge p_conv p_gdp p_gdp_norm d_attn_prep p_attn_prep d_idx_norm
-    p_idx_norm p_idx_score a_dot a_soft a_val d_attn_sum p_attn_sum t_hist t_pick t_count t_emit s_max s_gum s_sum s_pick d_token
+    p_idx_norm p_idx_score a_dot a_soft a_val d_attn_sum p_attn_sum t_hist t_pick t_count t_emit v_put s_adjust s_max s_gum s_sum s_pick d_token
     d_copy d_flag m_norm m_sum m_pick
 }
 
@@ -148,7 +152,46 @@ impl Parked {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Sampling { pub temp: f32, pub top_p: f32, pub min_p: f32, pub top_k: i32, pub seed: u64 }
+pub struct Sampling { pub temp: f32, pub top_p: f32, pub min_p: f32, pub top_k: i32, pub seed: u64, pub penalty: Penalty }
+/// `repeat` divides the score of every token among the last `window` ones, the question included; `frequency` (times how often)
+/// and `presence` are subtracted for tokens of the answer.
+#[derive(Clone, Copy, Debug)]
+pub struct Penalty { pub repeat: f32, pub window: usize, pub frequency: f32, pub presence: f32 }
+impl Default for Penalty { fn default() -> Penalty { Penalty { repeat: 1.0, window: 64, frequency: 0.0, presence: 0.0 } } }
+const PENALIZED: usize = 1 << 16; // most tokens the penalties can cover
+/// What the penalties count. Control tokens are exempt: an answer must be able to end.
+struct Repeats { p: Penalty, free: u32, text: Vec<u32>, near: HashMap<u32, u32>, said: HashMap<u32, u32> }
+impl Repeats {
+    fn new(p: Penalty, free: u32, text: Vec<u32>) -> Option<Repeats> {
+        if p.repeat == 1.0 && p.frequency == 0.0 && p.presence == 0.0 { return None; }
+        let mut r = Repeats { p, free, near: HashMap::new(), said: HashMap::new(), text };
+        for i in r.text.len().saturating_sub(p.window)..r.text.len() { *r.near.entry(r.text[i]).or_insert(0) += 1; }
+        Some(r)
+    }
+    fn less(m: &mut HashMap<u32, u32>, t: u32) { if let Some(n) = m.get_mut(&t) { *n -= 1; if *n == 0 { m.remove(&t); } } }
+    fn push(&mut self, t: u32) {
+        self.text.push(t);
+        *self.said.entry(t).or_insert(0) += 1;
+        *self.near.entry(t).or_insert(0) += 1;
+        if self.text.len() > self.p.window { Self::less(&mut self.near, self.text[self.text.len() - 1 - self.p.window]); }
+    }
+    fn pop(&mut self) {
+        let t = self.text.pop().unwrap();
+        Self::less(&mut self.said, t);
+        Self::less(&mut self.near, t);
+        if self.text.len() >= self.p.window { *self.near.entry(self.text[self.text.len() - self.p.window]).or_insert(0) += 1; }
+    }
+    /// Entries for the kernel s_adjust; every token at most once.
+    fn list(&self, out: &mut [[u32; 2]]) -> usize {
+        let usual = |t: u32| t >= self.free && (t as usize) < VOCAB;
+        let less = |n: u32| self.p.frequency * n as f32 + self.p.presence;
+        let said = self.said.iter().filter(|x| usual(*x.0)).map(|(&t, &n)| [t | if self.p.repeat != 1.0 && self.near.contains_key(&t) { 1 << 31 } else { 0 }, less(n).to_bits()]);
+        let near = self.near.keys().filter(|t| self.p.repeat != 1.0 && usual(**t) && !self.said.contains_key(t)).map(|&t| [t | 1 << 31, 0]);
+        let mut n = 0;
+        for (o, e) in out.iter_mut().zip(said.chain(near)) { *o = e; n += 1; }
+        n
+    }
+}
 
 pub struct Options { pub chunk: usize, pub reserve: f64, pub threads: usize, pub ctx: usize, pub swaps: usize, pub checkpoints: usize, pub park: usize, pub guess: usize, pub copy: usize, pub bar: f32, pub memory: f32, pub profile: Option<std::path::PathBuf> }
 
@@ -208,6 +251,11 @@ pub struct Engine {
     h_table: *mut i32,
     flag: *mut AtomicU32,
     flag_seq: u32,
+    h_adjust: *mut [u32; 2], // VT lists of PENALIZED entries; allocated when first needed
+    adjust: [usize; VT],     // their lengths for the next pass
+    pub free: u32,           // tokens below this one are control tokens
+    pub pictures: Vec<(usize, Arc<Picture>)>, // of the next prompt, with the positions they start at
+    eyes: Option<Eyes>,
     cpu_part: Vec<f32>,
     cpu_lat: Vec<f32>,
     pub opt: Options,
@@ -217,6 +265,8 @@ unsafe impl Send for Engine {}
 
 fn p<T>(x: *mut T) -> Ptr { x as Ptr }
 fn groups(n: usize, per: usize) -> u32 { n.div_ceil(per) as u32 }
+/// The token itself, or [IMG] for a stand-in that only marks a part of a picture.
+fn word(t: u32) -> u32 { if (t as usize) < VOCAB { t } else { crate::tok::IMG } }
 fn bin(p: f32) -> usize { ((p * 10.0) as usize).min(9) }
 /// Spins until `f` turns true; gives the core away if it takes long.
 fn spin(f: impl Fn() -> bool) {
@@ -272,6 +322,7 @@ impl Engine {
             step: 0, ev: (0..8).map(|_| Event::new()).collect(), half_done: [Event::new(), Event::new()], swap: Swap::Idle, swap_ev: Event::new(), moving: vec![], half_ready: [Event::new(), Event::new()],
             h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * L * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * L * 4) as _,
             h_groups: co(1 << 20) as _, h_tasks: co(c * KX * 4 + 4096) as _, h_table: co(ALL * 4) as _, flag: co(4096) as _, flag_seq: 0,
+            h_adjust: std::ptr::null_mut(), adjust: [0; VT], free: 0, pictures: vec![], eyes: None,
             cpu_part: vec![0.0; CPU_TASKS * L], cpu_lat: vec![0.0; c * L], opt, times: [0.0; 6], m: Arc::new(m),
         };
         e.spare = (0..e.opt.checkpoints).map(|_| hip::host_alloc(STATE, false)).collect();
@@ -549,6 +600,7 @@ impl Engine {
                     logits: lg, red: sc.red, list: sc.list, token: sc.token + (t * 4) as Ptr, out: p(self.out_at(step, t) as *mut Out), seq: step as u32 + 1, mode,
                     top_k: sp.top_k, inv_temp: if sp.temp > 0.0 { 1.0 / sp.temp } else { 1.0 }, top_p: sp.top_p, min_p: sp.min_p, u: us[t],
                 };
+                if self.adjust[t] > 0 { s.launch(k.s_adjust, (groups(self.adjust[t], 64), 1), 64, &Adjust { logits: lg, list: p(self.h_adjust) + (t * PENALIZED * 8) as Ptr, n: self.adjust[t] as i32, rep: sp.penalty.repeat }); }
                 s.launch(k.s_max, (64, 1), 256, &a);
                 match mode {
                     0 => { s.launch(k.s_sum, (64, 1), 256, &a); self.top(lg, sc.list, VOCAB, VOCAB, 0, 1); }
@@ -643,7 +695,7 @@ impl Engine {
     fn new_pairs(&self, input: u32) -> usize {
         let c = self.last_n;
         unsafe {
-            for i in 1..c { *self.h_ids.add(i - 1) = self.tokens[self.tokens.len() - c + i]; }
+            for i in 1..c { *self.h_ids.add(i - 1) = word(self.tokens[self.tokens.len() - c + i]); }
             *self.h_ids.add(c - 1) = input;
         }
         c
@@ -674,17 +726,23 @@ impl Engine {
     /// Without a guess, single tokens are queued ahead of the GPU. When earlier text suggests how it goes on, one pass
     /// checks up to three guessed tokens together with the real one. The model draws its own token at every position;
     /// a guess only counts if it is that very token, so guessing changes the speed and never the text.
-    pub fn generate(&mut self, first: u32, max: usize, sp: &Sampling, f: &mut dyn FnMut(u32) -> bool) {
+    ///
+    /// `rules` limit the answer: a drawn token they forbid is drawn again among the allowed ones. That gives every token the
+    /// same chance as if the forbidden ones had been taken out at once, but costs time only when it happens.
+    pub fn generate(&mut self, first: u32, max: usize, sp: &Sampling, mut rules: Option<&mut Rules>, f: &mut dyn FnMut(u32) -> bool) {
         // one random number per position, so the text does not depend on how it was cut into passes
-        let seed = sp.seed;
-        let uniform = |pos: usize| {
+        let uniform = |seed: u64, pos: usize| {
             let mut x = (seed ^ 0x9E37_79B9_7F4A_7C15).wrapping_add((pos as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
             x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
             x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
             (((x ^ (x >> 31)) >> 40) as f32 + 0.5) / 16777216.0
         };
+        let (again, uniform) = (|pos: usize| uniform(sp.seed ^ 0xA5A5_5A5A_C3C3_3C3C, pos), |pos: usize| uniform(sp.seed, pos));
         let max = max.min(self.max_ctx().saturating_sub(self.tokens.len() + VT));
         if max == 0 { return; }
+        self.adjust = [0; VT];
+        let mut repeats = Repeats::new(sp.penalty, self.free, self.tokens.iter().copied().chain([first]).collect());
+        if repeats.is_some() && self.h_adjust.is_null() { self.h_adjust = hip::host_alloc(VT * PENALIZED * 8, true) as _; }
         let most = if self.opt.guess == 0 { 0 } else { self.opt.copy.clamp(self.opt.guess.min(DRAFTS), VT - 1) };
         if most > 0 { self.look.start(&self.tokens, first); }
         self.service(true);
@@ -718,11 +776,15 @@ impl Engine {
                     self.fit_kv(pos + n);
                     self.swap_in(sent, seen);
                     let us: Vec<f32> = (0..n).map(|t| uniform(pos + t)).collect();
+                    if let Some(r) = &mut repeats { self.penalize(r, &guess); }
                     self.pass(ids, pos, n, Some((sp, &us)), false);
                     sent += 1;
                     let (mut used, mut stop) = (0, false);
                     for t in 0..n {
-                        let tok = self.drawn(step, t).unwrap_or_else(|| { self.main.sync(); pick(&self.read_logits(self.logits_at(step, n, t)), sp, us[t]) });
+                        let drawn = self.drawn(step, t);
+                        let tok = match drawn { Some(x) if rules.as_mut().is_none_or(|r| r.allows(x)) => x, _ => self.redraw(self.logits_at(step, n, t), sp, rules.as_deref_mut(), if drawn.is_some() { again(pos + t) } else { us[t] }) };
+                        if let Some(r) = &mut rules { r.take(tok); }
+                        if let Some(r) = &mut repeats { r.push(tok); }
                         self.tokens.push(input);
                         used += 1;
                         got += 1;
@@ -754,11 +816,12 @@ let ms = (t0.elapsed().as_secs_f32() * 1000.0).min(40.0);
                 hold = false;
             }
             if !on_gpu { self.set_token(input); on_gpu = true; }
-            while ahead < 1 + AHEAD as usize && got + ahead < max && !(hold && ahead > 0) {
+            while ahead < 1 + if repeats.is_some() { 0 } else { AHEAD as usize } && got + ahead < max && !(hold && ahead > 0) {
                 let pos = self.tokens.len() + ahead;
                 self.fit_kv(pos + 1);
                 self.swap_in(sent, seen);
                 let u = uniform(pos);
+                if let Some(r) = &mut repeats { self.penalize(r, &[]); }
                 let t = Instant::now();
                 self.pass(self.sc.token, pos, 1, Some((sp, &[u])), false);
                 { let mut l = self.svc.line.lock().unwrap(); l.launch += t.elapsed().as_secs_f64(); l.launches += 1; }
@@ -772,10 +835,9 @@ let ms = (t0.elapsed().as_secs_f32() * 1000.0).min(40.0);
             got += 1;
             ahead -= 1;
             seen += 1;
-            input = drawn.unwrap_or_else(|| {
+            input = drawn.filter(|&x| rules.as_mut().is_none_or(|r| r.allows(x))).unwrap_or_else(|| {
                 // Finish the queue, drop the run-ahead and draw on the CPU.
-                self.main.sync();
-                let t = pick(&self.read_logits(self.logits_at(step, 1, 0)), sp, uniform(pos));
+                let t = self.redraw(self.logits_at(step, 1, 0), sp, rules.as_deref_mut(), if drawn.is_some() { again(pos) } else { uniform(pos) });
                 self.ring = (self.ring + RING - ahead) % RING;
                 self.wait_service();
                 self.finish_swap();
@@ -785,6 +847,8 @@ let ms = (t0.elapsed().as_secs_f32() * 1000.0).min(40.0);
                 on_gpu = false;
                 t
             });
+            if let Some(r) = &mut rules { r.take(input); }
+            if let Some(r) = &mut repeats { r.push(input); }
             { let mut g = self.svc.cache.lock().unwrap(); g.1.passes += 1; }
             if most > 0 { self.look.push(input); 
                 let now = last.elapsed().as_secs_f32() * 1000.0;
@@ -806,6 +870,23 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         self.wait_service();
         self.finish_swap();
         self.service(false);
+    }
+    /// Writes the penalty lists of the next pass: for each position as if the guesses before it were right. If one is not,
+    /// nothing drawn after it counts anyway.
+    fn penalize(&mut self, r: &mut Repeats, guess: &[u32]) {
+        self.adjust = [0; VT];
+        for t in 0..=guess.len() {
+            if t > 0 { r.push(guess[t - 1]); }
+            self.adjust[t] = r.list(unsafe { std::slice::from_raw_parts_mut(self.h_adjust.add(t * PENALIZED), PENALIZED) });
+        }
+        for _ in guess { r.pop(); }
+    }
+    /// Draws on the CPU: when the GPU could not, or drew a token that the rules forbid.
+    fn redraw(&self, from: Ptr, sp: &Sampling, rules: Option<&mut Rules>, u: f32) -> u32 {
+        self.main.sync();
+        let mut l = self.read_logits(from);
+        if let Some(r) = rules { r.mask(&mut l); }
+        pick(&l, sp, u)
     }
     /// Before a pass with guesses from the text: the draft head still has to see the pairs of the last pass.
     fn draft_catch_up(&mut self, input: u32) {
@@ -1172,10 +1253,39 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         }
         let reused = self.tokens.len();
         let rest = &ids[reused..want];
-        if rest.len() <= 4 { self.fit_kv(want + 1); if !rest.is_empty() { self.feed(rest, 1, None); } } else { self.prefill(rest, None); }
+        for (at, p) in self.pictures.clone() { if at < want && at + p.tokens() > reused && p.seen().is_none() && !self.cancel.load(Relaxed) { self.read_picture(&p); } }
+        if rest.len() <= 4 && rest.iter().all(|&t| word(t) == t) { self.fit_kv(want + 1); if !rest.is_empty() { self.feed(rest, 1, None); } } else { self.prefill(rest, None); }
         self.splits.clear();
         self.mark(false);
         (reused, rest.len())
+    }
+    /// Loads the picture reader into RAM if it is not there yet. Needed before a prompt with pictures.
+    pub fn open_eyes(&mut self, file: Option<&std::path::Path>) -> Result<(), String> {
+        if self.eyes.is_none() { self.eyes = Some(Eyes::load(file.ok_or("there is no picture reader")?)?); }
+        Ok(())
+    }
+    /// Some experts give way while the picture is read; reading the prompt right after brings them back.
+    fn read_picture(&mut self, p: &Picture) {
+        let (pos, size) = (self.tokens.len(), Eyes::room(p));
+        self.main.sync();
+        self.room(pos, size);
+        self.eyes.as_ref().expect("open_eyes comes first").read(p, self.kv_end - (pos.div_ceil(KV_POS).max(1) * KV_BLOCK + size) as Ptr, self.main, self.copy);
+    }
+    /// Puts what the picture reader saw where the embeddings of the pictures' tokens would be, in a chunk from `pos` on.
+    fn place_pictures(&self, pos: usize, t: usize) {
+        let rows = t.next_multiple_of(SUB).min(self.opt.chunk) / 2; // fit into sc.um
+        for (at, p) in &self.pictures {
+            let (mut i, end) = (pos.max(*at), (pos + t).min(at + p.tokens()));
+            while i < end {
+                let n = rows.min(end - i);
+                let seen = &p.seen().expect("read before the prompt")[(i - at) * H..];
+                self.main.sync(); // the piece before has left sc.um
+                self.main.copy_h2d(self.sc.um, seen.as_ptr() as _, n * H * 4);
+                #[repr(C)] #[derive(Clone, Copy)] struct Put { x: Ptr, st: Ptr }
+                self.main.launch(self.k.v_put, (n as u32, 1), 256, &Put { x: self.sc.um, st: self.sc.st + ((i - pos) * 3 * H * 4) as Ptr });
+                i += n;
+            }
+        }
     }
     /// Keeps a checkpoint at this position of the next prompt: a point where other conversations are likely to branch off.
     pub fn split_at(&mut self, pos: usize) { if pos >= 1024 { self.splits.push(pos); } }
@@ -1340,8 +1450,9 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         let k = self.k;
         let s = self.main;
         let eps = m.eps;
-        unsafe { std::ptr::copy_nonoverlapping(ids.as_ptr(), self.h_ids, t) };
+        for (i, &id) in ids.iter().enumerate() { unsafe { *self.h_ids.add(i) = word(id) }; }
         s.launch(k.d_embed, (t as u32, 1), 96, &Embed { table: m.embed_dev, ids: p(self.h_ids), st: self.sc.st });
+        self.place_pictures(pos, t);
         let (r1, r2) = self.next_reads(&m, 0);
         self.wide(k.p_wide, t, None, r1, r2);
         let ring0 = self.ring;
@@ -1632,10 +1743,11 @@ fn read_profile(p: &std::path::Path) -> Option<Vec<f32>> {
     Some(out)
 }
 
-/// Sampling on the CPU from full logits: only for nuclei wider than 2048 tokens.
+/// Sampling on the CPU from full logits: for nuclei wider than 2048 tokens and for answers with rules.
 fn pick(lg: &[f32], sp: &Sampling, u: f32) -> u32 {
     let m = lg.iter().copied().fold(f32::MIN, f32::max);
-    let mut v: Vec<(f32, u32)> = lg.iter().enumerate().map(|(i, &x)| (((x - m) / sp.temp).exp(), i as u32)).collect();
+    if sp.temp <= 0.0 { return lg.iter().position(|&x| x == m).unwrap_or(0) as u32; }
+    let mut v: Vec<(f32, u32)> = lg.iter().enumerate().filter(|x| *x.1 > f32::NEG_INFINITY).map(|(i, &x)| (((x - m) / sp.temp).exp(), i as u32)).collect();
     v.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     let z: f64 = v.iter().map(|x| x.0 as f64).sum();
     let mut cum = 0f64;
@@ -1688,11 +1800,41 @@ impl Lookup {
         // each further token only as long as the chance that all before it are right pays for its work
         let (mut n, mut all) = (0, self.rate[self.class]);
         while n < most && (n < DRAFTS || all > 0.35) { n += 1; all *= self.rate[self.class]; }
-        self.hist[at..(at + n).min(self.hist.len())].to_vec()
+        self.hist[at..(at + n).min(self.hist.len())].iter().copied().take_while(|&t| word(t) == t).collect()
     }
     /// `news`: the tokens that really came next.
     fn learn(&mut self, guess: &[u32], news: &[u32]) {
         let r = &mut self.rate[self.class];
         for (g, t) in guess.iter().zip(news) { *r += 0.06 * ((g == t) as u32 as f32 - *r); if g != t { break; } }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn lists(r: &Repeats) -> Vec<[u32; 2]> { let mut v = vec![[0; 2]; 100]; let n = r.list(&mut v); v.truncate(n); v.sort(); v }
+    #[test] fn penalties_follow_the_text() {
+        let p = Penalty { repeat: 1.2, window: 3, frequency: 0.5, presence: 0.25 };
+        assert!(Repeats::new(Penalty::default(), 1000, vec![5000]).is_none());
+        let mut r = Repeats::new(p, 1000, vec![5000, 5001, 5002, 4]).unwrap();
+        let near = |t: u32| t | 1 << 31;
+        assert_eq!(lists(&r), vec![[near(5001), 0], [near(5002), 0]]); // 4 is a control token, 5000 too long ago
+        let start = lists(&r);
+        for t in [6000, 6000, 5002] { r.push(t); }
+        assert_eq!(lists(&r), vec![[near(5002), 0.75f32.to_bits()], [near(6000), 1.25f32.to_bits()]]);
+        r.push(7000); r.push(7001);
+        assert_eq!(lists(&r), vec![[6000, 1.25f32.to_bits()], [near(5002), 0.75f32.to_bits()], [near(7000), 0.75f32.to_bits()], [near(7001), 0.75f32.to_bits()]]);
+        for _ in 0..5 { r.pop(); }
+        assert_eq!(lists(&r), start);
+    }
+    #[test] fn forbidden_tokens_are_never_picked() {
+        let mut l = vec![f32::NEG_INFINITY; 50];
+        (l[7], l[9]) = (1.0, 0.5);
+        for (temp, top_p) in [(0.0, 1.0), (1.0, 1.0), (0.7, 0.95)] {
+            for u in [0.0, 0.3, 0.6, 0.999_999_9, 1.0] {
+                let t = pick(&l, &Sampling { temp, top_p, min_p: 0.0, top_k: 0, seed: 0, penalty: Penalty::default() }, u);
+                assert!(t == 7 || (t == 9 && temp > 0.0), "{t}");
+            }
+        }
     }
 }

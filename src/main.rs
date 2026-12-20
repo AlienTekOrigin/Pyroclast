@@ -2,9 +2,11 @@
 mod cpu;
 mod engine;
 mod gguf;
+mod grammar;
 mod hip;
 mod json;
 mod model;
+mod picture;
 mod probe;
 mod prompt;
 mod server;
@@ -12,7 +14,7 @@ mod tok;
 mod unicode;
 mod win;
 
-use engine::{Engine, Options, Sampling};
+use engine::{Engine, Options, Penalty, Sampling};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
@@ -21,7 +23,7 @@ use std::time::Instant;
 const USAGE: &str = "Pyroclast - NemoChonk Nano 95B on this PC
 
   pyroclast serve [--port 8083,8082] [--park 8]                      OpenAI-compatible server (--park: GiB of RAM for conversations set aside)
-  pyroclast chat TEXT [--file DOCUMENT] [--system TEXT] [--effort none|low|high|max]   one answer, printed as it is written
+  pyroclast chat TEXT [--file DOCUMENT] [--picture FILE] [--system TEXT] [--effort none|low|high|max]   one answer, printed as it is written
   pyroclast bench [--pp 4096] [--tg 256] [--rounds 3]                speed of reading and writing
   pyroclast logits --ids FILE --from N --out FILE [--mode decode|prefill]   raw logits of both paths
   pyroclast check [--at 60,3000] [--n 12] [--text FILE]               do both paths give the same answers?
@@ -29,10 +31,11 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B on this PC
   pyroclast tune --set bar|memory|swaps|guess --to 0.2,0.3           writing speed in chats for several settings
   pyroclast profile                                                  time of every decode kernel
   pyroclast tokens TEXT | --file FILE                                token ids
+  pyroclast see FILE [--out FILE]                                    reads one picture with the picture reader alone
   pyroclast probe                                                    hardware checks, no model needed
 
 Common: --model DIR  --ctx 524288  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16  --guess 3 (tokens guessed per pass, 0 = off)  --draft DIR|off (draft head)
-Sampling: --n 2048  --temp 0.7  --top-p 0.95  --min-p 0.005  --top-k 0  --seed N";
+Sampling: --n 2048  --temp 0.7  --top-p 0.95  --min-p 0.005  --top-k 0  --seed N  --repeat 1.0 --window 64  --frequency 0  --presence 0";
 
 pub struct Args { pub pos: Vec<String>, opt: HashMap<String, String> }
 impl Args {
@@ -53,7 +56,8 @@ impl Args {
     }
     pub fn sampling(&self) -> Result<Sampling, String> {
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
-        Ok(Sampling { temp: self.num("temp", 0.7)?, top_p: self.num("top-p", 0.95)?, min_p: self.num("min-p", 0.005)?, top_k: self.num("top-k", 0)?, seed: self.num("seed", seed)? })
+        Ok(Sampling { temp: self.num("temp", 0.7)?, top_p: self.num("top-p", 0.95)?, min_p: self.num("min-p", 0.005)?, top_k: self.num("top-k", 0)?, seed: self.num("seed", seed)?,
+            penalty: Penalty { repeat: self.num("repeat", 1.0)?, window: self.num("window", 64)?, frequency: self.num("frequency", 0.0)?, presence: self.num("presence", 0.0)? } })
     }
 }
 
@@ -62,6 +66,13 @@ fn model_dir(a: &Args) -> Result<PathBuf, String> {
     const NAME: &str = "NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE";
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     exe.ancestors().map(|d| d.join("models").join(NAME)).find(|d| d.is_dir()).ok_or_else(|| format!("no models\\{NAME} folder found: use --model DIR"))
+}
+
+/// The picture reader's file: models\NemoChonk-llama\mmproj-*.gguf, or --eyes FILE.
+fn eyes_file(a: &Args) -> Option<PathBuf> {
+    match a.str("eyes") { Some("off") => return None, Some(f) => return Some(f.into()), None => {} }
+    let dir = model_dir(a).ok()?.parent()?.join("NemoChonk-llama");
+    std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| { let n = n.to_string_lossy(); n.starts_with("mmproj-NemoChonk") && n.ends_with(".gguf") }))
 }
 
 fn load(a: &Args) -> Result<(Engine, tok::Tokenizer), String> {
@@ -86,7 +97,8 @@ fn load(a: &Args) -> Result<(Engine, tok::Tokenizer), String> {
         chunk: a.num("chunk", 16384usize)?.clamp(256, 16384).next_multiple_of(128), reserve, threads: a.num("threads", 16usize)?.clamp(1, 16), ctx: a.num("ctx", 524288)?,
         swaps: a.num("swaps", 16)?, guess: a.num("guess", 3)?, copy: a.num("copy", 7)?, bar: a.num("bar", 0.35)?, memory: a.num("memory", 160.0)?, checkpoints: a.num("checkpoints", 16)?, park: (a.num("park", 8.0f64)? * (1u64 << 30) as f64) as usize, profile: Some(g.dir.join("nemochonk.eprof")),
     };
-    let e = Engine::new(m, opt)?;
+    let mut e = Engine::new(m, opt)?;
+    e.free = tk.specials();
     show("with the engine", e.vram_bytes());
     eprintln!("  ready after {:.1} s: {} of {} experts in VRAM, context up to {}", t0.elapsed().as_secs_f32(), e.vram_experts(), model::MOE * model::EXPERTS, e.max_ctx());
     Ok((e, tk))
@@ -109,7 +121,15 @@ fn chat(a: &Args) -> Result<(), String> {
     if let Some(s) = a.str("system") { ids.push(tok::SYS); ids.extend(tk.encode(s)); ids.push(tok::SYS_END); }
     let eff = a.str("effort").unwrap_or("low");
     if eff != "none" { ids.push(tok::SETTINGS); ids.extend(tk.encode(&format!("{{\"reasoning_effort\": \"{eff}\"}}"))); ids.push(tok::SETTINGS_END); }
-    ids.push(tok::INST); ids.extend(tk.encode(&text)); ids.push(tok::INST_END);
+    ids.push(tok::INST);
+    if let Some(f) = a.str("picture") {
+        let p = std::sync::Arc::new(picture::Picture::new(1, &picture::open(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?)?));
+        e.open_eyes(eyes_file(a).as_deref())?;
+        e.pictures = vec![(ids.len(), p.clone())];
+        ids.extend(p.ids());
+        ids.push(tok::IMG_END);
+    }
+    ids.extend(tk.encode(&text)); ids.push(tok::INST_END);
     if eff == "none" { ids.extend([tok::THINK, tok::THINK_END]); }
     let t = Instant::now();
     e.prepare(&ids);
@@ -117,7 +137,7 @@ fn chat(a: &Args) -> Result<(), String> {
     let before = e.stats();
     let (mut n, mut first) = (0usize, 0.0);
     let t = Instant::now();
-    e.generate(*ids.last().unwrap(), a.num("n", 2048)?, &sp, &mut |id| {
+    e.generate(*ids.last().unwrap(), a.num("n", 2048)?, &sp, None, &mut |id| {
         if n == 0 { first = t.elapsed().as_secs_f64(); }
         n += 1;
         if id == tok::EOS { return false; }
@@ -165,7 +185,7 @@ fn bench(a: &Args) -> Result<(), String> {
         let (mut n, mut first) = (0, 0.0);
         let t = Instant::now();
         let mut out = vec![];
-        e.generate(p[pp], tg, &sp, &mut |x| { n += 1; out.push(x); if n == 1 { first = t.elapsed().as_secs_f64(); } true });
+        e.generate(p[pp], tg, &sp, None, &mut |x| { n += 1; out.push(x); if n == 1 { first = t.elapsed().as_secs_f64(); } true });
         println!("         wrote {n} tokens: {}", report(&e, before, n - 1, t.elapsed().as_secs_f64() - first));
         if let Some(f) = a.str("save") { std::fs::write(format!("{f}.{r}"), out.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("\n")).map_err(|e| e.to_string())?; }
     }
@@ -248,6 +268,8 @@ fn same(a: &Args) -> Result<(), String> {
     let (at, n, swaps): (String, usize, usize) = (a.str("at").unwrap_or("900,5000").into(), a.num("n", 200)?, a.num("swaps", 0)?);
     let (mut e, tk) = load(a)?;
     let ids = tk.encode(&text);
+    // --json any: the text must be a JSON object, which the model has no mind to write here, so the rules get much to do
+    let words = a.str("json").map(|_| std::sync::Arc::new(grammar::Words::new(std::sync::Arc::new(tk))));
     for f in at.split(',') {
         let from: usize = f.trim().parse().map_err(|_| format!("--at: '{f}' is not a position"))?;
         let mut p = vec![tok::BOS];
@@ -255,16 +277,17 @@ fn same(a: &Args) -> Result<(), String> {
         e.reset();
         e.prepare(&p);
         for temp in [0.0, 0.7, 1.0] {
-            let sp = Sampling { temp, top_p: if temp == 1.0 { 1.0 } else { 0.95 }, min_p: 0.005, top_k: 0, seed: 7 };
+            let sp = Sampling { temp, top_p: if temp == 1.0 { 1.0 } else { 0.95 }, min_p: 0.005, top_k: 0, seed: 7, penalty: a.sampling()?.penalty };
             let mut runs: Vec<(Vec<u32>, f64, engine::Stats)> = vec![];
             for guess in [0, 0, 3] {
                 e.opt.guess = guess;
                 e.opt.swaps = swaps;
                 e.prepare(&p);
+                let mut rules = words.as_ref().map(|w| grammar::Rules::new(None, w.clone(), false, false)).transpose()?;
                 let before = e.stats();
                 let mut out = vec![];
                 let t = Instant::now();
-                e.generate(p[from], n, &sp, &mut |x| { out.push(x); true });
+                e.generate(p[from], n, &sp, rules.as_mut(), &mut |x| { out.push(x); true });
                 let mut s = e.stats();
                 s.passes -= before.passes;
                 s.right -= before.right;
@@ -301,7 +324,7 @@ fn tune(a: &Args) -> Result<(), String> {
             e.reset();
             e.prepare(&ids);
             let (t, mut k) = (Instant::now(), 0);
-            e.generate(*ids.last().unwrap(), n, &Sampling { temp: 0.7, top_p: 0.95, min_p: 0.005, top_k: 0, seed: 11 + i as u64 }, &mut |t| { k += 1; t != tok::EOS });
+            e.generate(*ids.last().unwrap(), n, &Sampling { temp: 0.7, top_p: 0.95, min_p: 0.005, top_k: 0, seed: 11 + i as u64, penalty: Penalty::default() }, None, &mut |t| { k += 1; t != tok::EOS });
             let s = t.elapsed().as_secs_f64();
             all += s / k as f64;
             line += &format!(" {:6.1}", k as f64 / s);
@@ -323,7 +346,7 @@ fn serve(a: &Args) -> Result<(), String> {
     std::panic::set_hook(Box::new(move |i| { old(i); if !std::thread::current().name().is_some_and(|n| n.starts_with("http")) { std::process::exit(3); } }));
     let (e, tk) = load(a)?;
     println!("listening on http://127.0.0.1:{}/v1", ports[0]);
-    s.run(e, tk);
+    s.run(e, tk, eyes_file(a));
     Ok(())
 }
 
@@ -335,12 +358,13 @@ fn main() {
         Some("prompt") => {
             let tk = tok::Tokenizer::load(&gguf::Gguf::open(&model_dir(&a)?)?)?;
             for f in &a.pos[1..] {
-                let r = std::fs::read_to_string(f).map_err(|e| e.to_string()).and_then(|t| json::J::parse(&t)).and_then(|b| prompt::build(&b, &tk, &prompt::Memory::default())).map_err(|e| format!("{f}: {e}"))?;
+                let r = std::fs::read_to_string(f).map_err(|e| e.to_string()).and_then(|t| json::J::parse(&t)).and_then(|b| prompt::build(&b, &tk, &prompt::Memory::default(), Some(&picture::from_url))).map_err(|e| format!("{f}: {e}"))?;
                 let text: Vec<u8> = r.ids.iter().flat_map(|&i| tk.bytes(i).to_vec()).collect();
                 println!("{}", json::q(&String::from_utf8_lossy(&text)));
             }
             Ok(())
         }
+        Some("see") => eyes_file(&a).ok_or("no picture reader found: use --eyes FILE".to_string()).and_then(|f| picture::see(&f, a.pos.get(1).ok_or("see needs a file")?, a.str("out"))),
         Some("bench") => bench(&a),
         Some("logits") => logits(&a),
         Some("check") => check(&a),

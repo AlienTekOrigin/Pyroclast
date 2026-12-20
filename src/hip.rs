@@ -46,6 +46,7 @@ hip_api! {
     hipStreamSynchronize: fn(H);
     hipStreamWaitEvent: fn(H, H, u32);
     hipEventCreateWithFlags: fn(*mut H, u32);
+    hipEventDestroy: fn(H);
     hipEventRecord: fn(H, H);
     hipEventQuery: fn(H);
     hipEventSynchronize: fn(H);
@@ -159,6 +160,7 @@ impl Event {
         Event(e)
     }
     pub fn done(&self) -> bool { unsafe { (api().hipEventQuery)(self.0) == 0 } }
+    pub fn free(self) { ck(unsafe { (api().hipEventDestroy)(self.0) }, "hipEventDestroy"); }
     pub fn wait(&self) { ck(unsafe { (api().hipEventSynchronize)(self.0) }, "hipEventSynchronize"); }
 }
 

@@ -19,6 +19,7 @@ fn code() -> &'static [u8] { hip::gpu().qwen4() }
 const AHEAD_TOKENS: usize = 40; // of a prompt for every expert that is fetched ahead: the GPU is busy with them in other parts of a layer for as long as the transfer takes
 const MAX_PARTS: usize = PARTS; // of the staging ring while a prompt is read: few experts are missing per layer, more parts only take slots away
 const ABATCH: usize = 128; // prompt tokens per attention batch
+const FA_SPLIT: u32 = 8; // parts of the keys of a prompt token, each its own workgroup; kernels know this number too
 const BEST: usize = 512; // blocks of 4 positions a token attends to
 const KEYS: usize = 2304; // room for their positions and the open block
 const KV_LAYER: usize = KV_POS * 2 * (4 * 256 + 128 + 32);
@@ -61,9 +62,160 @@ kernels! {
     d_table d_token d_copy d_flag s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit b_hist b_pick b_count b_emit
     d_enter p_enter d_enter_moe p_enter_moe d_embed d_ple_rows p_ple_rows d_ple p_ple p_ple_conv d_gdn p_conv p_gdn_prep p_gdn p_gdn_norm
     d_route d_ffn1 p_mul_q8 p_low p_mul p_mix p_router p_route p_shared1 p_expert1 p_expert2
-    d_attn_prep p_attn_prep p_idx_score a_list a_dot a_soft a_val d_attn_sum p_attn_sum
+    d_attn_prep p_attn_prep p_idx_score a_list a_dot a_soft a_val d_attn_sum p_attn_sum p_flash p_flash_list p_flash_sum p_attn_exact
     p_mix_q8 m_join m_join_many m_cast m_prep m_prep_many m_sum m_pick d_stamp
 }
+/// `pyroclast attn-test [POS] [T] [chosen 0|1]`: the attention of a prompt alone, on made-up keys and values for T tokens from
+/// position POS, without the model. The matrix-unit kernel (p_flash) and the FP32 kernels (a_dot, a_soft, a_val, p_attn_sum)
+/// on the same data, both compared with f64 on the CPU. Never-written keys and values are NaN: they must never count.
+/// Which kernels look up the keys and values of a prompt: PYROCLAST_PROMPT_ATTN = fp32 (a_dot, a_soft, a_val) or exact (f64,
+/// slow) for measuring; otherwise the matrix units.
+#[derive(Clone, Copy, PartialEq)]
+enum PromptAttn { Flash, Fp32, Exact }
+fn prompt_attn() -> PromptAttn {
+    static P: std::sync::OnceLock<PromptAttn> = std::sync::OnceLock::new();
+    *P.get_or_init(|| match std::env::var("PYROCLAST_PROMPT_ATTN").as_deref() {
+        Ok("fp32") => { eprintln!("prompt attention: FP32 kernels"); PromptAttn::Fp32 }
+        Ok("exact") => { eprintln!("prompt attention: exact (f64), slow"); PromptAttn::Exact }
+        _ => PromptAttn::Flash,
+    })
+}
+pub fn attn_test(pos: usize, t: usize, chosen: bool) -> Result<(), String> {
+    use crate::gguf::{f16_to_f32, f32_to_f16};
+    const AD: usize = 256;
+    if pos + t > KV_POS { return Err(format!("attn-test: positions up to {KV_POS}")); }
+    let module = Module::load(code())?;
+    let k: Vec<_> = [if chosen { "p_flash_list" } else { "p_flash" }, "a_dot", "a_soft", "a_val", "p_attn_sum", "p_flash_sum", "p_attn_exact"].iter().map(|n| module.get(n)).collect();
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; ((seed >> 40) as f32 / 16777216.0) * 2.0 - 1.0 };
+    // one KV block, layer 0: keys [pos][2 x 256], values in groups of four positions [pos / 4][2 x 256][4]; the rest NaN
+    let top = pos + t;
+    let outliers = std::env::var_os("PYROCLAST_ATTN_OUTLIERS").is_some();
+    let mut kv = vec![0x7E00u16; KV_LAYER / 2];
+    let (mut kk, mut vv) = (vec![0f32; top * 512], vec![0f32; top * 512]);
+    for p in 0..top {
+        for c in 0..512 {
+            // a few outlier elements, as real keys and values have them (PYROCLAST_ATTN_OUTLIERS)
+            let big = if outliers && [3, 77, 200, 259, 333].contains(&c) { 12.0 } else { 1.0 };
+            let (a, b) = (f32_to_f16(rnd() * 2.0 * big), f32_to_f16(rnd() * 2.0 * big));
+            kv[p * 512 + c] = a;
+            kv[KV_POS * 512 + (p / 4) * 2048 + c * 4 + p % 4] = b;
+            (kk[p * 512 + c], vv[p * 512 + c]) = (f16_to_f32(a), f16_to_f32(b));
+        }
+    }
+    let q: Vec<f32> = (0..t * 16 * AD).map(|i| rnd() * [0.05f32, 1.0, 8.0][(i / AD) % 3] * if outliers && [3, 77, 200].contains(&(i % AD)) { 10.0 } else { 1.0 }).collect();
+    let x: Vec<u16> = (0..t * ADIM).map(|_| f32_to_f16(rnd() * 3.0)).collect();
+    // the keys of each token: every position, or the 512 chosen blocks of 4 and the open block
+    let mut lists = vec![0i32; t * KEYS];
+    let mut keys: Vec<Vec<usize>> = vec![];
+    for tt in 0..t {
+        let (n, nb) = (pos + tt + 1, (pos + tt + 1) / 4);
+        let l: Vec<usize> = if !chosen || nb <= BEST { (0..n).collect() } else {
+            let mut b: Vec<usize> = (0..nb).collect();
+            for i in 0..BEST { let j = i + ((rnd() + 1.0) * 0.5 * (nb - i) as f32) as usize % (nb - i); b.swap(i, j); }
+            let mut b = b[..BEST].to_vec(); b.sort();
+            b.iter().flat_map(|&x| x * 4..x * 4 + 4).chain(nb * 4..n).collect()
+        };
+        for (i, &p) in l.iter().enumerate() { lists[tt * KEYS + i] = p as i32; }
+        keys.push(l);
+    }
+    let s = Stream::new();
+    let up = |v: *const u8, n: usize| { let p = hip::malloc(n); s.copy_h2d(p, v, n); p };
+    let block = hip::malloc(KV_BLOCK);
+    s.copy_h2d(block, kv.as_ptr() as _, KV_LAYER);
+    let (dq, dx, dl) = (up(q.as_ptr() as _, q.len() * 4), up(x.as_ptr() as _, x.len() * 2), up(lists.as_ptr() as _, lists.len() * 4));
+    let (dy, dy2, dots, part) = (hip::malloc(t * 16 * AD * 2), hip::malloc(t * 16 * AD * 2), hip::malloc(t * 16 * KEYS * 4), hip::malloc(t * (KEYS / 64) * 16 * AD * 4));
+    let (dots2, part2) = (hip::malloc(t * 16 * KEYS * 4), hip::malloc(t * (KEYS / 64) * 16 * AD * 4)); // the old kernels' own
+    let a = AttnA { x: dx, kv: block + KV_BLOCK as Ptr, q: dq, iq: 0, nq: 0, nk: 0, niq: 0, nik: 0, rot: 0, y: dy, score: 0, blocks: 0, list: if chosen { dl } else { 0 }, dots, part,
+        layer: 0, pos: pos as i32, t: t as i32, chunk: 64, stride: 1, eps: 0.0 };
+    let most = keys.iter().map(|l| l.len()).max().unwrap();
+    let flash = || { s.launch(k[0], (2 * FA_SPLIT, t as u32), 128, &a); s.launch(k[5], (16, t as u32), 256, &a); };
+    let old = || {
+        let b = AttnA { y: dy2, dots: dots2, part: part2, ..a };
+        s.launch(k[1], (groups(most, 64), t as u32), 32, &b);
+        s.launch(k[2], (16, t as u32), 256, &b);
+        s.launch(k[3], (groups(most, 64), t as u32), 32, &b);
+        s.launch(k[4], (16, t as u32), 256, &b);
+    };
+    // the card at full clock first (0.2 s of both), then each 20 times, twice in turn: the better of the two
+    let w0 = Instant::now();
+    while w0.elapsed().as_secs_f64() < 0.2 { flash(); old(); s.sync(); }
+    let time = |f: &dyn Fn()| { let t0 = Instant::now(); for _ in 0..20 { f(); } s.sync(); t0.elapsed().as_secs_f64() * 1e6 / 20.0 };
+    let (n1, o1, n2, o2) = (time(&flash), time(&old), time(&flash), time(&old));
+    let (us_new, us_old) = (n1.min(n2), o1.min(o2));
+    let (mut y, mut y2) = (vec![0u16; t * 16 * AD], vec![0u16; t * 16 * AD]);
+    s.copy_d2h(y.as_mut_ptr() as _, dy, y.len() * 2);
+    s.copy_d2h(y2.as_mut_ptr() as _, dy2, y2.len() * 2);
+    // the FP32 sums before the f16 output, joined here in f64: p_flash's parts, and the old kernels' chunks of weights x values
+    let chunks = KEYS / 64;
+    let (mut ml, mut parts, mut old_parts) = (vec![0f32; t * FA_SPLIT as usize * 16 * 2], vec![0f32; t * FA_SPLIT as usize * 16 * AD], vec![0f32; t * chunks * 16 * AD]);
+    s.launch(k[0], (2 * FA_SPLIT, t as u32), 64 * 2, &a);
+    s.copy_d2h(ml.as_mut_ptr() as _, dots, ml.len() * 4);
+    s.copy_d2h(parts.as_mut_ptr() as _, part, parts.len() * 4);
+    { let b = AttnA { y: dy2, dots: dots2, part: part2, ..a }; s.launch(k[1], (groups(most, 64), t as u32), 32, &b); s.launch(k[2], (16, t as u32), 256, &b); s.launch(k[3], (groups(most, 64), t as u32), 32, &b); }
+    s.copy_d2h(old_parts.as_mut_ptr() as _, part2, old_parts.len() * 4);
+    s.sync();
+    let fs = FA_SPLIT as usize;
+    let inner = |tt: usize, h: usize, d: usize| -> (f64, f64) {
+        let mx = (0..fs).map(|p| ml[((tt * fs + p) * 16 + h) * 2] as f64).fold(f64::MIN, f64::max);
+        let (mut num, mut den) = (0f64, 0f64);
+        for p in 0..fs { let i = (tt * fs + p) * 16 + h; let w = (ml[i * 2] as f64 - mx).exp(); den += w * ml[i * 2 + 1] as f64; num += w * parts[i * AD + d] as f64; }
+        let used = keys[tt].len().div_ceil(64);
+        (num / 16384.0 / den, (0..used).map(|c| old_parts[((tt * chunks + c) * 16 + h) * AD + d] as f64).sum())
+    };
+    // the f64 kernel, rounded once: nearly always the f16 nearest to the CPU's f64
+    let dy3 = hip::malloc(t * 16 * AD * 2);
+    s.launch(k[6], (16, t as u32), 256, &AttnA { y: dy3, ..a });
+    let mut y3 = vec![0u16; t * 16 * AD];
+    s.copy_d2h(y3.as_mut_ptr() as _, dy3, y3.len() * 2);
+    s.sync();
+    for p in [block, dq, dx, dl, dy, dy2, dots, part, dots2, part2, dy3] { hip::free(p); }
+    let (mut e_ex, mut far_ex) = (0f64, 0usize);
+    // f64
+    let (mut e_new, mut e_old, mut big, mut differ, mut bad) = (0f64, 0f64, 0f64, 0usize, false);
+    let (mut i_new, mut i_old, mut big_i, mut s_new, mut s_old) = (0f64, 0f64, 0f64, 0f64, 0f64);
+    for tt in 0..t {
+        let l = &keys[tt];
+        for h in 0..16 {
+            let g = h / 8;
+            let qv = &q[(tt * 16 + h) * AD..(tt * 16 + h + 1) * AD];
+            let sc: Vec<f64> = l.iter().map(|&p| (0..AD).map(|d| qv[d] as f64 * kk[p * 512 + g * AD + d] as f64).sum()).collect();
+            let mx = sc.iter().fold(f64::MIN, |m, &v| m.max(v));
+            let w: Vec<f64> = sc.iter().map(|v| (v - mx).exp()).collect();
+            let tot: f64 = w.iter().sum();
+            for d in 0..AD {
+                let o: f64 = l.iter().zip(&w).map(|(&p, &w)| w * vv[p * 512 + g * AD + d] as f64).sum::<f64>() / tot;
+                let (a_in, b_in) = inner(tt, h, d);
+                i_new = i_new.max((a_in - o).abs()); i_old = i_old.max((b_in - o).abs()); big_i = big_i.max(o.abs());
+                s_new += (a_in - o).powi(2); s_old += (b_in - o).powi(2);
+                let gate = f16_to_f32(x[tt * ADIM + h * 512 + 256 + d]) as f64;
+                let want = o / (1.0 + (-gate).exp());
+                let i = (tt * 16 + h) * AD + d;
+                let (a, b, c) = (f16_to_f32(y[i]) as f64, f16_to_f32(y2[i]) as f64, f16_to_f32(y3[i]) as f64);
+                bad |= !c.is_finite();
+                e_ex = e_ex.max((c - want).abs());
+                // more than half an f16 step (plus a little) from f64: not the nearest
+                let near = f32_to_f16(want as f32);
+                let step = (f16_to_f32(near ^ 1) as f64 - f16_to_f32(near) as f64).abs();
+                far_ex += ((c - want).abs() > step * 0.5001 + 1e-30) as usize;
+                bad |= !a.is_finite() || !b.is_finite();
+                e_new = e_new.max((a - want).abs()); e_old = e_old.max((b - want).abs()); big = big.max(want.abs());
+                differ += (y[i] != y2[i]) as usize;
+            }
+        }
+    }
+    let (en, eo) = (e_new / big, e_old / big);
+    let n_all = (t * 16 * AD) as f64;
+    println!("  exact kernel (f64): off by {:.1e} of the range; {far_ex} outputs further than half an f16 step from f64", e_ex / big);
+    println!("  FP32 sums before the f16 output, against f64: matrix units worst {:.1e} rms {:.1e}, FP32 kernels worst {:.1e} rms {:.1e} (of the range)",
+        i_new / big_i, (s_new / n_all).sqrt() / big_i, i_old / big_i, (s_old / n_all).sqrt() / big_i);
+    println!("tokens {pos}..{}{}: matrix units {us_new:.0} us, FP32 kernels {us_old:.0} us; off by {en:.1e} and {eo:.1e} of the range (f16 output ~5e-4); {differ} of {} outputs differ{}",
+        top - 1, if chosen { ", chosen blocks" } else { "" }, y.len(), if bad { "; NOT FINITE VALUES" } else { "" });
+    if bad || en > 2e-3 || en > eo * 1.25 + 1e-6 || far_ex > 0 { return Err("attn-test: FAIL".into()); }
+    println!("attn-test: PASS");
+    Ok(())
+}
+
 /// `pyroclast gdn-test [T]`: the prompt kernels of the linear attention alone, on made-up data for T tokens, without the model;
 /// compared with the same recurrence in f64 on the CPU. For trying a changed kernel on the card with nothing else running.
 pub fn gdn_test(t: usize) -> Result<(), String> {
@@ -234,20 +386,28 @@ impl Engine {
     /// Keys, softmax, values for the tokens of `t`, whose queries are ready; `score` computes the scores of the blocks.
     fn look_up(&self, t: &mut AttnA, sum: Kernel, score: impl Fn(&AttnA, u32)) {
         let (k, s, n) = (self.k, self.main, t.t as u32);
-        let end = (t.pos + t.t) as usize;
-        let mut keys = end;
-        if end / 4 > BEST {
-            score(t, groups(end / 4, 128));
-            self.top_blocks(t.score, t.blocks, t.stride as usize, t.pos as usize + 1, t.t as usize);
-            t.list = self.sc.list;
-            s.launch(k.a_list, (n, 1), 256, t);
-            keys = BEST * 4 + 3;
-        }
+        let keys = self.choose(t, score);
         let g = (groups(keys, t.chunk as usize), n);
         s.launch(k.a_dot, g, 32, t);
         s.launch(k.a_soft, (16, n), 256, t);
         s.launch(k.a_val, g, 32, t);
         s.launch(sum, (16, n), 256, t);
+    }
+    /// Keys, softmax and values of a prompt's tokens on the matrix units: per token, key head and part of the keys, then the parts joined.
+    fn flash(&self, t: &AttnA) {
+        let (k, s, c) = (self.k, self.main, t.t as u32);
+        s.launch(if t.list != 0 { k.p_flash_list } else { k.p_flash }, (2 * FA_SPLIT, c), 128, t);
+        s.launch(k.p_flash_sum, (16, c), 256, t);
+    }
+    /// With more than BEST blocks behind them, the tokens of `t` choose theirs (positions to sc.list). Returns the most keys a token has.
+    fn choose(&self, t: &mut AttnA, score: impl Fn(&AttnA, u32)) -> usize {
+        let end = (t.pos + t.t) as usize;
+        if end / 4 <= BEST { return end; }
+        score(t, groups(end / 4, 128));
+        self.top_blocks(t.score, t.blocks, t.stride as usize, t.pos as usize + 1, t.t as usize);
+        t.list = self.sc.list;
+        self.main.launch(self.k.a_list, (t.t as u32, 1), 256, t);
+        BEST * 4 + 3
     }
     fn ple_args(&self, n: usize) -> PleA { let x = &self.m.ple; PleA { st: self.sc.st, kv: self.sc.proj, nk: x.nk, nq: x.nq, nc: x.nc, conv: x.conv, n: self.sc.part, from: 0, to: 0, t: n as i32, off: 0, eps: self.m.eps } }
 
@@ -529,7 +689,12 @@ impl Engine {
             let c = batch.min(n - o);
             let off = |b: Ptr, per: usize| b + (o * per) as Ptr;
             let mut t = AttnA { x: off(sc.proj, ADIM * 2), q: off(sc.aq, 4096 * 4), iq: off(sc.iq, 512 * 4), y: off(sc.o, 4096 * 2), pos: (pos + o) as i32, t: c as i32, ..base };
-            self.look_up(&mut t, k.p_attn_sum, |t, g| s.launch(k.p_idx_score, (g, c as u32), 32, t));
+            let score = |t: &AttnA, g| s.launch(k.p_idx_score, (g, c as u32), 32, t);
+            match prompt_attn() {
+                PromptAttn::Flash => { self.choose(&mut t, score); self.flash(&t); }
+                PromptAttn::Fp32 => self.look_up(&mut t, k.p_attn_sum, score),
+                PromptAttn::Exact => { self.choose(&mut t, score); s.launch(k.p_attn_exact, (16, c as u32), 256, &t); }
+            }
         }
         self.gemm(&a.out, sc.o, um, n, H);
     }
@@ -632,10 +797,7 @@ impl Engine {
             t("  queries and keys", 0, 0, &|| s.launch(k.p_attn_prep, (23, n as u32), 256, &AttnA { pos: at as i32, t: n as i32, ..x }));
             t("  scores", 0, 0, &|| many(&|| s.launch(k.p_idx_score, (groups((at + SUB) / 4, 128), c), 32, &x)));
             t("  choice", 0, 0, &|| many(&|| { self.top_blocks(x.score, x.blocks, x.stride as usize, x.pos as usize + 1, ABATCH); s.launch(k.a_list, (c, 1), 256, &x); }));
-            t("  dot products", 0, keys * 4096, &|| many(&|| s.launch(k.a_dot, (groups(keys, 64), c), 32, &x)));
-            t("  softmax", 0, 0, &|| many(&|| s.launch(k.a_soft, (16, c), 256, &x)));
-            t("  values", 0, keys * 4096, &|| many(&|| s.launch(k.a_val, (groups(keys, 64), c), 32, &x)));
-            t("  sum", 0, 0, &|| many(&|| s.launch(k.p_attn_sum, (16, c), 256, &x)));
+            t("  keys, softmax, values", 0, keys * 8192, &|| many(&|| self.flash(&x)));
             t("  output", 0, mac(&a.out), &|| self.gemm(&a.out, sc.o, sc.um, n, H));
         }
         t("router", 80, mac(&q.router), &|| s.launch(k.p_router, (groups(n, 128), 2), 128, &PFirst { w: q.router.w, x: sc.lat, y: sc.logits, t: n as i32, scale: 1.0 }));

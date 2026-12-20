@@ -1,0 +1,16 @@
+[package]
+name = "pyroclast"
+version = "0.1.0"
+edition = "2021"
+description = "A from-scratch NemoChonk inference engine for one RX 7900 XTX and one Ryzen 9 9950X3D"
+build = "build.rs"
+
+# No dependencies, on purpose: the HIP runtime is loaded from its DLL at run time, everything else is in src/.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 1

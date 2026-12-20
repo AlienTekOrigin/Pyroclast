@@ -1,0 +1,2 @@
+# Benchmark evidence must stay byte-identical between machines.
+docs/bench-results/** -text

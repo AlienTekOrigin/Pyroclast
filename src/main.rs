@@ -1,0 +1,363 @@
+// Pyroclast: a from-scratch inference engine for NemoChonk Nano 95B on one RX 7900 XTX and a Ryzen 9 9950X3D.
+mod cpu;
+mod engine;
+mod gguf;
+mod hip;
+mod json;
+mod model;
+mod probe;
+mod prompt;
+mod server;
+mod tok;
+mod unicode;
+mod win;
+
+use engine::{Engine, Options, Sampling};
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Instant;
+
+const USAGE: &str = "Pyroclast - NemoChonk Nano 95B on this PC
+
+  pyroclast serve [--port 8083,8082] [--park 8]                      OpenAI-compatible server (--park: GiB of RAM for conversations set aside)
+  pyroclast chat TEXT [--file DOCUMENT] [--system TEXT] [--effort none|low|high|max]   one answer, printed as it is written
+  pyroclast bench [--pp 4096] [--tg 256] [--rounds 3]                speed of reading and writing
+  pyroclast logits --ids FILE --from N --out FILE [--mode decode|prefill]   raw logits of both paths
+  pyroclast check [--at 60,3000] [--n 12] [--text FILE]               do both paths give the same answers?
+  pyroclast same [--at 900,5000] [--n 200]                           does guessing ahead leave the text unchanged?
+  pyroclast tune --set bar|memory|swaps|guess --to 0.2,0.3           writing speed in chats for several settings
+  pyroclast profile                                                  time of every decode kernel
+  pyroclast tokens TEXT | --file FILE                                token ids
+  pyroclast probe                                                    hardware checks, no model needed
+
+Common: --model DIR  --ctx 524288  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16  --guess 3 (tokens guessed per pass, 0 = off)  --draft DIR|off (draft head)
+Sampling: --n 2048  --temp 0.7  --top-p 0.95  --min-p 0.005  --top-k 0  --seed N";
+
+pub struct Args { pub pos: Vec<String>, opt: HashMap<String, String> }
+impl Args {
+    fn parse(it: impl Iterator<Item = String>) -> Result<Args, String> {
+        let (mut pos, mut opt) = (vec![], HashMap::new());
+        let mut it = it.peekable();
+        while let Some(a) = it.next() {
+            match a.strip_prefix("--") {
+                Some(k) => { let v = it.next().ok_or_else(|| format!("--{k} needs a value"))?; opt.insert(k.to_string(), v); }
+                None => pos.push(a),
+            }
+        }
+        Ok(Args { pos, opt })
+    }
+    pub fn str(&self, k: &str) -> Option<&str> { self.opt.get(k).map(|s| s.as_str()) }
+    pub fn num<T: std::str::FromStr>(&self, k: &str, d: T) -> Result<T, String> {
+        match self.opt.get(k) { None => Ok(d), Some(v) => v.parse().map_err(|_| format!("--{k}: '{v}' is not a valid number")) }
+    }
+    pub fn sampling(&self) -> Result<Sampling, String> {
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+        Ok(Sampling { temp: self.num("temp", 0.7)?, top_p: self.num("top-p", 0.95)?, min_p: self.num("min-p", 0.005)?, top_k: self.num("top-k", 0)?, seed: self.num("seed", seed)? })
+    }
+}
+
+fn model_dir(a: &Args) -> Result<PathBuf, String> {
+    if let Some(m) = a.str("model") { return Ok(m.into()); }
+    const NAME: &str = "NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE";
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    exe.ancestors().map(|d| d.join("models").join(NAME)).find(|d| d.is_dir()).ok_or_else(|| format!("no models\\{NAME} folder found: use --model DIR"))
+}
+
+fn load(a: &Args) -> Result<(Engine, tok::Tokenizer), String> {
+    let t0 = Instant::now();
+    let g = gguf::Gguf::open(&model_dir(a)?)?;
+    let tk = tok::Tokenizer::load(&g)?;
+    // Windows moves VRAM to system RAM when programs together ask for too much, and everything crawls from then on.
+    // The driver takes another 1 GiB for itself (see --vram 1); 1 GiB more stays free.
+    let others = win::vram_in_use().unwrap_or(2.0);
+    let reserve = a.num("reserve", f64::max(4.0, ((others + 2.0) * 4.0).ceil() / 4.0))?;
+    hip::init()?;
+    eprintln!("Pyroclast on {} | other programs hold {others:.1} GiB of VRAM, reserving {reserve:.2}", hip::device_name());
+    // the draft head lies next to the model: models\NemoChonk-MTP
+    let dir = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => g.dir.parent().map(|p| p.join("NemoChonk-MTP")).filter(|d| d.is_dir()) };
+    let dg = dir.map(|d| gguf::Gguf::open(&d)).transpose()?;
+    let m = model::Model::load(&g, dg.as_ref(), 16)?;
+    let vram = m.vram;
+    let show = |what: &str, ours: usize| if a.str("vram").is_some() { hip::bind_thread(); let g = (1u64 << 30) as f64; let now = win::vram_in_use().unwrap_or(0.0); eprintln!("  VRAM {what}: Windows counts {now:.2} GiB; others {others:.2} + ours {:.2}; unexplained {:.2}", ours as f64 / g, now - others - ours as f64 / g); };
+    show("with the weights", vram);
+    eprintln!("  weights loaded after {:.1} s ({:.2} GiB in VRAM)", t0.elapsed().as_secs_f32(), vram as f64 / (1u64 << 30) as f64);
+    let opt = Options {
+        chunk: a.num("chunk", 16384usize)?.clamp(256, 16384).next_multiple_of(128), reserve, threads: a.num("threads", 16usize)?.clamp(1, 16), ctx: a.num("ctx", 524288)?,
+        swaps: a.num("swaps", 16)?, guess: a.num("guess", 3)?, copy: a.num("copy", 7)?, bar: a.num("bar", 0.35)?, memory: a.num("memory", 160.0)?, checkpoints: a.num("checkpoints", 16)?, park: (a.num("park", 8.0f64)? * (1u64 << 30) as f64) as usize, profile: Some(g.dir.join("nemochonk.eprof")),
+    };
+    let e = Engine::new(m, opt)?;
+    show("with the engine", e.vram_bytes());
+    eprintln!("  ready after {:.1} s: {} of {} experts in VRAM, context up to {}", t0.elapsed().as_secs_f32(), e.vram_experts(), model::MOE * model::EXPERTS, e.max_ctx());
+    Ok((e, tk))
+}
+
+fn report(e: &Engine, before: engine::Stats, n: usize, secs: f64) -> String {
+    let s = e.stats();
+    let (l, c) = (s.lookups - before.lookups, s.cold - before.cold);
+    format!("{:.1} tok/s, {:.1}% of experts in VRAM, {:.1} cold per token, CPU {:.2} ms per token, {} swaps", n as f64 / secs, 100.0 * (1.0 - c as f64 / l.max(1) as f64),
+        c as f64 / (l.max(1) as f64 / 280.0), (s.cpu_us - before.cpu_us) as f64 / 1000.0 / (l.max(1) as f64 / 280.0), s.swaps - before.swaps)
+        + &format!(", {:.2} tokens per pass ({} of {} guesses right)", n as f64 / (s.passes - before.passes).max(1) as f64, s.right - before.right, s.guesses - before.guesses)
+}
+
+fn chat(a: &Args) -> Result<(), String> {
+    let mut text = a.pos.get(1).ok_or("chat needs a text")?.clone();
+    if let Some(f) = a.str("file") { text = format!("{}\n\n{text}", std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?); }
+    let sp = a.sampling()?;
+    let (mut e, tk) = load(a)?;
+    let mut ids = vec![tok::BOS];
+    if let Some(s) = a.str("system") { ids.push(tok::SYS); ids.extend(tk.encode(s)); ids.push(tok::SYS_END); }
+    let eff = a.str("effort").unwrap_or("low");
+    if eff != "none" { ids.push(tok::SETTINGS); ids.extend(tk.encode(&format!("{{\"reasoning_effort\": \"{eff}\"}}"))); ids.push(tok::SETTINGS_END); }
+    ids.push(tok::INST); ids.extend(tk.encode(&text)); ids.push(tok::INST_END);
+    if eff == "none" { ids.extend([tok::THINK, tok::THINK_END]); }
+    let t = Instant::now();
+    e.prepare(&ids);
+    let tp = t.elapsed().as_secs_f64();
+    let before = e.stats();
+    let (mut n, mut first) = (0usize, 0.0);
+    let t = Instant::now();
+    e.generate(*ids.last().unwrap(), a.num("n", 2048)?, &sp, &mut |id| {
+        if n == 0 { first = t.elapsed().as_secs_f64(); }
+        n += 1;
+        if id == tok::EOS { return false; }
+        let mut o = std::io::stdout().lock();
+        let _ = o.write_all(tk.bytes(id));
+        let _ = o.flush();
+        true
+    });
+    let dt = t.elapsed().as_secs_f64() - first;
+    eprintln!("\n\nread {} tokens in {tp:.2} s | wrote {n}: {}", ids.len(), report(&e, before, n.saturating_sub(1), dt));
+    if a.str("verify").is_some() {
+        let mut all = ids.clone();
+        all.extend_from_slice(&e.tokens[ids.len()..].iter().take(12).copied().collect::<Vec<_>>());
+        println!("\n\n{}", both_paths(&mut e, &all, ids.len() - 1));
+    }
+    if let Some(f) = a.str("save-ids") {
+        let all: Vec<String> = ids.iter().chain(&e.tokens[ids.len().min(e.tokens.len())..]).map(|x| x.to_string()).collect();
+        std::fs::write(f, all.join("\n")).map_err(|e| format!("{f}: {e}"))?;
+        eprintln!("{} prompt tokens + {} answer tokens saved to {f}", ids.len(), all.len() - ids.len());
+    }
+    Ok(())
+}
+
+fn bench(a: &Args) -> Result<(), String> {
+    let (pp, tg, rounds) = (a.num("pp", 4096usize)?, a.num("tg", 256usize)?, a.num("rounds", 3usize)?);
+    let mut sp = a.sampling()?;
+    sp.temp = a.num("temp", 0.0)?;
+    sp.seed = a.num("seed", 1)?;
+    let (mut e, tk) = load(a)?;
+    // Real text, so that expert choice is realistic: a file, or this program's own source code.
+    let text = match a.str("text") { Some(f) => std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?, None => [include_str!("engine.rs"), include_str!("model.rs"), include_str!("tok.rs")].concat() };
+    let mut ids = tk.encode(&text);
+    while ids.len() < pp * rounds { ids.extend_from_within(..); }
+    for r in 0..rounds {
+        let mut p = vec![tok::BOS];
+        p.extend(&ids[r * pp..(r + 1) * pp]);
+        e.reset();
+        e.times = [0.0; 6];
+        let t = Instant::now();
+        e.prepare(&p);
+        let s = t.elapsed().as_secs_f64();
+        println!("round {}: read {pp} tokens in {s:.3} s = {:.0} tok/s  (waiting {:.2}, planning {:.2}, CPU {:.2}, end {:.2} s)", r + 1, pp as f64 / s, e.times[0], e.times[1], e.times[2], e.times[4]);
+        if tg == 0 { continue; }
+        let before = e.stats();
+        let (mut n, mut first) = (0, 0.0);
+        let t = Instant::now();
+        let mut out = vec![];
+        e.generate(p[pp], tg, &sp, &mut |x| { n += 1; out.push(x); if n == 1 { first = t.elapsed().as_secs_f64(); } true });
+        println!("         wrote {n} tokens: {}", report(&e, before, n - 1, t.elapsed().as_secs_f64() - first));
+        if let Some(f) = a.str("save") { std::fs::write(format!("{f}.{r}"), out.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("\n")).map_err(|e| e.to_string())?; }
+    }
+    if a.str("timeline").is_some() { e.timeline(); }
+    Ok(())
+}
+
+fn logits(a: &Args) -> Result<(), String> {
+    let f = a.str("ids").ok_or("--ids FILE is needed")?;
+    let ids: Vec<u32> = std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?.split([',', '\n', '\r', ' ']).filter(|x| !x.is_empty()).map(|x| x.parse().map_err(|_| format!("bad id {x}"))).collect::<Result<_, _>>()?;
+    let from: usize = a.num("from", 0)?;
+    let out = a.str("out").ok_or("--out FILE is needed")?;
+    let (mut e, _) = load(a)?;
+    for mode in ["decode", "prefill"] {
+        if a.str("mode").is_some_and(|m| m != mode) { continue; }
+        let f = format!("{out}.{mode}");
+        let mut w = std::io::BufWriter::with_capacity(8 << 20, std::fs::File::create(&f).map_err(|e| format!("{f}: {e}"))?);
+        let mut n = 0usize;
+        let mut sink = |l: &[f32]| { let b = unsafe { std::slice::from_raw_parts(l.as_ptr() as *const u8, l.len() * 4) }; w.write_all(b).expect("writing logits"); n += 1; };
+        e.reset();
+        if mode == "prefill" { e.prefill_logits(&ids, from, &mut sink); }
+        else { if from > 0 { e.prefill(&ids[..from], None); } e.feed(&ids[from..], 1, Some(&mut sink)); }
+        eprintln!("{n} rows of {} logits in {f}", model::VOCAB);
+    }
+    Ok(())
+}
+
+/// KL divergence of two rows of logits, and whether both prefer the same token.
+fn kl(a: &[f32], b: &[f32]) -> (f64, bool) {
+    let soft = |x: &[f32]| {
+        let m = x.iter().copied().fold(f32::MIN, f32::max) as f64;
+        let z = x.iter().map(|&v| (v as f64 - m).exp()).sum::<f64>().ln();
+        x.iter().map(|&v| v as f64 - m - z).collect::<Vec<f64>>()
+    };
+    let best = |x: &[f32]| (0..x.len()).max_by(|&i, &j| x[i].total_cmp(&x[j]));
+    let (p, q) = (soft(a), soft(b));
+    (p.iter().zip(&q).map(|(p, q)| p.exp() * (p - q)).sum(), best(a) == best(b))
+}
+
+/// Runs ids[from..] through both paths from the same checkpoint: decode (one by one) and prefill (as a block).
+fn both_paths(e: &mut Engine, ids: &[u32], from: usize) -> String {
+    let (mut x, mut y) = (vec![], vec![]);
+    let n = ids.len() - from;
+    e.prepare(&ids[..from + 1]);
+    e.feed(&ids[from..], 1, Some(&mut |l| y.push(l.to_vec())));
+    let mut sizes = vec![];
+    for t in [2, 3, 4, 5, 6, 7, engine::VT] {
+        let mut z = vec![];
+        e.prepare(&ids[..from + 1]);
+        e.feed(&ids[from..], t, Some(&mut |l| z.push(l.to_vec())));
+        let same = y.iter().zip(&z).filter(|(a, b)| a == b).count();
+        sizes.push(if same == n { format!("{t}: yes") } else { format!("{t}: NO, {same}/{n}, worst KL {:.1e}", y.iter().zip(&z).map(|(a, b)| kl(a, b).0).fold(0.0, f64::max)) });
+    }
+    let ix = e.verify_indexer().unwrap_or_else(|x| format!("WRONG: {x}"));
+    e.prepare(&ids[..from + 1]);
+    e.prefill_logits(&ids[from..], 0, &mut |l| x.push(l.to_vec()));
+    let r: Vec<(f64, bool)> = x.iter().zip(&y).map(|(a, b)| kl(a, b)).collect();
+    format!("position {from:6}: mean KL {:.6}, worst {:.6}, same best token {}/{n}\n  identical to the last bit, by tokens per pass: {}\n  indexer: {ix}", r.iter().map(|x| x.0).sum::<f64>() / n as f64, r.iter().map(|x| x.0).fold(0.0, f64::max), r.iter().filter(|x| x.1).count(), sizes.join(", "))
+}
+fn check(a: &Args) -> Result<(), String> {
+    let text = match a.str("text") { Some(f) => std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?, None => [include_str!("engine.rs"), include_str!("model.rs")].concat() };
+    let at = a.str("at").unwrap_or("1,60,1500,2040,2200,3000,5000");
+    let n: usize = a.num("n", 12)?;
+    let (mut e, tk) = load(a)?;
+    let mut ids = vec![tok::BOS];
+    ids.extend(tk.encode(&text));
+    for f in at.split(',') {
+        let from: usize = f.trim().parse().map_err(|_| format!("--at: '{f}' is not a position"))?;
+        while ids.len() < from + n { ids.extend_from_within(1..); }
+        e.reset();
+        println!("{}", both_paths(&mut e, &ids[..from + n], from));
+    }
+    Ok(())
+}
+
+/// Does guessing change the text? Writes the same continuation again and again from one saved state: without guesses, without
+/// guesses once more (the control), and with guesses.
+fn same(a: &Args) -> Result<(), String> {
+    let text = match a.str("text") { Some(f) => std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?, None => [include_str!("engine.rs"), include_str!("model.rs")].concat() };
+    let (at, n, swaps): (String, usize, usize) = (a.str("at").unwrap_or("900,5000").into(), a.num("n", 200)?, a.num("swaps", 0)?);
+    let (mut e, tk) = load(a)?;
+    let ids = tk.encode(&text);
+    for f in at.split(',') {
+        let from: usize = f.trim().parse().map_err(|_| format!("--at: '{f}' is not a position"))?;
+        let mut p = vec![tok::BOS];
+        p.extend(&ids[from..2 * from]);
+        e.reset();
+        e.prepare(&p);
+        for temp in [0.0, 0.7, 1.0] {
+            let sp = Sampling { temp, top_p: if temp == 1.0 { 1.0 } else { 0.95 }, min_p: 0.005, top_k: 0, seed: 7 };
+            let mut runs: Vec<(Vec<u32>, f64, engine::Stats)> = vec![];
+            for guess in [0, 0, 3] {
+                e.opt.guess = guess;
+                e.opt.swaps = swaps;
+                e.prepare(&p);
+                let before = e.stats();
+                let mut out = vec![];
+                let t = Instant::now();
+                e.generate(p[from], n, &sp, &mut |x| { out.push(x); true });
+                let mut s = e.stats();
+                s.passes -= before.passes;
+                s.right -= before.right;
+                runs.push((out, t.elapsed().as_secs_f64(), s));
+            }
+            let eq = |x: &[u32], y: &[u32]| x.iter().zip(y).take_while(|(a, b)| a == b).count();
+            println!("prompt {from}, temperature {temp}: control {}/{n} identical, guessed {}/{n} identical ({} passes, {} guesses right, {:.0} against {:.0} tok/s)",
+                eq(&runs[0].0, &runs[1].0), eq(&runs[0].0, &runs[2].0), runs[2].2.passes, runs[2].2.right, n as f64 / runs[2].1, n as f64 / runs[1].1);
+        }
+    }
+    Ok(())
+}
+
+/// Writing speed in ordinary chats for several values of one setting: --set bar|memory|swaps|guess --to 0.2,0.3
+fn tune(a: &Args) -> Result<(), String> {
+    const CHATS: [&str; 4] = ["Explain to a curious teenager why the sky is blue and sunsets are red, then write a short story about a lighthouse keeper.",
+        "Write a complete, well commented Python module with an LRU cache class, a TTL cache class, and unit tests for both.",
+        "What are the trade-offs between PostgreSQL and SQLite for a small web shop? Give a recommendation and a migration plan.",
+        "Schreibe eine ausfuehrliche Anleitung, wie man einen Gemuesegarten im ersten Jahr anlegt."];
+    let (what, to) = (a.str("set").unwrap_or("bar").to_string(), a.str("to").unwrap_or("0.25").to_string());
+    let n: usize = a.num("n", 350)?;
+    let (mut e, tk) = load(a)?;
+    for v in to.split(',') {
+        let (what, v) = v.split_once('=').unwrap_or((&what, v)); // "--to memory=80,swaps=8" mixes settings
+        let x: f32 = v.parse().map_err(|_| format!("--to: '{v}' is not a number"))?;
+        match what { "bar" => e.opt.bar = x, "memory" => e.set_memory(x), "swaps" => e.opt.swaps = x as usize, "guess" => e.opt.guess = x as usize, "copy" => e.opt.copy = x as usize, _ => return Err(format!("--set {what}: unknown setting")) }
+        let (mut line, mut all, start) = (String::new(), 0.0, e.stats());
+        for (i, c) in CHATS.iter().enumerate() {
+            let mut ids = vec![tok::BOS, tok::SETTINGS];
+            ids.extend(tk.encode("{\"reasoning_effort\": \"low\"}"));
+            ids.extend([tok::SETTINGS_END, tok::INST]);
+            ids.extend(tk.encode(c));
+            ids.push(tok::INST_END);
+            e.reset();
+            e.prepare(&ids);
+            let (t, mut k) = (Instant::now(), 0);
+            e.generate(*ids.last().unwrap(), n, &Sampling { temp: 0.7, top_p: 0.95, min_p: 0.005, top_k: 0, seed: 11 + i as u64 }, &mut |t| { k += 1; t != tok::EOS });
+            let s = t.elapsed().as_secs_f64();
+            all += s / k as f64;
+            line += &format!(" {:6.1}", k as f64 / s);
+        }
+        let s = e.stats();
+        println!("{what} {v:>5}:{line}  | mean {:.1} tok/s | {:.2} tokens per pass, {:.0}% right, {:.1}% of experts in VRAM, per pass {:.1} cold, {:.1} read from RAM, CPU {:.2} ms", CHATS.len() as f64 / all, 1.0 + (s.right - start.right) as f64 / (s.passes - start.passes) as f64,
+            100.0 * (s.right - start.right) as f64 / (s.guesses - start.guesses).max(1) as f64, 100.0 * (1.0 - (s.cold - start.cold) as f64 / (s.lookups - start.lookups) as f64),
+            (s.cold - start.cold) as f64 / (s.passes - start.passes) as f64, (s.reads - start.reads) as f64 / (s.passes - start.passes) as f64, (s.cpu_us - start.cpu_us) as f64 / 1e3 / (s.passes - start.passes) as f64);
+    }
+    println!("trust by position and confidence: {}", e.trust());
+    Ok(())
+}
+
+fn serve(a: &Args) -> Result<(), String> {
+    let ports: Vec<u16> = a.str("port").unwrap_or("8083,8082").split(',').map(|p| p.trim().parse().map_err(|_| format!("--port: '{p}' is not a port"))).collect::<Result<_, _>>()?;
+    let s = server::Server::open(&ports)?;
+    // Without the engine nothing can be answered: if one of its threads fails, the whole program ends and says why.
+    let old = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |i| { old(i); if !std::thread::current().name().is_some_and(|n| n.starts_with("http")) { std::process::exit(3); } }));
+    let (e, tk) = load(a)?;
+    println!("listening on http://127.0.0.1:{}/v1", ports[0]);
+    s.run(e, tk);
+    Ok(())
+}
+
+fn main() {
+    let r = Args::parse(std::env::args().skip(1)).and_then(|a| match a.pos.first().map(|s| s.as_str()) {
+        Some("probe") => probe::run(),
+        Some("chat") => chat(&a),
+        Some("serve") => serve(&a),
+        Some("prompt") => {
+            let tk = tok::Tokenizer::load(&gguf::Gguf::open(&model_dir(&a)?)?)?;
+            for f in &a.pos[1..] {
+                let r = std::fs::read_to_string(f).map_err(|e| e.to_string()).and_then(|t| json::J::parse(&t)).and_then(|b| prompt::build(&b, &tk, &prompt::Memory::default())).map_err(|e| format!("{f}: {e}"))?;
+                let text: Vec<u8> = r.ids.iter().flat_map(|&i| tk.bytes(i).to_vec()).collect();
+                println!("{}", json::q(&String::from_utf8_lossy(&text)));
+            }
+            Ok(())
+        }
+        Some("bench") => bench(&a),
+        Some("logits") => logits(&a),
+        Some("check") => check(&a),
+        Some("same") => same(&a),
+        Some("tune") => tune(&a),
+        Some("profile") => load(&a).map(|(mut e, _)| { e.all_hot(); e.profile(); e.profile_prefill(); }),
+        Some("tokens") => {
+            let tk = tok::Tokenizer::load(&gguf::Gguf::open(&model_dir(&a)?)?)?;
+            let text = match a.str("file") { Some(f) => std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?, None => a.pos.get(1).ok_or("tokens needs a text or --file")?.clone() };
+            let v: Vec<String> = tk.encode(&text).iter().take(a.num("n", usize::MAX)?).map(|x| x.to_string()).collect();
+            println!("{}", v.join(","));
+            Ok(())
+        }
+        _ => Err(USAGE.into()),
+    });
+    if let Err(e) = r { eprintln!("{e}"); std::process::exit(1); }
+    // The driver needs seconds to unmap 45 GiB politely; Windows does it at once when the process ends.
+    std::io::stdout().flush().ok();
+    std::process::exit(0);
+}

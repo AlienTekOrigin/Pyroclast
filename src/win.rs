@@ -1,0 +1,34 @@
+// VRAM held by other programs, from the same Windows counter Task Manager shows. HIP's own numbers leave it out.
+type H = *mut u8;
+#[link(name = "pdh")]
+extern "system" {
+    fn PdhOpenQueryW(src: *const u16, user: usize, q: *mut H) -> u32;
+    fn PdhAddEnglishCounterW(q: H, path: *const u16, user: usize, c: *mut H) -> u32;
+    fn PdhCollectQueryData(q: H) -> u32;
+    fn PdhGetFormattedCounterArrayW(c: H, fmt: u32, size: *mut u32, n: *mut u32, items: *mut Item) -> u32;
+    fn PdhCloseQuery(q: H) -> u32;
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Item { name: *mut u16, status: u32, value: i64 }
+
+/// GiB of dedicated GPU memory in use on the busiest adapter, or None if the counter is missing.
+pub fn vram_in_use() -> Option<f64> {
+    let w: Vec<u16> = "\\GPU Adapter Memory(*)\\Dedicated Usage\0".encode_utf16().collect();
+    unsafe {
+        let (mut q, mut c) = (std::ptr::null_mut(), std::ptr::null_mut());
+        if PdhOpenQueryW(std::ptr::null(), 0, &mut q) != 0 { return None; }
+        let mut best = None;
+        if PdhAddEnglishCounterW(q, w.as_ptr(), 0, &mut c) == 0 && PdhCollectQueryData(q) == 0 {
+            let (mut size, mut n) = (0u32, 0u32);
+            PdhGetFormattedCounterArrayW(c, 0x400, &mut size, &mut n, std::ptr::null_mut()); // 0x400 = 64-bit integers
+            let mut buf = vec![0u64; size as usize / 8 + 1];
+            if size > 0 && PdhGetFormattedCounterArrayW(c, 0x400, &mut size, &mut n, buf.as_mut_ptr() as *mut Item) == 0 {
+                let it = std::slice::from_raw_parts(buf.as_ptr() as *const Item, n as usize);
+                best = it.iter().filter(|i| i.status <= 1).map(|i| i.value).max().map(|v| v as f64 / (1u64 << 30) as f64);
+            }
+        }
+        PdhCloseQuery(q);
+        best
+    }
+}

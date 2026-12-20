@@ -1,9 +1,9 @@
 // Loading NemoChonk: dense weights to VRAM, all 14336 experts to page-locked RAM, and the plan of the 40 blocks.
-use super::experts::{SLOT, W_NIB, W_SCL};
+use super::experts::{pack2, SLOT, W_NIB, W_SCL};
 use crate::gguf::{self, f32_to_f16, Aligned, Gguf};
 use crate::hip::{self, Ptr, Stream};
 pub use crate::mem::Vram;
-use crate::mem::big_host;
+use crate::mem::{self, big_host, gpu_host, lock, ENGINE_PINS};
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 use std::sync::Mutex;
 
@@ -48,7 +48,8 @@ pub struct Model {
     pub blocks: Vec<Block>,
     pub head: Mat,
     pub head_read: ReadOp,
-    pub experts: *const u8, // page-locked, [mi * 512 + e] slots
+    pub experts: *const u8, // [mi * 512 + e] slots
+    pub locked: usize,      // so many of them, from the first on, are page-locked: the GPU fetches those by itself
     pub embed_dev: Ptr,       // page-locked Q8_0 rows, 96 x 34 bytes each, as the GPU addresses them
     pub eps: f32,
     pub ctx: usize,
@@ -215,15 +216,17 @@ impl Model {
 
         let t = std::time::Instant::now();
         let layers = MOE + draft.is_some() as usize; // the draft head's experts come last
-        let (experts, _) = big_host(layers, EXPERTS * SLOT)?;
-        let (embed, embed_dev) = big_host(1, VOCAB * 96 * 34)?;
-        eprintln!("  page-locked {:.1} GiB of RAM in {:.1} s", (layers * EXPERTS * SLOT + VOCAB * 96 * 34) as f64 / (1u64 << 30) as f64, t.elapsed().as_secs_f32());
+        let n = VOCAB * 96 * 34;
+        let (embed, embed_dev) = gpu_host(n)?;
+        let experts = big_host(layers * EXPERTS * SLOT)?;
+        let locked = lock(experts, layers, EXPERTS * SLOT, ENGINE_PINS) * EXPERTS;
+        mem::told(locked * SLOT + n, layers * EXPERTS - locked, t);
         l.run(threads, experts, embed)?;
         let mut vram = l.v.total;
         let draft = match draft { None => None, Some(g) => { let (d, n) = Draft::load(g, threads, experts)?; vram += n; Some(d) } };
         let eps = match g.meta.get("nemochonk.attention.layer_norm_rms_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-5 };
         let ctx = g.int("nemochonk.context_length").unwrap_or(1 << 20) as usize;
-        Ok(Model { draft, blocks, head, head_read, embed_dev: embed_dev[0], experts, eps, ctx, vram })
+        Ok(Model { draft, blocks, head, head_read, embed_dev, experts, locked, eps, ctx, vram })
     }
     pub fn moe_blocks(&self) -> Vec<usize> { self.blocks.iter().enumerate().filter(|b| matches!(b.1.ffn, Ffn::Moe(_))).map(|b| b.0).collect() }
     pub fn expert(&self, id: usize) -> *const u8 { unsafe { self.experts.add(id * SLOT) } }
@@ -267,6 +270,7 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, experts
             for e in *e0..*e1 {
                 let src = &d[(e - e0) * (W_NIB + W_SCL)..];
                 let dst = unsafe { experts.add((mi * EXPERTS + e) * SLOT + which * (W_NIB + W_SCL)) };
+                if *which == 1 { unsafe { pack2(src.as_ptr(), dst) }; continue; }
                 for b in 0..W_SCL {
                     unsafe {
                         *dst.add(W_NIB + b) = src[b * 17];

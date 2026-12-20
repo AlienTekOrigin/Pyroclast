@@ -68,9 +68,13 @@ pub unsafe fn layer1(e: *const u8, x: *const f32, r0: usize, r1: usize, mid: *mu
         for i in [0, 16] { _mm512_storeu_ps(mid.add(b + i), _mm512_mul_ps(silu16(_mm512_loadu_ps(g.as_ptr().add(i))), _mm512_loadu_ps(u.as_ptr().add(i)))); }
     }
 }
-pub unsafe fn layer2(e: *const u8, mid: *const f32, r0: usize, r1: usize, out: *mut f32) {
+pub const PIECES: usize = 16;
+/// Microseconds a thread pool needs for one expert from RAM, and for one token of one expert.
+pub const COST: (f64, f64) = (55.0, 2.6);
+/// Piece `q` of the second layer.
+pub unsafe fn layer2(e: *const u8, mid: *const f32, q: usize, out: *mut f32) {
     let w = e.add(W1 + S1);
-    for b in (r0..r1).step_by(32) { rows32::<16>(w, w.add(W2), b, mid, &mut *(out.add(b) as *mut [f32; 32])); }
+    for b in (q * H / PIECES..(q + 1) * H / PIECES).step_by(32) { rows32::<16>(w, w.add(W2), b, mid, &mut *(out.add(b) as *mut [f32; 32])); }
 }
 
 /// Y[t][r] = W[r] . X[t] for up to 32 tokens: a piece of 16 rows x 64 columns is decoded once into L1 and meets all of them.
@@ -142,7 +146,7 @@ mod tests {
             let want: Vec<f64> = (0..H).map(|r| (0..M).map(|i| w(W1 + S1, r, M, i, W1 + S1 + W2) * mid[i]).sum()).collect();
             let top = want.iter().fold(0f64, |a, b| a.max(b.abs()));
             let (mut m, mut one) = (vec![0f32; M], vec![0f32; H]);
-            unsafe { for q in 0..16 { layer1(e.as_ptr(), x.as_ptr(), q * 32, q * 32 + 32, m.as_mut_ptr()); } for q in 0..16 { layer2(e.as_ptr(), m.as_ptr(), q * 128, q * 128 + 128, one.as_mut_ptr()); } }
+            unsafe { for q in 0..16 { layer1(e.as_ptr(), x.as_ptr(), q * 32, q * 32 + 32, m.as_mut_ptr()); } for q in 0..PIECES { layer2(e.as_ptr(), m.as_ptr(), q, one.as_mut_ptr()); } }
             for r in 0..H { assert!((want[r] - y[r] as f64).abs() < top * 2e-6 && (want[r] - one[r] as f64).abs() < top * 2e-6, "{r}: {} {} {}", want[r], y[r], one[r]); }
         }
     }

@@ -4,7 +4,7 @@
 // The reader's 3.2 GiB stay in page-locked RAM. They stream through the GPU layer by layer while a picture is read, so no VRAM
 // is taken from the experts for good.
 use crate::gguf::{self, Aligned, Gguf};
-use crate::hip::{self, Event, Kernel, Module, Ptr, Stream};
+use crate::hip::{self, Event, Ferry, Kernel, Module, Ptr, Stream};
 use crate::mem;
 use crate::nemochonk::model::H;
 use std::collections::{hash_map::DefaultHasher, VecDeque};
@@ -203,7 +203,7 @@ const PARTS: [(&str, usize, usize); 7] = [("attn_q", D, D), ("attn_k", D, D), ("
 const LAYER: usize = (4 * D * D + 3 * D * F) * 2 + 2 * D * 4;
 const TAIL: usize = (4 * D * D + D * H + H * H) * 2 + 2 * D * 4; // merger and projector, input norm and merger norm
 
-pub struct Eyes { w: *mut u8, tail: *mut u8, first: Vec<f32>, stop: Vec<f32>, eps: f32, k: Kernels }
+pub struct Eyes { w: *mut u8, locked: bool, tail: *mut u8, first: Vec<f32>, stop: Vec<f32>, eps: f32, k: Kernels }
 unsafe impl Send for Eyes {}
 #[derive(Clone, Copy)]
 struct Kernels { norm: Kernel, gemm: Kernel, split: Kernel, dot: Kernel, soft: Kernel, val: Kernel, sum: Kernel, gate: Kernel, fold: Kernel }
@@ -219,7 +219,9 @@ impl Eyes {
         if (int("block_count"), int("embedding_length"), int("feed_forward_length"), int("attention.head_count"), int("patch_size"), int("spatial_merge_size"), int("projection_dim"), int("preproc_image_size")) != (LAYERS, D, F, HEADS, PATCH, 2, H, LONGEST) || text("clip.projector_type") != "pixtral" {
             return Err(format!("{} is not NemoChonk's picture reader", file.display()));
         }
-        let (w, _) = mem::big_host(1, (LAYERS * LAYER + TAIL).next_multiple_of(4096))?;
+        let size = (LAYERS * LAYER + TAIL).next_multiple_of(4096);
+        let w = mem::big_host(size)?;
+        let locked = mem::lock(w, 1, size, 256 << 20) == 1;
         // (tensor, elements, where it goes)
         let mut jobs: Vec<(String, usize, usize)> = vec![];
         for l in 0..LAYERS {
@@ -257,7 +259,7 @@ impl Eyes {
         let k = Kernels { norm: k("v_norm"), gemm: k("v_gemm"), split: k("v_split"), dot: k("v_dot"), soft: k("v_soft"), val: k("v_val"), sum: k("v_sum"), gate: k("v_gate"), fold: k("v_fold") };
         std::mem::forget(module);
         let eps = match g.meta.get("clip.vision.attention.layer_norm_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-5 };
-        Ok(Eyes { w, tail: unsafe { w.add(tail) }, first, stop: floats("v.token_embd.img_break", H)?, eps, k })
+        Ok(Eyes { w, locked, tail: unsafe { w.add(tail) }, first, stop: floats("v.token_embd.img_break", H)?, eps, k })
     }
 
     /// Hands out the working memory for `n` patches from `at` on; returns it and where it ends.
@@ -273,7 +275,7 @@ impl Eyes {
     pub fn room(p: &Picture) -> usize { Self::lay(0, p.gw * p.gh * 4).1 as usize }
 
     /// Reads the picture, using the VRAM from `at` on.
-    pub fn read(&self, pic: &Picture, at: Ptr, main: Stream, copy: Stream) {
+    pub fn read(&self, pic: &Picture, at: Ptr, main: Stream, copy: Stream, ferry: &Ferry) {
         if pic.seen.get().is_some() { return; }
         let px = std::mem::take(&mut *pic.patches.lock().unwrap());
         let (gw, gh) = (pic.gw * 2, pic.gh * 2);
@@ -300,7 +302,9 @@ impl Eyes {
         } }
         main.copy_h2d(x, e.as_ptr() as _, e.len() * 4);
         main.copy_h2d(rot, r.as_ptr() as _, r.len() * 4);
-        main.copy_h2d(wa, self.tail, TAIL);
+        let fetch = |to: Ptr, from: *const u8, n: usize| if self.locked { copy.copy_h2d(to, from, n) } else { ferry.copy_h2d(&copy, to, from, n) };
+        fetch(wa, self.tail, TAIL);
+        copy.sync();
         main.zero(v, np * D * 4);
         main.sync();
         let g = |n: usize, per: usize| n.div_ceil(per) as u32;
@@ -314,7 +318,7 @@ impl Eyes {
             // one layer's weights travel while the one before computes
             let (i, w) = (l % 2, [wa, wb][l % 2]);
             copy.wait_event(done[i]);
-            copy.copy_h2d(w, unsafe { self.w.add(l * LAYER) }, LAYER);
+            fetch(w, unsafe { self.w.add(l * LAYER) }, LAYER);
             copy.record(ready[i]);
             main.wait_event(ready[i]);
             let mut at = w;
@@ -346,8 +350,8 @@ impl Eyes {
         // four patches become one, then the model's own width
         main.sync();
         copy.sync();
-        main.copy_h2d(wa, self.tail, TAIL);
-        main.sync();
+        fetch(wa, self.tail, TAIL);
+        copy.sync();
         let cells = n / 4;
         norm(wa + (TAIL - D * 4) as Ptr, h);
         main.launch(k.fold, (cells as u32, 1), 256, &Fold { x: h, y: q, gw: gw as i32 });
@@ -385,7 +389,7 @@ pub fn see(reader: &Path, file: &str, out: Option<&str>, card: Option<usize>) ->
     for _ in 0..2 { // the second time without warm-up
         let q = Picture::new(0, &img);
         let t = std::time::Instant::now();
-        e.read(&q, at, main, copy);
+        e.read(&q, at, main, copy, &Ferry::new());
         println!("read in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
         if let Some(o) = out { save(&format!("{o}.seen"), q.seen().unwrap())?; }
     }

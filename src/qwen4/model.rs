@@ -2,7 +2,7 @@
 use super::experts::{pair_row, place, M, S1, SLOT, W1, W2};
 use crate::gguf::{self, f16_to_f32, Aligned, Gguf};
 use crate::hip::{self, Ptr, Stream};
-use crate::mem::big_host;
+use crate::mem::{self, big_host, gpu_host, lock, ENGINE_PINS};
 pub use crate::mem::Vram;
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 use std::sync::Mutex;
@@ -47,7 +47,8 @@ pub struct Model {
     pub head_mix: Mix,
     pub head: Mat,
     pub rot: Ptr,             // rotations by 0..1023 positions, then by 0..1023 times 1024, 32 pairs of cos and sin each
-    pub experts: *const u8,   // page-locked, [block * 256 + e] slots
+    pub experts: *const u8,   // [block * 256 + e] slots
+    pub locked: usize,        // so many of them, from the first on, are page-locked: the GPU fetches those by itself
     pub embed_dev: Ptr,       // page-locked Q8_0 rows, 64 x 34 bytes each, as the GPU addresses them
     pub eps: f32,
     pub ctx: usize,
@@ -305,11 +306,12 @@ impl Model {
         }
         let t = std::time::Instant::now();
         let layers = MOE + draft.is_some() as usize; // the draft head's experts come last
-        let (experts, _) = big_host(layers, EXPERTS * SLOT)?;
-        let (embed, embed_dev) = big_host(1, (VOCAB * H / 32 * 34).next_multiple_of(4096))?;
-        let table = (PLE_ROWS * 128 / 32 * 34).next_multiple_of(4096);
-        let (grams, grams_dev) = big_host(1, table)?;
-        eprintln!("  page-locked {:.1} GiB of RAM in {:.1} s", (layers * EXPERTS * SLOT + VOCAB * H / 32 * 34 + table) as f64 / (1u64 << 30) as f64, t.elapsed().as_secs_f32());
+        let (n, table) = ((VOCAB * H / 32 * 34).next_multiple_of(4096), (PLE_ROWS * 128 / 32 * 34).next_multiple_of(4096));
+        let (embed, embed_dev) = gpu_host(n)?;
+        let (grams, grams_dev) = gpu_host(table)?;
+        let experts = big_host(layers * EXPERTS * SLOT)?;
+        let locked = lock(experts, layers, EXPERTS * SLOT, ENGINE_PINS) * EXPERTS;
+        mem::told(locked * SLOT + n + table, layers * EXPERTS - locked, t);
         let scales = l.run(threads, experts, embed, grams)?;
         let fix = |m: &mut Mat| if !m.q8() { m.scale = scales[m.scale as usize]; };
         let mut vram = l.v.total;
@@ -320,9 +322,9 @@ impl Model {
         }
         fix(&mut ple.kv);
         fix(&mut head_mix.up);
-        ple.table = grams_dev[0];
+        ple.table = grams_dev;
         let eps = match g.meta.get("qwen4exp.attention.layer_norm_rms_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-6 };
-        Ok(Model { blocks, ple, head_mix, head, rot, experts, embed_dev: embed_dev[0], eps, ctx: (g.int("qwen4exp.context_length").unwrap_or(1 << 20) as usize).min(1 << 20), vram, draft })
+        Ok(Model { blocks, ple, head_mix, head, rot, experts, locked, embed_dev, eps, ctx: (g.int("qwen4exp.context_length").unwrap_or(1 << 20) as usize).min(1 << 20), vram, draft })
     }
 }
 impl Draft {

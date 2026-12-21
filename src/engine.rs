@@ -393,10 +393,11 @@ impl Engine {
         if n == self.n_slots { return; }
         self.n_slots = n;
         self.finish_swap();
-        // Both streams run dry first, and only then is the cache locked: passes still queued may need the service thread, which
+        // All streams run dry first, and only then is the cache locked: passes still queued may need the service thread, which
         // takes the lock at the end of every pass. The other way round, both waited for ever (issue 3).
         self.main.sync();
         self.copy.sync();
+        self.back.sync();
         let svc = self.svc.clone();
         let mut g = svc.cache.lock().unwrap();
         let c = &mut g.0;

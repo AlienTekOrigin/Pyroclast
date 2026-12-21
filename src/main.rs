@@ -68,12 +68,12 @@ fn model_dir(a: &Args) -> Result<PathBuf, String> {
     let (name, file) = match a.str("model").unwrap_or("nemochonk") {
         "nemochonk" => ("NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE", ""),
         // the draft head lies in the same folder, so the first part of the model itself is named
-        "qwen4" => ("Qwen4-35B-A3B-GGUF\\UD-Q8_K_XL", "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf"),
-        "qwen4-4bit" => ("Qwen4-35B-A3B-GGUF\\UD-Q4_K_XL", "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"),
+        "qwen4" => ("Qwen4-35B-A3B-GGUF/UD-Q8_K_XL", "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf"),
+        "qwen4-4bit" => ("Qwen4-35B-A3B-GGUF/UD-Q4_K_XL", "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"),
         m => return Ok(m.into()),
     };
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let d = exe.ancestors().map(|d| d.join("models").join(name)).find(|d| d.is_dir()).ok_or_else(|| format!("no models\\{name} folder found: use --model DIR"))?;
+    let d = exe.ancestors().map(|d| d.join("models").join(name)).find(|d| d.is_dir()).ok_or_else(|| format!("no models/{name} folder found: use --model DIR"))?;
     Ok(if file.is_empty() { d } else { d.join(file) })
 }
 

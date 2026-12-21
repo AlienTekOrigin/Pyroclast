@@ -3,13 +3,30 @@ use std::arch::x86_64::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex};
 
+#[cfg(target_feature = "avx512f")]
 pub unsafe fn half_to_f32(src: *const u16, dst: *mut f32, n: usize) {
     for i in (0..n).step_by(16) { _mm512_storeu_ps(dst.add(i), _mm512_cvtph_ps(_mm256_loadu_si256(src.add(i) as _))); }
 }
+/// The AVX2 build (CPUs without AVX-512): the same rows, 8 floats at a time.
+#[cfg(not(target_feature = "avx512f"))]
+pub unsafe fn half_to_f32(src: *const u16, dst: *mut f32, n: usize) {
+    let mut i = 0;
+    while i + 8 <= n { _mm256_storeu_ps(dst.add(i), _mm256_cvtph_ps(_mm_loadu_si128(src.add(i) as _))); i += 8; }
+    while i < n { *dst.add(i) = crate::gguf::f16_to_f32(*src.add(i)); i += 1; }
+}
 /// y += a * x
+#[cfg(target_feature = "avx512f")]
 pub unsafe fn axpy(a: f32, x: *const f32, y: *mut f32, n: usize) {
     let a = _mm512_set1_ps(a);
     for i in (0..n).step_by(16) { _mm512_storeu_ps(y.add(i), _mm512_fmadd_ps(a, _mm512_loadu_ps(x.add(i)), _mm512_loadu_ps(y.add(i)))); }
+}
+#[cfg(not(target_feature = "avx512f"))]
+pub unsafe fn axpy(a: f32, x: *const f32, y: *mut f32, n: usize) {
+    let av = a;
+    let a = _mm256_set1_ps(a);
+    let mut i = 0;
+    while i + 8 <= n { _mm256_storeu_ps(y.add(i), _mm256_fmadd_ps(a, _mm256_loadu_ps(x.add(i)), _mm256_loadu_ps(y.add(i)))); i += 8; }
+    while i < n { *y.add(i) += av * *x.add(i); i += 1; }
 }
 
 // ---------------------------------------------------------------- thread pool
@@ -28,15 +45,45 @@ unsafe impl Send for Shared {}
 #[derive(Clone)]
 pub struct Pool { s: Arc<Shared> }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
     fn GetCurrentThread() -> isize;
     fn SetThreadPriority(t: isize, p: i32) -> i32;
     fn SetThreadAffinityMask(t: isize, mask: usize) -> usize;
 }
+#[cfg(not(windows))]
+extern "C" {
+    fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u64) -> i32;
+    fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+}
 /// Keeps the calling thread on one physical core, either hardware thread, at raised priority. Pinned to a single hardware
 /// thread at normal priority it now and then lost it to another program for a 25 ms time slice, and every token waited.
+#[cfg(windows)]
 pub fn pin(core: usize) { unsafe { SetThreadAffinityMask(GetCurrentThread(), 3 << (core * 2)); SetThreadPriority(GetCurrentThread(), 2); } }
+
+/// The two hardware threads of physical core `core` (sysfs: "0,16"); fallback, the Windows assumption 2c, 2c + 1.
+#[cfg(not(windows))]
+fn siblings(core: usize) -> (usize, usize) {
+    if let Ok(s) = std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{core}/topology/thread_siblings_list")) {
+        let v: Vec<usize> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        if v.len() >= 2 { return (v[0], v[1]); }
+        if v.len() == 1 { return (v[0], v[0]); }
+    }
+    (2 * core, 2 * core + 1)
+}
+#[cfg(not(windows))]
+pub fn pin(core: usize) {
+    let (a, b) = siblings(core);
+    let mut set = [0u64; 16];
+    set[a / 64] |= 1 << (a % 64);
+    set[b / 64] |= 1 << (b % 64);
+    unsafe {
+        // Best effort: the affinity always takes; raising the priority needs CAP_SYS_NICE and is skipped where refused.
+        sched_setaffinity(0, std::mem::size_of_val(&set), set.as_ptr());
+        setpriority(0, 0, -5);
+    }
+}
 
 impl Pool {
     /// `threads` workers including the caller of `run`.

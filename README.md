@@ -279,10 +279,10 @@ Pyroclast was built and tested on one PC. The further yours is from it, the less
 | | Tested | Others |
 | --- | --- | --- |
 | **Graphics card** | Radeon RX 7900 XTX, 24 GB | See [the list at the top](#supported-graphics-cards). |
-| **Processor** | Ryzen 9 9950X3D (16 cores) | AVX-512 is required. Other Ryzen 9000: untested. Ryzen 7000: set `target-cpu=znver4` in `.cargo/config.toml`, untested. With fewer than 16 cores, start with `--threads` and the number of cores. |
+| **Processor** | Ryzen 9 9950X3D, Windows, AVX-512; Ryzen 9 5950X, Linux, AVX2 | AVX-512 when present, otherwise the AVX2 kernels (Zen 3 and newer x86-64; builds pick the path at compile time). Other Ryzen 9000: untested. With fewer than 16 cores, start with `--threads` and the number of cores. |
 | **RAM** | 96 GB | NemoChonk takes 47 GiB, Qwen4 34 GiB in 4 bits and 53 GiB in 8 bits, parked chats up to 8 GiB more (`--park`). Qwen4 with 64 GB is untested; the 8-bit file will be very tight there. With 64 GB Windows lets a program lock less RAM; Pyroclast then locks what it may. With NemoChonk that is [tested with the limit lowered](docs/bench-results/2026-12-20-page-lock-limit/README.md), not on a PC with 64 GB. |
-| **System** | Windows 11 | Linux and macOS: no. |
-| **GPU software** | ROCm 10.2 for Windows | Other versions are untested. |
+| **System** | Windows 11; Linux | Linux is described in [docs/LINUX-PORT.md](docs/LINUX-PORT.md). macOS: no. |
+| **GPU software** | ROCm 10.2 for Windows; ROCm 7.10 SDK for Linux | Other versions are untested. |
 
 **How much graphics memory?** Less graphics memory means that more experts stay with the processor, which makes writing slower but not worse. To see how much
 fits, an RX 7900 XTX was limited to the memory of smaller cards (`--card`), with NemoChonk. A real smaller card is also slower in itself:
@@ -349,8 +349,8 @@ hf download unsloth/Qwen4-35B-A3B-GGUF MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --local-d
 move models\Qwen4-35B-A3B-GGUF\MTP\mtp-Qwen4-35B-A3B-Q8_0.gguf models\Qwen4-35B-A3B-GGUF\UD-Q8_K_XL
 ```
 
-**3. Build it.** You need [Rust](https://rustup.rs). On any processor other than a Ryzen 9000, first change `target-cpu` in
-`.cargo/config.toml`. In the `AI` folder:
+**3. Build it.** You need [Rust](https://rustup.rs). The build targets the CPU it is built on (`target-cpu=native` in
+`.cargo/config.toml`) and picks AVX-512 or its AVX2 fallback at compile time. In the `AI` folder:
 
 ```powershell
 git clone https://github.com/AlienTekOrigin/Pyroclast
@@ -553,7 +553,7 @@ of ordinary text the two files agree on the most likely next token 956 times.
 | Where | What |
 | --- | --- |
 | `src/engine.rs` | the engine: reading, writing, expert cache, guessing |
-| `src/nemochonk/`, `src/qwen4/` | each model's weights, its layers and its experts on the processor (AVX-512) |
+| `src/nemochonk/`, `src/qwen4/` | each model's weights, its layers and its experts on the processor (AVX-512, or AVX2 on CPUs without it) |
 | `kernels/` | the GPU code (C++/HIP), compiled by `build.rs` |
 | `src/picture.rs`, `src/qwen4/eyes.rs` | opening pictures; the picture readers |
 | `src/grammar.rs` | JSON schemas as rules for the next token |
@@ -578,6 +578,7 @@ Stop the server before `same` and `check`: only one engine fits on the graphics 
 text unless you pass `--text FILE`; compare two versions with the same file. The rules for changes are in [AGENTS.md](AGENTS.md).
 
 `pyroclast.ps1` starts and stops the server on the author's PC, together with other engines that are not part of this repository.
+On Linux `run.sh` and `tools/run.sh` replace the PowerShell scripts; `docs/LINUX-PORT.md` describes the port.
 
 </details>
 

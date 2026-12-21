@@ -16,8 +16,16 @@ impl Vram {
     }
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" { fn VirtualAlloc(p: *mut u8, n: usize, kind: u32, prot: u32) -> *mut u8; fn VirtualFree(p: *mut u8, n: usize, kind: u32) -> i32; }
+#[cfg(not(windows))]
+extern "C" { fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8; fn munmap(addr: *mut u8, len: usize) -> i32; }
+/// Releases a block from `big_host`.
+fn free_host(p: *mut u8, n: usize) {
+    #[cfg(windows)] unsafe { VirtualFree(p, 0, 0x8000) };
+    #[cfg(not(windows))] unsafe { munmap(p, n) };
+}
 pub const ENGINE_PINS: usize = 1 << 30; // more than the loader's and the engine's own page-locked buffers take
 /// Windows limits how much RAM one program may page-lock: 76 GiB on a PC with 96, about 46.5 on one with 64. So what the GPU reads
 /// directly comes first, then the experts: they are only ever copied. If not all fit, the draft head's stay behind, which reading a
@@ -33,8 +41,10 @@ pub fn told(n: usize, left: usize, t: std::time::Instant) {
 }
 /// RAM in whole pages, to be page-locked.
 pub fn big_host(n: usize) -> Result<*mut u8, String> {
-    let p = unsafe { VirtualAlloc(std::ptr::null_mut(), n, 0x3000, 4) };
-    if p.is_null() { return Err(format!("not enough RAM for {:.1} GiB", n as f64 / (1u64 << 30) as f64)); }
+    // Windows: MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE. Linux: PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS.
+    #[cfg(windows)] let p = unsafe { VirtualAlloc(std::ptr::null_mut(), n, 0x3000, 4) };
+    #[cfg(not(windows))] let p = unsafe { mmap(std::ptr::null_mut(), n, 3, 0x22, -1, 0) };
+    if p.is_null() || (!cfg!(windows) && p as isize == -1) { return Err(format!("not enough RAM for {:.1} GiB", n as f64 / (1u64 << 30) as f64)); }
     Ok(p)
 }
 /// Page-locks `parts` pieces of `each` bytes from `p` on, as long as Windows allows it and would allow `spare` bytes more.
@@ -45,6 +55,6 @@ pub fn lock(p: *mut u8, parts: usize, each: usize, spare: usize) -> usize {
     let held = hip::host_register(hold, spare).is_ok();
     let n = if held { (0..parts).take_while(|i| hip::host_register(unsafe { p.add(i * each) }, each).is_ok()).count() } else { 0 };
     if held { hip::host_unregister(hold); }
-    unsafe { VirtualFree(hold, 0, 0x8000) };
+    free_host(hold, spare);
     n
 }

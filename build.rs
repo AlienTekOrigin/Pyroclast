@@ -14,11 +14,19 @@ fn main() {
     println!("cargo:rerun-if-env-changed=PYROCLAST_CHIPS");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=kernels");
-    let rocm = std::env::var("PYROCLAST_ROCM").map(PathBuf::from).unwrap_or_else(|_| root.join("..").join("rocm-10.2"));
-    let clang = rocm.join("lib").join("llvm").join("bin").join("clang++.exe");
-    if !clang.exists() {
-        panic!("clang++ not found at {} (set PYROCLAST_ROCM to the ROCm folder)", clang.display());
-    }
+    // PYROCLAST_ROCM, else a ROCm folder beside the repository (rocm-10.2 on Windows, rocm on Linux), else /opt/rocm on Linux.
+    let rocm = std::env::var("PYROCLAST_ROCM").map(PathBuf::from).unwrap_or_else(|_| {
+        let beside = root.join("..").join(if cfg!(windows) { "rocm-10.2" } else { "rocm" });
+        if beside.exists() || cfg!(windows) || !PathBuf::from("/opt/rocm").exists() { beside } else { PathBuf::from("/opt/rocm") }
+    });
+    // Windows' ROCm puts clang++ in lib\llvm\bin\clang++.exe; the Linux SDKs use llvm/bin/clang++ (or lib/llvm/bin/clang++).
+    let clang = ["lib/llvm/bin/clang++.exe", "lib/llvm/bin/clang++", "llvm/bin/clang++", "bin/clang++"].iter()
+        .map(|p| rocm.join(p)).find(|p| p.exists())
+        .unwrap_or_else(|| panic!("clang++ not found under {} (set PYROCLAST_ROCM to the ROCm folder)", rocm.display()));
+    // Device bitcode: Windows' lib\llvm\amdgcn\bitcode or the Linux SDK's llvm/lib/amdgcn/bitcode.
+    let bitcode = ["lib/llvm/amdgcn/bitcode", "lib/llvm/lib/amdgcn/bitcode", "llvm/lib/amdgcn/bitcode", "amdgcn/bitcode"].iter()
+        .map(|p| rocm.join(p)).find(|p| p.is_dir())
+        .unwrap_or_else(|| panic!("amdgcn bitcode not found under {} (set PYROCLAST_ROCM)", rocm.display()));
     // The test build runs the RDNA 4 code on an RDNA 3 card, see kernels/prelude.h.
     let as_rdna4 = std::env::var_os("CARGO_FEATURE_AS_RDNA4").is_some();
     let chips: Vec<String> = match std::env::var("PYROCLAST_CHIPS") {
@@ -42,7 +50,7 @@ fn main() {
                 .args(as_rdna4.then_some("-DAS_RDNA4"))
                 .args((*name == "qwen4k").then_some("-DK4"))
                 .arg(format!("--rocm-path={}", rocm.display()))
-                .arg(format!("--rocm-device-lib-path={}", rocm.join("lib").join("llvm").join("amdgcn").join("bitcode").display()))
+                .arg(format!("--rocm-device-lib-path={}", bitcode.display()))
                 .arg("-o").arg(out.join(format!("{name}-{chip}.co"))).arg(&src)
                 .status()
                 .expect("could not start clang++");

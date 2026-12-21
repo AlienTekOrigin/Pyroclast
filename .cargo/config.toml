@@ -1,3 +1,11 @@
-# Built for this machine's Ryzen 9 9950X3D (full AVX-512).
+# Built for this machine's CPU. The code has a wide SIMD path (AVX-512, used on Zen 4/5 and future chips) and an AVX2 path
+# for CPUs without AVX-512 (Zen 3 and older, see the `cfg(target_feature = "avx512f")` splits in src/ and src/*/experts*.rs).
+# `native` picks the right one for the machine that builds it.
+# The target block repeats the flags and names the linker explicitly, so a personal cargo config does not change them
+# for this crate.
 [build]
-rustflags = ["-C", "target-cpu=znver5"]
+rustflags = ["-C", "target-cpu=native"]
+
+[target.x86_64-unknown-linux-gnu]
+linker = "cc"
+rustflags = ["-C", "target-cpu=native"]

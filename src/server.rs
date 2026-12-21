@@ -66,11 +66,12 @@ pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job> }
 
 impl Server {
     /// Takes the ports. Requests that come in while the model is loading wait for it.
-    pub fn open(ports: &[u16], qwen: bool, name: String, hosts: Vec<String>) -> Result<Server, String> {
+    pub fn open(ports: &[u16], qwen: bool, name: String, hosts: Vec<String>, bind: &str) -> Result<Server, String> {
         let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), tokens: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), qwen: AtomicBool::new(qwen), name, album: Album::default(), words: OnceLock::new(), hosts });
         let (tx, jobs) = channel();
-        // this PC only: nothing is reachable from the network
-        let open = ports.iter().map(|&p| TcpListener::bind(("127.0.0.1", p)).map_err(|e| format!("port {p}: {e}"))).collect::<Result<Vec<_>, _>>()?;
+        // By default this PC only: nothing is reachable from the network. --bind lifts that.
+        let ip: std::net::IpAddr = bind.parse().map_err(|e| format!("bind {bind}: {e}"))?;
+        let open = ports.iter().map(|&p| TcpListener::bind((ip, p)).map_err(|e| format!("port {p}: {e}"))).collect::<Result<Vec<_>, _>>()?;
         for l in open {
             let (shared, tx) = (shared.clone(), tx.clone());
             std::thread::Builder::new().name("http accept".into()).spawn(move || for s in l.incoming() {

@@ -28,6 +28,12 @@ pub struct Shared {
     active: AtomicUsize,
     decoding: AtomicUsize,
     tokens: AtomicU64,
+    pp_tokens: AtomicU64,
+    pp_ms: AtomicU64,
+    tg_ms: AtomicU64,
+    cached: AtomicU64,
+    last_prompt: AtomicU64,
+    last_gen: AtomicU64,
     last: Mutex<String>,
     connections: AtomicUsize,
     serial: AtomicU64,
@@ -67,7 +73,7 @@ pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job> }
 impl Server {
     /// Takes the ports. Requests that come in while the model is loading wait for it.
     pub fn open(ports: &[u16], qwen: bool, name: String, hosts: Vec<String>, bind: &str) -> Result<Server, String> {
-        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), tokens: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), qwen: AtomicBool::new(qwen), name, album: Album::default(), words: OnceLock::new(), hosts });
+        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_ms: AtomicU64::new(0), tg_ms: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), qwen: AtomicBool::new(qwen), name, album: Album::default(), words: OnceLock::new(), hosts });
         let (tx, jobs) = channel();
         // By default this PC only: nothing is reachable from the network. --bind lifts that.
         let ip: std::net::IpAddr = bind.parse().map_err(|e| format!("bind {bind}: {e}"))?;
@@ -128,6 +134,12 @@ impl Server {
             let s = e.stats();
             let r = Report { finish, prompt: job.ids.len(), cached, written: n, drafted: s.guesses.saturating_sub(before.guesses) as usize, accepted: s.right.saturating_sub(before.right) as usize, read_ms, write_ms: first.elapsed().as_secs_f64() * 1000.0 };
             *self.shared.last.lock().unwrap() = r.timings();
+            self.shared.pp_tokens.fetch_add((r.prompt - r.cached) as u64, Relaxed);
+            self.shared.pp_ms.fetch_add(r.read_ms as u64, Relaxed);
+            self.shared.tg_ms.fetch_add(r.write_ms as u64, Relaxed);
+            self.shared.cached.fetch_add(r.cached as u64, Relaxed);
+            self.shared.last_prompt.store((r.prompt - r.cached) as u64, Relaxed);
+            self.shared.last_gen.store(r.written as u64, Relaxed);
             self.shared.vram_experts.store(e.vram_experts(), SeqCst);
             println!("{} read {} of {} tokens in {:.2} s{} | wrote {n} at {:.1} tok/s, {:.2} per pass, {:.0}% of experts in VRAM{}{} | {}", clock(), r.prompt - cached, r.prompt, read_ms / 1000.0,
                 if swapped { " (conversation restored)" } else { "" }, n.saturating_sub(1) as f64 / (r.write_ms / 1000.0).max(1e-9), n as f64 / (s.passes - before.passes).max(1) as f64,
@@ -240,6 +252,22 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
                 let b = format!("{{\"active\":{},\"decoding\":{},\"tokens_total\":{},\"last\":{},\"now\":{:.3}}}", sh.active.load(SeqCst), sh.decoding.load(SeqCst), sh.tokens.load(SeqCst), sh.last.lock().unwrap(), now());
                 reply(&mut s, Some(&rq), 200, &b)?
             }
+            ("GET", "/status") => {
+                // Strata-shaped liveness+activity for watchers like the hub tracker: busy/phase plus the last request sizes.
+                let (act, dec) = (sh.active.load(SeqCst), sh.decoding.load(SeqCst));
+                let phase = if dec > 0 { "decode" } else if act > 0 { "prefill" } else { "idle" };
+                let b = format!("{{\"busy\":{},\"queued\":{},\"phase\":\"{phase}\",\"prompt_tokens\":{},\"generated\":{},\"model\":\"{}\"",
+                    act > 0, act.saturating_sub(1), sh.last_prompt.load(SeqCst), sh.last_gen.load(SeqCst), model(sh).0);
+                let b = format!("{b}}}");
+                reply(&mut s, Some(&rq), 200, &b)?
+            }
+            ("GET", "/metrics") => {
+                // Prometheus text under the llama.cpp counter names: the hub tracker turns deltas into pp/tg rates.
+                let (pp_t, pp_ms, tg_ms, ca, tk, act) = (sh.pp_tokens.load(SeqCst), sh.pp_ms.load(SeqCst), sh.tg_ms.load(SeqCst), sh.cached.load(SeqCst), sh.tokens.load(SeqCst), sh.active.load(SeqCst));
+                let b = format!("# HELP llamacpp:prompt_tokens_total Prompt tokens processed.\n# TYPE llamacpp:prompt_tokens_total counter\nllamacpp:prompt_tokens_total {pp_t}\n# HELP llamacpp:prompt_seconds_total Seconds spent processing prompts.\n# TYPE llamacpp:prompt_seconds_total counter\nllamacpp:prompt_seconds_total {:.3}\n# HELP llamacpp:tokens_predicted_total Tokens generated.\n# TYPE llamacpp:tokens_predicted_total counter\nllamacpp:tokens_predicted_total {tk}\n# HELP llamacpp:tokens_predicted_seconds_total Seconds spent generating.\n# TYPE llamacpp:tokens_predicted_seconds_total counter\nllamacpp:tokens_predicted_seconds_total {:.3}\n# HELP llamacpp:prompt_tokens_cached_total Prompt tokens served from cache.\n# TYPE llamacpp:prompt_tokens_cached_total counter\nllamacpp:prompt_tokens_cached_total {ca}\n# HELP llamacpp:requests_processing Requests in flight.\n# TYPE llamacpp:requests_processing gauge\nllamacpp:requests_processing {act}\n", pp_ms as f64 / 1000.0, tg_ms as f64 / 1000.0);
+                let keep = rq.keep;
+                s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.5\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{b}", b.len(), if keep { "keep-alive" } else { "close" }).as_bytes())?
+            }
             ("GET", "/models") => {
                 let ctx = sh.ready.get().map_or(0, |x| x.1);
                 reply(&mut s, Some(&rq), 200, &format!("{{\"object\":\"list\",\"data\":[{{\"id\":\"{}\",\"object\":\"model\",\"created\":0,\"owned_by\":\"pyroclast\",\"context_length\":{ctx}}}]}}", model(sh).0))?
@@ -249,7 +277,7 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
                 reply(&mut s, Some(&rq), 200, &format!("{{\"model_path\":\"{}\",\"total_slots\":1,\"default_generation_settings\":{{\"n_ctx\":{ctx}}},\"modalities\":{{\"vision\":{},\"audio\":false}}}}", model(sh).0, sh.sees.load(SeqCst)))?
             }
             ("POST", "/chat/completions") => match chat(&mut s, &rq, sh, jobs)? { true => {} false => return Ok(()) },
-            (_, "/health" | "/stats" | "/models" | "/props" | "/chat/completions") => reply(&mut s, Some(&rq), 405, &fail("invalid_request_error", "wrong method"))?,
+            (_, "/health" | "/stats" | "/status" | "/metrics" | "/models" | "/props" | "/chat/completions") => reply(&mut s, Some(&rq), 405, &fail("invalid_request_error", "wrong method"))?,
             _ => reply(&mut s, Some(&rq), 404, &fail("not_found", "not found"))?,
         }
         if !rq.keep { return Ok(()); }

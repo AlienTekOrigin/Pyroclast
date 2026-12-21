@@ -9,16 +9,20 @@ See [README.md](README.md) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 Layout:
 
 - `src/main.rs` commands: `serve`, `chat`, `bench`, `logits`, `check`, `same`, `tune`, `profile`,
-  `tokens`, `see`, `probe`, `prompt`, `gdn-test`, `attn-test`
+  `tokens`, `see`, `probe`, `prompt`, `gdn-test`, `attn-test`, `nv-test`, `kv-test`
 - `src/engine.rs` the engine (prefill/decode, expert cache, draft guessing), shared by both models: it is included by
   `src/nemochonk/mod.rs` and `src/qwen4/mod.rs`. Each of these folders holds what is the model's own: `model.rs` shapes and weight
   loading, `graph.rs` what a pass launches on the GPU, `experts.rs` the experts on the CPU, their maths
   twice: `avx512.rs` and `avx2.rs`, chosen at the start (`src/cpu.rs`)
+- `src/qwen4/nv.rs` Qwen4 files with NVFP4 experts (made for the Ember engine: experts NVFP4, word table FP8, the rest Q8_0): their
+  experts go from the file straight into VRAM and stay there, except as many as spare RAM can hold (`--ram`), so 32 GB of RAM are enough.
+  `src/qwen4/kvq.rs` keys and values of the context in 8 or 4 bits (`--kv int8|nvfp4|q4_0`), the same rounding as the kernels, and its tests
 - `src/run.rs` what commands and the server need from either engine; `src/cpu.rs` the thread pool; `src/mem.rs` VRAM and page-locked RAM
 - `src/server.rs` OpenAI-compatible HTTP server (`/v1/chat/completions`, `/health`, `/stats`, `/props`);
   `src/prompt.rs` chat layout and tool calls; `src/tok.rs` tokenizer; `src/json.rs` JSON
 - `src/grammar.rs` answers that must be JSON (schema to byte rules); `src/picture.rs` pictures: opening, cutting up, the picture reader
-- `kernels/nemochonk.cpp`, `kernels/qwen4.cpp` (sharing `gemv.h`, `gemm.h`, `sample.h`), `kernels/probe.cpp` HIP kernels, compiled by `build.rs` with the ROCm 10.2 in `..\rocm-10.2`
+- `kernels/nemochonk.cpp`, `kernels/qwen4.cpp` (sharing `gemv.h`, `gemm.h`, `sample.h`; compiled three times: 8-bit files, `-DK4`
+  4-bit files, `-DNV4` NVFP4 files), `kernels/probe.cpp` HIP kernels, compiled by `build.rs` with the ROCm 10.2 in `..\rocm-10.2`
   (override with `PYROCLAST_ROCM`) once per chip: RDNA 3 (gfx1100 to 1103), 3.5 (gfx1150 to 1153), 4 (gfx1200, 1201).
   `src/hip.rs` picks the card and its code. What differs on RDNA 4 is behind `RDNA4` in `kernels/prelude.h`
 - `tools/server_test.py` checks a running server from outside; `tools/bench.py` the standard benchmark
@@ -31,6 +35,14 @@ Rules of the road:
   under `docs/bench-results/`; never paste a number you did not measure.
 - Speed must never come from lower precision, skipped experts or approximations: `check` (both paths
   agree) and `same` (guessing changes speed, not text) must keep passing after engine changes.
+- `--kv int8|nvfp4|q4_0` is the one place where precision is given up, for 1.7 times the context (8 bits) or 2.6 times (4 bits): only when
+  asked for, never the default, and said at the start. The kernels must write exactly what `kvq.rs` writes (`kv-test`) and read it as it is
+  (`attn-test --kv`, also with `PYROCLAST_ATTN_OUTLIERS=1`).
+- New kinds of files or of KV must leave the code of the others alone: compare the disassembly of all their kernels before and after
+  (the f16 `a_val` and `p_attn_exact` are kept apart from their 4-bit twins for this reason, and int8 has kernels of its own:
+  `p_int8`, `p_int8_sum` beside `p_flash`, `p_flash_sum`).
+- NVFP4 files and the 8- and 4-bit KV were tested on one Linux PC only (RX 7900 XTX, Ryzen 9 7950X3D, 32 GB RAM, ROCm 10.1), with one model
+  (a Qwen4 35B-A3B finetune), not on Windows: see `docs/bench-results/2026-12-21-nvfp4-kv4`.
 - Only the RX 7900 XTX is tested. Never claim that another card works, or how fast it is, without a run on that card.
 - RDNA 4 changes must not touch RDNA 3: compare the disassembly of the gfx1100 code object before and after.
   Test RDNA 4 code with `--features as-rdna4`: logits must be bit-identical to the normal build's.

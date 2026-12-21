@@ -463,8 +463,10 @@ Add this to `opencode.json` (tested with opencode 2.5.1), then pick the model th
 | `--simd` | the best there is | `avx2` or `avx512`: instructions for the experts on the processor |
 | `--card` | all there is | use no more graphics memory than a card with this many GiB has |
 | `--park` | 8 | GiB of RAM for keeping other chats ready (0 = off) |
+| `--kv` | f16 | Qwen4: `int8` keeps the context's keys and values in 8 bits instead of 16, `nvfp4` or `q4_0` in 4, so 1.7 or 2.6 times as many tokens fit on the card. Not exact: answers can differ slightly |
+| `--ram` | what is free | Qwen4 files with NVFP4 experts: GiB of RAM for experts. Those can leave the graphics memory when a chat grows long; the others stay there for good |
 | `--port` | 8083,8082 | ports to listen on |
-| `--model` | nemochonk | `nemochonk`, `qwen4` (8-bit), `qwen4-4bit`, or a model folder |
+| `--model` | nemochonk | `nemochonk`, `qwen4` (8-bit), `qwen4-4bit`, or a model folder or file |
 | `--draft` | found by itself | draft head: a folder for NemoChonk, a file for Qwen4, or `off` |
 | `--eyes` | found by itself | picture reader file, or `off` |
 
@@ -568,11 +570,34 @@ of ordinary text the two files agree on the most likely next token 956 times.
 
 </details>
 
+<details>
+<summary><b>Qwen4 35B-A3B files with NVFP4 experts</b></summary>
+
+Files packed for the Ember engine: the experts in NVFP4 (4.5 bits), the word table for the layers in FP8, everything else in Q8_0.
+Tried with one finetune, 39.1 GiB in one file, on one Linux PC with an RX 7900 XTX and 32 GB of RAM; not on Windows.
+
+```
+pyroclast serve --model path/to/model.gguf
+```
+
+A draft head (`mtp-*.gguf`) and a picture reader (`mmproj-*.gguf`) beside the file are found by themselves.
+
+- **32 GB of RAM are enough.** The experts are read from the file straight into graphics memory and stay there. Only as many as spare RAM
+  can hold are kept in RAM as well (`--ram`), and only those make room when a chat grows long. RAM holds the word table (19.6 GiB) and about 3 GiB of experts.
+- **Longer chats with `--kv int8`, `--kv nvfp4` or `--kv q4_0`:** the context's keys and values take 8.25 or 4.5 bits instead of 16, and
+  about 330,000 or 500,000 tokens fit instead of about 190,000. This is the one setting that is not exact: on 100 positions after 6,000
+  tokens the most likely next token was the same as with 16 bits 97 to 99 times with `int8` and 94 to 98 times in 4 bits. Reading is as
+  fast as with 16 bits with `int8` and 4 to 6% slower in 4 bits. Leave it off if the chat fits without it.
+
+[Numbers and checks](docs/bench-results/2026-12-21-nvfp4-kv4/README.md)
+
+</details>
+
 ## Limits
 
 - **One answer at a time.** Further requests wait their turn.
 - **One model and one graphics card at a time.** To change the model, stop Pyroclast and start it with the other one.
-- **Two models, in three files.** Every model needs its own GPU code, so others cannot simply be loaded.
+- **Two models, in three files,** and Qwen4 files with NVFP4 experts. Every model needs its own GPU code, so others cannot simply be loaded.
 - **Large pictures take time with Qwen4:** 0.1 s for 500 x 380 pixels, 1.1 s for 1500 x 900, about 9 s for the largest.
 - **The answers are the model's.** It can be wrong, above all when asked for one line among thousands of nearly identical ones.
 - Not offered: several answers per request (`n` > 1), video and sound, links to pictures, access from other PCs.

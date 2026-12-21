@@ -1491,11 +1491,11 @@ impl crate::run::Engine for Engine {
     fn all_experts(&self) -> usize { MOE * EXPERTS }
     fn lookups(&self) -> usize { MOE * KX }
     fn widest(&self) -> usize { VT }
-    fn verify_indexer(&self) -> Result<String, String> { Engine::verify_indexer(self) }
+    fn verify_indexer(&mut self) -> Result<String, String> { Engine::verify_indexer(self) }
     fn verify_sampler(&mut self) -> Result<String, String> { Engine::verify_sampler(self) }
     fn verify_experts(&mut self) -> Result<String, String> { Engine::verify_experts(self) }
     fn profile(&mut self) { self.all_hot(); self.profile_decode(); self.profile_prefill(); }
-    fn timeline(&self) { Engine::timeline(self) }
+    fn timeline(&mut self) { Engine::timeline(self) }
 }
 
 struct Batch { g0: usize, g1: usize, t0: usize, part: Option<usize> }

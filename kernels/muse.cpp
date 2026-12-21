@@ -401,12 +401,16 @@ KERNEL WG(224) void p_turn(TurnArgs a) {
 // ================================================================ attention
 // y: [token][QKGV], rows in the order queries, gates, keys, values. Keys and values are kept as f16, by position modulo `ring`:
 // k [slot][key head][HD], v [slot / 4][key head][HD][slot % 4]. `turns`: turns per position of each pair, or 0 for layers without.
-struct AttnArgs { const f32* y; const f32* wq; const f32* wk; const double* turns; f16* k; f16* v; f32* q; f32* part; f32* dots; f16* x; f32* sx; i32 pos, window, ring, T; };
+// Guesses can branch: a pass is then a tree of tokens, and each sees only those it follows. depth: a token's place after the first;
+// way: which token of the pass is the one it follows at each depth, 4 bits each. The keys of token t lie in the slot of pos + t until
+// m_move has put the ones that came true in order. Every key goes through the arithmetic where it would without branches: same bits.
+struct Tree { u64 way[16]; u8 depth[16]; i32 on, pad; };
+struct AttnArgs { const f32* y; const f32* wq; const f32* wk; const double* turns; f16* k; f16* v; f32* q; f32* part; f32* dots; f16* x; f32* sx; i32 pos, window, ring, T; Tree tree; };
 extern "C" __attribute__((device)) float __ocml_sin_f32(float);
 extern "C" __attribute__((device)) float __ocml_cos_f32(float);
 KERNEL WG(128) void a_prep(AttnArgs a) {
     LDS f32 r[4], v[HD];
-    const int g = gid(), t = gidy(), d = tid(), key = g - HEADS, pos = a.pos + t, slot = pos % a.ring;
+    const int g = gid(), t = gidy(), d = tid(), key = g - HEADS, pos = a.pos + (a.tree.on ? a.tree.depth[t] : t), slot = (a.pos + t) % a.ring;
     const f32* y = a.y + (i64)t * QKGV;
     const f32 x = y[key < 0 ? g * HD + d : 2 * HEADS * HD + key * HD + d];
     const f32 s = lane_sum<32>(x * x);
@@ -436,7 +440,9 @@ DEV f32 lane_f32(f32 v, int lane) { return as_f32(__builtin_amdgcn_readlane(as_u
 KERNEL WG(32 * FA_W) void a_flash(AttnArgs a) {
     LDS f32 ex[2][FA_W][32][8];
     const int g = gid() & 3, sp = gid() >> 2, t = gidy(), l = tid(), w = l >> 5, n = l & 31, r = n & 15, half = n >> 4;
-    const int pos = a.pos + t, lo = pos + 1 > a.window ? pos + 1 - a.window : 0, base = lo & ~15, all = pos + 1 - base;
+    const bool tree = a.tree.on;
+    const u64 way = tree ? a.tree.way[t] : 0;
+    const int pos = a.pos + (tree ? a.tree.depth[t] : t), lo = pos + 1 > a.window ? pos + 1 - a.window : 0, base = lo & ~15, all = pos + 1 - base;
     const int span = ((all + FA_SPLIT - 1) / FA_SPLIT + 15) & ~15, k0 = base + sp * span, nk = pos + 1 < k0 + span ? pos + 1 : k0 + span;
     const int d0 = w * (HD / FA_W);
     const i64 at = ((i64)t * FA_SPLIT + sp) * HEADS + g * 8;
@@ -470,6 +476,7 @@ KERNEL WG(32 * FA_W) void a_flash(AttnArgs a) {
     auto where = [&](int i0, u32& kp, u32 (&gp)[FA_OP / 4]) {
         const u32 s0 = (u32)i0 % (u32)a.ring;              // `ring` is a multiple of 16: a step never runs over its end
         kp = i0 + r < nk ? s0 + r : s0;
+        if (tree && i0 + r > a.pos && i0 + r < nk) kp = (u32)(a.pos + (int)(way >> ((i0 + r - a.pos) * 4) & 15)) % (u32)a.ring;
 #pragma unroll
         for (int q4 = 0; q4 < FA_OP / 4; ++q4) gp[q4] = i0 + fa_col(n, q4 * 4) < nk ? s0 + fa_col(n, q4 * 4) : s0;
     };
@@ -494,6 +501,18 @@ KERNEL WG(32 * FA_W) void a_flash(AttnArgs a) {
         for (int q4 = 0; q4 < FA_OP / 4; ++q4)
 #pragma unroll
             for (int s2 = 0; s2 < FA_S; ++s2) v4[s2][q4] = *(const f16x4*)(vg[q4] + s2 * 16 * 4);
+        if (tree && i0 + 16 > a.pos + 1)                   // values of this pass, one by one
+#pragma unroll
+            for (int q4 = 0; q4 < FA_OP / 4; ++q4)
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int i = i0 + fa_col(n, q4 * 4) + k;
+                    if (i <= a.pos || i >= nk) continue;
+                    const u32 z = (u32)(a.pos + (int)(way >> ((i - a.pos) * 4) & 15)) % (u32)a.ring;
+                    const f16* one = a.v + (((i64)(z >> 2) * KEYH + (g >> 1)) * HD + d0 + r) * 4 + (z & 3);
+#pragma unroll
+                    for (int s2 = 0; s2 < FA_S; ++s2) v4[s2][q4][k] = one[s2 * 16 * 4];
+                }
         f32* mine = ex[st & 1][w][n];
 #pragma unroll
         for (int i = 0; i < 8; ++i) { sc[i] *= down; mine[i] = sc[i]; }
@@ -606,6 +625,25 @@ template <int PARTS> DEV void join(const AttnArgs& a) {
     if ((d & 31) == 0) a.sx[(h * 4 + (d >> 5)) * 16 + slot_of(t)] = all;
 }
 KERNEL WG(128) void a_sum(AttnArgs a) { join<FA_SPLIT>(a); }
+// After a pass with branches: keys and values of the n tokens that came true go where they belong, token way[i] to place i.
+// A lane has one column of all of them and reads before it writes. One workgroup per 256 columns of a block's keys.
+struct Kept { f16* k; f16* v; i32 ring, width, from, pad; };
+struct MoveArgs { const Kept* kept; u64 way; i32 pos, n; };
+KERNEL WG(256) void m_move(MoveArgs a) {
+    const Kept h = a.kept[gid()];
+    const int e = h.from + tid();
+    f16 k[16], v[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) if (i < a.n) {
+        const int s = (a.pos + (int)(a.way >> (i * 4) & 15)) % h.ring;
+        k[i] = h.k[(i64)s * h.width + e]; v[i] = h.v[((i64)(s >> 2) * h.width + e) * 4 + (s & 3)];
+    }
+#pragma unroll
+    for (int i = 0; i < 16; ++i) if (i < a.n) {
+        const int s = (a.pos + i) % h.ring;
+        h.k[(i64)s * h.width + e] = k[i]; h.v[((i64)(s >> 2) * h.width + e) * 4 + (s & 3)] = v[i];
+    }
+}
 
 // a_flash for prompts: 4 neighbouring tokens share the keys and values they fetch, 4 waves the columns of a head. A wave has its 32
 // columns of all four tokens; the scores of token w, the sum of what the waves found, are turned into chances by wave w alone.

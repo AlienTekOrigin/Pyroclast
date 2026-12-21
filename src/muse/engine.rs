@@ -2,7 +2,7 @@
 //
 // Writing: a pass runs up to WIDEST tokens at once, the last real one and guesses for those after it. Reading the weights takes the
 // time, not the tokens, so guesses are nearly free. The model draws its own token at every position; a guess only counts if it is
-// that very token, so guessing changes the speed and never the text.
+// that very token, so guessing changes the speed and never the text. The draft model's guesses branch where it is not sure.
 // Three of four blocks see the last WINDOW tokens only and keep them in a ring; going back further takes a checkpoint in RAM.
 use super::draft::{Draft, BLOCK, DKEYS, QKV, RANK, TAPS};
 use super::model::*;
@@ -29,7 +29,8 @@ const MIDDLE_SCALE: f32 = 16.0; // 1 / MID in kernels/muse.cpp
 const SLOT: usize = KEYS * 2; // bytes of the keys, and of the values, of one position in one block
 const SLIDING: usize = LAYERS / 4 * 3;
 const HELD: usize = (WINDOW + 32) * 2 * SLOT * SLIDING; // bytes of a checkpoint; the draft model needs DHELD more
-const LEAST: f32 = 0.04; // chance that a guess and all before it are right; 0.02 to 0.1 were equally fast
+const LEAST: f32 = 0.02; // chance that a guess and all before it are right
+const FLAT: f32 = 0.7; // the draft model is surer than it is right: its scores are taken this much flatter
 const DSLOT: usize = DKEYS * 2;
 const DHELD: usize = (WINDOW + 32) * 2 * DSLOT * TAPS.len();
 const SPLIT: usize = 8; // DSPLIT in kernels/dflash.h
@@ -38,10 +39,13 @@ const SPLIT: usize = 8; // DSPLIT in kernels/dflash.h
 #[repr(C)] #[derive(Clone, Copy)] struct Mul { w: Ptr, s: Ptr, x: Ptr, sx: Ptr, y: Ptr, sy: Ptr, t: i32, k: i32, n: i32, stride: i32, scale: f32, parts: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Embed { table: Ptr, ids: Ptr, h: Ptr, plain: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Turn { y: Ptr, wy: Ptr, h: Ptr, wx: Ptr, x: Ptr, sx: Ptr, tap: Ptr, parts: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct Attn { y: Ptr, wq: Ptr, wk: Ptr, turns: Ptr, k: Ptr, v: Ptr, q: Ptr, part: Ptr, dots: Ptr, x: Ptr, sx: Ptr, pos: i32, window: i32, ring: i32, t: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct Tree { way: [u64; WIDEST], depth: [u8; WIDEST], on: i32, pad: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct Kept { k: Ptr, v: Ptr, ring: i32, width: i32, from: i32, pad: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct Move { kept: Ptr, way: u64, pos: i32, n: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct Attn { y: Ptr, wq: Ptr, wk: Ptr, turns: Ptr, k: Ptr, v: Ptr, q: Ptr, part: Ptr, dots: Ptr, x: Ptr, sx: Ptr, pos: i32, window: i32, ring: i32, t: i32, tree: Tree }
 #[repr(C)] #[derive(Clone, Copy)] struct Conv { x: Ptr, dyns: Ptr, base: Ptr, o: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct Mix { y: Ptr, dyns: Ptr, base: Ptr, h: Ptr, wx: Ptr, x: Ptr, parts: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct Look { y: Ptr, wq: Ptr, wk: Ptr, turns: Ptr, k: Ptr, v: Ptr, q: Ptr, part: Ptr, dots: Ptr, x: Ptr, pos: i32, from: i32, ring: i32, stride: i32, heads: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct Look { y: Ptr, wq: Ptr, wk: Ptr, turns: Ptr, k: Ptr, v: Ptr, q: Ptr, part: Ptr, dots: Ptr, x: Ptr, pos: i32, from: i32, ring: i32, stride: i32, heads: i32, tree: i32, depth: [u8; WIDEST] }
 #[repr(C)] #[derive(Clone, Copy)] struct Pick { logits: Ptr, seg: Ptr, cand: Ptr, unary: Ptr, gate: Ptr, prev: Ptr, next: Ptr, ids: Ptr, host_ids: Ptr, host_scores: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct Flag { flag: Ptr, v: u32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Top { v: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr, out: Ptr, stride: i32, n0: i32, inc: i32, level: i32 }
@@ -50,7 +54,24 @@ const SPLIT: usize = 8; // DSPLIT in kernels/dflash.h
 #[repr(C, align(64))] struct Out { seq: AtomicU32, token: u32, overflow: u32, max_logit: f32 }
 
 macro_rules! kernels { ($($n:ident)*) => { struct Kernels { $($n: Kernel,)* } impl Kernels { fn new(m: &Module) -> Kernels { Kernels { $($n: m.get(stringify!($n)),)* } } } } }
-kernels! { d_mul_q8 d_mul_k4 d_mul_k6 d_head d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_ffn1 p_turn p_attn p_sum m_embed m_turn a_prep a_flash a_sum t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_head f_conv f_turn f_prep f_attn f_join f_top f_pick f_score d_flag }
+kernels! { d_mul_q8 d_mul_k4 d_mul_k6 d_head d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_ffn1 p_turn p_attn p_sum m_embed m_turn a_prep a_flash a_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_head f_conv f_turn f_prep f_attn f_join f_top f_pick f_score d_flag }
+
+/// No branches: every token follows the one before it.
+const LINE: Tree = Tree { way: [0; WIDEST], depth: [0; WIDEST], on: 0, pad: 0 };
+impl Tree {
+    /// Of a token and the guesses after it, each with the row it follows.
+    fn of(guess: &[(u32, usize)]) -> Tree {
+        let mut a = LINE;
+        for (i, &(_, from)) in guess.iter().enumerate() {
+            let (row, depth) = (i + 1, a.depth[from] + 1);
+            a.depth[row] = depth;
+            a.way[row] = a.way[from] | (row as u64) << (4 * depth);
+            a.on |= (from != i) as i32;
+        }
+        a
+    }
+    fn deep(&self, row: usize) -> usize { self.depth[row] as usize }
+}
 
 /// Buffers for one pass.
 struct Scratch { h: Ptr, x: Ptr, y: Ptr, mid: Ptr, q: Ptr, att: Ptr, part: Ptr, dots: Ptr, sx: Ptr, sums: Ptr, logits: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr, list: Ptr, red: Ptr, token: Ptr, turns: Ptr }
@@ -69,6 +90,8 @@ pub struct Engine {
     kv: Vec<(Ptr, Ptr)>, // keys and values of every block
     ctx: usize,
     ring: usize,         // positions the blocks with a window keep
+    tree: Tree,          // how the tokens of the pass follow each other
+    kept: (Ptr, u32),    // for m_move: what belongs to the keys of every block, and the draft model's
     held: (usize, usize), // from .. to: the positions their rings hold now
     tokens: Vec<u32>,    // everything the caches have seen
     marks: Vec<Checkpoint>,
@@ -124,6 +147,13 @@ impl Engine {
         if ctx < 8192 { return Err(format!("not enough VRAM: the model takes {:.1} GiB, and with {:.1} GiB left for other programs there is room for {ctx} tokens only (8192 are needed). Close other programs or use a smaller --reserve", gib(own.get()), opt.reserve)); }
         for (i, x) in kv.iter_mut().enumerate() { if full(i) { *x = (get(ctx * SLOT)?, get(ctx * SLOT)?); } }
         let main = Stream::new();
+        let mut kept = vec![];
+        let own_keys = kv.iter().enumerate().map(|(i, &x)| (x, if full(i) { ctx } else { ring }, KEYS));
+        for (x, ring, width) in own_keys.chain(flash.iter().flat_map(|f: &Flash| f.kv.iter().map(|&x| (x, ring, DKEYS)))) {
+            for from in (0..width).step_by(256) { kept.push(Kept { k: x.0, v: x.1, ring: ring as i32, width: width as i32, from: from as i32, pad: 0 }); }
+        }
+        let kept_at = get(std::mem::size_of_val(&kept[..]))?;
+        main.copy_h2d(kept_at, kept.as_ptr() as _, std::mem::size_of_val(&kept[..]));
         let turns: Vec<f64> = (0..HD / 2).map(|i| 500000f64.powf(-2.0 * i as f64 / HD as f64) / std::f64::consts::TAU).collect();
         main.copy_h2d(sc.turns, turns.as_ptr() as _, HD / 2 * 8);
         let none = vec![f32::NEG_INFINITY; WIDEST * LOGITS];
@@ -133,7 +163,7 @@ impl Engine {
         let spare = (0..opt.checkpoints.clamp(2, 8)).map(|_| hip::try_host_alloc(HELD + if flash.is_some() { DHELD } else { 0 }, false)).collect::<Result<_, _>>()?;
         Ok(Engine {
             flash,
-            k, _module: module, main, sc, kv, ctx, ring, held: (0, 0), tokens: vec![], marks: vec![], spare, splits: vec![],
+            k, _module: module, main, sc, kv, ctx, ring, tree: LINE, kept: (kept_at, kept.len() as u32), held: (0, 0), tokens: vec![], marks: vec![], spare, splits: vec![],
             h_ids: hip::try_host_alloc((ctx + WIDEST) * 4, true)? as _, outs: hip::try_host_alloc(WIDEST * 64, true)? as _, h_adjust: std::ptr::null_mut(),
             step: 0, ev: std::array::from_fn(|_| Event::new()), look: Lookup::default(), usual: 0..VOCAB as u32, cancel: Arc::default(),
             opt: Options { chunk, ..opt }, own: own.get(), m, stats: Stats::default(), times: [0.0; 6],
@@ -168,7 +198,7 @@ impl Engine {
             if !prompt && matches!(i, 1 | 6 | 20) { s.record(self.ev[3]); }
             self.mul(&b.qkgv, sc.x, 0, sc.y, n, 1.0, prompt);
             let (window, ring) = if full(i) { (1 << 30, self.ctx) } else { (WINDOW, self.ring) };
-            let a = Attn { y: sc.y, wq: b.q_norm, wk: b.k_norm, turns: if full(i) { 0 } else { sc.turns }, k: self.kv[i].0, v: self.kv[i].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, sx: if prompt { 0 } else { sc.sx }, pos: pos as i32, window: window as i32, ring: ring as i32, t: n as i32 };
+            let a = Attn { y: sc.y, wq: b.q_norm, wk: b.k_norm, turns: if full(i) { 0 } else { sc.turns }, k: self.kv[i].0, v: self.kv[i].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, sx: if prompt { 0 } else { sc.sx }, pos: pos as i32, window: window as i32, ring: ring as i32, t: n as i32, tree: self.tree };
             s.launch(k.a_prep, ((HEADS + KEYH) as u32, t), 128, &a);
             if blind && i + 1 == LAYERS { return; }
             self.look(&a, n, prompt);
@@ -205,7 +235,7 @@ impl Engine {
     }
     fn look_args(&self, f: &Flash, layer: usize, pos: usize, from: usize) -> Look {
         let (l, sc) = (&f.d.layers[layer], &self.sc);
-        Look { y: sc.y, wq: l.q_norm, wk: l.k_norm, turns: sc.turns, k: f.kv[layer].0, v: f.kv[layer].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, pos: pos as i32, from: from as i32, ring: self.ring as i32, stride: QKV as i32, heads: HEADS as i32 }
+        Look { y: sc.y, wq: l.q_norm, wk: l.k_norm, turns: sc.turns, k: f.kv[layer].0, v: f.kv[layer].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, pos: pos as i32, from: from as i32, ring: self.ring as i32, stride: QKV as i32, heads: HEADS as i32, tree: 0, depth: [0; WIDEST] }
     }
     /// Shows it `n` tokens of the pass just queued, from the pass's token `first` on, which has position `pos`.
     fn remember(&mut self, first: usize, pos: usize, n: usize) {
@@ -221,7 +251,7 @@ impl Engine {
             s.launch(self.k.m_turn, (t as u32, 1), 256, &Turn { y: 0, wy: 0, h: sc.y, wx: f.d.seen_norm, x: sc.x, sx: 0, tap: 0, parts: 1 });
             for (i, l) in f.d.layers.iter().enumerate() {
                 self.draft_mul(&l.kv, sc.x, sc.y, t, 1.0);
-                s.launch(self.k.f_prep, ((DKEYS / HD) as u32, t as u32), 128, &Look { stride: 2 * DKEYS as i32, heads: 0, ..self.look_args(f, i, pos + at, 0) });
+                s.launch(self.k.f_prep, ((DKEYS / HD) as u32, t as u32), 128, &Look { stride: 2 * DKEYS as i32, heads: 0, tree: self.tree.on, depth: self.tree.depth, ..self.look_args(f, i, pos + at, 0) });
             }
         }
     }
@@ -267,30 +297,92 @@ impl Engine {
         s.launch(k.d_flag, (1, 1), 1, &Flag { flag: p(f.flag), v: f.seq });
         s.record(self.ev[2]);
     }
-    /// The most likely way through the candidates, as long as the chance that all of it is right is at least `bar`.
-    fn walk(&self, most: usize, bar: f32) -> Vec<u32> {
+    /// The guesses most likely to come true, at most `deep` tokens ahead: each with the row of the pass it follows. A straight line
+    /// where the draft model is sure, branches where it is not.
+    fn grow(&self, deep: usize) -> Vec<(u32, usize)> {
         let f = self.flash.as_ref().unwrap();
         let flag = unsafe { AtomicU32::from_ptr(f.flag) };
         while flag.load(Acquire) != f.seq { std::hint::spin_loop(); }
         let (best, scores) = unsafe { (std::slice::from_raw_parts(f.best, BLOCK * 16), std::slice::from_raw_parts(f.scores, BLOCK * RANK)) };
-        let (mut out, mut before, mut all) = (vec![], 0, 1.0);
-        for t in 1..=most.min(BLOCK - 1) {
-            let row = &scores[t * RANK + before * 16..][..16];
-            let j = (0..16).fold(0, |b, i| if row[i] > row[b] { i } else { b });
-            all /= row.iter().map(|x| (x - row[j]).exp()).sum::<f32>();
-            if all < bar || !all.is_finite() { break; }
-            out.push(best[t * 16 + j]);
-            before = j;
+        struct Node { p: f32, depth: usize, j: usize, from: usize }
+        let (mut open, mut took) = (vec![], vec![Node { p: 1.0, depth: 0, j: 0, from: 0 }]);
+        while took.len() < WIDEST {
+            let (from, last) = (took.len() - 1, took.last().unwrap());
+            if last.depth < deep.min(BLOCK - 1) {
+                let row = &scores[(last.depth + 1) * RANK + last.j * 16..][..16];
+                let top = row.iter().fold(f32::MIN, |a, &x| a.max(x));
+                let e: [f32; 16] = std::array::from_fn(|j| ((row[j] - top) * FLAT).exp());
+                let all = last.p / e.iter().sum::<f32>();
+                open.extend((0..16).map(|j| Node { p: e[j] * all, depth: last.depth + 1, j, from }).filter(|n| n.p >= LEAST));
+            }
+            let Some(i) = (0..open.len()).max_by(|&a, &b| open[a].p.total_cmp(&open[b].p)) else { break };
+            took.push(open.swap_remove(i));
+        }
+        // the likeliest line first: if it comes true, its keys are where they belong
+        let (mut out, mut todo) = (vec![], vec![(0, 0)]);
+        while let Some((i, row)) = todo.pop() {
+            let row = if i > 0 { out.push((best[took[i].depth * 16 + took[i].j], row)); out.len() } else { 0 };
+            for c in (i + 1..took.len()).rev().filter(|&c| took[c].from == i) { todo.push((c, row)); } // they were taken by falling chance
         }
         out
     }
+    /// Puts the keys of a pass's rows that came true in order: row rows[i] to position pos + i.
+    fn settle(&self, pos: usize, rows: &[usize]) {
+        if rows.iter().enumerate().all(|(i, &r)| i == r) { return; }
+        let way = rows.iter().enumerate().fold(0, |w, (i, &r)| w | (r as u64) << (4 * i));
+        self.main.launch(self.k.m_move, (self.kept.1, 1), 256, &Move { kept: self.kept.0, way, pos: pos as i32, n: rows.len() as i32 });
+    }
+    /// Does a token among branches get the same bits as in a row, and does the next one after its keys were moved?
+    fn verify_tree(&mut self) -> Result<String, String> {
+        let pos = self.tokens.len();
+        if pos < 8 { return Ok("too early for a test of branches".into()); }
+        let line = self.tokens[pos - 7..].to_vec();
+        const AT: [usize; 6] = [0, 2, 3, 7, 11, 15];
+        self.pass(&line[..6], None, true);
+        let mut want: Vec<Vec<f32>> = (0..6).map(|t| self.row(t)).collect();
+        self.tokens.extend_from_slice(&line[..6]);
+        self.pass(&line[6..], None, true);
+        want.push(self.row(0));
+        self.tokens.truncate(pos);
+        let guess: Vec<(u32, usize)> = (1..WIDEST).map(|t| AT.iter().position(|&x| x == t).map_or((1000 + t as u32, t * 5 % 7 % t), |i| (line[i], AT[i - 1]))).collect();
+        self.tree = Tree::of(&guess);
+        let ids: Vec<u32> = std::iter::once(line[0]).chain(guess.iter().map(|g| g.0)).collect();
+        self.pass(&ids, None, true);
+        self.tree = LINE;
+        let mut got: Vec<Vec<f32>> = AT.iter().map(|&t| self.row(t)).collect();
+        self.settle(pos, &AT);
+        self.tokens.extend_from_slice(&line[..6]);
+        self.pass(&line[6..], None, true);
+        got.push(self.row(0));
+        self.tokens.truncate(pos);
+        let wrong: Vec<usize> = (0..7).filter(|&i| want[i].iter().zip(&got[i]).any(|(a, b)| a.to_bits() != b.to_bits())).collect();
+        if wrong.is_empty() { Ok("none in this engine; guesses that branch: identical to the last bit".into()) } else { Err(format!("tokens {wrong:?} differ among branches")) }
+    }
 
+    /// Milliseconds of what `f` queues, a few times in a row.
+    fn lap(&mut self, f: impl Fn(&mut Engine)) -> f64 {
+        const TIMES: usize = 4;
+        f(self);
+        self.main.sync();
+        let t = Instant::now();
+        for _ in 0..TIMES { f(self); }
+        self.main.sync();
+        t.elapsed().as_secs_f64() * 1000.0 / TIMES as f64
+    }
+    /// `remember`, but it leaves no trace in the books.
+    fn again(&mut self, first: usize, pos: usize, n: usize) {
+        let old = self.flash.as_ref().map(|f| (f.seen, f.top));
+        self.remember(first, pos, n);
+        if let (Some(f), Some(o)) = (&mut self.flash, old) { (f.seen, f.top) = o; }
+    }
     /// Time of every kernel of a writing pass: each kind over all blocks, a few times in a row.
-    fn timeline(&self) {
+    fn timeline(&mut self) {
         use crate::gguf::{Q4_K, Q8_0};
-        let (m, k, sc, s) = (&self.m, &self.k, &self.sc, &self.main);
         let bytes = |m: &Mat| m.n * m.k / 32 * if m.ty == Q8_0 { 34 } else if m.ty == Q4_K { 18 } else { 26 } + if m.ty == Q8_0 { 0 } else { m.n * m.k / 64 };
         for n in [1usize, 7, 16] {
+            let pos = self.tokens.len().max(1);
+            let guessing = self.flash.is_some().then(|| (self.lap(|e| e.sketch(1000)), self.lap(|e| e.again(0, pos, n))));
+            let (m, k, sc, s) = (&self.m, &self.k, &self.sc, &self.main);
             let (mut all, mut told) = (0.0, vec![]);
             let mut time = |name: &str, size: usize, f: &dyn Fn()| {
                 const TIMES: usize = 4;
@@ -316,20 +408,22 @@ impl Engine {
             time("attention", 0, &|| for i in 0..LAYERS {
                 let b = &m.blocks[i];
                 let (window, ring) = if full(i) { (1 << 30, self.ctx) } else { (WINDOW, self.ring) };
-                let a = Attn { y: sc.y, wq: b.q_norm, wk: b.k_norm, turns: if full(i) { 0 } else { sc.turns }, k: self.kv[i].0, v: self.kv[i].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, sx: 0, pos: pos as i32, window: window as i32, ring: ring as i32, t: n as i32 };
+                let a = Attn { y: sc.y, wq: b.q_norm, wk: b.k_norm, turns: if full(i) { 0 } else { sc.turns }, k: self.kv[i].0, v: self.kv[i].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, sx: 0, pos: pos as i32, window: window as i32, ring: ring as i32, t: n as i32, tree: self.tree };
                 s.launch(k.a_prep, ((HEADS + KEYH) as u32, n as u32), 128, &a);
                 s.launch(k.a_flash, ((HEADS / 8 * PARTS) as u32, n as u32), 64, &a);
                 s.launch(k.a_sum, (HEADS as u32, n as u32), 128, &a);
             });
-            if self.flash.is_some() { let me = self as *const Engine as *mut Engine; time("draft", 0, &|| unsafe { (*me).sketch(1000) }); time("what it remembers", 0, &|| unsafe { let f = (*me).flash.as_mut().unwrap(); let old = (f.seen, f.top); (*me).remember(0, pos, n); let f = (*me).flash.as_mut().unwrap(); (f.seen, f.top) = old; }); }
             time("between", 0, &|| for b in &m.blocks { for _ in 0..2 { s.launch(k.m_turn, (n as u32, 1), 256, &Turn { y: sc.y, wy: b.post, h: sc.h, wx: b.norm, x: sc.x, sx: sc.sx, tap: 0, parts: 1 }); } });
+            if let Some((draft, kept)) = guessing { all += draft + kept; told.push(format!("draft {draft:.2} ms, what it remembers {kept:.2} ms")); }
             println!("{n:2} tokens, {pos} before: {:.1} ms = {}", all, told.join(", "));
         }
         self.prompt_timeline();
     }
     /// The same for a chunk of a prompt, with the multiply-adds a second.
-    fn prompt_timeline(&self) {
+    fn prompt_timeline(&mut self) {
         use crate::gguf::Q4_K;
+        let (chunk, at) = (self.opt.chunk, self.tokens.len());
+        let drafting = self.flash.is_some().then(|| self.lap(|e| e.again(0, at.saturating_sub(chunk), chunk)));
         let (m, k, sc, s, n) = (&self.m, &self.k, &self.sc, &self.main, self.opt.chunk);
         let (mut all, mut told) = (0.0, vec![]);
         let mut time = |name: &str, size: usize, f: &dyn Fn()| {
@@ -354,14 +448,14 @@ impl Engine {
         let look = |i: usize| {
             let b = &m.blocks[i];
             let (window, ring) = if full(i) { (1 << 30, self.ctx) } else { (WINDOW, self.ring) };
-            Attn { y: sc.y, wq: b.q_norm, wk: b.k_norm, turns: if full(i) { 0 } else { sc.turns }, k: self.kv[i].0, v: self.kv[i].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, sx: 0, pos: pos as i32, window: window as i32, ring: ring as i32, t: n as i32 }
+            Attn { y: sc.y, wq: b.q_norm, wk: b.k_norm, turns: if full(i) { 0 } else { sc.turns }, k: self.kv[i].0, v: self.kv[i].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, sx: 0, pos: pos as i32, window: window as i32, ring: ring as i32, t: n as i32, tree: self.tree }
         };
         time("keys and queries", 0, &|| for i in 0..LAYERS { s.launch(k.a_prep, ((HEADS + KEYH) as u32, n as u32), 128, &look(i)); });
         for (name, all) in [("attention, windows", false), ("attention, whole", true)] {
             time(name, 0, &|| for i in (0..LAYERS).filter(|&i| full(i) == all) { self.look(&look(i), n, true); });
         }
         time("between", 0, &|| for b in &m.blocks { for _ in 0..2 { s.launch(k.p_turn, (n as u32, 1), 224, &Turn { y: sc.y, wy: b.post, h: sc.h, wx: b.norm, x: sc.x, sx: 0, tap: 0, parts: 1 }); } });
-        if self.flash.is_some() { let me = self as *const Engine as *mut Engine; time("draft model", 0, &|| unsafe { let f = (*me).flash.as_mut().unwrap(); let old = (f.seen, f.top); (*me).remember(0, pos, n); let f = (*me).flash.as_mut().unwrap(); (f.seen, f.top) = old; }); }
+        if let Some(ms) = drafting { all += ms; told.push(format!("draft model {ms:.1} ms")); }
         println!("prompt, {n} tokens, {pos} before: {all:.0} ms = {:.0} tok/s = {}", n as f64 / all * 1000.0, told.join(", "));
     }
 
@@ -437,35 +531,43 @@ impl Engine {
             let pos = self.tokens.len();
             let text = if most > 0 { self.look.guess(most.min(max - got - 1)) } else { vec![] }; // also judged when not used
             let sure = if drafts { 0.8 } else { 0.3 }; // what repeats is better than the draft model's guess only if it nearly always comes true
-            let guess = if !text.is_empty() && self.look.rate[self.look.class] > sure { text.clone() } else if drafts && got + 1 < max { self.sketch(input); self.walk(max - got - 1, LEAST) } else { vec![] };
-            let ids: Vec<u32> = std::iter::once(input).chain(guess.iter().copied()).collect();
-            let us: Vec<f32> = (0..ids.len()).map(|t| uniform(sp.seed, pos + t)).collect();
+            let guess: Vec<(u32, usize)> = if !text.is_empty() && self.look.rate[self.look.class] > sure { text.iter().copied().zip(0..).collect() } else if drafts && got + 1 < max { self.sketch(input); self.grow(max - got - 1) } else { vec![] };
+            let tree = Tree::of(&guess);
+            let ids: Vec<u32> = std::iter::once(input).chain(guess.iter().map(|g| g.0)).collect();
+            let us: Vec<f32> = (0..ids.len()).map(|t| uniform(sp.seed, pos + tree.deep(t))).collect();
             let mut adjust = vec![];
             if let Some(r) = &mut repeats { // for each position as if the guesses before it were right; if one is not, nothing after it counts
-                for t in 0..ids.len() { if t > 0 { r.push(ids[t]); } adjust.push(r.list(unsafe { std::slice::from_raw_parts_mut(self.h_adjust.add(t * PENALIZED), PENALIZED) })); }
-                for _ in 1..ids.len() { r.pop(); }
+                for t in 0..ids.len() {
+                    for d in 1..=tree.deep(t) { r.push(ids[(tree.way[t] >> (4 * d) & 15) as usize]); }
+                    adjust.push(r.list(unsafe { std::slice::from_raw_parts_mut(self.h_adjust.add(t * PENALIZED), PENALIZED) }));
+                    for _ in 0..tree.deep(t) { r.pop(); }
+                }
             }
+            self.tree = tree;
             self.pass(&ids, Some((sp, &us, &adjust)), false);
-            let (mut used, mut stop, mut news) = (0, false, vec![]);
-            for t in 0..ids.len() {
+            self.tree = LINE;
+            let (mut used, mut news, mut rows, mut t) = (0, vec![], vec![], 0);
+            let stop = loop {
                 let drawn = self.drawn(t);
                 let tok = match drawn { Some(x) if rules.as_mut().is_none_or(|r| r.allows(x)) => x, _ => {
                     let mut l = self.row(t);
                     if let Some(r) = &mut rules { r.mask(&mut l); }
-                    pick(&l, sp, if drawn.is_some() { uniform(sp.seed ^ 0xA5A5_5A5A_C3C3_3C3C, pos + t) } else { us[t] })
+                    pick(&l, sp, if drawn.is_some() { uniform(sp.seed ^ 0xA5A5_5A5A_C3C3_3C3C, pos + tree.deep(t)) } else { us[t] })
                 } };
                 if let Some(r) = &mut rules { r.take(tok); }
                 if let Some(r) = &mut repeats { r.push(tok); }
                 self.tokens.push(input);
+                rows.push(t);
                 (used, got, input) = (used + 1, got + 1, tok);
                 self.look.push(tok);
                 news.push(tok);
-                let right = guess.get(t) == Some(&tok);
-                stop = !f(tok) || got >= max;
-                if stop && right { self.tokens.push(tok); } // already processed
-                if stop || !right { break; }
-            }
+                let right = guess.iter().position(|&g| g == (tok, t)).map(|i| i + 1);
+                let stop = !f(tok) || got >= max;
+                if let (true, Some(row)) = (stop, right) { self.tokens.push(tok); rows.push(row); } // already processed
+                match right { Some(row) if !stop => t = row, _ => break stop }
+            };
             self.drawn(ids.len() - 1); // the whole pass must be over before its buffers are used again
+            self.settle(pos, &rows);
             self.look.learn(&text, &news);
             self.stats.passes += 1;
             self.stats.guesses += guess.len() as u64;
@@ -611,9 +713,9 @@ impl crate::run::Engine for Engine {
     fn all_experts(&self) -> usize { 0 }
     fn lookups(&self) -> usize { 0 }
     fn widest(&self) -> usize { WIDEST }
-    fn verify_indexer(&self) -> Result<String, String> { Ok("none in this engine".into()) }
+    fn verify_indexer(&mut self) -> Result<String, String> { self.verify_tree() }
     fn verify_sampler(&mut self) -> Result<String, String> { Ok("the kernels of the other engines".into()) }
     fn verify_experts(&mut self) -> Result<String, String> { Ok("no experts in this model".into()) }
     fn profile(&mut self) { println!("not available for this model"); }
-    fn timeline(&self) { Engine::timeline(self) }
+    fn timeline(&mut self) { Engine::timeline(self) }
 }

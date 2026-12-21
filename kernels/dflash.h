@@ -69,10 +69,10 @@ KERNEL WG(256) void f_turn(MixArgs a) {
 
 // y: [token][stride], `heads` heads of queries (32, or 0: tokens that are only remembered), then keys, then values. The ring is laid
 // out as for a_prep. Pairs (i, i + 64) are turned.
-struct LookArgs { const f32* y; const f32* wq; const f32* wk; const double* turns; f16* k; f16* v; f16* q; f32* part; f32* dots; f16* x; i32 pos, from, ring, stride, heads; };
+struct LookArgs { const f32* y; const f32* wq; const f32* wk; const double* turns; f16* k; f16* v; f16* q; f32* part; f32* dots; f16* x; i32 pos, from, ring, stride, heads, tree; u8 depth[16]; };
 KERNEL WG(128) void f_prep(LookArgs a) {
     LDS f32 r[4], v[HD];
-    const int g = gid(), t = gidy(), d = tid(), key = g - a.heads, pos = a.pos + t, slot = pos % a.ring;
+    const int g = gid(), t = gidy(), d = tid(), key = g - a.heads, pos = a.pos + (a.tree ? a.depth[t] : t), slot = (a.pos + t) % a.ring;
     const f32* y = a.y + (i64)t * a.stride;
     const f32 x = y[g * HD + d];
     const f32 s = lane_sum<32>(x * x);

@@ -23,7 +23,7 @@ extern "system" { fn VirtualAlloc(p: *mut u8, n: usize, kind: u32, prot: u32) ->
 extern "C" { fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8; fn munmap(addr: *mut u8, len: usize) -> i32; }
 /// Releases a block from `big_host`.
 fn free_host(p: *mut u8, n: usize) {
-    #[cfg(windows)] unsafe { VirtualFree(p, 0, 0x8000) };
+    #[cfg(windows)] unsafe { let _ = n; VirtualFree(p, 0, 0x8000) };
     #[cfg(not(windows))] unsafe { munmap(p, n) };
 }
 pub const ENGINE_PINS: usize = 1 << 30; // more than the loader's and the engine's own page-locked buffers take

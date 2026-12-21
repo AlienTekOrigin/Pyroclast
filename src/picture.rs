@@ -55,6 +55,7 @@ const STD: [f32; 3] = [0.26862955, 0.2613026, 0.2757771];
 
 pub struct Rgb { pub w: usize, pub h: usize, pub px: Vec<u8> }
 
+// ---------------------------------------------------------------- opening the file (Windows Imaging Component)
 #[cfg(windows)]
 mod opening {
 use super::*;
@@ -146,11 +147,12 @@ except Exception as e:
         use std::process::{Command, Stdio};
         let mut child = Command::new("python3").args(["-c", DECODER]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
             .map_err(|e| format!("the picture decoder is not available: {e}"))?;
-        child.stdin.take().unwrap().write_all(data).map_err(|e| format!("the picture cannot be opened: {e}"))?;
+        let fed = child.stdin.take().unwrap().write_all(data); // fails if Python stops early, and then says why below
         let out = child.wait_with_output().map_err(|e| format!("the picture cannot be opened: {e}"))?;
         if !out.status.success() {
             return Err(format!("the picture cannot be opened: {}", String::from_utf8_lossy(&out.stderr).trim()));
         }
+        fed.map_err(|e| format!("the picture cannot be opened: {e}"))?;
         let o = out.stdout;
         if o.len() < 8 { return Err("the picture cannot be opened: no answer".into()); }
         let (w, h) = (u32::from_le_bytes(o[0..4].try_into().unwrap()) as usize, u32::from_le_bytes(o[4..8].try_into().unwrap()) as usize);

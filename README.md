@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/img/hero.svg" width="880" alt="Pyroclast: large AI models on one Radeon graphics card. Measured on an RX 7900 XTX. NemoChonk Nano 95B: writes 189 tokens per second, reads up to 3,912 tokens per second, 176 ms to the first token. Qwen4 35B-A3B: writes 172 tokens per second, reads up to 5,680 tokens per second, 175 ms to the first token.">
+  <img src="docs/img/hero.svg" width="880" alt="Pyroclast: large AI models on one Radeon graphics card. Measured on an RX 7900 XTX. NemoChonk Nano 95B: writes 189 tokens per second, reads up to 3,912 tokens per second, 176 ms to the first token. Qwen4 35B-A3B in 4 bits: writes 271 tokens per second, reads up to 6,743 tokens per second, 131 ms to the first token.">
 </p>
 
 <p align="center">
@@ -34,23 +34,24 @@ OpenAI, except that nothing leaves your computer.
 
 ## Models
 
-| | **NemoChonk Nano 95B** | **Qwen4 35B-A3B** |
-| --- | --- | --- |
-| **Made by** | [Mistral AI](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | [Qwen](https://huggingface.co/Qwen/Qwen4-35B-A3B) |
-| **Version that runs** | "Uncensored", from [AtomicChat](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF) | from [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) |
-| **Quantization** | MXFP4_MOE | UD-Q8_K_XL |
-| **Size** | 95 billion parameters, 53 GB | 35 billion parameters, 62 GB |
-| **Writes** | **189 tok/s** | **172 tok/s** |
-| **Reads** | up to **3,912 tok/s** | up to **5,680 tok/s** |
-| **First token after** | 176 ms | 175 ms |
-| **Longest chat** | 524,288 tokens; tested with 249,554 | 524,288 tokens; tested with 32,000 |
-| **Text, tools, JSON, thinking** | ✅ | ✅ |
-| **Pictures** | ✅ | ❌ not yet |
-| **Start it with** | `pyroclast serve` | `pyroclast serve --model qwen4` |
+| | **NemoChonk Nano 95B** | **Qwen4 35B-A3B, 4-bit** | **Qwen4 35B-A3B, 8-bit** |
+| --- | --- | --- | --- |
+| **Made by** | [Mistral AI](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | [Qwen](https://huggingface.co/Qwen/Qwen4-35B-A3B) | the same |
+| **Version that runs** | "Uncensored", from [AtomicChat](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF) | from [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | the same |
+| **Quantization** | MXFP4_MOE | UD-Q4_K_XL | UD-Q8_K_XL |
+| **Size** | 95 billion parameters, 53 GB | 35 billion parameters, 36 GB | 35 billion parameters, 62 GB |
+| **Writes** | **189 tok/s** | **271 tok/s** | **187 tok/s** |
+| **Reads** | up to **3,912 tok/s** | up to **6,743 tok/s** | up to **6,288 tok/s** |
+| **First token after** | 176 ms | 131 ms | 168 ms |
+| **Longest chat** | 524,288 tokens; tested with 249,554 | 524,288 tokens; tested with 32,000 | 524,288 tokens; tested with 32,000 |
+| **Text, tools, JSON, thinking** | ✅ | ✅ | ✅ |
+| **Pictures** | ✅ | ✅ | ✅ |
+| **Start it with** | `pyroclast serve` | `pyroclast serve --model qwen4-4bit` | `pyroclast serve --model qwen4` |
 
 *Measured on an RX 7900 XTX with a Ryzen 9 9950X3D. A token is a piece of text, on average about three quarters of an English word.*
 
-One model runs at a time. Other models, and other quantizations of these two, do not work. [More about the models](#more-about-the-models)
+One model runs at a time. Other models, and other quantizations of these, do not work. **Which Qwen4?** The 4-bit file is faster and needs less
+RAM, the 8-bit file is closer to the original model. [More about the models](#more-about-the-models)
 
 ## Supported graphics cards
 
@@ -85,16 +86,16 @@ after the other, with [BetterBench](https://github.com/GGZ14/BetterBench) `--qui
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/overview-dark.svg">
-  <img src="docs/img/overview-light.svg" width="880" alt="How many times as fast Pyroclast is. NemoChonk against Avalon-TP: writing 1.72, reading 4.38 at 2K tokens, 2.65 at 8K, 2.16 at 16K, 2.15 at 32K. Qwen4 against Avalon: writing 1.49, reading 4.67 at 2K tokens, 1.69 at 8K, 1.03 at 16K, 0.94 at 32K.">
+  <img src="docs/img/overview-light.svg" width="880" alt="How many times as fast Pyroclast is. NemoChonk against Avalon-TP: writing 1.72, reading 4.38 at 2K tokens, 2.65 at 8K, 2.16 at 16K, 2.15 at 32K. Qwen4 4-bit against Avalon: writing 1.73, reading 3.42 at 2K tokens, 1.38 at 8K, 1.54 at 16K, 1.26 at 32K. Qwen4 8-bit against Avalon: writing 1.53, reading 5.08 at 2K tokens, 1.85 at 8K, 1.09 at 16K, 0.99 at 32K.">
 </picture>
 
-- **Writing:** Pyroclast is 1.72 times as fast with NemoChonk and 1.49 times with Qwen4.
-- **Reading:** at least twice as fast with NemoChonk. With Qwen4 it is well ahead on short prompts, about equal at 16K tokens, and
-  **at 32K tokens Avalon is 6% faster**.
-- **First token:** 176 ms against 867 ms with NemoChonk, 175 ms against 485 ms with Qwen4.
+- **Writing:** Pyroclast is 1.72 times as fast with NemoChonk, 1.73 times with Qwen4 in 4 bits and 1.53 times in 8 bits.
+- **Reading:** at least twice as fast with NemoChonk and 1.26 to 3.42 times with Qwen4 in 4 bits. In 8 bits it is well ahead on short prompts;
+  **at 32K tokens the two are equal** (Avalon by 1%).
+- **First token:** 176 ms against 867 ms with NemoChonk, 131 ms against 171 ms with Qwen4 in 4 bits, 168 ms against 468 ms in 8 bits.
 
-`--quick` is only five passes per task, so small differences mean nothing. The two models ran against different engines on different
-days, so compare each model with its rival, not the models with each other.
+`--quick` is only five passes per task, so small differences mean nothing. NemoChonk and Qwen4 ran against different engines on
+different days, so compare each model with its rival, not the models with each other.
 
 ### NemoChonk Nano 95B
 
@@ -171,48 +172,87 @@ Saved runs: [side by side with Avalon-TP](docs/bench-results/2026-12-20-betterbe
 
 ### Qwen4 35B-A3B
 
-Against [Avalon](https://github.com/freriadoc/Avalon), set up for daily use on the same PC.
+Against [Avalon](https://github.com/freriadoc/Avalon), set up for daily use on the same PC, with each of the two files.
+
+**4-bit (UD-Q4_K_XL)**
+
+<a href="docs/img/qwen4-4bit-wide-dark.svg">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/qwen4-4bit-dark.svg">
+  <img src="docs/img/qwen4-4bit-light.svg" width="880" alt="Qwen4 4-bit: Pyroclast against Avalon. Writing: 271.1 tokens per second on weighted average, 1.73 times as fast. Reading: 1.26 to 3.42 times as fast. All numbers are in the tables below.">
+</picture>
+</a>
+
+**8-bit (UD-Q8_K_XL)**
 
 <a href="docs/img/qwen4-wide-dark.svg">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/qwen4-dark.svg">
-  <img src="docs/img/qwen4-light.svg" width="880" alt="Qwen4: Pyroclast against Avalon. Writing: 172.0 tokens per second on weighted average, 1.49 times as fast. Reading: 4.67 times as fast at 2K tokens, 0.94 times at 32K. All numbers are in the tables below.">
+  <img src="docs/img/qwen4-light.svg" width="880" alt="Qwen4 8-bit: Pyroclast against Avalon. Writing: 186.9 tokens per second on weighted average, 1.53 times as fast. Reading: 5.08 times as fast at 2K tokens, 0.99 times at 32K. All numbers are in the tables below.">
 </picture>
 </a>
 
-*Click the picture for a wide version.*
+*Click a picture for a wide version.*
 
 <details>
 <summary><b>All Qwen4 numbers and how they were measured</b></summary>
+
+#### 4-bit
 
 **Writing** (tokens per second, median of 5 passes, temperature 0.7)
 
 | Task | Pyroclast | Avalon | Pyroclast against<br>Avalon |
 | --- | ---: | ---: | ---: |
-| Math | 199.9 | 130.6 | 1.53x |
-| Summary | 193.8 | 115.9 | 1.67x |
-| File edit | 187.1 | 117.0 | 1.60x |
-| Code | 175.8 | 122.2 | 1.44x |
-| JSON | 169.9 | 123.2 | 1.38x |
-| Reasoning | 161.7 | 107.0 | 1.51x |
-| Prose | 155.3 | 106.5 | 1.46x |
-| Chat | 149.2 | 101.1 | 1.47x |
-| **Weighted average** | **172.0** | **115.8** | **1.49x** |
+| Math | 320.4 | 177.4 | 1.81x |
+| File edit | 306.5 | 162.1 | 1.89x |
+| JSON | 300.7 | 173.8 | 1.73x |
+| Reasoning | 284.0 | 139.6 | 2.03x |
+| Summary | 278.6 | 165.9 | 1.68x |
+| Code | 257.9 | 164.7 | 1.57x |
+| Chat | 223.4 | 133.4 | 1.67x |
+| Prose | 221.9 | 137.5 | 1.61x |
+| **Weighted average** | **271.1** | **156.8** | **1.73x** |
 
 **Reading** (prompt tokens per second, median of 8, nothing reused from earlier chats)
 
 | Prompt | Pyroclast | Avalon | Pyroclast against<br>Avalon |
 | --- | ---: | ---: | ---: |
-| 2K tokens | 4,435 | 949 | 4.67x |
-| 8K tokens | 5,338 | 3,150 | 1.69x |
-| 16K tokens | 5,662 | 5,474 | 1.03x |
-| 32K tokens | 5,680 | 6,039 | 0.94x |
+| 2K tokens | 5,463 | 1,598 | 3.42x |
+| 8K tokens | 6,474 | 4,693 | 1.38x |
+| 16K tokens | 6,743 | 4,388 | 1.54x |
+| 32K tokens | 6,664 | 5,271 | 1.26x |
 
-**Time to the first token:** 175 ms against 485 ms (weighted median).
+**Time to the first token:** 131 ms against 171 ms (weighted median).
 
-The two engines were not set up identically. Avalon keeps its memory of the chat in 8 and 4 bits, Pyroclast in 16. Avalon also had its
-picture reader loaded (about 0.9 GB of graphics memory), which Pyroclast does not have for Qwen4.
-[Exact settings, caveats and raw results](docs/bench-results/2026-12-21-betterbench-qwen4/README.md)
+#### 8-bit
+
+**Writing** (tokens per second, median of 5 passes, temperature 0.7)
+
+| Task | Pyroclast | Avalon | Pyroclast against<br>Avalon |
+| --- | ---: | ---: | ---: |
+| Summary | 211.3 | 119.9 | 1.76x |
+| Math | 209.7 | 136.6 | 1.54x |
+| File edit | 195.0 | 126.6 | 1.54x |
+| Code | 193.1 | 126.3 | 1.53x |
+| JSON | 184.0 | 129.2 | 1.42x |
+| Reasoning | 182.3 | 122.8 | 1.48x |
+| Chat | 166.5 | 106.2 | 1.57x |
+| Prose | 162.1 | 106.6 | 1.52x |
+| **Weighted average** | **186.9** | **122.5** | **1.53x** |
+
+**Reading** (prompt tokens per second, median of 8, nothing reused from earlier chats)
+
+| Prompt | Pyroclast | Avalon | Pyroclast against<br>Avalon |
+| --- | ---: | ---: | ---: |
+| 2K tokens | 4,859 | 956 | 5.08x |
+| 8K tokens | 5,863 | 3,174 | 1.85x |
+| 16K tokens | 6,288 | 5,787 | 1.09x |
+| 32K tokens | 6,268 | 6,354 | 0.99x |
+
+**Time to the first token:** 168 ms against 468 ms (weighted median).
+
+The two engines were not set up identically: Avalon keeps its memory of the chat in 8 and 4 bits, Pyroclast in 16.
+[Exact settings, caveats and raw results](docs/bench-results/2026-12-21-betterbench-qwen4-4bit-8bit/README.md)
 
 </details>
 
@@ -220,10 +260,8 @@ Every number has a saved run behind it: [how they were measured](docs/BENCHMARKS
 
 ## What it can do
 
-Both models unless noted.
-
 <table>
-<tr><td nowrap><b>Pictures</b></td><td>Reads screenshots, photos and charts (PNG, JPEG, WebP, BMP and other formats Windows can open). <b>NemoChonk only</b> for now.</td></tr>
+<tr><td nowrap><b>Pictures</b></td><td>Reads screenshots, photos and charts (PNG, JPEG, WebP, BMP and other formats Windows can open). Both models.</td></tr>
 <tr><td nowrap><b>Tools</b></td><td>The model can call functions, which is what coding assistants need to edit files and run commands.</td></tr>
 <tr><td nowrap><b>Reliable JSON</b></td><td>Give it a JSON schema and the answer fits it, unless the length limit cuts it off.</td></tr>
 <tr><td nowrap><b>Thinking, adjustable</b></td><td>Reasoning effort from <code>none</code> to <code>max</code>, delivered separately from the answer.</td></tr>
@@ -245,7 +283,7 @@ Pyroclast was built and tested on one PC. The further yours is from it, the less
 | --- | --- | --- |
 | **Graphics card** | Radeon RX 7900 XTX, 24 GB | See [the list at the top](#supported-graphics-cards). |
 | **Processor** | Ryzen 9 9950X3D (16 cores) | AVX-512 is required. Other Ryzen 9000: untested. Ryzen 7000: set `target-cpu=znver4` in `.cargo/config.toml`, untested. With fewer than 16 cores, start with `--threads` and the number of cores. |
-| **RAM** | 96 GB | NemoChonk takes 47 GiB, Qwen4 53 GiB, parked chats up to 8 GiB more (`--park`). Qwen4 with 64 GB is untested and will be very tight. With 64 GB Windows lets a program lock less RAM; Pyroclast then locks what it may. With NemoChonk that is [tested with the limit lowered](docs/bench-results/2026-12-20-page-lock-limit/README.md), not on a PC with 64 GB. |
+| **RAM** | 96 GB | NemoChonk takes 47 GiB, Qwen4 34 GiB in 4 bits and 53 GiB in 8 bits, parked chats up to 8 GiB more (`--park`). Qwen4 with 64 GB is untested; the 8-bit file will be very tight there. With 64 GB Windows lets a program lock less RAM; Pyroclast then locks what it may. With NemoChonk that is [tested with the limit lowered](docs/bench-results/2026-12-20-page-lock-limit/README.md), not on a PC with 64 GB. |
 | **System** | Windows 11 | Linux and macOS: no. |
 | **GPU software** | ROCm 10.2 for Windows | Other versions are untested. |
 
@@ -266,7 +304,7 @@ These are three short rounds each, not the benchmark above. With 8 GB it only st
 **Programs that can use it**
 
 <table>
-<tr><td nowrap><b>opencode</b></td><td>Tested with NemoChonk, including tools and pictures</td></tr>
+<tr><td nowrap><b>opencode</b></td><td>Tested with NemoChonk, including tools and pictures, and briefly with both Qwen4 files</td></tr>
 <tr><td nowrap><b>Other OpenAI-compatible apps</b></td><td>Should work with the address <code>http://127.0.0.1:8083/v1</code> and any API key</td></tr>
 <tr><td><b>Apps that need <code>/v1/completions</code>, <code>/v1/responses</code> or embeddings</b></td><td>No: only chat completions are offered</td></tr>
 </table>
@@ -283,8 +321,9 @@ AI\
    ├─ NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE\     NemoChonk, 49.7 GiB
    ├─ NemoChonk-MTP\          its draft head, 3.3 GiB (optional, for speed)
    ├─ NemoChonk-llama\        its picture reader, 3.1 GiB (optional, for pictures)
-   └─ Qwen4-35B-A3B-GGUF\
-      └─ UD-Q8_K_XL\          Qwen4, 58.0 GiB, and its draft head, 1.9 GiB (optional, for speed)
+   └─ Qwen4-35B-A3B-GGUF\     its picture reader, 0.8 GiB (optional, for pictures), and one or both of:
+      ├─ UD-Q4_K_XL\          Qwen4 in 4 bits, 33.7 GiB (its draft head is inside)
+      └─ UD-Q8_K_XL\          Qwen4 in 8 bits, 58.0 GiB, and its draft head, 1.9 GiB (optional, for speed)
 ```
 
 **2. Download a model** with the [Hugging Face command line tool](https://huggingface.co/docs/huggingface_hub/guides/cli), from the `AI` folder:
@@ -297,9 +336,17 @@ hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF mtp-NemoChonk-Nano-95B-A
 hf download AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf --local-dir models\NemoChonk-llama
 ```
 
-Qwen4 (the draft head has to lie next to the model, hence the last line):
+Qwen4 in 4 bits, with its picture reader:
 
 ```powershell
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_XL/*" --local-dir models\Qwen4-35B-A3B-GGUF
+hf download unsloth/Qwen4-35B-A3B-GGUF mmproj-BF16.gguf --local-dir models\Qwen4-35B-A3B-GGUF
+```
+
+Qwen4 in 8 bits, with its picture reader (the draft head has to lie next to the model, hence the last line):
+
+```powershell
+hf download unsloth/Qwen4-35B-A3B-GGUF mmproj-BF16.gguf --local-dir models\Qwen4-35B-A3B-GGUF
 hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q8_K_XL/*" --local-dir models\Qwen4-35B-A3B-GGUF
 hf download unsloth/Qwen4-35B-A3B-GGUF MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --local-dir models\Qwen4-35B-A3B-GGUF
 move models\Qwen4-35B-A3B-GGUF\MTP\mtp-Qwen4-35B-A3B-Q8_0.gguf models\Qwen4-35B-A3B-GGUF\UD-Q8_K_XL
@@ -318,8 +365,9 @@ target\release\pyroclast.exe probe      # is the card recognized, and does it be
 **4. Start it.** On the test PC it is ready after about 20 seconds. Close other programs that use a lot of graphics memory first.
 
 ```powershell
-target\release\pyroclast.exe serve                  # NemoChonk
-target\release\pyroclast.exe serve --model qwen4    # or Qwen4
+target\release\pyroclast.exe serve                       # NemoChonk
+target\release\pyroclast.exe serve --model qwen4-4bit    # or Qwen4 in 4 bits
+target\release\pyroclast.exe serve --model qwen4         # or Qwen4 in 8 bits
 ```
 
 **5. Say hello,** from a second window:
@@ -335,7 +383,7 @@ The old Windows PowerShell 5 may garble curly quotes and accents; the answer its
 <summary><b>Use it in opencode</b></summary>
 
 Add this to `opencode.json` (tested with opencode 2.5.1), then pick the model that is running under
-**Pyroclast (local)** in the model list. The Qwen4 entry has not been tried in opencode yet:
+**Pyroclast (local)** in the model list:
 
 ```json
 {
@@ -355,9 +403,16 @@ Add this to `opencode.json` (tested with opencode 2.5.1), then pick the model th
         },
         "qwen4-35b": {
           "modelID": "Qwen4-35B-A3B-UD-Q8_K_XL",
-          "name": "Qwen4 35B-A3B",
+          "name": "Qwen4 35B-A3B, 8-bit",
           "compatibility": { "reasoningField": "reasoning_content" },
-          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+          "capabilities": { "tools": true, "input": ["text", "image"], "output": ["text"] },
+          "limit": { "context": 524288, "input": 458752, "output": 65536 }
+        },
+        "qwen4-35b-4bit": {
+          "modelID": "Qwen4-35B-A3B-UD-Q4_K_XL",
+          "name": "Qwen4 35B-A3B, 4-bit",
+          "compatibility": { "reasoningField": "reasoning_content" },
+          "capabilities": { "tools": true, "input": ["text", "image"], "output": ["text"] },
           "limit": { "context": 524288, "input": 458752, "output": 65536 }
         }
       }
@@ -380,9 +435,9 @@ Add this to `opencode.json` (tested with opencode 2.5.1), then pick the model th
 | `--card` | all there is | use no more graphics memory than a card with this many GiB has |
 | `--park` | 8 | GiB of RAM for keeping other chats ready (0 = off) |
 | `--port` | 8083,8082 | ports to listen on |
-| `--model` | nemochonk | `nemochonk`, `qwen4`, or a model folder |
+| `--model` | nemochonk | `nemochonk`, `qwen4` (8-bit), `qwen4-4bit`, or a model folder |
 | `--draft` | found by itself | draft head: a folder for NemoChonk, a file for Qwen4, or `off` |
-| `--eyes` | found by itself | picture reader file, or `off` (NemoChonk) |
+| `--eyes` | found by itself | picture reader file, or `off` |
 
 `pyroclast.exe` without arguments lists all commands, such as `chat` for a single question without a server.
 
@@ -404,8 +459,9 @@ Add this to `opencode.json` (tested with opencode 2.5.1), then pick the model th
 | `repeat_penalty` with `repeat_last_n` | as in llama.cpp, over the last 64 tokens |
 | `repetition_penalty` | as in vLLM, over everything |
 
-**Pictures** (NemoChonk) go into user messages or tool results as base64 `data:` URLs; links are not fetched. The longer side is reduced to
-1,540 pixels. Every 28 x 28 pixels take one token, at most about 3,100 per picture.
+**Pictures** go into user messages or tool results as base64 `data:` URLs; links are not fetched. NemoChonk: the longer side is reduced to
+1,540 pixels, every 28 x 28 pixels take one token, at most about 3,100 per picture. Qwen4: every 32 x 32 pixels take one token; pictures are
+reduced to at most 4,096 tokens, about 4 megapixels.
 
 Answers carry OpenAI's `usage` and llama.cpp's `timings`.
 
@@ -415,7 +471,7 @@ Answers carry OpenAI's `usage` and llama.cpp's `timings`.
 
 Both models are a *mixture of experts*: thousands of small networks, of which each token needs only a few. Pyroclast uses that. All
 experts lie in RAM, and the most useful ones are also on the graphics card, changing as the topic changes. With 24 GB of
-graphics memory that is about a third of NemoChonk's 14,336 experts and about half of Qwen4's 10,240.
+graphics memory that is about a third of NemoChonk's 14,336 experts about half of Qwen4's 10,240 in 8 bits and three quarters of them in 4 bits.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/flow-dark.svg">
@@ -427,7 +483,7 @@ graphics memory that is about a third of NemoChonk's 14,336 experts and about ha
 3. **Guessing ahead.** A small draft model suggests the next tokens, and repeated text is suggested from earlier on. The big
    model checks several at once. A guess counts only if it is the very token the model picks itself.
 4. **JSON.** If a token would break the required form, it is drawn again among the allowed ones.
-5. **Pictures** (NemoChonk). A separate network of 30 layers turns a picture into tokens. It borrows graphics memory only while it works.
+5. **Pictures.** A separate network (30 layers for NemoChonk, 27 for Qwen4) turns a picture into tokens. It borrows graphics memory only while it works.
 
 ## More about the models
 
@@ -462,11 +518,13 @@ Quantization stores a model's numbers in fewer bits so that it fits into memory.
 
 | | |
 | --- | --- |
-| **Name** | Qwen4 35B-A3B, UD-Q8_K_XL |
-| **On disk** | 58.0 GiB (62 GB), GGUF in two files |
+| **Name** | Qwen4 35B-A3B, UD-Q4_K_XL or UD-Q8_K_XL |
+| **On disk** | 4-bit: 33.7 GiB (36 GB); 8-bit: 58.0 GiB (62 GB); GGUF in two files each |
 | **Type** | Mixture of experts: 40 layers with 256 experts each, 10,240 in total. Each token uses 8 per layer and a shared one, about 3 billion parameters. 30 layers use linear attention; the other 10 look back at the most relevant parts of the chat. |
 | **Context** | 1,048,576 tokens by design; Pyroclast supports 524,288, or what fits on the card |
 | **License** | Apache 2.0 |
+
+The 8-bit file:
 
 | Part | Format | Share of the model |
 | --- | --- | ---: |
@@ -474,6 +532,10 @@ Quantization stores a model's numbers in fewer bits so that it fits into memory.
 | Word table for the layers | Q8_0 | about 35% |
 | Attention and everything else | BF16 and Q8_0, a little in 32-bit | about 7% |
 | Draft head (guesses ahead), separate file | Q8_0 | 1.9 GiB |
+| Picture reader, separate file, for both | BF16 (16-bit) | 0.8 GiB |
+
+In the 4-bit file the experts have 4 to 6 bits, the word table for the layers 4 and the output layer 6; its draft head is inside. On 1,000 positions
+of ordinary text the two files agree on the most likely next token 956 times.
 
 </details>
 
@@ -481,8 +543,8 @@ Quantization stores a model's numbers in fewer bits so that it fits into memory.
 
 - **One answer at a time.** Further requests wait their turn.
 - **One model and one graphics card at a time.** To change the model, stop Pyroclast and start it with the other one.
-- **Two models, one quantization each.** Every model needs its own GPU code, so others cannot simply be loaded.
-- **No pictures with Qwen4 yet.**
+- **Two models, in three files.** Every model needs its own GPU code, so others cannot simply be loaded.
+- **Large pictures take time with Qwen4:** 0.1 s for 500 x 380 pixels, 1.1 s for 1500 x 900, about 9 s for the largest.
 - **The answers are the model's.** It can be wrong, above all when asked for one line among thousands of nearly identical ones.
 - Not offered: several answers per request (`n` > 1), video and sound, links to pictures, access from other PCs.
 
@@ -496,7 +558,7 @@ Quantization stores a model's numbers in fewer bits so that it fits into memory.
 | `src/engine.rs` | the engine: reading, writing, expert cache, guessing |
 | `src/nemochonk/`, `src/qwen4/` | each model's weights, its layers and its experts on the processor (AVX-512) |
 | `kernels/` | the GPU code (C++/HIP), compiled by `build.rs` |
-| `src/picture.rs` | opening pictures and the picture reader |
+| `src/picture.rs`, `src/qwen4/eyes.rs` | opening pictures; the picture readers |
 | `src/grammar.rs` | JSON schemas as rules for the next token |
 | `src/server.rs`, `src/prompt.rs` | the server, chat layout and tool calls |
 | `tools/` | tests, benchmark and the drawings on this page |

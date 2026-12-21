@@ -59,3 +59,16 @@ Rules of the road:
 - NemoChonk's `p_expert*` and `p_expert*_wide` must give the same bits (compare `logits` files of a prompt over 4,096 tokens).
 - Before calling a change done: `cargo test --release`, `python tools/server_test.py` against a
   running server, and `tools\run.ps1 "same --at 5000" 150` with the server stopped.
+
+## Versions
+
+`version` in `Cargo.toml` is the only place the program takes it from (`--version`, the first line at the start, `/health`). Before 1.0 the second
+number rises when something gets faster, new or different, the third for corrections. For a new version, in this order:
+
+1. Raise `version` in `Cargo.toml`, build, run the checks (unit tests, `check`, `same`, `tools/server_test.py` with both models).
+2. `python tools/version_bench.py --models DIR`: BetterBench `--quick` with all three model files, about 11 minutes, to `docs/bench-results/vX.Y.Z`.
+   Same PC, same power limit, same settings as the version before, or say so on the page.
+3. `python tools/readme_art.py` draws every chart with the newest version and compares it with the one before; copy the tables it prints to `README.md`
+   and adapt the texts and the badge. It fills in the table of all versions by itself.
+4. A section in `CHANGELOG.md`. A slowdown is named there like a gain.
+5. After the merge, a tag `vX.Y.Z` on `main`.

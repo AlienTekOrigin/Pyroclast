@@ -10,9 +10,9 @@ Tested on one Linux PC (2026-12-21):
 - AMD Ryzen 9 5950X (Zen 3: AVX2, no AVX-512)
 - Radeon RX 7900 XTX 24 GB (`gfx1100`)
 - 128 GB RAM, Linux 7.3 (Aurora/Fedora)
-- ROCm 7.10 SDK (`llvm/bin/clang++`, `lib/libamdhip64.so`, device bitcode)
+- ROCm 10.2; the first version of the port also with the ROCm 7.10 SDK (`llvm/bin/clang++`, `lib/libamdhip64.so`, device bitcode)
 
-No other Linux distribution, card or ROCm version has been tested. Windows remains the primary target.
+No other Linux distribution, card or ROCm version has been tested, and Qwen4 has not been tried on Linux yet. Windows remains the primary target.
 
 ## What differs
 
@@ -47,8 +47,21 @@ found in `../models/` as on Windows (see the README), and the same command-line 
 
 ## Checks run on the test machine
 
-These were run with the port as first submitted (`5db4411`), which had AVX2 kernels of its own. **They have not been repeated yet** with
-the kernels and the core detection that are here now.
+With the version that was merged (`34538c2`, ROCm 10.2), [reported by tanc](https://github.com/AlienTekOrigin/Pyroclast/pull/4):
+
+- `cargo test --release`: 41 passed, 0 failed, 3 ignored.
+- `tools/server_test.py`: all 38 checks passed. The server chose AVX2.
+- `tools/bench.py --rounds 2` against a server with `--reserve 4 --swaps 32 --guess 1`: sanity 12/12.
+
+| Case | Read tok/s (median) | Decode tok/s (median) | TTFT s |
+| --- | ---: | ---: | ---: |
+| short | 201.6 | 126.5 | 0.25 |
+| prompt-4k | 3,057.2 | 112.0 | 1.36 |
+| prompt-16k | 3,589.2 | 109.7 | 4.58 |
+
+[The same benchmark on the Windows PC](bench-results/2026-12-21-avx2/README.md#a-processor-without-avx-512)
+
+With the port as first submitted (`5db4411`, ROCm 7.10), which had AVX2 kernels of its own:
 
 - `cargo test --release` — 36 passed, 0 failed, 2 ignored (the ignored tests read real model files).
 - `python3 tools/server_test.py` against `./run.sh serve` — **ALL CHECKS PASSED** (both ports, streaming, tools,

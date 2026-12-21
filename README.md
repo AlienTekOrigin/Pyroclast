@@ -6,7 +6,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-noncommercial-lightgrey" alt="License: noncommercial"></a>
   <a href="#models"><img src="https://img.shields.io/badge/models-NemoChonk%2095B%20%7C%20Qwen4%2035B-d9581c" alt="Models: NemoChonk 95B and Qwen4 35B"></a>
   <a href="#supported-graphics-cards"><img src="https://img.shields.io/badge/GPU-RDNA%203%20%7C%20RDNA%204%20(experimental)-ED1C24?logo=amd" alt="GPU: Radeon RDNA 3, RDNA 4 experimental"></a>
-  <img src="https://img.shields.io/badge/OS-Windows%2011-0078D4" alt="Windows 11">
+  <a href="#will-it-run-on-my-pc"><img src="https://img.shields.io/badge/OS-Windows%2011%20%7C%20Linux-0078D4" alt="Windows 11 and Linux"></a>
   <img src="https://img.shields.io/badge/Rust-no%20crates-orange?logo=rust" alt="Written in Rust without crates">
   <img src="https://img.shields.io/badge/API-OpenAI--compatible-412991" alt="OpenAI-compatible API">
 </p>
@@ -14,6 +14,7 @@
 <p align="center">
   <a href="#models">Models</a> ·
   <a href="#supported-graphics-cards">Graphics cards</a> ·
+  <a href="#supported-processors">Processors</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#what-it-can-do">Features</a> ·
   <a href="#will-it-run-on-my-pc">Compatibility</a> ·
@@ -75,6 +76,35 @@ Pyroclast finds the card by itself. **Have one that is not tested?** Please run 
 It needs no model.
 
 The checks for cards other than the RX 7900 XTX were made with NemoChonk. Qwen4 has been compiled for all of these chips, but run only on the RX 7900 XTX.
+
+## Supported processors
+
+| | Processor | Uses |
+| --- | --- | --- |
+| ✅ | **Ryzen 9 9950X3D** | AVX-512, and AVX2 with AVX-512 switched off |
+| ✅ | **Ryzen 9 5950X**, on Linux, tested by [tanc](https://github.com/tanc) | AVX2 |
+| 🟡 | Ryzen 7000, 8000G and 9000, Ryzen AI 300, Threadripper 7000 and 9000 | AVX-512 |
+| 🟡 | Intel Core of the 11th generation, Core X from the 7000 series on, Xeon Scalable | AVX-512 |
+| 🟡 | Other Ryzen 1000 to 5000, Threadripper 1000 to 5000 | AVX2 |
+| 🟡 | Intel Core of the 4th to 10th generation and from the 12th on, Core Ultra | AVX2 |
+| ❌ | Processors without AVX2, such as Intel Core of the 3rd generation and older, AMD FX and many Pentium and Celeron; ARM, such as Snapdragon | |
+
+- ✅ **Tested.** Unless it says otherwise, the speeds on this page were measured with the Ryzen 9 9950X3D.
+- 🟡 **Should work, but nobody has reported trying one yet.** Windows 11 itself officially asks for a Ryzen 2000, an 8th-generation Core or newer.
+
+Pyroclast finds out by itself what the processor can do and how many cores it has. The answers are the same either way: AVX2 and AVX-512 give
+identical results, to the last bit.
+
+**How much does the processor matter?** Less than one might think, because it mostly waits for RAM. [Measured](docs/bench-results/2026-12-21-avx2/README.md)
+on the Ryzen 9 9950X3D:
+
+- **AVX2 instead of AVX-512:** no difference beyond the usual variation.
+- **8 cores instead of 16, with AVX2:** NemoChonk reads 8% slower and writes as fast. Qwen4 reads as fast.
+
+An older processor also has slower cores and often slower RAM, so it loses more than that. With the same graphics card, model and settings, tanc's
+Ryzen 9 5950X on Linux wrote [about a quarter slower](docs/bench-results/2026-12-21-avx2/README.md#a-processor-without-avx-512), at 110 to 127 tok/s, and read 7% slower at 16K tokens and 21% slower at 4K.
+
+**Intel processors with fast and slow cores:** Pyroclast uses up to 16 cores, the fast ones first. If it seems slow, try `--threads` with the number of fast cores.
 
 ## Benchmarks
 
@@ -274,15 +304,15 @@ compared with a slow, exact version: it is as close to it as the code it replace
 
 ## Will it run on my PC?
 
-Pyroclast was built and tested on one PC. The further yours is from it, the less certain it is to work.
+Pyroclast was built on one PC with Windows, and [tanc](https://github.com/tanc) has tested it on a second one with Linux. The further yours is from these, the less certain it is to work.
 
 | | Tested | Others |
 | --- | --- | --- |
 | **Graphics card** | Radeon RX 7900 XTX, 24 GB | See [the list at the top](#supported-graphics-cards). |
-| **Processor** | Ryzen 9 9950X3D (16 cores) | AVX2 is required, which nearly every PC processor since 2015 has. AVX-512 is used where there is any. On the test PC, AVX2 is [as fast to within about 1%](docs/bench-results/2026-12-21-avx2/README.md) and gives the same results to the last bit. [tanc](https://github.com/tanc) ran an earlier AVX2 version of their own on a Ryzen 9 5950X; this one was not yet tried on a processor without AVX-512. |
+| **Processor** | Ryzen 9 9950X3D (16 cores); Ryzen 9 5950X (16 cores), on Linux | AVX2 is required. See [the list at the top](#supported-processors). |
 | **RAM** | 96 GB | NemoChonk takes 47 GiB, Qwen4 34 GiB in 4 bits and 53 GiB in 8 bits, parked chats up to 8 GiB more (`--park`). Qwen4 with 64 GB is untested; the 8-bit file will be very tight there. With 64 GB Windows lets a program lock less RAM; Pyroclast then locks what it may. With NemoChonk that is [tested with the limit lowered](docs/bench-results/2026-12-20-page-lock-limit/README.md), not on a PC with 64 GB. |
-| **System** | Windows 11 | Linux: ported by [tanc](https://github.com/tanc), who ran it on Fedora with ROCm 7.10; see [docs/LINUX-PORT.md](docs/LINUX-PORT.md). macOS: no. |
-| **GPU software** | ROCm 10.2 for Windows | On Linux ROCm 7.10. Other versions are untested. |
+| **System** | Windows 11 | **Linux works too:** ported and tested by [tanc](https://github.com/tanc) on Fedora, with NemoChonk. See [Pyroclast on Linux](docs/LINUX-PORT.md). Qwen4 has not been tried there yet. macOS: no. |
+| **GPU software** | ROCm 10.2 for Windows | On Linux ROCm 10.2, an earlier version of the port also with 7.10. Other versions are untested. |
 
 **How much graphics memory?** Less graphics memory means that more experts stay with the processor, which makes writing slower but not worse. To see how much
 fits, an RX 7900 XTX was limited to the memory of smaller cards (`--card`), with NemoChonk. A real smaller card is also slower in itself:
@@ -307,6 +337,8 @@ These are three short rounds each, not the benchmark above. With 8 GB it only st
 </table>
 
 ## Getting started
+
+These steps are for Windows. **On Linux,** get the models as below, then follow [Pyroclast on Linux](docs/LINUX-PORT.md).
 
 **1. Lay out the folders.** Pyroclast looks for the models and ROCm next to its own folder. You need only the model you want to use:
 
@@ -589,4 +621,4 @@ paid product or service is not allowed.
 
 The model files are not part of this repository and have their own license. Thanks to Mistral AI for NemoChonk and Qwen for
 Qwen4, AtomicChat and Unsloth for the GGUF files, GGZ14 for BetterBench, chaples55 for Avalon-TP and its published numbers, and
-freriadoc for Avalon.
+freriadoc for Avalon. The Linux version is the work of [tanc](https://github.com/tanc).

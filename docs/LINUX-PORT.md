@@ -5,14 +5,18 @@ By [tanc](https://github.com/tanc), [pull request 4](https://github.com/AlienTek
 Pyroclast also builds and runs on Linux x86_64. The Windows build is unchanged; both share the same Rust code, HIP
 kernels and model files, with the platform differences below selected at compile time.
 
-Tested on one Linux PC (2026-12-21):
+The original Linux test machine (2026-12-21):
 
 - AMD Ryzen 9 5950X (Zen 3: AVX2, no AVX-512)
 - Radeon RX 7900 XTX 24 GB (`gfx1100`)
 - 128 GB RAM, Linux 7.3 (Aurora/Fedora)
 - ROCm 10.2; the first version of the port also with the ROCm 7.10 SDK (`llvm/bin/clang++`, `lib/libamdhip64.so`, device bitcode)
 
-No other Linux distribution, card or ROCm version has been tested, and Qwen4 has not been tried on Linux yet. Windows remains the primary target.
+NemoChonk was also [tested on Ubuntu 26.04](bench-results/2026-12-21-pyroclast-xtx-203935/README.md)
+with a Ryzen 7 5700X (8 cores, AVX2), RX 7900 XTX, 92 GiB available to Linux and HIP 7.1.
+This run used the partial attention tile fix on top of `5528b31`.
+
+Qwen4 has not been tried on Linux yet. Windows remains the primary target.
 
 ## What differs
 
@@ -45,7 +49,7 @@ cargo build --release                      # or: PYROCLAST_CHIPS=gfx1100 cargo b
 `PYROCLAST_ROCM` may be omitted when a `rocm` folder sits beside the repository or the SDK is in `/opt/rocm`. Models are
 found in `../models/` as on Windows (see the README), and the same command-line options apply.
 
-## Checks run on the test machine
+## Checks on the Ryzen 9 5950X
 
 With the version that was merged (`34538c2`, ROCm 10.2), [reported by tanc](https://github.com/AlienTekOrigin/Pyroclast/pull/4):
 

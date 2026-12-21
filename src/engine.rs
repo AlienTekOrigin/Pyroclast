@@ -17,7 +17,7 @@ use crate::grammar::Rules;
 use crate::hip::{self, Event, Ferry, Kernel, Module, Ptr, Stream};
 use super::eyes::Eyes;
 use crate::picture::{Picture, Reader};
-use crate::run::{Options, Penalty, Sampling, Stats};
+use crate::run::{Kv, Options, Penalty, Sampling, Stats};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
 use std::sync::{Arc, Mutex};
@@ -98,7 +98,8 @@ struct Parked { tokens: Vec<u32>, kv: Vec<u8>, state: Vec<u8>, marks: Vec<(usize
 impl Parked {
     /// Its first `keep` tokens as a conversation of their own; `keep` is the position of one of its checkpoints.
     fn branch(&self, keep: usize) -> Parked {
-        let kv = keep.div_ceil(KV_POS) * KV_BLOCK; // the context grows downwards: the first positions are at the end
+        // the context grows downwards: the first positions are at the end; `kv` holds whole blocks of 4096 positions
+        let kv = keep.div_ceil(KV_POS) * (self.kv.len() / self.tokens.len().div_ceil(KV_POS).max(1));
         let marks: Vec<_> = self.marks.iter().filter(|m| m.0 <= keep).cloned().collect();
         Parked { tokens: self.tokens[..keep].to_vec(), kv: self.kv[self.kv.len() - kv..].to_vec(), state: marks.last().unwrap().2.clone(), marks, used: 0 }
     }
@@ -161,6 +162,7 @@ pub struct Engine {
     arena_len: usize,
     own: usize,          // bytes of VRAM asked for in all
     kv_end: Ptr,
+    kvb: usize,          // bytes of one block of 4096 positions of context, which depends on how keys and values are kept (--kv)
     table: Ptr,
     n_slots: usize,
     pinned: usize,       // the first so many slots hold experts that are in VRAM only
@@ -237,6 +239,7 @@ fn spin(f: impl Fn() -> bool) {
 impl Engine {
     pub fn new(m: Model, mut opt: Options) -> Result<Engine, String> {
         if hip::gpu().rdna4() { crate::probe::matrix_units()?; } // rather no answer than a wrong one
+        let kvb = kv_block(opt.kv)?;
         let module = Module::load(m.code())?;
         let (k, kt) = (Kernels::new(&module), Batched::new(&module));
         std::mem::forget(module);
@@ -277,7 +280,7 @@ impl Engine {
         // Big chunks read fastest, but their buffers push experts out of VRAM while a prompt is read: small cards take small ones.
         while opt.chunk > 256 && sc.size(opt.chunk) > free / 3 { opt.chunk = (opt.chunk / 2).next_multiple_of(128); }
         let c = opt.chunk;
-        let least = sc.size(c) + FEWEST * m.slot() + 2 * KV_BLOCK;
+        let least = sc.size(c) + FEWEST * m.slot() + 2 * kvb;
         if free < least && pinned > 0 {
             return Err(format!("{pinned} of the {all} experts have to stay in VRAM, because there is RAM for only {movable} (1000 take {:.2} GiB): that takes {:.2} of the {:.2} GiB of VRAM that is left for experts and context, and {:.2} more is needed.\nClose other programs, give the experts more RAM with --ram GIB, or lower --reserve at your own risk.",
                 (1000 * m.slot()) as f64 / g, (pinned * m.slot()) as f64 / g, room as f64 / g, least as f64 / g));
@@ -292,7 +295,7 @@ impl Engine {
         let co = |n: usize| hip::host_alloc(n, true);
         let mut prior = opt.profile.as_deref().and_then(read_profile).unwrap_or(vec![0.0; MOE * EXPERTS]);
         prior.resize(ALL, if m.draft.is_some() { 0.1 } else { -1.0 });
-        let n_slots = (arena_len - KV_BLOCK) / m.slot();
+        let n_slots = (arena_len - kvb) / m.slot();
         let mut cache = Cache { table: vec![-1; ALL], slots: vec![-1; n_slots], heat: vec![0.0; ALL], prior, stage: vec![vec![]; PARTS], staged: vec![vec![-1; STAGE]; PARTS], ahead: vec![] };
         if m.late() {
             // RAM for the experts that are needed least: they are the ones that leave VRAM when the context grows
@@ -312,7 +315,7 @@ impl Engine {
             cache: Mutex::new((cache, Stats::default())),
         });
         let mut e = Engine {
-            own, k, kt, small: sc, look: Lookup::default(), pace: [(1.0, 8.5), (1.6, 10.5)], rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, table, n_slots, pinned, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)),
+            own, k, kt, small: sc, look: Lookup::default(), pace: [(1.0, 8.5), (1.6, 10.5)], rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, table, n_slots, pinned, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)),
             svc, pool: Pool::new(opt.threads), mails: co((MOE + 1) * VT * MAIL) as _, replies: co(MOE * VT * XO * 4) as _, reply_flags: co(MOE * 64) as _, outs: co(8192) as _,
             step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS).map(|_| Event::new()).collect(), swap: Swap::Idle, swap_ev: Event::new(), moving: vec![], part_ready: (0..MAX_PARTS).map(|_| Event::new()).collect(), coming: vec![], ahead_ready: Event::new(), ahead_done: Event::new(), back: Stream::new(), lat_ready: Event::new(), lat_copied: Event::new(),
             h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
@@ -430,7 +433,7 @@ impl Engine {
     /// The same with `extra` bytes between the experts and the KV for the buffers of a prompt.
     fn room(&mut self, pos: usize, extra: usize) {
         let blocks = pos.div_ceil(KV_POS).max(1);
-        let n = (self.arena_len - (blocks * KV_BLOCK + extra).min(self.arena_len)) / self.m.slot();
+        let n = (self.arena_len - (blocks * self.kvb + extra).min(self.arena_len)) / self.m.slot();
         if n == self.n_slots { return; }
         self.n_slots = n;
         self.finish_swap();
@@ -462,7 +465,7 @@ impl Engine {
         self.push_table(c);
     }
     /// Room for experts if the context grew to `pos`; used to refuse contexts that cannot fit.
-    pub fn max_ctx(&self) -> usize { (((self.arena_len - (self.pinned + FEWEST) * self.m.slot() - self.small.size(self.opt.chunk)) / KV_BLOCK) * KV_POS).min(self.opt.ctx).min(self.m.ctx) }
+    pub fn max_ctx(&self) -> usize { (((self.arena_len - (self.pinned + FEWEST) * self.m.slot() - self.small.size(self.opt.chunk)) / self.kvb) * KV_POS).min(self.opt.ctx).min(self.m.ctx) }
 
     /// Between two tokens: keep the busiest experts in VRAM without ever stalling the GPU. A batch of swaps takes three steps:
     /// 1. the victims leave the GPU's table, in stream order; 2. once every token that could still use them has finished
@@ -954,7 +957,7 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
     /// Loads the picture reader into RAM if it is not there yet. Needed before a prompt with these pictures (and their places).
     pub fn open_eyes(&mut self, file: Option<&std::path::Path>, pictures: &[(usize, Arc<Picture>)]) -> Result<(), String> {
         for (at, p) in pictures {
-            if Eyes::room(p) + at.div_ceil(KV_POS).max(1) * KV_BLOCK + (self.pinned + FEWEST) * self.m.slot() > self.arena_len { return Err("this picture needs more VRAM than this graphics card can spare: send a smaller one".into()); }
+            if Eyes::room(p) + at.div_ceil(KV_POS).max(1) * self.kvb + (self.pinned + FEWEST) * self.m.slot() > self.arena_len { return Err("this picture needs more VRAM than this graphics card can spare: send a smaller one".into()); }
         }
         if self.eyes.is_none() { self.eyes = Some(Eyes::load(file.ok_or("there is no picture reader")?)?); }
         Ok(())
@@ -964,7 +967,7 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         let (pos, size) = (self.tokens.len(), Eyes::room(p));
         self.main.sync();
         self.room(pos, size);
-        self.eyes.as_ref().expect("open_eyes comes first").read(p, self.kv_end - (pos.div_ceil(KV_POS).max(1) * KV_BLOCK + size) as Ptr, self.main, self.copy, &self.ferry);
+        self.eyes.as_ref().expect("open_eyes comes first").read(p, self.kv_end - (pos.div_ceil(KV_POS).max(1) * self.kvb + size) as Ptr, self.main, self.copy, &self.ferry);
     }
     /// Keeps a checkpoint at this position of the next prompt: a point where other conversations are likely to branch off.
     pub fn split_at(&mut self, pos: usize) { if pos >= 1024 { self.splits.push(pos); } }
@@ -993,7 +996,7 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
     fn set_aside(&mut self) {
         self.main.sync();
         let grab = |from: Ptr, n: usize| { let mut v: Vec<u8> = Vec::with_capacity(n); unsafe { v.set_len(n); } self.main.copy_d2h(v.as_mut_ptr(), from, n); self.main.sync(); v };
-        let n = self.tokens.len().div_ceil(KV_POS) * KV_BLOCK;
+        let n = self.tokens.len().div_ceil(KV_POS) * self.kvb;
         let newest = self.marks.len().saturating_sub(3);
         let keep: Vec<&Checkpoint> = self.marks.iter().enumerate().filter(|(i, m)| m.base || *i >= newest).map(|x| x.1).collect();
         let need = n + (1 + keep.len()) * STATE;
@@ -1121,7 +1124,7 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         let (pos, size) = (self.tokens.len() + t, self.small.size(c));
         self.main.sync();
         self.room(pos, size);
-        let mut at = self.kv_end - (pos.div_ceil(KV_POS).max(1) * KV_BLOCK + size) as Ptr;
+        let mut at = self.kv_end - (pos.div_ceil(KV_POS).max(1) * self.kvb + size) as Ptr;
         self.sc = self.small.sized(&mut |n| { let p = at; at += n.next_multiple_of(4096) as Ptr; p }, c, 0);
         self.set_ahead((t / AHEAD_TOKENS).min(self.missing() * 4 / 3).min((self.n_slots - self.pinned) / 8));
     }

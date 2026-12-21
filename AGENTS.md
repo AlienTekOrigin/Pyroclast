@@ -36,6 +36,10 @@ Rules of the road:
   Test RDNA 4 code with `--features as-rdna4`: logits must be bit-identical to the normal build's.
 - Windows limits page-locked RAM per program (76 GiB with 96 GB of RAM, about 46.5 with 64). Anything big that is only copied
   must also work unlocked (`Ferry`). To test: `docs/bench-results/2026-12-20-page-lock-limit/less-page-locking.patch`.
+- `src/store.rs` knows where each expert is in RAM. With enough RAM every expert has its place. With less (`--ram GIB` imitates it) the experts in the
+  slots `Cache::lone` have no copy there: only `swap_in` may change who lives in them (`Swap::Saving` copies the victim to RAM first), prompts never
+  touch them. `PYROCLAST_SUMS=1` makes `bench`, `same` and `check` compare every expert's bytes with the file at the end; `PYROCLAST_LOCK=GIB`
+  imitates a lower page-lock limit. The draft head's experts can fill every slot that may give way, so `idlest` takes them last.
 - `avx512.rs` and `avx2.rs` must give the same results to the last bit (test `both_kinds_of_kernels_agree`): change both together.
   AVX-512 instructions belong nowhere else, or the program no longer starts on other processors. Speed of both:
   `cargo test --release speed -- --ignored --nocapture`.

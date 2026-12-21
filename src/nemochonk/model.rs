@@ -3,7 +3,8 @@ use super::experts::{pack2, SLOT, W_NIB, W_SCL};
 use crate::gguf::{self, f32_to_f16, Aligned, Gguf};
 use crate::hip::{self, Ptr, Stream};
 pub use crate::mem::Vram;
-use crate::mem::{self, big_host, gpu_host, lock, ENGINE_PINS};
+use crate::mem::{self, gpu_host};
+use crate::store::Store;
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 use std::sync::Mutex;
 
@@ -48,8 +49,9 @@ pub struct Model {
     pub blocks: Vec<Block>,
     pub head: Mat,
     pub head_read: ReadOp,
-    pub experts: *const u8, // [mi * 512 + e] slots
-    pub locked: usize,      // so many of them, from the first on, are page-locked: the GPU fetches those by itself
+    pub store: Store,         // the experts in RAM, by mi * 512 + e
+    later: [Vec<Job>; 2],     // what loads them, for the model and for the draft head
+    pub host: usize,          // bytes of RAM the rest takes
     pub embed_dev: Ptr,       // page-locked Q8_0 rows, 96 x 34 bytes each, as the GPU addresses them
     pub eps: f32,
     pub ctx: usize,
@@ -132,31 +134,11 @@ impl Loader<'_> {
         }
         Ok(())
     }
-    /// Reads everything that was planned, in file order, so the drive sees long sequential runs.
-    fn run(&mut self, threads: usize, experts: *mut u8, embed: *mut u8) -> Result<(), String> {
-        let g = self.g;
-        let mut jobs = std::mem::take(&mut self.jobs);
-        let key = |j: &Job| { let (n, f) = match j { Job::Q8 { name, from, .. } => (name.as_str(), from * 1000), Job::Experts { name, e0, .. } => (name.as_str(), *e0), Job::Embed { from, .. } => ("token_embd.weight", *from) }; let t = g.tensor(n).unwrap(); (t.file, t.off, f) };
-        jobs.sort_by_key(key);
-        let next = AtomicUsize::new(0);
-        let err: Mutex<Option<String>> = Mutex::new(None);
-        let (ex, em) = (experts as usize, embed as usize);
-        std::thread::scope(|sc| {
-            for _ in 0..threads {
-                sc.spawn(|| {
-                    hip::bind_thread();
-                    let s = Stream::new();
-                    let stage = hip::host_alloc(9 << 20, false);
-                    let mut buf = Aligned::new();
-                    while let Some(j) = jobs.get(next.fetch_add(1, Relaxed)) {
-                        if let Err(e) = run(g, j, &mut buf, stage, &s, ex as *mut u8, em as *mut u8) { *err.lock().unwrap() = Some(e); break; }
-                    }
-                    s.sync();
-                    hip::host_free(stage);
-                });
-            }
-        });
-        match err.into_inner().unwrap() { Some(e) => Err(e), None => Ok(()) }
+    /// Reads everything that was planned but the experts, whose jobs it returns.
+    fn run(&mut self, threads: usize, embed: *mut u8) -> Result<Vec<Job>, String> {
+        let (later, now) = std::mem::take(&mut self.jobs).into_iter().partition(|j| matches!(j, Job::Experts { .. }));
+        run_all(self.g, now, threads, &Store::none(), embed, false)?;
+        Ok(later)
     }
     fn vec3(&self, name: &str) -> Result<[f32; 3], String> { self.g.floats(name)?.try_into().map_err(|_| format!("{name}: expected 3 values")) }
     fn read(&mut self, r: &str, norm: &str) -> Result<ReadOp, String> { Ok(ReadOp { r: self.vec3(r)?, norm: self.floats(norm)? }) }
@@ -164,6 +146,32 @@ impl Loader<'_> {
         let m = self.g.floats(&format!("{p}_mix.weight"))?;
         Ok(WriteOp { wr: self.vec3(&format!("{p}_write.weight"))?, rt: [m[0], m[4], m[8]] })
     }
+}
+
+/// Runs the jobs in file order, so the drive sees long sequential runs.
+fn run_all(g: &Gguf, mut jobs: Vec<Job>, threads: usize, store: &Store, embed: *mut u8, together: bool) -> Result<(), String> {
+    let key = |j: &Job| { let (n, f) = match j { Job::Q8 { name, from, .. } => (name.as_str(), from * 1000), Job::Experts { name, e0, .. } => (name.as_str(), *e0), Job::Embed { from, .. } => ("token_embd.weight", *from) }; let t = g.tensor(n).unwrap(); (t.file, t.off, f) };
+    // expert by expert if they need a place only until they are whole
+    if together { jobs.sort_by_key(|j| if let Job::Experts { mi, e0, which, .. } = j { (*mi, *e0, *which) } else { (0, 0, 0) }); } else { jobs.sort_by_key(key); }
+    let next = AtomicUsize::new(0);
+    let err: Mutex<Option<String>> = Mutex::new(None);
+    let em = embed as usize;
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| {
+                hip::bind_thread();
+                let s = Stream::new();
+                let stage = hip::host_alloc(9 << 20, false);
+                let mut buf = Aligned::new();
+                while let Some(j) = jobs.get(next.fetch_add(1, Relaxed)) {
+                    if let Err(e) = run(g, j, &mut buf, stage, &s, store, em as *mut u8) { *err.lock().unwrap() = Some(e); break; }
+                }
+                s.sync();
+                hip::host_free(stage);
+            });
+        }
+    });
+    match err.into_inner().unwrap() { Some(e) => Err(e), None => Ok(()) }
 }
 
 impl Model {
@@ -215,19 +223,28 @@ impl Model {
         for from in (0..VOCAB).step_by(4096) { l.jobs.push(Job::Embed { from, rows: 4096 }); }
 
         let t = std::time::Instant::now();
-        let layers = MOE + draft.is_some() as usize; // the draft head's experts come last
-        let n = VOCAB * 96 * 34;
-        let (embed, embed_dev) = gpu_host(n)?;
-        let experts = big_host(layers * EXPERTS * SLOT)?;
-        let locked = lock(experts, layers, EXPERTS * SLOT, ENGINE_PINS) * EXPERTS;
-        mem::told(locked * SLOT + n, layers * EXPERTS - locked, t);
-        l.run(threads, experts, embed)?;
+        let host = VOCAB * 96 * 34;
+        let (embed, embed_dev) = gpu_host(host)?;
+        mem::told(host, 0, t);
+        let mut later = [l.run(threads, embed)?, vec![]];
         let mut vram = l.v.total;
-        let draft = match draft { None => None, Some(g) => { let (d, n) = Draft::load(g, threads, experts)?; vram += n; Some(d) } };
+        let draft = match draft { None => None, Some(g) => { let (d, n, jobs) = Draft::load(g, threads)?; vram += n; later[1] = jobs; Some(d) } };
         let eps = match g.meta.get("nemochonk.attention.layer_norm_rms_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-5 };
         let ctx = g.int("nemochonk.context_length").unwrap_or(1 << 20) as usize;
-        Ok(Model { draft, blocks, head, head_read, embed_dev, experts, locked, eps, ctx, vram })
+        Ok(Model { draft, blocks, head, head_read, embed_dev, store: Store::none(), later, host, eps, ctx, vram })
     }
+    /// Loads the experts into `places` places in RAM; the ones with an address in `direct` end up there, in VRAM, and only there.
+    pub fn load_experts(&mut self, g: &Gguf, draft: Option<&Gguf>, threads: usize, places: usize, direct: Vec<Ptr>) -> Result<(), String> {
+        let (t, all) = (std::time::Instant::now(), direct.len());
+        self.store = Store::new(SLOT, places, if places < all { 64 } else { EXPERTS }, 2, direct)?;
+        mem::told(self.store.locked * SLOT, self.store.places - self.store.locked, t);
+        let [main, more] = std::mem::take(&mut self.later);
+        run_all(g, main, threads, &self.store, std::ptr::null_mut(), places < all)?;
+        if let Some(g) = draft { run_all(g, more, threads, &self.store, std::ptr::null_mut(), places < all)?; }
+        Ok(())
+    }
+    /// How many experts there are, the draft head's included.
+    pub fn all(&self) -> usize { (MOE + self.draft.is_some() as usize) * EXPERTS }
     pub fn moe_blocks(&self) -> Vec<usize> { self.blocks.iter().enumerate().filter(|b| matches!(b.1.ffn, Ffn::Moe(_))).map(|b| b.0).collect() }
     pub fn code(&self) -> &'static [u8] { crate::hip::gpu().nemochonk() }
     pub fn slot(&self) -> usize { SLOT }
@@ -235,11 +252,11 @@ impl Model {
     /// Microseconds a thread pool needs for one expert from RAM, and for one token of one expert.
     pub fn cost(&self) -> (f64, f64) { super::experts::COST }
     pub fn weights(&self, id: usize) -> *const u8 { self.expert(id) }
-    pub fn expert(&self, id: usize) -> *const u8 { unsafe { self.experts.add(id * SLOT) } }
+    pub fn expert(&self, id: usize) -> *const u8 { self.store.at(id) }
 }
 
 impl Draft {
-    fn load(g: &Gguf, threads: usize, experts: *mut u8) -> Result<(Draft, usize), String> {
+    fn load(g: &Gguf, threads: usize) -> Result<(Draft, usize, Vec<Job>), String> {
         let b = BLOCKS;
         let n = |s: &str| format!("blk.{b}.{s}.weight");
         let mut l = Loader { g, jobs: vec![], v: Vram::new(), s: Stream::new() };
@@ -248,12 +265,12 @@ impl Draft {
             attn: l.attn(b, 0)?, ffn_norm: l.floats(&n("ffn_norm"))?, moe: l.moe(b, 0, false)?, norm: l.floats(&n("nextn.shared_head_norm"))?,
         };
         l.experts(b, MOE)?;
-        l.run(threads, experts, std::ptr::null_mut())?;
-        Ok((d, l.v.total))
+        let later = l.run(threads, std::ptr::null_mut())?;
+        Ok((d, l.v.total, later))
     }
 }
 
-fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, experts: *mut u8, embed: *mut u8) -> Result<(), String> {
+fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: &Store, embed: *mut u8) -> Result<(), String> {
     match j {
         Job::Q8 { name, from, rows, to, at } => {
             let k = to.k;
@@ -275,14 +292,16 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, experts
             let d = g.read(g.tensor(name)?, e0 * n, (e1 - e0) * n, buf)?;
             for e in *e0..*e1 {
                 let src = &d[(e - e0) * (W_NIB + W_SCL)..];
-                let dst = unsafe { experts.add((mi * EXPERTS + e) * SLOT + which * (W_NIB + W_SCL)) };
-                if *which == 1 { unsafe { pack2(src.as_ptr(), dst) }; continue; }
+                let id = mi * EXPERTS + e;
+                let dst = unsafe { store.load_to(id).add(which * (W_NIB + W_SCL)) };
+                if *which == 1 { unsafe { pack2(src.as_ptr(), dst) }; store.loaded(id, SLOT, stage, s); continue; }
                 for b in 0..W_SCL {
                     unsafe {
                         *dst.add(W_NIB + b) = src[b * 17];
                         std::ptr::copy_nonoverlapping(src.as_ptr().add(b * 17 + 1), dst.add(b * 16), 16);
                     }
                 }
+                store.loaded(id, SLOT, stage, s);
             }
         }
         Job::Embed { from, rows } => {

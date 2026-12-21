@@ -45,6 +45,16 @@ pub fn big_host(n: usize) -> Result<*mut u8, String> {
     #[cfg(windows)] let p = unsafe { VirtualAlloc(std::ptr::null_mut(), n, 0x3000, 4) };
     #[cfg(not(windows))] let p = unsafe { mmap(std::ptr::null_mut(), n, 3, 0x22, -1, 0) };
     if p.is_null() || (!cfg!(windows) && p as isize == -1) { return Err(format!("not enough RAM for {:.1} GiB", n as f64 / (1u64 << 30) as f64)); }
+    // Give the kernel the hint before HIP pins the expert mapping. Skip small
+    // allocations, including the temporary page-lock reserve.
+    #[cfg(target_os = "linux")]
+    if n >= 2usize << 30 && std::env::var("PYROCLAST_HUGEPAGES").as_deref() == Ok("1") {
+        extern "C" { fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32; }
+        const MADV_HUGEPAGE: i32 = 14;
+        if unsafe { madvise(p, n, MADV_HUGEPAGE) } != 0 {
+            eprintln!("  huge page request failed, continuing with normal pages: {}", std::io::Error::last_os_error());
+        }
+    }
     Ok(p)
 }
 /// Page-locks `parts` pieces of `each` bytes from `p` on, as long as Windows allows it and would allow `spare` bytes more.

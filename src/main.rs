@@ -155,9 +155,10 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     // Swaps per batch. Where half of the experts are missing and cheap to fetch, more of them fill the card sooner: 8-bit Qwen4 passes are
     // 5% shorter in the first chats. NemoChonk and 4-bit Qwen4 gained nothing from 32.
     let busy = match &m { Loaded::Q(m) if !m.four => 32, _ => 16 };
+    // Text that repeats is copied 7 tokens at a time; Muse has no experts to fetch, so 15 cost it hardly more: 543 instead of 306 tok/s.
     let opt = Options { ram,
         chunk: a.num("chunk", 16384usize)?.clamp(256, 16384).next_multiple_of(128), reserve, card: (card * (1u64 << 30) as f64) as usize, threads: a.num("threads", if cpu::cores().is_empty() { 16 } else { cpu::cores().len() })?.clamp(1, 16), ctx: a.num("ctx", 524288)?,
-        swaps: a.num("swaps", busy)?, guess: a.num("guess", 3)?, copy: a.num("copy", 7)?, bar: a.num("bar", 0.35)?, memory: a.num("memory", 160.0)?, checkpoints: a.num("checkpoints", 16)?, park: (a.num("park", 8.0f64)? * (1u64 << 30) as f64) as usize, profile: Some(g.dir.join(if qwen { "qwen4.eprof" } else { "nemochonk.eprof" })),
+        swaps: a.num("swaps", busy)?, guess: a.num("guess", 3)?, copy: a.num("copy", if tk.family == tok::Family::Muse { 15 } else { 7 })?, bar: a.num("bar", 0.35)?, memory: a.num("memory", 160.0)?, checkpoints: a.num("checkpoints", 16)?, park: (a.num("park", 8.0f64)? * (1u64 << 30) as f64) as usize, profile: Some(g.dir.join(if qwen { "qwen4.eprof" } else { "nemochonk.eprof" })),
     };
     let chunk = opt.chunk;
     let mut e: Box<dyn Engine> = match m { Loaded::N(m) => Box::new(nemochonk::engine::Engine::new(m, opt, &|m, n, d| m.load_experts(&g, dg.as_ref(), 16, n, d))?), Loaded::Q(m) => Box::new(qwen4::engine::Engine::new(m, opt, &|m, n, d| m.load_experts(&g, dg.as_ref(), 16, n, d))?), Loaded::M(m, d) => Box::new(muse::engine::Engine::new(m, d, opt)?) };

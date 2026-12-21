@@ -23,6 +23,7 @@ pub enum Value { Int(i64), Float(f64), Str(Vec<u8>), Strs(Vec<Vec<u8>>), Ints(Ve
 pub struct Tensor { pub name: String, pub ty: u32, pub dims: Vec<usize>, pub file: usize, pub off: u64 }
 pub const F32: u32 = 0;
 pub const F16: u32 = 1;
+pub const Q4_0: u32 = 2;
 pub const Q8_0: u32 = 8;
 pub const Q4_K: u32 = 12;
 pub const Q5_K: u32 = 13;
@@ -35,7 +36,7 @@ impl Tensor {
     pub fn count(&self) -> usize { self.dims.iter().product() }
     /// Bytes of `n` consecutive elements (a multiple of the block size).
     pub fn bytes_of(&self, n: usize) -> usize {
-        match self.ty { F32 => n * 4, F16 | BF16 => n * 2, Q8_0 => n / 32 * 34, MXFP4 => n / 32 * 17, Q4_K => n / 256 * 144, Q5_K => n / 256 * 176, Q6_K => n / 256 * 210, IQ4_NL => n / 32 * 18, t => panic!("{}: tensor type {t} is not supported", self.name) }
+        match self.ty { F32 => n * 4, F16 | BF16 => n * 2, Q8_0 => n / 32 * 34, MXFP4 => n / 32 * 17, Q4_K => n / 256 * 144, Q5_K => n / 256 * 176, Q6_K => n / 256 * 210, Q4_0 | IQ4_NL => n / 32 * 18, t => panic!("{}: tensor type {t} is not supported", self.name) }
     }
 }
 

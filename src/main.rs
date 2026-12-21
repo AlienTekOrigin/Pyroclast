@@ -5,6 +5,7 @@ mod grammar;
 mod hip;
 mod json;
 mod mem;
+mod muse;
 mod nemochonk;
 mod picture;
 mod probe;
@@ -76,6 +77,7 @@ fn model_dir(a: &Args) -> Result<PathBuf, String> {
         // the draft head lies in the same folder, so the first part of the model itself is named
         "qwen4" => ("Qwen4-35B-A3B-GGUF/UD-Q8_K_XL", "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf"),
         "qwen4-4bit" => ("Qwen4-35B-A3B-GGUF/UD-Q4_K_XL", "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"),
+        "muse" => ("Muse-Glimmer-1.5-30B-Unbound-GGUF", "Muse-Glimmer-1.5-30B-Unbound-Q4_K_M.gguf"),
         m => return Ok(m.into()),
     };
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -113,8 +115,8 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let reserve = a.num("reserve", f64::max(least, ((others + more) * 4.0).ceil() / 4.0))?;
     eprintln!("Pyroclast {VERSION} on {} ({}, {}, {card:.0} GiB), processor with {} cores, {} | other programs hold {others:.1} GiB of VRAM, reserving {reserve:.2}", gpu.name, gpu.chip, gpu.family(), cpu::cores().len(), cpu::kind());
     let qwen = tk.family == tok::Family::Qwen;
-    enum Loaded { N(nemochonk::model::Model), Q(qwen4::model::Model) }
-    let (m, vram, dg) = if qwen {
+    enum Loaded { N(nemochonk::model::Model), Q(qwen4::model::Model), M(muse::model::Model) }
+    let (m, vram, dg) = if tk.family == tok::Family::Muse { let m = muse::model::Model::load(&g, 16)?; let v = m.vram; (Loaded::M(m), v, None) } else if qwen {
         // the draft head lies next to the model: mtp-*.gguf
         let file = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => std::fs::read_dir(&g.dir).ok().and_then(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| { let n = n.to_string_lossy(); n.starts_with("mtp-") && n.ends_with(".gguf") }))) };
         let dg = file.map(|f| gguf::Gguf::open(&f)).transpose()?;
@@ -132,7 +134,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     show("with the weights", vram);
     eprintln!("  weights loaded after {:.1} s ({:.2} GiB in VRAM)", t0.elapsed().as_secs_f32(), vram as f64 / (1u64 << 30) as f64);
     // What the experts may take: without --ram all that is free now, less what Windows and the picture reader need.
-    let host = match &m { Loaded::N(m) => m.host, Loaded::Q(m) => m.host };
+    let host = match &m { Loaded::N(m) => m.host, Loaded::Q(m) => m.host, Loaded::M(m) => m.table_bytes };
     let gib = |x: f64| (x * (1u64 << 30) as f64) as usize;
     let ram = match a.str("ram") { Some(_) => Some(gib(a.num("ram", 0.0)?).saturating_sub(host)), None => win::free_ram().map(|n| n.saturating_sub(gib(if eyes_file(a).is_some() { 1.9 } else { 1.0 }))) };
     // Swaps per batch. Where half of the experts are missing and cheap to fetch, more of them fill the card sooner: 8-bit Qwen4 passes are
@@ -143,9 +145,10 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         swaps: a.num("swaps", busy)?, guess: a.num("guess", 3)?, copy: a.num("copy", 7)?, bar: a.num("bar", 0.35)?, memory: a.num("memory", 160.0)?, checkpoints: a.num("checkpoints", 16)?, park: (a.num("park", 8.0f64)? * (1u64 << 30) as f64) as usize, profile: Some(g.dir.join(if qwen { "qwen4.eprof" } else { "nemochonk.eprof" })),
     };
     let chunk = opt.chunk;
-    let mut e: Box<dyn Engine> = match m { Loaded::N(m) => Box::new(nemochonk::engine::Engine::new(m, opt, &|m, n, d| m.load_experts(&g, dg.as_ref(), 16, n, d))?), Loaded::Q(m) => Box::new(qwen4::engine::Engine::new(m, opt, &|m, n, d| m.load_experts(&g, dg.as_ref(), 16, n, d))?) };
+    let mut e: Box<dyn Engine> = match m { Loaded::N(m) => Box::new(nemochonk::engine::Engine::new(m, opt, &|m, n, d| m.load_experts(&g, dg.as_ref(), 16, n, d))?), Loaded::Q(m) => Box::new(qwen4::engine::Engine::new(m, opt, &|m, n, d| m.load_experts(&g, dg.as_ref(), 16, n, d))?), Loaded::M(m) => Box::new(muse::engine::Engine::new(m, opt)?) };
     e.set_usual(tk.usual());
     show("with the engine", e.vram_bytes());
+    if e.all_experts() == 0 { let chunk = e.opt().chunk; eprintln!("  ready after {:.1} s: context up to {}, prompts in chunks of {chunk}, {:.2} GiB of VRAM in all", t0.elapsed().as_secs_f32(), e.max_ctx(), e.vram_bytes() as f64 / (1u64 << 30) as f64); return Ok((e, tk)); }
     eprintln!("  ready after {:.1} s: {} of {} experts in VRAM, context up to {}, prompts in chunks of {}, {:.0} us per expert over PCIe", t0.elapsed().as_secs_f32(), e.vram_experts(), e.all_experts(), e.max_ctx(), e.opt().chunk.min(chunk), e.pcie());
     Ok((e, tk))
 }
@@ -153,9 +156,11 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
 fn report(e: &dyn Engine, before: Stats, n: usize, secs: f64) -> String {
     let (s, per) = (e.stats(), e.lookups() as f64);
     let (l, c) = (s.lookups - before.lookups, s.cold - before.cold);
+    let guesses = format!(", {:.2} tokens per pass ({} of {} guesses right)", n as f64 / (s.passes - before.passes).max(1) as f64, s.right - before.right, s.guesses - before.guesses);
+    if e.all_experts() == 0 { return format!("{:.1} tok/s, {:.2} ms per pass{guesses}", n as f64 / secs, secs * 1000.0 / (s.passes - before.passes).max(1) as f64); }
     format!("{:.1} tok/s, {:.1}% of experts in VRAM, {:.1} cold per token, CPU {:.2} ms per token, {} swaps", n as f64 / secs, 100.0 * (1.0 - c as f64 / l.max(1) as f64),
         c as f64 / (l.max(1) as f64 / per), (s.cpu_us - before.cpu_us) as f64 / 1000.0 / (l.max(1) as f64 / per), s.swaps - before.swaps)
-        + &format!(", {:.2} tokens per pass ({} of {} guesses right)", n as f64 / (s.passes - before.passes).max(1) as f64, s.right - before.right, s.guesses - before.guesses)
+        + &guesses
 }
 
 fn chat(a: &Args) -> Result<(), String> {
@@ -477,6 +482,7 @@ fn main() {
         Some("same") => same(&a),
         Some("tune") => tune(&a),
         Some("profile") => load(&a).map(|(mut e, _)| e.profile()),
+        Some("replay") => { hip::init(gpu_wanted(&a)?)?; muse::replay::run(a.pos.get(1).ok_or("replay needs a file")?, a.str("out")) }
         Some("attn-test") => { hip::init(gpu_wanted(&a)?)?; let n = |i: usize, d: usize| a.pos.get(i).and_then(|v| v.parse().ok()).unwrap_or(d); qwen4::engine::attn_test(n(1, 2600), n(2, 64), n(3, 1) == 1) }
         Some("tiles-test") => { hip::init(gpu_wanted(&a)?)?; nemochonk::engine::tiles_test() }
         Some("low-test") => { hip::init(gpu_wanted(&a)?)?; qwen4::engine::low_test(a.pos.get(1).and_then(|n| n.parse().ok()).unwrap_or(200)) }

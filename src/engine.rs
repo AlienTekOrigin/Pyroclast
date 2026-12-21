@@ -116,29 +116,29 @@ impl Parked {
 const ROWS: usize = 8; // most tokens drawn in one launch; VT or more
 const PENALIZED: usize = 1 << 16; // most tokens the penalties can cover
 /// What the penalties count. Control tokens are exempt: an answer must be able to end.
-struct Repeats { p: Penalty, usual: std::ops::Range<u32>, text: Vec<u32>, near: HashMap<u32, u32>, said: HashMap<u32, u32> }
+pub(crate) struct Repeats { p: Penalty, usual: std::ops::Range<u32>, text: Vec<u32>, near: HashMap<u32, u32>, said: HashMap<u32, u32> }
 impl Repeats {
-    fn new(p: Penalty, usual: std::ops::Range<u32>, text: Vec<u32>) -> Option<Repeats> {
+    pub(crate) fn new(p: Penalty, usual: std::ops::Range<u32>, text: Vec<u32>) -> Option<Repeats> {
         if p.repeat == 1.0 && p.frequency == 0.0 && p.presence == 0.0 { return None; }
         let mut r = Repeats { p, usual, near: HashMap::new(), said: HashMap::new(), text };
         for i in r.text.len().saturating_sub(p.window)..r.text.len() { *r.near.entry(r.text[i]).or_insert(0) += 1; }
         Some(r)
     }
     fn less(m: &mut HashMap<u32, u32>, t: u32) { if let Some(n) = m.get_mut(&t) { *n -= 1; if *n == 0 { m.remove(&t); } } }
-    fn push(&mut self, t: u32) {
+    pub(crate) fn push(&mut self, t: u32) {
         self.text.push(t);
         *self.said.entry(t).or_insert(0) += 1;
         *self.near.entry(t).or_insert(0) += 1;
         if self.text.len() > self.p.window { Self::less(&mut self.near, self.text[self.text.len() - 1 - self.p.window]); }
     }
-    fn pop(&mut self) {
+    pub(crate) fn pop(&mut self) {
         let t = self.text.pop().unwrap();
         Self::less(&mut self.said, t);
         Self::less(&mut self.near, t);
         if self.text.len() >= self.p.window { *self.near.entry(self.text[self.text.len() - self.p.window]).or_insert(0) += 1; }
     }
     /// Entries for the kernel s_adjust; every token at most once.
-    fn list(&self, out: &mut [[u32; 2]]) -> usize {
+    pub(crate) fn list(&self, out: &mut [[u32; 2]]) -> usize {
         let usual = |t: u32| self.usual.contains(&t);
         let less = |n: u32| self.p.frequency * n as f32 + self.p.presence;
         let said = self.said.iter().filter(|x| usual(*x.0)).map(|(&t, &n)| [t | if self.p.repeat != 1.0 && self.near.contains_key(&t) { 1 << 31 } else { 0 }, less(n).to_bits()]);
@@ -1539,7 +1539,7 @@ fn read_profile(p: &std::path::Path) -> Option<Vec<f32>> {
 }
 
 /// Sampling on the CPU from full logits: for nuclei wider than 2048 tokens and for answers with rules.
-fn pick(lg: &[f32], sp: &Sampling, u: f32) -> u32 {
+pub(crate) fn pick(lg: &[f32], sp: &Sampling, u: f32) -> u32 {
     let m = lg.iter().copied().fold(f32::MIN, f32::max);
     if sp.temp <= 0.0 { return lg.iter().position(|&x| x == m).unwrap_or(0) as u32; }
     let mut v: Vec<(f32, u32)> = lg.iter().enumerate().filter(|x| *x.1 > f32::NEG_INFINITY).map(|(i, &x)| (((x - m) / sp.temp).exp(), i as u32)).collect();
@@ -1557,16 +1557,16 @@ fn pick(lg: &[f32], sp: &Sampling, u: f32) -> u32 {
 /// Finds where the last few tokens occurred before and proposes what followed. Free to ask, often right in code, quotes,
 /// edits and tables. Keeps track of how often guesses come true, by length of the match, and only proposes those that pay.
 #[derive(Default)]
-struct Lookup { hist: Vec<u32>, head: std::collections::HashMap<[u32; 3], u32>, prev: Vec<u32>, rate: [f32; 4], class: usize }
+pub(crate) struct Lookup { hist: Vec<u32>, head: std::collections::HashMap<[u32; 3], u32>, prev: Vec<u32>, pub(crate) rate: [f32; 4], pub(crate) class: usize }
 impl Lookup {
-    fn start(&mut self, tokens: &[u32], next: u32) {
+    pub(crate) fn start(&mut self, tokens: &[u32], next: u32) {
         let same = self.hist.iter().zip(tokens).take_while(|(a, b)| a == b).count();
         if same < self.hist.len() { self.hist.clear(); self.prev.clear(); self.head.clear(); }
         if self.rate[3] == 0.0 { self.rate = [0.35, 0.5, 0.7, 0.85]; }
         for i in self.hist.len()..tokens.len() { self.push(tokens[i]); }
         self.push(next);
     }
-    fn push(&mut self, t: u32) {
+    pub(crate) fn push(&mut self, t: u32) {
         self.hist.push(t);
         let n = self.hist.len();
         let link = if n >= 3 { self.head.insert([self.hist[n - 3], self.hist[n - 2], t], n as u32).unwrap_or(0) } else { 0 };
@@ -1589,7 +1589,7 @@ impl Lookup {
     fn class_of(len: usize) -> usize { match len { 0..=4 => 0, 5..=8 => 1, 9..=20 => 2, _ => 3 } }
     fn promising(&self) -> bool { self.find().is_some_and(|(_, len)| self.rate[Self::class_of(len)] > 0.4) }
     /// Up to `most` tokens that followed the best earlier match. `class` says which rate applies.
-    fn guess(&mut self, most: usize) -> Vec<u32> {
+    pub(crate) fn guess(&mut self, most: usize) -> Vec<u32> {
         let Some((at, len)) = self.find() else { return vec![] };
         self.class = Self::class_of(len);
         // each further token only as long as the chance that all before it are right pays for its work
@@ -1598,7 +1598,7 @@ impl Lookup {
         self.hist[at..(at + n).min(self.hist.len())].iter().copied().take_while(|&t| word(t) == t).collect()
     }
     /// `news`: the tokens that really came next.
-    fn learn(&mut self, guess: &[u32], news: &[u32]) {
+    pub(crate) fn learn(&mut self, guess: &[u32], news: &[u32]) {
         let r = &mut self.rate[self.class];
         for (g, t) in guess.iter().zip(news) { *r += 0.06 * ((g == t) as u32 as f32 - *r); if g != t { break; } }
     }

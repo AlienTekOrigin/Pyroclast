@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 418" font-family="'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" role="img" aria-label="How many times as fast Pyroclast is. NemoChonk against Avalon-TP: Writing 1.72x, Reading 2K 4.38x, Reading 8K 2.65x, Reading 16K 2.16x, Reading 32K 2.15x. Qwen4 against Avalon: Writing 1.49x, Reading 2K 4.67x, Reading 8K 1.69x, Reading 16K 1.03x, Reading 32K 0.94x.">
+<rect width="880" height="418" rx="14" fill="#f3f3f3"/>
+<text x="24.0" y="52.0" font-size="30" font-weight="600" fill="#191919">How many times as fast?</text>
+<text x="24.0" y="78.0" font-size="14" font-weight="400" fill="#666666">Pyroclast against a llama.cpp-based engine · same PC, same model file · 1x = same speed</text>
+<rect x="20.5" y="100.5" width="412" height="297" rx="12" fill="#ffffff" stroke="#dedede"/>
+<text x="42.0" y="138.0" font-size="19" font-weight="600" fill="#191919">NemoChonk Nano 95B</text>
+<text x="42.0" y="161.0" font-size="13" font-weight="400" fill="#666666">against Avalon-TP, its faster setup</text>
+<path d="M138.0 186V356" stroke="#dedede"/>
+<text x="138.0" y="376" font-size="12" fill="#666666" text-anchor="middle">0x</text>
+<path d="M183.4 186V356" stroke="#dedede"/>
+<text x="183.4" y="376" font-size="12" fill="#666666" text-anchor="middle">1x</text>
+<path d="M228.8 186V356" stroke="#dedede"/>
+<text x="228.8" y="376" font-size="12" fill="#666666" text-anchor="middle">2x</text>
+<path d="M274.2 186V356" stroke="#dedede"/>
+<text x="274.2" y="376" font-size="12" fill="#666666" text-anchor="middle">3x</text>
+<path d="M319.6 186V356" stroke="#dedede"/>
+<text x="319.6" y="376" font-size="12" fill="#666666" text-anchor="middle">4x</text>
+<path d="M365.0 186V356" stroke="#dedede"/>
+<text x="365.0" y="376" font-size="12" fill="#666666" text-anchor="middle">5x</text>
+<text x="42.0" y="207.5" font-size="13.5" font-weight="400" fill="#191919">Writing</text>
+<path d="M138.0 194h74.0a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-74.0z" fill="#257de0"/>
+<text x="224.0" y="208.0" font-size="14" font-weight="600" fill="#191919" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1.72x</text>
+<text x="42.0" y="241.5" font-size="13.5" font-weight="400" fill="#191919">Reading 2K</text>
+<path d="M138.0 228h195.0a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-195.0z" fill="#257de0"/>
+<text x="345.0" y="242.0" font-size="14" font-weight="600" fill="#191919" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">4.38x</text>
+<text x="42.0" y="275.5" font-size="13.5" font-weight="400" fill="#191919">Reading 8K</text>
+<path d="M138.0 262h116.2a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-116.2z" fill="#257de0"/>
+<text x="266.2" y="276.0" font-size="14" font-weight="600" fill="#191919" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">2.65x</text>
+<text x="42.0" y="309.5" font-size="13.5" font-weight="400" fill="#191919">Reading 16K</text>
+<path d="M138.0 296h93.9a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-93.9z" fill="#257de0"/>
+<text x="243.9" y="310.0" font-size="14" font-weight="600" fill="#191919" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">2.16x</text>
+<text x="42.0" y="343.5" font-size="13.5" font-weight="400" fill="#191919">Reading 32K</text>
+<path d="M138.0 330h93.4a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-93.4z" fill="#257de0"/>
+<text x="243.4" y="344.0" font-size="14" font-weight="600" fill="#191919" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">2.15x</text>
+<path d="M183.4 186V356" stroke="#191919" stroke-width="1.5" stroke-dasharray="4 3"/>
+<rect x="447.5" y="100.5" width="412" height="297" rx="12" fill="#ffffff" stroke="#dedede"/>
+<text x="469.0" y="138.0" font-size="19" font-weight="600" fill="#191919">Qwen4 35B-A3B</text>
+<text x="469.0" y="161.0" font-size="13" font-weight="400" fill="#666666">against Avalon</text>
+<path d="M565.0 186V356" stroke="#dedede"/>
+<text x="565.0" y="376" font-size="12" fill="#666666" text-anchor="middle">0x</text>
+<path d="M610.4 186V356" stroke="#dedede"/>
+<text x="610.4" y="376" font-size="12" fill="#666666" text-anchor="middle">1x</text>
+<path d="M655.8 186V356" stroke="#dedede"/>
+<text x="655.8" y="376" font-size="12" fill="#666666" text-anchor="middle">2x</text>
+<path d="M701.2 186V356" stroke="#dedede"/>
+<text x="701.2" y="376" font-size="12" fill="#666666" text-anchor="middle">3x</text>
+<path d="M746.6 186V356" stroke="#dedede"/>
+<text x="746.6" y="376" font-size="12" fill="#666666" text-anchor="middle">4x</text>
+<path d="M792.0 186V356" stroke="#dedede"/>
+<text x="792.0" y="376" font-size="12" fill="#666666" text-anchor="middle">5x</text>
+<text x="469.0" y="207.5" font-size="13.5" font-weight="400" fill="#191919">Writing</text>
+<path d="M565.0 194h63.4a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-63.4z" fill="#257de0"/>
+<text x="640.4" y="208.0" font-size="14" font-weight="600" fill="#191919" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1.49x</text>
+<text x="469.0" y="241.5" font-size="13.5" font-weight="400" fill="#191919">Reading 2K</text>
+<path d="M565.0 228h208.2a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-208.2z" fill="#257de0"/>
+<text x="785.2" y="242.0" font-size="14" font-weight="600" fill="#191919" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">4.67x</text>
+<text x="469.0" y="275.5" font-size="13.5" font-weight="400" fill="#191919">Reading 8K</text>
+<path d="M565.0 262h72.9a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-72.9z" fill="#257de0"/>
+<text x="649.9" y="276.0" font-size="14" font-weight="600" fill="#191919" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1.69x</text>
+<text x="469.0" y="309.5" font-size="13.5" font-weight="400" fill="#191919">Reading 16K</text>
+<path d="M565.0 296h43.0a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-43.0z" fill="#257de0"/>
+<text x="620.0" y="310.0" font-size="14" font-weight="600" fill="#191919" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1.03x</text>
+<text x="469.0" y="343.5" font-size="13.5" font-weight="400" fill="#191919">Reading 32K</text>
+<path d="M565.0 330h38.7a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-38.7z" fill="#257de0"/>
+<text x="615.7" y="344.0" font-size="14" font-weight="600" fill="#191919" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">0.94x</text>
+<path d="M610.4 186V356" stroke="#191919" stroke-width="1.5" stroke-dasharray="4 3"/>
+</svg>

@@ -1,14 +1,14 @@
 # AGENTS.md
 
-Pyroclast: a from-scratch inference engine in Rust (no crates) with HIP C++ kernels, written for one
-model, NemoChonk Nano 95B A7B (MXFP4_MOE), on one Radeon with RDNA 3 or RDNA 4. Developed and tested on one PC only:
+Pyroclast: a from-scratch inference engine in Rust (no crates) with HIP C++ kernels, written for two
+models, NemoChonk Nano 95B A7B (MXFP4_MOE) and Qwen4 35B-A3B (UD-Q8_K_XL), on one Radeon with RDNA 3 or RDNA 4. Developed and tested on one PC only:
 Radeon RX 7900 XTX, Ryzen 9 9950X3D, 96 GB RAM.
 See [README.md](README.md) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 Layout:
 
 - `src/main.rs` commands: `serve`, `chat`, `bench`, `logits`, `check`, `same`, `tune`, `profile`,
-  `tokens`, `see`, `probe`, `prompt`
+  `tokens`, `see`, `probe`, `prompt`, `gdn-test`, `attn-test`
 - `src/engine.rs` the engine (prefill/decode, expert cache, draft guessing), shared by both models: it is included by
   `src/nemochonk/mod.rs` and `src/qwen4/mod.rs`. Each of these folders holds what is the model's own: `model.rs` shapes and weight
   loading, `graph.rs` what a pass launches on the GPU, `experts.rs` the experts' maths on the CPU

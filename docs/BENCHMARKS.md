@@ -3,7 +3,38 @@
 Measured numbers only, each with the machine and settings it was measured with. A number without
 a run behind it does not go in this file or in the README.
 
-## Side by side with Avalon-TP on the same PC
+## Qwen4 35B-A3B: side by side with Avalon on the same PC
+
+2026-12-21, BetterBench v26.12.2.2 `--quick`, both engines one after the other on the RX 7900 XTX / Ryzen 9 9950X3D PC, same model file
+(UD-Q8_K_XL), context 524,288. Pyroclast wrote 1.49 times as fast. It read faster on short prompts, about as fast at 16K tokens and
+6% slower at 32K. [Settings, caveats and raw results](bench-results/2026-12-21-betterbench-qwen4/README.md).
+
+Writing, tokens per second (median of 5 passes):
+
+| Task | Pyroclast | Avalon | Pyroclast against<br>Avalon |
+| --- | ---: | ---: | ---: |
+| Math | 199.9 | 130.6 | 1.53x |
+| Summary | 193.8 | 115.9 | 1.67x |
+| File edit | 187.1 | 117.0 | 1.60x |
+| Code | 175.8 | 122.2 | 1.44x |
+| JSON | 169.9 | 123.2 | 1.38x |
+| Reasoning | 161.7 | 107.0 | 1.51x |
+| Prose | 155.3 | 106.5 | 1.46x |
+| Chat | 149.2 | 101.1 | 1.47x |
+| **Weighted average** | **172.0** | **115.8** | **1.49x** |
+
+Reading, prompt tokens per second (`prompt_tokens / TTFT`, median of 8, cold cache):
+
+| Prompt | Pyroclast | Avalon | Pyroclast against<br>Avalon |
+| --- | ---: | ---: | ---: |
+| 2K tokens | 4,435 | 949 | 4.67x |
+| 8K tokens | 5,338 | 3,150 | 1.69x |
+| 16K tokens | 5,662 | 5,474 | 1.03x |
+| 32K tokens | 5,680 | 6,039 | 0.94x |
+
+Everything below was measured with NemoChonk.
+
+## NemoChonk Nano 95B: side by side with Avalon-TP on the same PC
 
 2026-12-20, BetterBench v26.12.2.2 `--quick`, both engines one after the other on the RX 7900 XTX / Ryzen 9 9950X3D PC, same model file,
 context 262,144, low reasoning effort. Pyroclast wrote about 1.7 times as fast and read 2.1 to 4.4 times as fast.
@@ -234,7 +265,7 @@ For engine-internal checks without HTTP there is also `pyroclast bench [--pp N] 
 
 ## Limits
 
-- One machine, one GPU, one model, one build. Numbers from another computer are another run, not a
+- One machine, one GPU, one build per run. Numbers from another computer are another run, not a
   correction to this table.
 - Greedy sampling at temperature 0: real chats at temperature 0.7 write different text and guess at
   different rates.

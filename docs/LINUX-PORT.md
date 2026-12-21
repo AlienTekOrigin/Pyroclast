@@ -12,11 +12,31 @@ The original Linux test machine (2026-12-21):
 - 128 GB RAM, Linux 7.3 (Aurora/Fedora)
 - ROCm 10.2; the first version of the port also with the ROCm 7.10 SDK (`llvm/bin/clang++`, `lib/libamdhip64.so`, device bitcode)
 
-NemoChonk was also [tested on Ubuntu 26.04](bench-results/2026-12-21-pyroclast-xtx-203935/README.md)
-with a Ryzen 7 5700X (8 cores, AVX2), RX 7900 XTX, 92 GiB available to Linux and HIP 7.1.
-This run used the partial attention tile fix on top of `5528b31`.
+Windows remains the primary target.
 
-Qwen4 has not been tried on Linux yet. Windows remains the primary target.
+## Ryzen 7 5700X on Ubuntu
+
+These three runs used Ubuntu 26.04, a Ryzen 7 5700X (8 cores, AVX2), RX 7900 XTX
+(24 GiB, 315 W, −20 mV), 92 GiB available to Linux and HIP 7.1. The build was
+[`488b282`](https://github.com/tuukka-miettinen/Pyroclast/commit/488b282276cda456f3d1efeb8cfde005274c6b29), upstream `5528b31` with a partial attention tile fix
+in `kernels/nemochonk.cpp`. Qwen4 is unchanged from upstream.
+
+Median tokens per second over three rounds of `tools/bench.py`, one request at
+a time, with `--ctx 262144 --reserve 2 --threads 8 --chunk 16384`. The longer
+cases use the same synthetic records across models. The 4K and 16K labels
+refer to the workload. Actual token counts depend on the tokenizer and per-run request markers. Follow
+each link for ranges, output caps, sanity checks and raw results.
+
+| Model | 4K case (tokens) | Read | Decode | 16K case (tokens) | Read | Decode |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [NemoChonk](bench-results/2026-12-21-pyroclast-xtx-203935/README.md) | 4,096 | 2,156.8 | 100.0 | 16,360 | 3,896.9 | 94.4 |
+| [Qwen4 4-bit](bench-results/2026-12-21-pyroclast-xtx-211205/README.md) | 5,554 | 6,929.5 | 201.9 | 22,199 | 6,726.0 | 192.2 |
+| [Qwen4 8-bit](bench-results/2026-12-21-pyroclast-xtx-210535/README.md) | 5,553 | 5,393.4 | 97.0 | 22,198 | 6,313.6 | 93.8 |
+
+All nine performance responses for each Qwen4 run reached the 512-token cap.
+NemoChonk passed 12/12 sanity checks, Qwen4 4-bit passed 9/12 and Qwen4 8-bit
+passed 8/12. Both Qwen4 runs returned some Markdown-fenced JSON and dropped
+the ID prefixes in retrieval case R4.
 
 ## What differs
 

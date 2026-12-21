@@ -86,7 +86,7 @@ The checks for cards other than the RX 7900 XTX were made with NemoChonk. Qwen4 
 | --- | --- | --- |
 | ✅ | **Ryzen 9 9950X3D** | AVX-512, and AVX2 with AVX-512 switched off |
 | ✅ | **Ryzen 9 5950X**, on Linux, tested by [tanc](https://github.com/tanc) | AVX2 |
-| ✅ | **Ryzen 7 5700X**, on [Ubuntu with NemoChonk](docs/bench-results/2026-12-21-pyroclast-xtx-203935/README.md) | AVX2 |
+| ✅ | **Ryzen 7 5700X**, on [Ubuntu with NemoChonk and Qwen4](docs/LINUX-PORT.md#ryzen-7-5700x-on-ubuntu) | AVX2 |
 | 🟡 | Ryzen 7000, 8000G and 9000, Ryzen AI 300, Threadripper 7000 and 9000 | AVX-512 |
 | 🟡 | Intel Core of the 11th generation, Core X from the 7000 series on, Xeon Scalable | AVX-512 |
 | 🟡 | Other Ryzen 1000 to 5000, Threadripper 1000 to 5000 | AVX2 |
@@ -362,7 +362,7 @@ Pyroclast was built on Windows and has also been tested on [two Linux PCs](docs/
 | **Graphics card** | Radeon RX 7900 XTX, 24 GB | See [the list at the top](#supported-graphics-cards). |
 | **Processor** | Ryzen 9 9950X3D (16 cores); Ryzen 9 5950X (16 cores) and Ryzen 7 5700X (8 cores) on Linux | AVX2 is required. See [the list at the top](#supported-processors). |
 | **RAM** | 96 GB | NemoChonk takes 47 GiB, Qwen4 34 GiB in 4 bits and 53 GiB in 8 bits, parked chats up to 8 GiB more (`--park`). Qwen4 with 64 GB is untested; the 8-bit file will be very tight there. With 64 GB Windows lets a program lock less RAM; Pyroclast then locks what it may. With NemoChonk that is [tested with the limit lowered](docs/bench-results/2026-12-20-page-lock-limit/README.md), not on a PC with 64 GB. If RAM is short, some experts are kept in graphics memory only: Qwen4 in 4 bits then runs with 32 GB of RAM and a 20 GB card (tried by blocking the rest of the test PC's RAM), with up to 32K tokens of context and slower writing. |
-| **System** | Windows 11 | **Linux works too:** ported and tested by [tanc](https://github.com/tanc) on Fedora, also tested on Ubuntu with NemoChonk. See [Pyroclast on Linux](docs/LINUX-PORT.md). Qwen4 has not been tried there yet. macOS: no. |
+| **System** | Windows 11 | **Linux works too:** ported and tested by [tanc](https://github.com/tanc) on Fedora, also tested on Ubuntu with NemoChonk and Qwen4 in both 4 and 8 bits. See [Pyroclast on Linux](docs/LINUX-PORT.md). macOS: no. |
 | **GPU software** | ROCm 10.2 for Windows | On Linux, ROCm 10.2 and HIP 7.1, with the earlier port also tested with ROCm 7.10. Other versions are untested. |
 
 **How much graphics memory?** Less graphics memory means that more experts stay with the processor, which makes writing slower but not worse. To see how much

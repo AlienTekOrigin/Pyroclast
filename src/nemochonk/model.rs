@@ -112,7 +112,6 @@ impl Loader<'_> {
         }
         Ok(m)
     }
-
     fn attn(&mut self, b: usize, layer: usize) -> Result<Attn, String> {
         let n = |s: &str| format!("blk.{b}.{s}.weight");
         let proj = self.mat(&[(n("attn_q"), 4096), (n("attn_k"), 256), (n("attn_v"), 256), (n("indexer.attn_k"), 128), (if b < BLOCKS { n("indexer.proj") } else { String::new() }, 4)], H)?;

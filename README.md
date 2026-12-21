@@ -50,7 +50,8 @@ OpenAI, except that nothing leaves your computer.
 
 *Version 0.2.0, measured on an RX 7900 XTX with a Ryzen 9 9950X3D. A token is a piece of text, on average about three quarters of an English word.*
 
-One model runs at a time. Other models, and other quantizations of these, do not work. **Which Qwen4?** The 4-bit file is faster and needs less
+One model runs at a time. NemoChonk also runs from Unsloth's UD-Q4_K_XL file (`--model` with its folder; tested by
+[noctrex](https://github.com/noctrex)). Other models, and other quantizations of these, do not work. **Which Qwen4?** The 4-bit file is faster and needs less
 RAM, the 8-bit file is closer to the original model. [More about the models](#more-about-the-models)
 
 ## Supported graphics cards
@@ -514,6 +515,7 @@ Add this to `opencode.json` (tested with opencode 2.5.1), then pick the model th
 | `--park` | 8 | GiB of RAM for keeping other chats ready (0 = off) |
 | `--ram` | what is free | GiB of RAM Pyroclast may use. If the experts do not fit, some are kept in graphics memory only |
 | `--port` | 8083,8082 | ports to listen on |
+| `--hosts` | none | names under which a proxy on this PC, such as llama-swap, is reached, separated by commas. Not needed for `localhost` and plain addresses, except if a web page served by the proxy is to use Pyroclast |
 | `--model` | nemochonk | `nemochonk`, `qwen4` (8-bit), `qwen4-4bit`, or a model folder |
 | `--draft` | found by itself | draft head: a folder for NemoChonk, a file for Qwen4, or `off` |
 | `--eyes` | found by itself | picture reader file, or `off` |
@@ -525,7 +527,8 @@ Add this to `opencode.json` (tested with opencode 2.5.1), then pick the model th
 <details>
 <summary><b>API reference</b></summary>
 
-`POST /v1/chat/completions`, streaming or not. Also `/v1/models`, `/health`, `/stats` and `/props`.
+`POST /v1/chat/completions`, streaming or not. Also `/v1/models`, `/health`, `/stats` and `/props`. While the model loads, `/health` answers with
+code 503 and `"status":"loading"`; chat requests wait until it is ready.
 
 | Setting | Notes |
 | --- | --- |

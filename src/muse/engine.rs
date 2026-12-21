@@ -21,15 +21,16 @@ const PARTS: usize = 8; // FA_SPLIT in kernels/muse.cpp
 const LOGITS: usize = 262144; // floats per row of logits; those past the vocabulary are never drawn
 const DRAWN: usize = 8; // rows per launch of the drawing kernels
 const PENALIZED: usize = 1 << 16; // ENTRIES in kernels/sample.h
+const DOWN_PARTS: usize = 3; // groups that share the columns of `down`; its 208 groups of rows alone would leave the GPU half idle
 const MIDDLE_SCALE: f32 = 16.0; // 1 / MID in kernels/muse.cpp
 const SLOT: usize = KEYS * 2; // bytes of the keys, and of the values, of one position in one block
 const SLIDING: usize = LAYERS / 4 * 3;
 const HELD: usize = (WINDOW + 32) * 2 * SLOT * SLIDING; // bytes of a checkpoint
 
 // ---------------------------------------------------------------- kernel arguments (same layout as in kernels/)
-#[repr(C)] #[derive(Clone, Copy)] struct Mul { w: Ptr, s: Ptr, x: Ptr, sx: Ptr, y: Ptr, sy: Ptr, t: i32, k: i32, n: i32, stride: i32, scale: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct Mul { w: Ptr, s: Ptr, x: Ptr, sx: Ptr, y: Ptr, sy: Ptr, t: i32, k: i32, n: i32, stride: i32, scale: f32, parts: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Embed { table: Ptr, ids: Ptr, h: Ptr }
-#[repr(C)] #[derive(Clone, Copy)] struct Turn { y: Ptr, wy: Ptr, h: Ptr, wx: Ptr, x: Ptr, sx: Ptr, tap: Ptr }
+#[repr(C)] #[derive(Clone, Copy)] struct Turn { y: Ptr, wy: Ptr, h: Ptr, wx: Ptr, x: Ptr, sx: Ptr, tap: Ptr, parts: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Attn { y: Ptr, wq: Ptr, wk: Ptr, turns: Ptr, k: Ptr, v: Ptr, q: Ptr, part: Ptr, dots: Ptr, x: Ptr, sx: Ptr, pos: i32, window: i32, ring: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Top { v: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr, out: Ptr, stride: i32, n0: i32, inc: i32, level: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Sample { logits: Ptr, red: Ptr, list: Ptr, token: Ptr, out: Ptr, seq: u32, mode: i32, top_k: i32, inv_temp: f32, top_p: f32, min_p: f32, u: [f32; DRAWN] }
@@ -122,19 +123,23 @@ impl Engine {
     fn mul(&self, m: &Mat, x: Ptr, sx: Ptr, y: Ptr, n: usize, scale: f32, prompt: bool) {
         use crate::gguf::{Q4_K, Q8_0};
         let k = match (m.ty, prompt) { (Q8_0, false) => self.k.d_mul_q8, (Q4_K, false) => self.k.d_mul_k4, (_, false) => self.k.d_mul_k6, (Q8_0, true) => self.k.p_mul_q8, (Q4_K, true) => self.k.p_mul_k4, _ => self.k.p_mul_k6 };
-        self.launch_mul(k, m, Mul { w: m.w, s: m.s, x, sx, y, sy: 0, t: n as i32, k: m.k as i32, n: m.n as i32, stride: m.rows as i32, scale }, prompt);
+        self.launch_mul(k, m, Mul { w: m.w, s: m.s, x, sx, y, sy: 0, t: n as i32, k: m.k as i32, n: m.n as i32, stride: m.rows as i32, scale, parts: if m.k == MIDDLE && !prompt { DOWN_PARTS as i32 } else { 1 } }, prompt);
     }
     fn launch_mul(&self, k: Kernel, m: &Mat, a: Mul, prompt: bool) {
-        if prompt { self.main.launch(k, (groups(a.t as usize, 128), groups(m.n, 128)), 128, &a); } else { self.main.launch(k, (groups(m.n, 128), 1), 256, &a); }
+        if prompt { return self.main.launch(k, (groups(a.t as usize, 128), groups(m.n, 128)), 128, &a); }
+        // rows per group, waves that share the columns, lanes: the shapes in kernels/muse.cpp
+        let (rows, shares, lanes) = if m.k == MIDDLE { (32, 16, 512) } else if m.ty != crate::gguf::Q8_0 { (64, 8, 256) } else if m.rows == VOCAB { (128, 4, 256) } else { (32, 4, 128) };
+        assert_eq!(m.k / 32 % (shares * a.parts as usize), 0, "columns would be left out");
+        self.main.launch(k, (groups(m.n, rows), a.parts as u32), lanes, &a);
     }
     /// One pass over the `n` tokens whose ids are at `ids`, from position `pos` on. Afterwards sc.x has the input of the output
     /// head, unless `blind`: then only the caches are of interest.
     fn graph(&self, ids: Ptr, pos: usize, n: usize, prompt: bool, blind: bool) {
         let (m, s, k, sc) = (&self.m, &self.main, &self.k, &self.sc);
         let t = n as u32;
-        let turn = |y: Ptr, wy: Ptr, wx: Ptr, sums: bool| s.launch(k.m_turn, (t, 1), 256, &Turn { y, wy, h: sc.h, wx, x: sc.x, sx: if sums && !prompt { sc.sx } else { 0 }, tap: 0 });
+        let turn = |y: Ptr, wy: Ptr, wx: Ptr, sums: bool, parts: usize| s.launch(k.m_turn, (t, 1), 256, &Turn { y, wy, h: sc.h, wx, x: sc.x, sx: if sums && !prompt { sc.sx } else { 0 }, tap: 0, parts: if prompt { 1 } else { parts as i32 } });
         s.launch(k.m_embed, (t, 1), 256, &Embed { table: m.table, ids, h: sc.h });
-        turn(0, 0, m.blocks[0].norm, false);
+        turn(0, 0, m.blocks[0].norm, false, 1);
         for (i, b) in m.blocks.iter().enumerate() {
             // Queued work reaches the GPU only when it is handed over: the first blocks go at once.
             if !prompt && matches!(i, 1 | 6 | 20) { s.record(self.ev[3]); }
@@ -150,15 +155,56 @@ impl Engine {
                 s.launch(k.a_sum, (HEADS as u32, t), 128, &a);
             }
             self.mul(&b.out, sc.att, 0, sc.y, n, 1.0, prompt);
-            turn(sc.y, b.post, b.ffn_norm, true);
-            self.launch_mul(if prompt { k.p_ffn1 } else { k.d_ffn1 }, &b.pair, Mul { w: b.pair.w, s: 0, x: sc.x, sx: sc.sx, y: sc.mid, sy: sc.sums, t: n as i32, k: H as i32, n: b.pair.n as i32, stride: MIDDLE as i32, scale: 1.0 }, prompt);
+            turn(sc.y, b.post, b.ffn_norm, true, 1);
+            self.launch_mul(if prompt { k.p_ffn1 } else { k.d_ffn1 }, &b.pair, Mul { w: b.pair.w, s: 0, x: sc.x, sx: sc.sx, y: sc.mid, sy: sc.sums, t: n as i32, k: H as i32, n: b.pair.n as i32, stride: MIDDLE as i32, scale: 1.0, parts: 1 }, prompt);
             self.mul(&b.down, sc.mid, sc.sums, sc.y, n, MIDDLE_SCALE, prompt);
-            turn(sc.y, b.ffn_post, if i + 1 < LAYERS { m.blocks[i + 1].norm } else { m.norm }, false);
+            turn(sc.y, b.ffn_post, if i + 1 < LAYERS { m.blocks[i + 1].norm } else { m.norm }, false, DOWN_PARTS);
         }
     }
     /// The scores of up to WIDEST tokens from their inputs at `x`.
-    fn head(&self, x: Ptr, n: usize) { self.launch_mul(self.k.d_head, &self.m.head, Mul { w: self.m.head.w, s: self.m.head.s, x, sx: 0, y: self.sc.logits, sy: 0, t: n as i32, k: H as i32, n: self.m.head.n as i32, stride: VOCAB as i32, scale: self.m.scale }, false); }
+    fn head(&self, x: Ptr, n: usize) { self.launch_mul(self.k.d_head, &self.m.head, Mul { w: self.m.head.w, s: self.m.head.s, x, sx: 0, y: self.sc.logits, sy: 0, t: n as i32, k: H as i32, n: self.m.head.n as i32, stride: VOCAB as i32, scale: self.m.scale, parts: 1 }, false); }
     fn wrote(&mut self, pos: usize, n: usize) { self.held = (self.held.0.max((pos + n).saturating_sub(self.ring)), pos + n); }
+
+    /// Time of every kernel of a writing pass: each kind over all blocks, a few times in a row.
+    fn timeline(&self) {
+        use crate::gguf::{Q4_K, Q8_0};
+        let (m, k, sc, s) = (&self.m, &self.k, &self.sc, &self.main);
+        let bytes = |m: &Mat| m.n * m.k / 32 * if m.ty == Q8_0 { 34 } else if m.ty == Q4_K { 18 } else { 26 } + if m.ty == Q8_0 { 0 } else { m.n * m.k / 64 };
+        for n in [1usize, 7, 16] {
+            let (mut all, mut told) = (0.0, vec![]);
+            let mut time = |name: &str, size: usize, f: &dyn Fn()| {
+                const TIMES: usize = 4;
+                f();
+                s.sync();
+                let t = Instant::now();
+                for _ in 0..TIMES { f(); }
+                s.sync();
+                let ms = t.elapsed().as_secs_f64() * 1000.0 / TIMES as f64;
+                all += ms;
+                told.push(if size > 0 { format!("{name} {ms:.2} ms ({:.0} GB/s)", size as f64 / ms / 1e6) } else { format!("{name} {ms:.2} ms") });
+            };
+            let sum = |f: &dyn Fn(&Block) -> usize| m.blocks.iter().map(f).sum::<usize>();
+            time("QKGV", sum(&|b| bytes(&b.qkgv)), &|| for b in &m.blocks { self.mul(&b.qkgv, sc.x, 0, sc.y, n, 1.0, false); });
+            time("attention out", sum(&|b| bytes(&b.out)), &|| for b in &m.blocks { self.mul(&b.out, sc.att, 0, sc.y, n, 1.0, false); });
+            time("gate and up", sum(&|b| bytes(&b.pair)), &|| for b in &m.blocks { self.launch_mul(k.d_ffn1, &b.pair, Mul { w: b.pair.w, s: 0, x: sc.x, sx: sc.sx, y: sc.mid, sy: sc.sums, t: n as i32, k: H as i32, n: b.pair.n as i32, stride: MIDDLE as i32, scale: 1.0, parts: 1 }, false); });
+            for (name, four) in [("down Q4", true), ("down Q6", false)] {
+                let of = |b: &Block| (b.down.ty == Q4_K) == four;
+                time(name, sum(&|b| if of(b) { bytes(&b.down) } else { 0 }), &|| for b in m.blocks.iter().filter(|b| of(b)) { self.mul(&b.down, sc.mid, sc.sums, sc.y, n, MIDDLE_SCALE, false); });
+            }
+            time("head", bytes(&m.head), &|| self.head(sc.x, n));
+            let pos = self.tokens.len().max(1);
+            time("attention", 0, &|| for i in 0..LAYERS {
+                let b = &m.blocks[i];
+                let (window, ring) = if full(i) { (1 << 30, self.ctx) } else { (WINDOW, self.ring) };
+                let a = Attn { y: sc.y, wq: b.q_norm, wk: b.k_norm, turns: if full(i) { 0 } else { sc.turns }, k: self.kv[i].0, v: self.kv[i].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, sx: 0, pos: pos as i32, window: window as i32, ring: ring as i32 };
+                s.launch(k.a_prep, ((HEADS + KEYH) as u32, n as u32), 128, &a);
+                s.launch(k.a_flash, ((HEADS / 8 * PARTS) as u32, n as u32), 64, &a);
+                s.launch(k.a_sum, (HEADS as u32, n as u32), 128, &a);
+            });
+            time("between", 0, &|| for b in &m.blocks { for _ in 0..2 { s.launch(k.m_turn, (n as u32, 1), 256, &Turn { y: sc.y, wy: b.post, h: sc.h, wx: b.norm, x: sc.x, sx: sc.sx, tap: 0, parts: 1 }); } });
+            println!("{n:2} tokens, {pos} before: {:.1} ms = {}", all, told.join(", "));
+        }
+    }
 
     // ------------------------------------------------------------ writing
     /// Queues a pass over `ids` and hands it to the GPU.
@@ -401,5 +447,5 @@ impl crate::run::Engine for Engine {
     fn verify_sampler(&mut self) -> Result<String, String> { Ok("the kernels of the other engines".into()) }
     fn verify_experts(&mut self) -> Result<String, String> { Ok("no experts in this model".into()) }
     fn profile(&mut self) { println!("not available for this model"); }
-    fn timeline(&self) {}
+    fn timeline(&self) { Engine::timeline(self) }
 }

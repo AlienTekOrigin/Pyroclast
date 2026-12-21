@@ -3,7 +3,7 @@
 use crate::run::{Engine, Penalty, Sampling};
 use crate::grammar::{Rules, Words};
 use crate::json::{q, J};
-use crate::picture::{Album, Picture};
+use crate::picture::{Album, Kind, Picture};
 use crate::prompt::{self, Answer, Piece};
 use crate::tok::{Family, Tokenizer};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -81,7 +81,7 @@ impl Server {
 
     /// Answers requests until the program is stopped.
     pub fn run(self, mut e: Box<dyn Engine>, tk: Tokenizer, eyes: Option<std::path::PathBuf>) {
-        self.shared.sees.store(eyes.is_some() && tk.family == Family::Tekken, SeqCst);
+        self.shared.sees.store(eyes.is_some(), SeqCst);
         self.shared.qwen.store(tk.family == Family::Qwen, SeqCst);
         let tk = Arc::new(tk);
         self.shared.vram_experts.store(e.vram_experts(), SeqCst);
@@ -278,7 +278,7 @@ fn plan(b: &J, tk: &Arc<Tokenizer>, ctx: usize, sh: &Shared) -> Result<Plan, (&'
         seed: b.get("seed").and_then(|s| s.num()).map_or(fresh, |s| s as i64 as u64), penalty,
     };
     let stops: Vec<String> = match b.get("stop") { Some(J::Str(s)) => vec![s.clone()], Some(J::Arr(a)) => a.iter().filter_map(|s| s.str()).map(|s| s.to_string()).collect(), _ => vec![] };
-    let look = |url: &str| sh.album.get(url);
+    let look = |url: &str| sh.album.get(if tk.family == Family::Qwen { Kind::Qwen } else { Kind::Nemo }, url);
     let p = prompt::build(b, tk, &sh.memory.lock().unwrap(), if sh.sees.load(SeqCst) { Some(&look) } else { None }).map_err(bad)?;
     let rules = match form {
         // an answer that has to be a tool call is no JSON answer

@@ -13,7 +13,8 @@ use super::model::*;
 use crate::cpu::{self, Pool};
 use crate::grammar::Rules;
 use crate::hip::{self, Event, Ferry, Kernel, Module, Ptr, Stream};
-use crate::picture::{Eyes, Picture};
+use super::eyes::Eyes;
+use crate::picture::{Picture, Reader};
 use crate::run::{Options, Penalty, Sampling, Stats};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
@@ -205,6 +206,8 @@ pub struct Engine {
     usual: std::ops::Range<u32>, // ordinary tokens, not control tokens
     pictures: Vec<(usize, Arc<Picture>)>, // of the next prompt, with the positions they start at
     eyes: Option<Eyes>,
+    /// Pictures move the positions after them: a table for the tokens of a prompt, up to where it holds, and what is taken off behind it.
+    #[allow(dead_code)] placed: (Ptr, i32, i32),
     cpu_part: Vec<f32>,
     cpu_lat: Vec<f32>,
     opt: Options,
@@ -280,7 +283,7 @@ impl Engine {
             step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS).map(|_| Event::new()).collect(), swap: Swap::Idle, swap_ev: Event::new(), moving: vec![], part_ready: (0..MAX_PARTS).map(|_| Event::new()).collect(), coming: vec![], ahead_ready: Event::new(), ahead_done: Event::new(), back: Stream::new(), lat_ready: Event::new(), lat_copied: Event::new(),
             h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
             h_groups: co(1 << 20) as _, h_tasks: co(c * KX * 4 + 4096) as _, h_table: co(ALL * 4) as _, flag: co(4096) as _, flag_seq: 0,
-            h_adjust: std::ptr::null_mut(), adjust: [0; VT], usual: 0..VOCAB as u32, pictures: vec![], eyes: None,
+            h_adjust: std::ptr::null_mut(), adjust: [0; VT], usual: 0..VOCAB as u32, pictures: vec![], eyes: None, placed: (0, 0, 0),
             cpu_part: vec![0.0; CPU_TASKS * XO], cpu_lat: vec![0.0; c * XI], opt, pcie: 0.0, times: [0.0; 6], m: Arc::new(m),
         };
         // only ever copied: ordinary RAM will do if Windows allows no more page-locked RAM
@@ -901,6 +904,7 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
             self.last_n = 0;
             self.tokens.truncate(pos);
         }
+        self.turned();
         let reused = self.tokens.len();
         let rest = &ids[reused..want];
         for (at, p) in self.pictures.clone() { if at < want && at + p.tokens() > reused && p.seen().is_none() && !self.cancel.load(Relaxed) { self.read_picture(&p); } }
@@ -988,6 +992,7 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         self.main.zero(self.state[self.ring], STATE);
         self.main.sync();
         self.tokens.clear();
+        self.turned();
         (self.pairs, self.last_n) = (0, 0);
         while let Some(m) = self.marks.pop() { self.spare.push(m.buf); }
     }

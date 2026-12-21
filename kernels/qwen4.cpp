@@ -1338,7 +1338,14 @@ struct AttnArgs {
     u8* kv; f32* q; f32* iq; const f32* nq; const f32* nk; const f32* niq; const f32* nik; const f32* rot; void* y;
     f32* score; const i32* blocks; i32* list; f32* dots; f32* part;
     i32 layer, pos, T, chunk, stride; f32 eps;             // pos = position of the first token of this batch
+    // Pictures: tokens before `placed` turn by place[position], those after by their position less `shift`.
+    i32 placed, shift; const u32x2* place;
 };
+// How far a token's keys and queries turn: x = in time; the rows and columns of a picture's token on top of that: y = row << 16 | column.
+DEV u32x2 place_of(const AttnArgs& a, int p) {
+    if (p < a.placed) return a.place[p];
+    return (u32x2){(u32)(p - a.shift), 0};
+}
 // A token looks at everything up to 512 finished blocks; with more, at the 512 best ones and the open block.
 DEV int keys_of(const AttnArgs& a, int t) { const int n = a.pos + t + 1; return n / 4 <= TOPB ? n : TOPB * 4 + n % 4; }
 
@@ -1350,7 +1357,7 @@ DEV void turn(const f32* rot, u32 pos, int i, f32& c, f32& s) {
     s = a[0] * b[1] + a[1] * b[0];
 }
 // Normalizes the vector whose elements the first N threads hold, weights it, and turns its first 64 elements by the position.
-template <int N> DEV f32 ready(f32 v, const f32* norm, const f32* rot, u32 pos, f32 eps, f32* sums, f32* first) {
+template <int N> DEV f32 ready(f32 v, const f32* norm, const f32* rot, u32x2 pos, f32 eps, f32* sums, f32* first) {
     const int l = tid();
     const f32 r = rsqrt(group_sum(l < N ? v * v : 0.0f, sums) / (f32)N + eps);
     v = l < N ? v * r * norm[l] : 0.0f;
@@ -1358,7 +1365,9 @@ template <int N> DEV f32 ready(f32 v, const f32* norm, const f32* rot, u32 pos, 
     barrier();
     if (l < 64) {
         f32 c, s;
-        turn(rot, pos, l & 31, c, s);
+        // the frequencies go to time, rows and columns in turn
+        const int i = l & 31, axis = i % 3;
+        turn(rot, pos.x + (axis == 0 ? 0 : axis == 1 ? pos.y >> 16 : pos.y & 0xFFFF), i, c, s);
         const f32 a = first[l & 31], b = first[32 + (l & 31)];
         v = l < 32 ? a * c - b * s : a * s + b * c;
     }
@@ -1370,18 +1379,19 @@ template <class F> DEV void attn_prep(const AttnArgs& a) {
     LDS f32 first[64];
     const int g = gid(), t = gidy(), l = tid();
     const u32 pos = a.pos + t;
+    const u32x2 at = place_of(a, pos);
     const F* x = (const F*)a.x + (i64)t * ADIM;
     if (g < 16) {
-        const f32 v = ready<AD>((f32)x[g * 512 + l], a.nq, a.rot, pos, a.eps, sums, first);
+        const f32 v = ready<AD>((f32)x[g * 512 + l], a.nq, a.rot, at, a.eps, sums, first);
         a.q[((i64)t * AH + g) * AD + l] = v * (1.0f / 16.0f);
     } else if (g < 18) {
         const int h = g - 16;
-        const f32 v = ready<AD>((f32)x[PK + h * AD + l], a.nk, a.rot, pos, a.eps, sums, first);
+        const f32 v = ready<AD>((f32)x[PK + h * AD + l], a.nk, a.rot, at, a.eps, sums, first);
         kv_k(a.kv, a.layer, pos)[h * AD + l] = (f16)v;
         kv_v(a.kv, a.layer, pos, h * AD + l) = (f16)x[PV + h * AD + l];
     } else if (g < 22) {
         const int h = g - 18;
-        const f32 v = ready<ID>(l < ID ? (f32)x[PIQ + h * ID + l] : 0.0f, a.niq, a.rot, pos, a.eps, sums, first);
+        const f32 v = ready<ID>(l < ID ? (f32)x[PIQ + h * ID + l] : 0.0f, a.niq, a.rot, at, a.eps, sums, first);
         if (l < ID) a.iq[((i64)t * IH + h) * ID + l] = v * 0.08838834764831845f; // 1/sqrt(128)
     } else {
         if (l < ID) kv_r(a.kv, a.layer, pos)[l] = (f16)x[PIK + l];
@@ -1390,7 +1400,7 @@ template <class F> DEV void attn_prep(const AttnArgs& a) {
         f32 v = 0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) if (l < ID) { const int back = 3 - j; v += back <= t ? (f32)(f16)x[PIK + l - (i64)back * ADIM] : (f32)kv_r(a.kv, a.layer, pos - back)[l]; }
-        v = ready<ID>(v * 0.25f, a.nik, a.rot, pos - 3, a.eps, sums, first);
+        v = ready<ID>(v * 0.25f, a.nik, a.rot, place_of(a, pos - 3), a.eps, sums, first);
         if (l < ID) kv_b(a.kv, a.layer, pos >> 2)[l] = (f16)v;
     }
 }
@@ -1933,12 +1943,13 @@ template <class F> DEV void draft_prep(const AttnArgs& a, int g) {
     LDS f32 first[64];
     const int t = gidy(), l = tid();
     const u32 pos = a.pos + t;
+    const u32x2 at = {pos, 0};
     const F* x = (const F*)a.x + (i64)t * ADIM;
     if (g < 16) {
-        a.q[((i64)t * AH + g) * AD + l] = ready<AD>((f32)x[g * 512 + l], a.nq, a.rot, pos, a.eps, sums, first) * (1.0f / 16.0f);
+        a.q[((i64)t * AH + g) * AD + l] = ready<AD>((f32)x[g * 512 + l], a.nq, a.rot, at, a.eps, sums, first) * (1.0f / 16.0f);
     } else {
         const int h = g - 16;
-        const f32 v = ready<AD>((f32)x[PK + h * AD + l], a.nk, a.rot, pos, a.eps, sums, first);
+        const f32 v = ready<AD>((f32)x[PK + h * AD + l], a.nk, a.rot, at, a.eps, sums, first);
         kv_k(a.kv, 0, pos % SEEN)[h * AD + l] = (f16)v;
         kv_v(a.kv, 0, pos % SEEN, h * AD + l) = (f16)x[PV + h * AD + l];
     }
@@ -1949,3 +1960,102 @@ KERNEL WG(256) void m_prep_many(AttnArgs a) { draft_prep<f16>(a, gid() + 16); } 
 // Measuring only (PYROCLAST_STAMPS): the GPU's constant 100 MHz clock into page-locked RAM.
 struct StampArgs { u64* out; };
 KERNEL WG(1) void d_stamp(StampArgs a) { *(volatile u64*)a.out = __builtin_readsteadycounter(); }
+
+// ================================================================ picture reader
+// 27 layers of width 1152; patches are tokens here and all of them see each other. As in NemoChonk's reader everything stays in f32.
+#define EYES_BIAS
+#include "eyes.h"
+#define VD 1152
+#define VHD 72                                             // per head; eyes.h works on 128, the rest are zeros
+struct VNormArgs { const f32* x; const f32* w; f32* y; i32 n; f32 eps; };  // w = factors, then what is added
+KERNEL WG(128) void v_norm(VNormArgs a) {
+    LDS f32 sums[4];
+    const int l = tid();
+    const i64 o = (i64)gid() * VD;
+    f32 v[VD / 128];
+#pragma unroll
+    for (int i = 0; i < VD / 128; ++i) v[i] = a.x[o + i * 128 + l];
+    auto all = [&](f32 s) {
+        s = lane_sum<32>(s);
+        if ((l & 31) == 0) sums[l >> 5] = s;
+        barrier();
+        s = sums[0] + sums[1] + sums[2] + sums[3];
+        barrier();
+        return s;
+    };
+    f32 s = 0;
+#pragma unroll
+    for (int i = 0; i < VD / 128; ++i) s += v[i];
+    const f32 mean = all(s) / VD;
+    s = 0;
+#pragma unroll
+    for (int i = 0; i < VD / 128; ++i) { v[i] -= mean; s += v[i] * v[i]; }
+    const f32 r = rsqrt(all(s) / VD + a.eps);
+#pragma unroll
+    for (int i = 0; i < VD / 128; ++i) a.y[o + i * 128 + l] = v[i] * r * a.w[i * 128 + l] + a.w[VD + i * 128 + l];
+}
+// x = [patch][queries | keys | values]. Queries and keys go to [head][patch][128], turned by their row (first half of the
+// frequencies) and column; values to [head][128][patch]. What the rounding to f16 left over follows behind each of them.
+struct VSplitArgs { const f32* x; const f32* rot; f16* q; f16* k; f16* v; i32 n, np, gw; };
+KERNEL WG(256) void v_split(VSplitArgs a) {
+    const int t = gid(), l = tid();
+    const f32* x = a.x + (i64)t * 3 * VD;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int p = j * 256 + l, h = p >> 7, i = p & 127, o = h * VHD + i;
+        const bool in = i < VHD;
+        f32 q = 0, k = 0;
+        if (in) {
+            const int f = i % 36, mate = h * VHD + (i + 36) % VHD;
+            const f32* r = a.rot + ((f < 18 ? t / a.gw : t % a.gw) * 18 + f % 18) * 2;
+            const f32 s = i < 36 ? -r[1] : r[1];
+            q = (x[o] * r[0] + x[mate] * s) * (4.0f / 3.0f); // eyes.h divides by sqrt(128); it has to be sqrt(72)
+            k = x[VD + o] * r[0] + x[VD + mate] * s;
+            const f32 v = x[2 * VD + o];
+            f16* y = a.v + (i64)(h * 128 + i) * a.np + t;
+            y[0] = (f16)v; y[(i64)a.np * 2048] = (f16)(v - (f32)(f16)v);
+        }
+        const i64 at = ((i64)h * a.n + t) * 128 + i, left = (i64)a.n * 2048;
+        a.q[at] = (f16)q; a.q[at + left] = (f16)(q - (f32)(f16)q);
+        a.k[at] = (f16)k; a.k[at + left] = (f16)(k - (f32)(f16)k);
+    }
+}
+KERNEL WG(128) void v_sum(VLookArgs a) {
+    const int h = gidy(), t = gid(), l = tid();
+    if (l >= VHD) return;
+    f32 v = 0;
+#pragma unroll 4
+    for (int i = 0; i < a.parts; ++i) v += a.part[((i64)(h * 256 + t) * a.parts + i) * 128 + l];
+    a.o[(i64)(a.q0 + t) * VD + h * VHD + l] = v * a.z[h * 256 + t];
+}
+// GELU in place: as the layers have it (with tanh), and exact as the last step has it.
+struct VActArgs { f32* x; i32 exact; };
+KERNEL WG(256) void v_act(VActArgs a) {
+    f32* x = a.x + (i64)gid() * 1024 + tid() * 4;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const f32 v = x[i];
+        x[i] = v * (a.exact ? 0.5f * __ocml_erfc_f32(v * -0.70710678118654752f) : 0.5f + 0.5f * __ocml_tanh_f32(0.79788456080286536f * v * (1.0f + 0.044715f * v * v)));
+    }
+}
+// 2 x 2 patches one after the other
+struct VFoldArgs { const f32* x; f32* y; i32 gw; };
+KERNEL WG(128) void v_fold(VFoldArgs a) {
+    const int m = gid(), w = a.gw / 2, l = tid();
+    const i64 at = (i64)(m / w * 2) * a.gw + m % w * 2;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int c = 0; c < VD / 128; ++c) a.y[((i64)m * 4 + i) * VD + c * 128 + l] = a.x[(at + (i >> 1) * a.gw + (i & 1)) * VD + c * 128 + l];
+}
+// What was seen takes the place of token embeddings, in all four streams.
+struct VPutArgs { const f32* x; f32* st; };
+KERNEL WG(256) void v_put(VPutArgs a) {
+    const int t = gid(), l = tid();
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const f32 v = a.x[(i64)t * H + i * 256 + l];
+#pragma unroll
+        for (int s = 0; s < STREAMS; ++s) a.st[(i64)t * WIDE + s * H + i * 256 + l] = v;
+    }
+}

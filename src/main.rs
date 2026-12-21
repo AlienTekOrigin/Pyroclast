@@ -79,11 +79,15 @@ fn model_dir(a: &Args) -> Result<PathBuf, String> {
 
 fn gpu_wanted(a: &Args) -> Result<Option<usize>, String> { a.str("gpu").map(|_| a.num("gpu", 0)).transpose() }
 
-/// The picture reader's file: models\NemoChonk-llama\mmproj-*.gguf, or --eyes FILE.
+/// The picture reader's file: models\NemoChonk-llama\mmproj-*.gguf, for Qwen4 mmproj-*.gguf beside the model or one folder up, or --eyes FILE.
 fn eyes_file(a: &Args) -> Option<PathBuf> {
     match a.str("eyes") { Some("off") => return None, Some(f) => return Some(f.into()), None => {} }
-    let dir = model_dir(a).ok()?.parent()?.join("NemoChonk-llama");
-    std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| { let n = n.to_string_lossy(); n.starts_with("mmproj-NemoChonk") && n.ends_with(".gguf") }))
+    let model = model_dir(a).ok()?;
+    let dir = if model.is_dir() { model } else { model.parent()?.to_path_buf() };
+    let find = |dir: PathBuf, kind: picture::Kind| std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()).map(|e| e.path())
+        .find(|p| p.file_name().is_some_and(|n| { let n = n.to_string_lossy(); n.starts_with("mmproj-") && n.ends_with(".gguf") }) && gguf::Gguf::open(p).is_ok_and(|g| picture::Kind::of(&g) == Some(kind)));
+    let up = dir.parent()?.to_path_buf();
+    find(up.join("NemoChonk-llama"), picture::Kind::Nemo).or_else(|| find(dir, picture::Kind::Qwen)).or_else(|| find(up, picture::Kind::Qwen))
 }
 
 fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
@@ -146,8 +150,14 @@ fn chat(a: &Args) -> Result<(), String> {
     let sp = a.sampling()?;
     let (mut e, tk) = load(a)?;
     let ids = if tk.family == tok::Family::Qwen {
-        if a.str("picture").is_some() { return Err("pictures are not supported with Qwen4 yet".into()); }
-        prompt::qwen_chat(&tk, a.str("system"), a.str("effort").unwrap_or("high"), &text)?
+        let pic = match a.str("picture") { None => None, Some(f) => Some(std::sync::Arc::new(picture::Picture::new(picture::Kind::Qwen, 1, &picture::open(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?)?)?)) };
+        let (ids, at) = prompt::qwen_chat(&tk, a.str("system"), a.str("effort").unwrap_or("high"), &text, pic.as_deref())?;
+        if let Some(p) = pic {
+            let all = vec![(at, p)];
+            e.open_eyes(eyes_file(a).as_deref(), &all)?;
+            e.set_pictures(all);
+        }
+        ids
     } else {
         let mut ids = vec![tok::BOS];
         if let Some(s) = a.str("system") { ids.push(tok::SYS); ids.extend(tk.encode(s)); ids.push(tok::SYS_END); }
@@ -155,7 +165,7 @@ fn chat(a: &Args) -> Result<(), String> {
         if eff != "none" { ids.push(tok::SETTINGS); ids.extend(tk.encode(&format!("{{\"reasoning_effort\": \"{eff}\"}}"))); ids.push(tok::SETTINGS_END); }
         ids.push(tok::INST);
         if let Some(f) = a.str("picture") {
-            let p = std::sync::Arc::new(picture::Picture::new(1, &picture::open(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?)?));
+            let p = std::sync::Arc::new(picture::Picture::new(picture::Kind::Nemo, 1, &picture::open(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?)?)?);
             let all = vec![(ids.len(), p.clone())];
             e.open_eyes(eyes_file(a).as_deref(), &all)?;
             e.set_pictures(all);
@@ -232,12 +242,28 @@ fn bench(a: &Args) -> Result<(), String> {
     Ok(())
 }
 
+/// For checks: --picture FILE stands where `ids` have stand-ins for it already, or else after the 30th token.
+fn with_picture(a: &Args, e: &mut dyn run::Engine, tk: &tok::Tokenizer, ids: &mut Vec<u32>) -> Result<(), String> {
+    let Some(f) = a.str("picture") else { return Ok(()) };
+    let kind = if tk.family == tok::Family::Qwen { picture::Kind::Qwen } else { picture::Kind::Nemo };
+    let p = std::sync::Arc::new(picture::Picture::new(kind, 1, &picture::open(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?)?)?);
+    let at = ids.iter().position(|i| i >> 31 == 1).unwrap_or_else(|| { let at = ids.len().min(30); ids.splice(at..at, p.ids()); at });
+    let all = vec![(at, p.clone())];
+    e.open_eyes(eyes_file(a).as_deref(), &all)?;
+    e.set_pictures(all);
+    e.prepare(&ids[..(at + p.tokens() + 1).min(ids.len())]); // reads the picture
+    e.reset();
+    eprintln!("picture: tokens {at} to {}", at + p.tokens() - 1);
+    Ok(())
+}
+
 fn logits(a: &Args) -> Result<(), String> {
     let f = a.str("ids").ok_or("--ids FILE is needed")?;
-    let ids: Vec<u32> = std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?.split([',', '\n', '\r', ' ']).filter(|x| !x.is_empty()).map(|x| x.parse().map_err(|_| format!("bad id {x}"))).collect::<Result<_, _>>()?;
+    let mut ids: Vec<u32> = std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?.split([',', '\n', '\r', ' ']).filter(|x| !x.is_empty()).map(|x| x.parse().map_err(|_| format!("bad id {x}"))).collect::<Result<_, _>>()?;
     let from: usize = a.num("from", 0)?;
     let out = a.str("out").ok_or("--out FILE is needed")?;
     let (mut e, tk) = load(a)?;
+    with_picture(a, &mut *e, &tk, &mut ids)?;
     for mode in ["decode", "prefill"] {
         if a.str("mode").is_some_and(|m| m != mode) { continue; }
         let f = format!("{out}.{mode}");
@@ -291,6 +317,7 @@ fn check(a: &Args) -> Result<(), String> {
     let (mut e, tk) = load(a)?;
     let mut ids = vec![tk.first()];
     ids.extend(tk.encode(&text));
+    with_picture(a, &mut *e, &tk, &mut ids)?;
     for f in at.split(',') {
         let from: usize = f.trim().parse().map_err(|_| format!("--at: '{f}' is not a position"))?;
         while ids.len() < from + n { ids.extend_from_within(1..); }
@@ -355,7 +382,7 @@ fn tune(a: &Args) -> Result<(), String> {
         match what { "bar" => e.opt().bar = x, "memory" => e.set_memory(x), "swaps" => e.opt().swaps = x as usize, "guess" => e.opt().guess = x as usize, "copy" => e.opt().copy = x as usize, _ => return Err(format!("--set {what}: unknown setting")) }
         let (mut line, mut all, start) = (String::new(), 0.0, e.stats());
         for (i, c) in CHATS.iter().enumerate() {
-            let ids = if tk.family == tok::Family::Qwen { prompt::qwen_chat(&tk, None, "low", c)? } else {
+            let ids = if tk.family == tok::Family::Qwen { prompt::qwen_chat(&tk, None, "low", c, None)?.0 } else {
                 let mut ids = vec![tok::BOS, tok::SETTINGS];
                 ids.extend(tk.encode("{\"reasoning_effort\": \"low\"}"));
                 ids.extend([tok::SETTINGS_END, tok::INST]);
@@ -401,7 +428,7 @@ fn main() {
         Some("prompt") => {
             let tk = tok::Tokenizer::load(&gguf::Gguf::open(&model_dir(&a)?)?)?;
             for f in &a.pos[1..] {
-                let r = std::fs::read_to_string(f).map_err(|e| e.to_string()).and_then(|t| json::J::parse(&t)).and_then(|b| prompt::build(&b, &tk, &prompt::Memory::default(), Some(&picture::from_url))).map_err(|e| format!("{f}: {e}"))?;
+                let r = std::fs::read_to_string(f).map_err(|e| e.to_string()).and_then(|t| json::J::parse(&t)).and_then(|b| prompt::build(&b, &tk, &prompt::Memory::default(), Some(&|u: &str| picture::from_url(if tk.family == tok::Family::Qwen { picture::Kind::Qwen } else { picture::Kind::Nemo }, u)))).map_err(|e| format!("{f}: {e}"))?;
                 let text: Vec<u8> = r.ids.iter().flat_map(|&i| tk.bytes(i).to_vec()).collect();
                 println!("{}", json::q(&String::from_utf8_lossy(&text)));
             }

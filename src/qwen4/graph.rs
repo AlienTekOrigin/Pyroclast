@@ -4,6 +4,7 @@
 // A block: mix the four streams into one vector, linear attention or attention, add the result back to the streams, mix again,
 // experts, add. Adding back and the next mixer's normalization are one kernel ("enter").
 
+use crate::picture::Places;
 const KX: usize = 8;
 const LOW: usize = 256; // a mixer's narrow middle
 const LOW_SPLIT: usize = 8; // parts of its long rows; kernels know this number too
@@ -62,14 +63,14 @@ const STATE: usize = PAST + 9 * WIDE * 4;
 #[repr(C)] #[derive(Clone, Copy)] struct PRoute { logits: Ptr, ids: Ptr, wts: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct Join { table: Ptr, ids: Ptr, h: Ptr, ne: Ptr, nh: Ptr, y: Ptr, eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct ExpertA { groups: Ptr, tasks: Ptr, lat: Ptr, inter: Ptr, part: Ptr, kind: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct AttnA { x: Ptr, kv: Ptr, q: Ptr, iq: Ptr, nq: Ptr, nk: Ptr, niq: Ptr, nik: Ptr, rot: Ptr, y: Ptr, score: Ptr, blocks: Ptr, list: Ptr, dots: Ptr, part: Ptr, layer: i32, pos: i32, t: i32, chunk: i32, stride: i32, eps: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct AttnA { x: Ptr, kv: Ptr, q: Ptr, iq: Ptr, nq: Ptr, nk: Ptr, niq: Ptr, nik: Ptr, rot: Ptr, y: Ptr, score: Ptr, blocks: Ptr, list: Ptr, dots: Ptr, part: Ptr, layer: i32, pos: i32, t: i32, chunk: i32, stride: i32, eps: f32, placed: i32, shift: i32, place: Ptr }
 
 kernels! {
     d_table d_token d_copy d_flag s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit b_hist b_pick b_count b_emit
     d_enter p_enter d_enter_moe p_enter_moe d_embed d_ple_rows p_ple_rows d_ple p_ple p_ple_conv d_gdn p_conv p_gdn_prep p_gdn p_gdn_blocks p_gdn_scan p_gdn_norm
     d_route d_ffn1 p_mul_q8 p_low1 p_low2 p_mul p_mix p_router p_route p_shared1 p_expert1 p_expert2
     d_attn_prep p_attn_prep p_idx_score a_list d_choose a_dot a_soft a_val d_attn_sum p_attn_sum p_flash p_flash_list p_flash_sum p_attn_exact
-    p_mix_q8 m_join m_join_many m_cast m_prep m_prep_many m_sum m_pick d_stamp
+    p_mix_q8 m_join m_join_many m_cast m_prep m_prep_many m_sum m_pick d_stamp v_put
 }
 /// `pyroclast attn-test [POS] [T] [chosen 0|1]`: the attention of a prompt alone, on made-up keys and values for T tokens from
 /// position POS, without the model. The matrix-unit kernel (p_flash) and the FP32 kernels (a_dot, a_soft, a_val, p_attn_sum)
@@ -137,7 +138,7 @@ pub fn attn_test(pos: usize, t: usize, chosen: bool) -> Result<(), String> {
     let (dq, dx, dl) = (up(q.as_ptr() as _, q.len() * 4), up(x.as_ptr() as _, x.len() * 2), up(lists.as_ptr() as _, lists.len() * 4));
     let (dy, dy2, dots, part) = (hip::malloc(t * 16 * AD * 2), hip::malloc(t * 16 * AD * 2), hip::malloc(t * 16 * KEYS * 4), hip::malloc(t * (KEYS / 64) * 16 * AD * 4));
     let (dots2, part2) = (hip::malloc(t * 16 * KEYS * 4), hip::malloc(t * (KEYS / 64) * 16 * AD * 4)); // the old kernels' own
-    let a = AttnA { x: dx, kv: block + KV_BLOCK as Ptr, q: dq, iq: 0, nq: 0, nk: 0, niq: 0, nik: 0, rot: 0, y: dy, score: 0, blocks: 0, list: if chosen { dl } else { 0 }, dots, part,
+    let a = AttnA { x: dx, kv: block + KV_BLOCK as Ptr, q: dq, iq: 0, nq: 0, nk: 0, niq: 0, nik: 0, rot: 0, y: dy, score: 0, blocks: 0, list: if chosen { dl } else { 0 }, dots, part, placed: 0, shift: 0, place: 0,
         layer: 0, pos: pos as i32, t: t as i32, chunk: 64, stride: 1, eps: 0.0 };
     let most = keys.iter().map(|l| l.len()).max().unwrap();
     let flash = || { s.launch(k[0], (2 * FA_SPLIT, t as u32), 128, &a); s.launch(k[5], (16, t as u32), 256, &a); };
@@ -293,7 +294,7 @@ pub fn choose_test() -> Result<(), String> {
             s.copy_h2d(list, fill.as_ptr() as _, fill.len() * 4);
             s.copy_h2d(blocks, fill.as_ptr() as _, (T * BEST + GUARD) * 4);
             s.sync();
-            let a = AttnA { x: 0, kv: 0, q: 0, iq: 0, nq: 0, nk: 0, niq: 0, nik: 0, rot: 0, y: 0, score, blocks, list, dots: 0, part: 0, layer: 0, pos: len as i32 - 1, t: T as i32, chunk: 0, stride: stride as i32, eps: 0.0 };
+            let a = AttnA { x: 0, kv: 0, q: 0, iq: 0, nq: 0, nk: 0, niq: 0, nik: 0, rot: 0, y: 0, score, blocks, list, dots: 0, part: 0, layer: 0, pos: len as i32 - 1, t: T as i32, chunk: 0, stride: stride as i32, eps: 0.0, placed: 0, shift: 0, place: 0 };
             let t0 = Instant::now();
             for _ in 0..50 { s.launch(module.get("d_choose"), (T as u32, 1), 256, &a); }
             s.sync();
@@ -560,6 +561,7 @@ struct Scratch {
     score: Ptr, score_len: usize, dots: Ptr, apart: Ptr, abatch: usize,
     route: Ptr, sy: Ptr, ey: Ptr, sg: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr, red: Ptr, vocab: Ptr, token: Ptr,
     past: Ptr, // every token of the sequence by position, for the n-grams
+    place: Ptr, // positions of a chunk's tokens, with pictures
     join: Ptr, dst: Ptr, dkv: Ptr, // draft head: input, its own four streams, keys and values
 }
 
@@ -568,7 +570,7 @@ impl Scratch {
     fn fixed(v: &mut Vram) -> Scratch {
         Scratch {
             route: v.get(2048), sy: v.get(VT * XM * 4), ey: v.get(VT * KX * XM * 4), sg: v.get(256), hist: v.get(ABATCH * 2048 * 4), meta: v.get(ABATCH * 16), cnt: v.get(ABATCH * 1024),
-            red: v.get(2048), vocab: v.get(VT * LOGITS * 4), token: v.get(256), past: v.get((1 << 20) * 4 + 4096),
+            red: v.get(2048), vocab: v.get(VT * LOGITS * 4), token: v.get(256), past: v.get((1 << 20) * 4 + 4096), place: v.get((16384 + 8) * 8),
             join: v.get(VT * 2 * WIDE * 4), dst: v.get(VT * WIDE * 4), dkv: v.get((KV_POS + SEEN) * 1024), ..Scratch::default()
         }
     }
@@ -662,7 +664,7 @@ impl Engine {
     fn attn_args(&self, a: &Attn, pos: usize, n: usize, chunk: usize) -> AttnA {
         let sc = &self.sc;
         AttnA { x: sc.proj, kv: self.kv_end, q: sc.aq, iq: sc.iq, nq: a.nq, nk: a.nk, niq: a.niq, nik: a.nik, rot: self.m.rot, y: sc.o, score: sc.score, blocks: sc.blocks, list: 0, dots: sc.dots, part: sc.apart,
-            layer: a.layer as i32, pos: pos as i32, t: n as i32, chunk: chunk as i32, stride: ((pos + n) / 4).max(1) as i32, eps: self.m.eps }
+            layer: a.layer as i32, pos: pos as i32, t: n as i32, chunk: chunk as i32, stride: ((pos + n) / 4).max(1) as i32, eps: self.m.eps, place: self.placed.0, placed: self.placed.1, shift: self.placed.2 }
     }
     /// Keys, softmax, values for the tokens of `t`, whose queries are ready; `score` computes the scores of the blocks, `per` in a group.
     fn look_up(&self, t: &mut AttnA, sum: Kernel, per: usize, score: impl Fn(&AttnA, u32)) {
@@ -884,7 +886,38 @@ impl Engine {
         println!("chunk of {t} tokens: GPU {:.1} ms from first to last stamp, host {:.1} ms", all / 1000.0, host * 1000.0);
         for i in 0..8 { println!("  {:52} {:8.1} ms  {:5.1} us per token", PHASES[i], sum[i] / 1000.0, sum[i] / t as f64); }
     }
-    fn place_pictures(&self, _pos: usize, _t: usize) {}
+    /// Puts what the picture reader saw where the embeddings of the pictures' tokens would be, in a chunk from `pos` on.
+    fn place_pictures(&self, pos: usize, t: usize) {
+        let rows = t.next_multiple_of(SUB).min(self.opt.chunk) / 2; // fit into sc.um
+        for (at, p) in &self.pictures {
+            let (mut i, end) = (pos.max(*at), (pos + t).min(at + p.tokens()));
+            while i < end {
+                let n = rows.min(end - i);
+                let seen = &p.seen().expect("read before the prompt")[(i - at) * H..];
+                self.main.sync(); // the piece before has left sc.um
+                self.main.copy_h2d(self.sc.um, seen.as_ptr() as _, n * H * 4);
+                #[repr(C)] #[derive(Clone, Copy)] struct Put { x: Ptr, st: Ptr }
+                self.main.launch(self.k.v_put, (n as u32, 1), 256, &Put { x: self.sc.um, st: self.sc.st + ((i - pos) * WIDE * 4) as Ptr });
+                i += n;
+            }
+        }
+    }
+    /// Without a table: what all tokens behind the present ones are moved by.
+    fn turned(&mut self) {
+        let mut p = Places::default();
+        if self.tokens.iter().any(|t| t >> 31 == 1) { for &t in &self.tokens { p.step(t); } self.placed = (0, 0, self.tokens.len() as i32 - p.next() as i32); } else { self.placed = (0, 0, 0); }
+    }
+    /// The positions of the chunk `ids` and of the three tokens before it, whose block it may complete.
+    fn place_tokens(&mut self, ids: &[u32]) {
+        if !self.tokens.iter().chain(ids).any(|t| t >> 31 == 1) { return; }
+        let (pos, mut p) = (self.tokens.len(), Places::default());
+        let from = pos.saturating_sub(3);
+        for &t in &self.tokens[..from] { p.step(t); }
+        let v: Vec<[u32; 2]> = self.tokens[from..].iter().chain(ids).map(|&t| p.step(t)).collect();
+        self.main.copy_h2d(self.sc.place, v.as_ptr() as _, v.len() * 8);
+        self.main.sync();
+        self.placed = (self.sc.place.wrapping_sub((from * 8) as Ptr), (pos + ids.len()) as i32, (pos + ids.len()) as i32 - p.next() as i32);
+    }
 
     /// After a conversation came back from RAM: the GPU's list of its tokens.
     fn restored(&self) {
@@ -899,6 +932,7 @@ impl Engine {
         for (i, &id) in ids.iter().enumerate() { unsafe { *self.h_ids.add(i) = word(id) }; }
         s.launch(k.d_embed, (t as u32, 1), 64, &Embed { table: m.embed_dev, ids: p(self.h_ids), st: self.sc.st, past: self.sc.past + (pos * 4) as Ptr });
         self.place_pictures(pos, t);
+        self.place_tokens(ids);
         let ring0 = self.ring;
         let subs: Vec<(usize, usize)> = (0..t).step_by(SUB).map(|o| (o, SUB.min(t - o))).collect();
         let half = |p: Ptr, o: usize| p + (o * H * 2) as Ptr;
@@ -956,6 +990,7 @@ impl Engine {
             if b % 8 == 7 { self.flush(); }
         }
         self.ring = (ring0 + subs.len()) % RING;
+        (self.placed.0, self.placed.1) = (0, 0); // what follows is text
         let t1 = Instant::now();
         s.sync();
         self.times[4] += t1.elapsed().as_secs_f64();

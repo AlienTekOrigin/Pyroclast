@@ -54,7 +54,7 @@ impl Out<'_> {
 
 pub const PICTURE: &str = "[A picture was attached here, but the picture reader is not installed.]";
 /// The data of a picture part in the spellings clients use: image_url as a text or with a url inside, image, source.data.
-fn url(p: &J) -> Option<&str> {
+pub fn url(p: &J) -> Option<&str> {
     let u = |k: &str| p.get(k).and_then(|x| x.str().or_else(|| x.get("url")?.str()));
     u("image_url").or(u("image")).or(u("url")).or(p.get("source").and_then(|s| s.get("data")?.str()))
 }
@@ -105,7 +105,7 @@ pub fn role(m: &J) -> &str {
 }
 
 pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, look: Option<Look>) -> Result<Prompt, String> {
-    if tk.family == tok::Family::Qwen { return crate::qwen4::chat::build(body, tk, memory); }
+    if tk.family == tok::Family::Qwen { return crate::qwen4::chat::build(body, tk, memory, look); }
     let mut base = 0;
     let msgs = body.get("messages").ok_or("'messages' is missing")?.arr();
     if msgs.is_empty() { return Err("'messages' is empty".into()); }
@@ -205,19 +205,34 @@ pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, look: Option<Look>) -> R
 }
 
 /// One question to Qwen4, up to where its thoughts begin.
-pub fn qwen_chat(tk: &Tokenizer, system: Option<&str>, effort: &str, text: &str) -> Result<Vec<u32>, String> {
+/// `picture` stands before the text; also returns where.
+pub fn qwen_chat(tk: &Tokenizer, system: Option<&str>, effort: &str, text: &str, picture: Option<&Picture>) -> Result<(Vec<u32>, usize), String> {
     use tok::qwen::*;
     if !matches!(effort, "xhigh" | "high" | "low" | "off") { return Err(format!("--effort {effort} is unknown: use xhigh, high, low or off")); }
     let mut ids = vec![];
-    let mut turn = |s: &str| { ids.push(START); ids.extend(tk.encode(s)); ids.push(END); ids.extend(tk.encode("\n")); };
-    turn(&format!("system\nReasoning effort is set to {effort}."));
-    if let Some(s) = system { turn(&format!("system\n{s}")); }
-    turn(&format!("user\n{text}"));
+    let turn = |ids: &mut Vec<u32>, s: &str| { ids.push(START); ids.extend(tk.encode(s)); ids.push(END); ids.extend(tk.encode("\n")); };
+    turn(&mut ids, &format!("system\nReasoning effort is set to {effort}."));
+    if let Some(s) = system { turn(&mut ids, &format!("system\n{s}")); }
+    let mut at = 0;
+    match picture {
+        None => turn(&mut ids, &format!("user\n{text}")),
+        Some(p) => {
+            ids.push(START);
+            ids.extend(tk.encode("user\n"));
+            ids.push(SEE);
+            at = ids.len();
+            ids.extend(p.ids());
+            ids.push(SEE_END);
+            ids.extend(tk.encode(text));
+            ids.push(END);
+            ids.extend(tk.encode("\n"));
+        }
+    }
     ids.push(START);
     ids.extend(tk.encode("assistant\n"));
     ids.push(THINK);
     if effort == "off" { ids.push(THINK_END); }
-    Ok(ids)
+    Ok((ids, at))
 }
 
 // ---------------------------------------------------------------- answers

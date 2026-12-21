@@ -2,6 +2,7 @@
 pub mod experts;
 pub use experts as maths;
 pub mod model;
+pub(crate) use crate::picture as eyes;
 pub mod engine {
     include!("../engine.rs");
     include!("graph.rs");

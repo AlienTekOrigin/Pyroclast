@@ -1,20 +1,23 @@
 // OpenAI chat messages -> Qwen4's prompt, and its tool calls -> JSON. The layout follows the chat template in the GGUF file; as the
 // template's own notes ask, the text of a message never becomes a control token.
 use crate::json::J;
-use crate::prompt::{meaning_of, role, Memory, Out, Prompt, Start, PICTURE};
+use crate::prompt::{meaning_of, role, url, Look, Memory, Out, Prompt, Start, PICTURE};
 use crate::tok::{qwen::*, Tokenizer};
 
+fn part(p: &J) -> Result<&str, String> {
+    match p.get("type").and_then(|t| t.str()).unwrap_or("text") {
+        _ if p.str().is_some() => Ok(p.str().unwrap()),
+        "text" | "input_text" | "output_text" => Ok(p.get("text").and_then(|t| t.str()).unwrap_or("")),
+        "image" | "image_url" | "input_image" => Ok(PICTURE),
+        "thinking" | "reasoning" => Ok(""),
+        kind => Err(format!("content of type '{kind}' is not supported")),
+    }
+}
 fn text(m: &J) -> Result<String, String> {
     match m.get("content") {
         None => Ok(String::new()),
         Some(J::Str(s)) => Ok(s.clone()),
-        Some(J::Arr(parts)) => parts.iter().map(|p| match p.get("type").and_then(|t| t.str()).unwrap_or("text") {
-            _ if p.str().is_some() => Ok(p.str().unwrap()),
-            "text" | "input_text" | "output_text" => Ok(p.get("text").and_then(|t| t.str()).unwrap_or("")),
-            "image" | "image_url" | "input_image" => Ok(PICTURE),
-            "thinking" | "reasoning" => Ok(""),
-            kind => Err(format!("content of type '{kind}' is not supported")),
-        }).collect(),
+        Some(J::Arr(parts)) => parts.iter().map(part).collect(),
         Some(_) => Err("a message's content must be text or a list of parts".into()),
     }
 }
@@ -28,6 +31,22 @@ fn effort(body: &J) -> Result<&'static str, String> {
 
 impl Out<'_> {
     fn open(&mut self, role: &str) { self.special(START); self.text(role); self.text("\n"); }
+    /// A message's content with its pictures in their places.
+    fn content(&mut self, m: &J) -> Result<(), String> {
+        let is_picture = |p: &J| p.str().is_none() && matches!(p.get("type").and_then(|t| t.str()), Some("image" | "image_url" | "input_image"));
+        let (Some(look), Some(J::Arr(parts))) = (self.look, m.get("content")) else { let s = text(m)?; self.text(&s); return Ok(()) };
+        for p in parts {
+            if !is_picture(p) { let s = part(p)?; self.text(s); continue; }
+            if !matches!(role(m), "user" | "tool") { return Err(format!("a picture cannot stand in a message with the role '{}'", role(m))); }
+            let pic = look(url(p).ok_or("a picture part has no picture")?)?;
+            self.special(SEE);
+            let at = self.ids.len();
+            self.ids.extend(pic.ids());
+            self.ids.push(SEE_END);
+            self.pictures.push((at, pic));
+        }
+        Ok(())
+    }
     fn close(&mut self) { self.special(END); self.text("\n"); }
     fn calls(&mut self, m: &J) -> Result<(), String> {
         for c in m.get("tool_calls").map_or(&[][..], |c| c.arr()) {
@@ -48,10 +67,10 @@ impl Out<'_> {
     }
 }
 
-pub fn build(body: &J, tk: &Tokenizer, memory: &Memory) -> Result<Prompt, String> {
+pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, look: Option<Look>) -> Result<Prompt, String> {
     let msgs = body.get("messages").ok_or("'messages' is missing")?.arr();
     if msgs.is_empty() { return Err("'messages' is empty".into()); }
-    let mut o = Out { tk, ids: vec![], buf: String::new(), look: None, pictures: vec![] };
+    let mut o = Out { tk, ids: vec![], buf: String::new(), look, pictures: vec![] };
     let effort = effort(body)?;
     let choice = body.get("tool_choice");
     let no_tools = choice.and_then(|c| c.str()) == Some("none");
@@ -82,7 +101,7 @@ pub fn build(body: &J, tk: &Tokenizer, memory: &Memory) -> Result<Prompt, String
             r @ ("system" | "user") => {
                 if r == "user" && base == 0 { o.flush(); base = o.ids.len(); }
                 o.open(r);
-                o.text(&text(m)?);
+                o.content(m)?;
                 o.close();
             }
             "assistant" => {
@@ -106,7 +125,7 @@ pub fn build(body: &J, tk: &Tokenizer, memory: &Memory) -> Result<Prompt, String
                 let n = msgs[i..].iter().take_while(|m| role(m) == "tool").count();
                 let mut run: Vec<(Option<usize>, &J)> = msgs[i..i + n].iter().map(|m| (m.get("tool_call_id").and_then(|x| x.str()).and_then(|x| order.iter().position(|o| *o == x)), m)).collect();
                 if run.iter().all(|r| r.0.is_some()) { run.sort_by_key(|r| r.0); }
-                for (_, m) in run { o.open("tool"); o.text(&text(m)?); o.text("\n"); o.close(); }
+                for (_, m) in run { o.open("tool"); o.content(m)?; o.text("\n"); o.close(); }
                 i += n - 1;
             }
             r => return Err(format!("role '{r}' is unknown")),
@@ -133,7 +152,7 @@ pub fn build(body: &J, tk: &Tokenizer, memory: &Memory) -> Result<Prompt, String
     }
     o.flush();
     let schemas = tools.iter().map(|t| (t.0.clone(), t.1.get("function").and_then(|f| f.get("parameters")).cloned().unwrap_or(J::Null))).collect();
-    Ok(Prompt { ids: o.ids, start, tools: tools.into_iter().map(|t| t.0).collect(), base, pictures: vec![], begun, schemas })
+    Ok(Prompt { ids: o.ids, start, tools: tools.into_iter().map(|t| t.0).collect(), base, pictures: o.pictures, begun, schemas })
 }
 /// How a forced call begins. Only a whole name: cut off after "<function=", the text would end where the model never ends a token,
 /// and it went astray.

@@ -468,6 +468,8 @@ impl Engine {
     }
     /// After a conversation came back from RAM: nothing more to do.
     fn restored(&self) {}
+    /// Its positions simply count on, pictures or not.
+    fn turned(&mut self) {}
     fn chunk(&mut self, ids: &[u32]) {
         let m = self.m.clone();
         let t = ids.len();

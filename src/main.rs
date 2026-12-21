@@ -69,6 +69,7 @@ fn model_dir(a: &Args) -> Result<PathBuf, String> {
         "nemochonk" => ("NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE", ""),
         // the draft head lies in the same folder, so the first part of the model itself is named
         "qwen4" => ("Qwen4-35B-A3B-GGUF\\UD-Q8_K_XL", "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf"),
+        "qwen4-4bit" => ("Qwen4-35B-A3B-GGUF\\UD-Q4_K_XL", "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"),
         m => return Ok(m.into()),
     };
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;

@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Name and kind of the model; programs that look for the engine know them.
-fn model(sh: &Shared) -> (&'static str, &'static str) {
-    if sh.qwen.load(SeqCst) { ("Qwen4-35B-A3B-UD-Q8_K_XL", "qwen4") } else { ("NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE", "nemochonk") }
+fn model(sh: &Shared) -> (&str, &'static str) {
+    (&sh.name, if sh.qwen.load(SeqCst) { "qwen4" } else { "nemochonk" })
 }
 const MAX_BODY: usize = 256 << 20;
 const MAX_CONNECTIONS: usize = 64;
@@ -34,6 +34,8 @@ pub struct Shared {
     memory: Mutex<prompt::Memory>,
     sees: AtomicBool, // there is a picture reader
     qwen: AtomicBool,
+    /// the model's name, with its quantization
+    name: String,
     album: Album,
     words: OnceLock<Arc<Words>>,
 }
@@ -62,8 +64,8 @@ pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job> }
 
 impl Server {
     /// Takes the ports. Requests that come in while the model is loading wait for it.
-    pub fn open(ports: &[u16], qwen: bool) -> Result<Server, String> {
-        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), tokens: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), qwen: AtomicBool::new(qwen), album: Album::default(), words: OnceLock::new() });
+    pub fn open(ports: &[u16], qwen: bool, name: String) -> Result<Server, String> {
+        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), tokens: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), qwen: AtomicBool::new(qwen), name, album: Album::default(), words: OnceLock::new() });
         let (tx, jobs) = channel();
         // this PC only: nothing is reachable from the network
         let open = ports.iter().map(|&p| TcpListener::bind(("127.0.0.1", p)).map_err(|e| format!("port {p}: {e}"))).collect::<Result<Vec<_>, _>>()?;
@@ -215,8 +217,8 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
             ("GET", "/health") => {
                 // `arch` and `shim` are what opencode's engine-switch plugin and engines\nemochonk.ps1 look for
                 let (status, ctx) = sh.ready.get().map_or(("loading", 0), |x| ("ok", x.1));
-                let arch = model(sh).1;
-                let b = format!("{{\"status\":\"{status}\",\"engine\":\"pyroclast\",\"arch\":\"{arch}\",\"shim\":\"{arch}-tools\",\"tools\":true,\"vision\":{},\"max_ctx\":{ctx},\"vram_experts\":{},\"total_experts\":{}}}", sh.sees.load(SeqCst), sh.vram_experts.load(SeqCst), sh.all_experts.load(SeqCst));
+                let (name, arch) = model(sh);
+                let b = format!("{{\"status\":\"{status}\",\"engine\":\"pyroclast\",\"model\":\"{name}\",\"arch\":\"{arch}\",\"shim\":\"{arch}-tools\",\"tools\":true,\"vision\":{},\"max_ctx\":{ctx},\"vram_experts\":{},\"total_experts\":{}}}", sh.sees.load(SeqCst), sh.vram_experts.load(SeqCst), sh.all_experts.load(SeqCst));
                 reply(&mut s, Some(&rq), 200, &b)?
             }
             ("GET", "/stats") => {

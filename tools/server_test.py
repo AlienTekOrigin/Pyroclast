@@ -35,7 +35,7 @@ T = [{"type": "function", "function": {"name": "get_weather", "description": "Cu
 h, h2 = get("/health"), get("/health", 8082)
 arch = h2["arch"]  # the test runs against either model
 check("health on both ports", h["status"] == "ok" and arch in ("nemochonk", "qwen4") and h["arch"] == arch and h["shim"] == arch + "-tools", f"{arch}, context {h['max_ctx']}, {h['vram_experts']} experts in VRAM")
-check("models", get("/v1/models")["data"][0]["id"].startswith({"nemochonk": "NemoChonk", "qwen4": "Qwen4"}[arch]))
+check("models", get("/v1/models")["data"][0]["id"].startswith({"nemochonk": "NemoChonk", "qwen4": "Qwen4"}[arch]) and get("/v1/models")["data"][0]["id"] == h["model"], h["model"])
 
 # answers
 c, r = post({"messages": [u("What is 17 * 23? Answer with the number only.")], "temperature": 0, "reasoning_effort": "none"})

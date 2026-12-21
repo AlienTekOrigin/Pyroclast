@@ -407,10 +407,20 @@ fn tune(a: &Args) -> Result<(), String> {
     Ok(())
 }
 
+/// What the server calls the model: its file's name without the part number.
+fn served_name(a: &Args) -> Result<String, String> {
+    let m = model_dir(a)?;
+    let file = |p: &std::path::Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut names: Vec<String> = if m.is_dir() { std::fs::read_dir(&m).map_err(|e| format!("{}: {e}", m.display()))?.filter_map(|e| e.ok()).map(|e| file(&e.path())).filter(|n| n.ends_with(".gguf") && !n.starts_with("mmproj") && !n.starts_with("mtp")).collect() } else { vec![file(&m)] };
+    names.sort();
+    let n = names.first().map_or("model", |n| n.trim_end_matches(".gguf"));
+    Ok(n.split_once("-00001-of-").map_or(n, |x| x.0).to_string())
+}
+
 fn serve(a: &Args) -> Result<(), String> {
     let ports: Vec<u16> = a.str("port").unwrap_or("8083,8082").split(',').map(|p| p.trim().parse().map_err(|_| format!("--port: '{p}' is not a port"))).collect::<Result<_, _>>()?;
     // what the folder says until the model's own tokenizer is read
-    let s = server::Server::open(&ports, model_dir(a)?.to_string_lossy().to_lowercase().contains("qwen"))?;
+    let s = server::Server::open(&ports, model_dir(a)?.to_string_lossy().to_lowercase().contains("qwen"), served_name(a)?)?;
     // Without the engine nothing can be answered: if one of its threads fails, the whole program ends and says why.
     let old = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |i| { old(i); if !std::thread::current().name().is_some_and(|n| n.starts_with("http")) { std::process::exit(3); } }));

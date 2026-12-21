@@ -209,8 +209,10 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
     let mut r = BufReader::new(s.try_clone()?);
     loop {
         let rq = match read_request(&mut r)? { Ok(q) => q, Err((code, why)) => return reply(&mut s, None, code, &fail("invalid_request_error", why)) };
-        // A web page must not reach the engine through the browser of this PC.
-        if !local(&rq.host) || rq.origin.as_ref().is_some_and(|o| !local(o)) { return reply(&mut s, None, 403, &fail("forbidden", "only programs on this PC may use this server")); }
+        // A web page must not reach the engine through the browser of this PC. A loopback TCP peer is a
+        // program on this PC whatever Host header it sends (llama-swap proxies with the client's Host).
+        let peer_local = s.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
+        if (!peer_local && !local(&rq.host)) || rq.origin.as_ref().is_some_and(|o| !local(o)) { return reply(&mut s, None, 403, &fail("forbidden", "only programs on this PC may use this server")); }
         let path = rq.path.strip_prefix("/v1").unwrap_or(&rq.path);
         match (rq.method.as_str(), path) {
             ("OPTIONS", _) => reply(&mut s, Some(&rq), 204, "")?,

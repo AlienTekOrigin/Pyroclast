@@ -115,8 +115,15 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let reserve = a.num("reserve", f64::max(least, ((others + more) * 4.0).ceil() / 4.0))?;
     eprintln!("Pyroclast {VERSION} on {} ({}, {}, {card:.0} GiB), processor with {} cores, {} | other programs hold {others:.1} GiB of VRAM, reserving {reserve:.2}", gpu.name, gpu.chip, gpu.family(), cpu::cores().len(), cpu::kind());
     let qwen = tk.family == tok::Family::Qwen;
-    enum Loaded { N(nemochonk::model::Model), Q(qwen4::model::Model), M(muse::model::Model) }
-    let (m, vram, dg) = if tk.family == tok::Family::Muse { let m = muse::model::Model::load(&g, 16)?; let v = m.vram; (Loaded::M(m), v, None) } else if qwen {
+    enum Loaded { N(nemochonk::model::Model), Q(qwen4::model::Model), M(muse::model::Model, Option<muse::draft::Draft>) }
+    let (m, vram, dg) = if tk.family == tok::Family::Muse {
+        // the draft model lies next to the model: dflash-*.gguf
+        let file = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => std::fs::read_dir(&g.dir).ok().and_then(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| { let n = n.to_string_lossy(); n.starts_with("dflash-") && n.ends_with(".gguf") }))) };
+        let m = muse::model::Model::load(&g, 16)?;
+        let d = file.map(|f| muse::draft::Draft::load(&gguf::Gguf::open(&f)?, 16)).transpose()?;
+        let v = m.vram + d.as_ref().map_or(0, |d| d.vram);
+        (Loaded::M(m, d), v, None)
+    } else if qwen {
         // the draft head lies next to the model: mtp-*.gguf
         let file = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => std::fs::read_dir(&g.dir).ok().and_then(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| { let n = n.to_string_lossy(); n.starts_with("mtp-") && n.ends_with(".gguf") }))) };
         let dg = file.map(|f| gguf::Gguf::open(&f)).transpose()?;
@@ -134,7 +141,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     show("with the weights", vram);
     eprintln!("  weights loaded after {:.1} s ({:.2} GiB in VRAM)", t0.elapsed().as_secs_f32(), vram as f64 / (1u64 << 30) as f64);
     // What the experts may take: without --ram all that is free now, less what Windows and the picture reader need.
-    let host = match &m { Loaded::N(m) => m.host, Loaded::Q(m) => m.host, Loaded::M(m) => m.table_bytes };
+    let host = match &m { Loaded::N(m) => m.host, Loaded::Q(m) => m.host, Loaded::M(m, d) => m.table_bytes + d.as_ref().map_or(0, |d| d.host) };
     let gib = |x: f64| (x * (1u64 << 30) as f64) as usize;
     let ram = match a.str("ram") { Some(_) => Some(gib(a.num("ram", 0.0)?).saturating_sub(host)), None => win::free_ram().map(|n| n.saturating_sub(gib(if eyes_file(a).is_some() { 1.9 } else { 1.0 }))) };
     // Swaps per batch. Where half of the experts are missing and cheap to fetch, more of them fill the card sooner: 8-bit Qwen4 passes are
@@ -145,7 +152,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         swaps: a.num("swaps", busy)?, guess: a.num("guess", 3)?, copy: a.num("copy", 7)?, bar: a.num("bar", 0.35)?, memory: a.num("memory", 160.0)?, checkpoints: a.num("checkpoints", 16)?, park: (a.num("park", 8.0f64)? * (1u64 << 30) as f64) as usize, profile: Some(g.dir.join(if qwen { "qwen4.eprof" } else { "nemochonk.eprof" })),
     };
     let chunk = opt.chunk;
-    let mut e: Box<dyn Engine> = match m { Loaded::N(m) => Box::new(nemochonk::engine::Engine::new(m, opt, &|m, n, d| m.load_experts(&g, dg.as_ref(), 16, n, d))?), Loaded::Q(m) => Box::new(qwen4::engine::Engine::new(m, opt, &|m, n, d| m.load_experts(&g, dg.as_ref(), 16, n, d))?), Loaded::M(m) => Box::new(muse::engine::Engine::new(m, opt)?) };
+    let mut e: Box<dyn Engine> = match m { Loaded::N(m) => Box::new(nemochonk::engine::Engine::new(m, opt, &|m, n, d| m.load_experts(&g, dg.as_ref(), 16, n, d))?), Loaded::Q(m) => Box::new(qwen4::engine::Engine::new(m, opt, &|m, n, d| m.load_experts(&g, dg.as_ref(), 16, n, d))?), Loaded::M(m, d) => Box::new(muse::engine::Engine::new(m, d, opt)?) };
     e.set_usual(tk.usual());
     show("with the engine", e.vram_bytes());
     if e.all_experts() == 0 { let chunk = e.opt().chunk; eprintln!("  ready after {:.1} s: context up to {}, prompts in chunks of {chunk}, {:.2} GiB of VRAM in all", t0.elapsed().as_secs_f32(), e.max_ctx(), e.vram_bytes() as f64 / (1u64 << 30) as f64); return Ok((e, tk)); }

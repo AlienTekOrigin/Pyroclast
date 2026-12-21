@@ -2,7 +2,7 @@
 //
 // Matrices lie in tiles of 128 rows, a tile in steps of 32 columns (see kernels/muse.cpp). Nothing is rounded: the numbers of the
 // file are only put in another order.
-use crate::gguf::{Aligned, Gguf, Value, Q4_K, Q6_K, Q8_0};
+use crate::gguf::{Aligned, Gguf, Value, Q4_0, Q4_K, Q6_K, Q8_0};
 use crate::hip::{self, Ptr, Stream};
 use crate::mem;
 use crate::qwen4::kq;
@@ -27,7 +27,7 @@ pub fn full(layer: usize) -> bool { layer % 4 == 3 }
 #[derive(Clone, Copy)]
 pub struct Mat { pub w: Ptr, pub s: Ptr, pub k: usize, pub n: usize, pub rows: usize, pub ty: u32 }
 impl Mat {
-    fn size(ty: u32, n: usize) -> usize { if ty == Q8_0 { n / 32 * 34 } else { kq::size(ty, n) } }
+    fn size(ty: u32, n: usize) -> usize { match ty { Q8_0 => n / 32 * 34, Q4_0 => n / 32 * 18, _ => kq::size(ty, n) } }
 }
 #[derive(Clone, Copy)]
 pub struct Block { pub norm: Ptr, pub qkgv: Mat, pub q_norm: Ptr, pub k_norm: Ptr, pub out: Mat, pub post: Ptr, pub ffn_norm: Ptr, pub pair: Mat, pub down: Mat, pub ffn_post: Ptr }
@@ -37,8 +37,8 @@ unsafe impl Send for Model {}
 unsafe impl Sync for Model {}
 
 /// Tiles t0 .. t1 of a matrix made of `parts`, tensors one under the other, or, for `pair`, 32 rows of each in turn.
-struct Job { parts: Vec<(String, usize)>, pair: bool, to: Mat, t0: usize, t1: usize }
-struct Loader<'a> { g: &'a Gguf, jobs: Vec<Job>, vram: usize, s: Stream }
+pub struct Job { parts: Vec<(String, usize)>, pair: bool, to: Mat, t0: usize, t1: usize }
+pub struct Loader<'a> { g: &'a Gguf, pub jobs: Vec<Job>, pub vram: usize, s: Stream }
 const STAGE: usize = 20 << 20;
 
 /// Row `r` of a matrix: (which part, its row there).
@@ -51,9 +51,10 @@ fn source(parts: &[(String, usize)], pair: bool, r: usize) -> Option<(usize, usi
 /// Where the block of 32 weights `c` of row `r` lies, both counted from the beginning of the same tile.
 fn block_at(k: usize, r: usize, c: usize) -> usize { (r / 128) * (k / 32) * 128 + c * 128 + r % 128 }
 
-impl Loader<'_> {
+impl<'a> Loader<'a> {
+    pub fn new(g: &'a Gguf) -> Loader<'a> { Loader { g, jobs: vec![], vram: 0, s: Stream::new() } }
     fn get(&mut self, n: usize) -> Result<Ptr, String> { self.vram += n; hip::try_malloc(n).map_err(|e| format!("not enough VRAM for the model: {e}")) }
-    fn floats(&mut self, name: &str, n: usize) -> Result<Ptr, String> {
+    pub fn floats(&mut self, name: &str, n: usize) -> Result<Ptr, String> {
         let v = self.g.floats(name)?;
         if v.len() != n { return Err(format!("{name}: expected {n} values, found {}", v.len())); }
         let p = self.get(n * 4)?;
@@ -61,7 +62,7 @@ impl Loader<'_> {
         self.s.sync();
         Ok(p)
     }
-    fn mat(&mut self, parts: &[(String, usize)], pair: bool, k: usize, kinds: &[u32]) -> Result<Mat, String> {
+    pub fn mat(&mut self, parts: &[(String, usize)], pair: bool, k: usize, kinds: &[u32]) -> Result<Mat, String> {
         let ty = self.g.tensor(&parts[0].0)?.ty;
         for (name, rows) in parts {
             let t = self.g.tensor(name)?;
@@ -72,7 +73,7 @@ impl Loader<'_> {
         let rows: usize = parts.iter().map(|p| p.1).sum();
         let n = rows.next_multiple_of(128);
         let w = self.get(Mat::size(ty, n * k))?;
-        let to = Mat { w, s: if ty == Q8_0 { w + (n * k) as Ptr } else { 0 }, k, n, rows, ty };
+        let to = Mat { w, s: match ty { Q8_0 => w + (n * k) as Ptr, Q4_0 => w + (n * k / 2) as Ptr, _ => 0 }, k, n, rows, ty };
         let step = ((8 << 20) / (128 * k)).max(1);
         for t0 in (0..n / 128).step_by(step) { self.jobs.push(Job { parts: parts.to_vec(), pair, to, t0, t1: (t0 + step).min(n / 128) }); }
         Ok(to)
@@ -99,6 +100,11 @@ fn arrange(g: &Gguf, j: &Job, bufs: &mut [Aligned], stage: *mut u8) -> Result<()
                     let b = block_at(k, r, c);
                     unsafe { std::ptr::copy_nonoverlapping(x.as_ptr(), stage.add(rows * k + b * 2), 2); std::ptr::copy_nonoverlapping(x.as_ptr().add(2), stage.add(b * 32), 32); }
                 }
+            } else if ty == Q4_0 {
+                for (c, x) in d.chunks_exact(18).enumerate() {
+                    let b = block_at(k, r, c);
+                    unsafe { std::ptr::copy_nonoverlapping(x.as_ptr(), stage.add(rows * k / 2 + b * 2), 2); std::ptr::copy_nonoverlapping(x.as_ptr().add(2), stage.add(b * 16), 16); }
+                }
             } else {
                 let to = kq::parts(stage, rows * k);
                 for (q, x) in d.chunks_exact(t.bytes_of(256)).enumerate() { unsafe { kq::store(ty, &kq::read(ty, x), to, r * (k / 256) + q, |c| block_at(k, r, q * 8 + c)) }; }
@@ -111,9 +117,10 @@ fn run(g: &Gguf, j: &Job, bufs: &mut [Aligned], stage: *mut u8, s: &Stream) -> R
     arrange(g, j, bufs, stage)?;
     let (k, all, first, n) = (j.to.k, j.to.n * j.to.k, j.t0 * 128 * j.to.k, (j.t1 - j.t0) * 128 * j.to.k);
     debug_assert_eq!(k % 256, 0);
-    if j.to.ty == Q8_0 {
-        s.copy_h2d(j.to.w + first as Ptr, stage, n);
-        s.copy_h2d(j.to.s + (first / 16) as Ptr, unsafe { stage.add(n) }, n / 16);
+    if j.to.ty == Q8_0 || j.to.ty == Q4_0 {
+        let per = if j.to.ty == Q8_0 { 1 } else { 2 }; // weights in a byte
+        s.copy_h2d(j.to.w + (first / per) as Ptr, stage, n / per);
+        s.copy_h2d(j.to.s + (first / 16) as Ptr, unsafe { stage.add(n / per) }, n / 16);
     } else {
         let from = kq::parts(stage, n);
         let mut parts = vec![(0, 2), (kq::sc_at(all), 16), (kq::sup_at(all), 64)];
@@ -122,6 +129,22 @@ fn run(g: &Gguf, j: &Job, bufs: &mut [Aligned], stage: *mut u8, s: &Stream) -> R
     }
     s.sync();
     Ok(())
+}
+
+/// Loads all `jobs`, several at a time.
+pub fn run_jobs(g: &Gguf, mut jobs: Vec<Job>, threads: usize) -> Result<(), String> {
+    jobs.sort_by_key(|j| (g.tensor(&j.parts[0].0).map_or(0, |t| t.off), j.t0));
+    let (next, err) = (AtomicUsize::new(0), Mutex::new(None));
+    std::thread::scope(|sc| for _ in 0..threads {
+        sc.spawn(|| {
+            hip::bind_thread();
+            let (s, stage) = (Stream::new(), hip::host_alloc(STAGE, false));
+            let mut bufs: Vec<Aligned> = (0..4).map(|_| Aligned::new()).collect();
+            while let Some(j) = jobs.get(next.fetch_add(1, Relaxed)) { if let Err(e) = run(g, j, &mut bufs, stage, &s) { *err.lock().unwrap() = Some(e); break; } }
+            hip::host_free(stage);
+        });
+    });
+    err.into_inner().unwrap().map_or(Ok(()), Err)
 }
 
 impl Model {
@@ -133,7 +156,7 @@ impl Model {
         if let Some(Value::Ints(p)) = g.meta.get("muse-glimmer.attention.sliding_window_pattern") { if p.iter().enumerate().any(|(i, &x)| (x == 0) != full(i)) { return Err("the order of this model's blocks is not supported".into()); } }
         let number = |k: &str| match g.meta.get(&format!("muse-glimmer.{k}")) { Some(Value::Float(x)) => *x, _ => 0.0 };
         if number("rope.freq_base") != 500000.0 || number("final_logit_softcapping") != 20.0 { return Err("this model turns its positions or bends its scores in an unknown way".into()); }
-        let mut l = Loader { g, jobs: vec![], vram: 0, s: Stream::new() };
+        let mut l = Loader::new(g);
         let mut blocks = vec![];
         for i in 0..LAYERS {
             let n = |x: &str| format!("blk.{i}.{x}.weight");

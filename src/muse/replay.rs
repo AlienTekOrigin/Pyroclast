@@ -47,7 +47,8 @@ pub fn run(file: &str, out: Option<&str>) -> Result<(), String> {
             let top = want.iter().fold(1e-30f64, |a, x| a.max(x.abs() as f64));
             // an empty part's maximum is -3.4e38 in both: that must not hide the others
             let top = if top > 1e30 { want.iter().filter(|x| x.abs() < 1e30).fold(1e-30f64, |a, x| a.max(x.abs() as f64)) } else { top };
-            let e = want.iter().zip(&got).fold(0f64, |a, (x, y)| if x == y { a } else if (x - y).is_nan() { f64::INFINITY } else { a.max((x - y).abs() as f64 / top) });
+            // limit 0: the same bits
+            let e = if limit == 0.0 { if want.iter().map(|x| x.to_bits()).eq(got.iter().map(|x| x.to_bits())) { 0.0 } else { f64::INFINITY } } else { want.iter().zip(&got).fold(0f64, |a, (x, y)| if x == y { a } else if (x - y).is_nan() { f64::INFINITY } else { a.max((x - y).abs() as f64 / top) }) };
             worst = worst.max(e);
             ok &= e <= limit;
         }

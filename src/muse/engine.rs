@@ -4,6 +4,7 @@
 // time, not the tokens, so guesses are nearly free. The model draws its own token at every position; a guess only counts if it is
 // that very token, so guessing changes the speed and never the text.
 // Three of four blocks see the last WINDOW tokens only and keep them in a ring; going back further takes a checkpoint in RAM.
+use super::draft::{Draft, BLOCK, DKEYS, QKV, RANK, TAPS};
 use super::model::*;
 use crate::grammar::Rules;
 use crate::hip::{self, Event, Kernel, Module, Ptr, Stream};
@@ -15,7 +16,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub const WIDEST: usize = 16; // most tokens in one pass: the rows of a matrix operand
-const CHUNK: usize = 2048; // prompt tokens per pass
+const CHUNK: usize = 1024; // prompt tokens per pass; 2048 read 1% faster, but their buffers take the room of 18000 tokens of context
 const BATCH: usize = 128; // of them per attention launch
 const PARTS: usize = 8; // FA_SPLIT in kernels/muse.cpp
 const LOGITS: usize = 262144; // floats per row of logits; those past the vocabulary are never drawn
@@ -25,26 +26,39 @@ const DOWN_PARTS: usize = 3; // groups that share the columns of `down`; its 208
 const MIDDLE_SCALE: f32 = 16.0; // 1 / MID in kernels/muse.cpp
 const SLOT: usize = KEYS * 2; // bytes of the keys, and of the values, of one position in one block
 const SLIDING: usize = LAYERS / 4 * 3;
-const HELD: usize = (WINDOW + 32) * 2 * SLOT * SLIDING; // bytes of a checkpoint
+const HELD: usize = (WINDOW + 32) * 2 * SLOT * SLIDING; // bytes of a checkpoint; the draft model needs DHELD more
+const LEAST: f32 = 0.04; // chance that a guess and all before it are right; 0.02 to 0.1 were equally fast
+const DSLOT: usize = DKEYS * 2;
+const DHELD: usize = (WINDOW + 32) * 2 * DSLOT * TAPS.len();
+const SPLIT: usize = 8; // DSPLIT in kernels/dflash.h
 
 // ---------------------------------------------------------------- kernel arguments (same layout as in kernels/)
 #[repr(C)] #[derive(Clone, Copy)] struct Mul { w: Ptr, s: Ptr, x: Ptr, sx: Ptr, y: Ptr, sy: Ptr, t: i32, k: i32, n: i32, stride: i32, scale: f32, parts: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct Embed { table: Ptr, ids: Ptr, h: Ptr }
+#[repr(C)] #[derive(Clone, Copy)] struct Embed { table: Ptr, ids: Ptr, h: Ptr, plain: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Turn { y: Ptr, wy: Ptr, h: Ptr, wx: Ptr, x: Ptr, sx: Ptr, tap: Ptr, parts: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Attn { y: Ptr, wq: Ptr, wk: Ptr, turns: Ptr, k: Ptr, v: Ptr, q: Ptr, part: Ptr, dots: Ptr, x: Ptr, sx: Ptr, pos: i32, window: i32, ring: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct Conv { x: Ptr, dyns: Ptr, base: Ptr, o: Ptr }
+#[repr(C)] #[derive(Clone, Copy)] struct Mix { y: Ptr, dyns: Ptr, base: Ptr, h: Ptr, wx: Ptr, x: Ptr, parts: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct Look { y: Ptr, wq: Ptr, wk: Ptr, turns: Ptr, k: Ptr, v: Ptr, q: Ptr, part: Ptr, dots: Ptr, x: Ptr, pos: i32, from: i32, ring: i32, stride: i32, heads: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct Pick { logits: Ptr, seg: Ptr, cand: Ptr, unary: Ptr, gate: Ptr, prev: Ptr, next: Ptr, ids: Ptr, host_ids: Ptr, host_scores: Ptr }
+#[repr(C)] #[derive(Clone, Copy)] struct Flag { flag: Ptr, v: u32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Top { v: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr, out: Ptr, stride: i32, n0: i32, inc: i32, level: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Sample { logits: Ptr, red: Ptr, list: Ptr, token: Ptr, out: Ptr, seq: u32, mode: i32, top_k: i32, inv_temp: f32, top_p: f32, min_p: f32, u: [f32; DRAWN] }
 #[repr(C)] #[derive(Clone, Copy)] struct Adjust { logits: Ptr, list: Ptr, n: [i32; DRAWN], rep: f32 }
 #[repr(C, align(64))] struct Out { seq: AtomicU32, token: u32, overflow: u32, max_logit: f32 }
 
 macro_rules! kernels { ($($n:ident)*) => { struct Kernels { $($n: Kernel,)* } impl Kernels { fn new(m: &Module) -> Kernels { Kernels { $($n: m.get(stringify!($n)),)* } } } } }
-kernels! { d_mul_q8 d_mul_k4 d_mul_k6 d_head d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_ffn1 m_embed m_turn a_prep a_flash a_sum t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick }
+kernels! { d_mul_q8 d_mul_k4 d_mul_k6 d_head d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_ffn1 m_embed m_turn a_prep a_flash a_sum t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_head f_conv f_turn f_prep f_attn f_join f_top f_pick f_score d_flag }
 
 /// Buffers for one pass.
 struct Scratch { h: Ptr, x: Ptr, y: Ptr, mid: Ptr, q: Ptr, att: Ptr, part: Ptr, dots: Ptr, sx: Ptr, sums: Ptr, logits: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr, list: Ptr, red: Ptr, token: Ptr, turns: Ptr }
-struct Checkpoint { pos: usize, buf: *mut u8, base: bool } // base: where other conversations are likely to branch off
+struct Checkpoint { pos: usize, buf: *mut u8, base: bool, seen: usize } // base: where other conversations are likely to branch off
+
+/// The draft model at work. `seen`: positions whose keys its rings hold; `top`: the end of all it has written.
+struct Flash { d: Draft, kv: Vec<(Ptr, Ptr)>, taps: Ptr, pad: Ptr, seen: (usize, usize), top: usize, ids: *mut u32, best: *mut u32, scores: *mut f32, flag: *mut u32, seq: u32 }
 
 pub struct Engine {
+    flash: Option<Flash>,
     m: Model,
     k: Kernels,
     _module: Module,
@@ -79,12 +93,12 @@ fn groups(n: usize, per: usize) -> u32 { n.div_ceil(per) as u32 }
 fn wait(o: &Out, seq: u32) { let t = Instant::now(); while o.seq.load(Acquire) != seq { if t.elapsed().as_millis() > 2000 { std::thread::yield_now(); } else { std::hint::spin_loop(); } } }
 
 impl Engine {
-    pub fn new(m: Model, opt: Options) -> Result<Engine, String> {
+    pub fn new(m: Model, draft: Option<Draft>, opt: Options) -> Result<Engine, String> {
         hip::bind_thread();
         let module = Module::load(hip::gpu().muse())?;
         let k = Kernels::new(&module);
         let chunk = opt.chunk.clamp(256, CHUNK);
-        let own = std::cell::Cell::new(m.vram);
+        let own = std::cell::Cell::new(m.vram + draft.as_ref().map_or(0, |d| d.vram));
         let get = |n: usize| -> Result<Ptr, String> { let n = n.next_multiple_of(256); own.set(own.get() + n); hip::try_malloc(n).map_err(|e| format!("not enough VRAM: {e}")) };
         // queries and the attention's result are done with when the middle of the feed-forward is written: they share its memory
         let mid = get(chunk * MIDDLE * 2)?;
@@ -96,6 +110,12 @@ impl Engine {
         let ring = (WINDOW + chunk + 32).next_multiple_of(16);
         let mut kv = vec![(0, 0); LAYERS];
         for (i, x) in kv.iter_mut().enumerate() { if !full(i) { *x = (get(ring * SLOT)?, get(ring * SLOT)?); } }
+        let mut flash = None;
+        if let Some(d) = draft {
+            let mut kv = vec![];
+            for _ in 0..d.layers.len() { kv.push((get(ring * DSLOT)?, get(ring * DSLOT)?)); }
+            flash = Some(Flash { d, kv, taps: get(chunk * TAPS.len() * H * 2)?, pad: get(1 << 18)?, seen: (0, 0), top: 0, ids: hip::try_host_alloc(4096, true)? as _, best: hip::try_host_alloc(4096, true)? as _, scores: hip::try_host_alloc(BLOCK * RANK * 4, true)? as _, flag: hip::try_host_alloc(4096, true)? as _, seq: 0 });
+        }
         let gib = |n: usize| n as f64 / (1u64 << 30) as f64;
         let room = opt.card.saturating_sub((opt.reserve * (1u64 << 30) as f64) as usize).saturating_sub(own.get()).min(hip::mem_info().0.saturating_sub(256 << 20));
         let ctx = (room / ((LAYERS - SLIDING) * 2 * SLOT)).min(opt.ctx).min(m.ctx) / 1024 * 1024;
@@ -108,8 +128,9 @@ impl Engine {
         main.copy_h2d(sc.logits, none.as_ptr() as _, none.len() * 4);
         main.zero(sc.hist, WIDEST * 2048 * 4);
         main.sync();
-        let spare = (0..opt.checkpoints.clamp(2, 8)).map(|_| hip::try_host_alloc(HELD, false)).collect::<Result<_, _>>()?;
+        let spare = (0..opt.checkpoints.clamp(2, 8)).map(|_| hip::try_host_alloc(HELD + if flash.is_some() { DHELD } else { 0 }, false)).collect::<Result<_, _>>()?;
         Ok(Engine {
+            flash,
             k, _module: module, main, sc, kv, ctx, ring, held: (0, 0), tokens: vec![], marks: vec![], spare, splits: vec![],
             h_ids: hip::try_host_alloc((ctx + WIDEST) * 4, true)? as _, outs: hip::try_host_alloc(WIDEST * 64, true)? as _, h_adjust: std::ptr::null_mut(),
             step: 0, ev: std::array::from_fn(|_| Event::new()), look: Lookup::default(), usual: 0..VOCAB as u32, cancel: Arc::default(),
@@ -128,7 +149,7 @@ impl Engine {
     fn launch_mul(&self, k: Kernel, m: &Mat, a: Mul, prompt: bool) {
         if prompt { return self.main.launch(k, (groups(a.t as usize, 128), groups(m.n, 128)), 128, &a); }
         // rows per group, waves that share the columns, lanes: the shapes in kernels/muse.cpp
-        let (rows, shares, lanes) = if m.k == MIDDLE { (32, 16, 512) } else if m.ty != crate::gguf::Q8_0 { (64, 8, 256) } else if m.rows == VOCAB { (128, 4, 256) } else { (32, 4, 128) };
+        let (rows, shares, lanes) = if m.k == MIDDLE { (32, 16, 512) } else if m.ty != crate::gguf::Q8_0 { (64, 16, 512) } else if m.rows == VOCAB { (128, 4, 256) } else { (32, 4, 128) };
         assert_eq!(m.k / 32 % (shares * a.parts as usize), 0, "columns would be left out");
         self.main.launch(k, (groups(m.n, rows), a.parts as u32), lanes, &a);
     }
@@ -137,9 +158,9 @@ impl Engine {
     fn graph(&self, ids: Ptr, pos: usize, n: usize, prompt: bool, blind: bool) {
         let (m, s, k, sc) = (&self.m, &self.main, &self.k, &self.sc);
         let t = n as u32;
-        let turn = |y: Ptr, wy: Ptr, wx: Ptr, sums: bool, parts: usize| s.launch(k.m_turn, (t, 1), 256, &Turn { y, wy, h: sc.h, wx, x: sc.x, sx: if sums && !prompt { sc.sx } else { 0 }, tap: 0, parts: if prompt { 1 } else { parts as i32 } });
-        s.launch(k.m_embed, (t, 1), 256, &Embed { table: m.table, ids, h: sc.h });
-        turn(0, 0, m.blocks[0].norm, false, 1);
+        let turn = |y: Ptr, wy: Ptr, wx: Ptr, sums: bool, parts: usize, tap: Ptr| s.launch(k.m_turn, (t, 1), 256, &Turn { y, wy, h: sc.h, wx, x: sc.x, sx: if sums && !prompt { sc.sx } else { 0 }, tap, parts: if prompt { 1 } else { parts as i32 } });
+        s.launch(k.m_embed, (t, 1), 256, &Embed { table: m.table, ids, h: sc.h, plain: 0 });
+        turn(0, 0, m.blocks[0].norm, false, 1, 0);
         for (i, b) in m.blocks.iter().enumerate() {
             // Queued work reaches the GPU only when it is handed over: the first blocks go at once.
             if !prompt && matches!(i, 1 | 6 | 20) { s.record(self.ev[3]); }
@@ -155,15 +176,107 @@ impl Engine {
                 s.launch(k.a_sum, (HEADS as u32, t), 128, &a);
             }
             self.mul(&b.out, sc.att, 0, sc.y, n, 1.0, prompt);
-            turn(sc.y, b.post, b.ffn_norm, true, 1);
+            turn(sc.y, b.post, b.ffn_norm, true, 1, 0);
             self.launch_mul(if prompt { k.p_ffn1 } else { k.d_ffn1 }, &b.pair, Mul { w: b.pair.w, s: 0, x: sc.x, sx: sc.sx, y: sc.mid, sy: sc.sums, t: n as i32, k: H as i32, n: b.pair.n as i32, stride: MIDDLE as i32, scale: 1.0, parts: 1 }, prompt);
             self.mul(&b.down, sc.mid, sc.sums, sc.y, n, MIDDLE_SCALE, prompt);
-            turn(sc.y, b.ffn_post, if i + 1 < LAYERS { m.blocks[i + 1].norm } else { m.norm }, false, DOWN_PARTS);
+            let tap = match (&self.flash, TAPS.iter().position(|&l| l == i + 1)) { (Some(f), Some(at)) => f.taps + (at * H * 2) as Ptr, _ => 0 };
+            turn(sc.y, b.ffn_post, if i + 1 < LAYERS { m.blocks[i + 1].norm } else { m.norm }, false, DOWN_PARTS, tap);
         }
     }
     /// The scores of up to WIDEST tokens from their inputs at `x`.
     fn head(&self, x: Ptr, n: usize) { self.launch_mul(self.k.d_head, &self.m.head, Mul { w: self.m.head.w, s: self.m.head.s, x, sx: 0, y: self.sc.logits, sy: 0, t: n as i32, k: H as i32, n: self.m.head.n as i32, stride: VOCAB as i32, scale: self.m.scale, parts: 1 }, false); }
     fn wrote(&mut self, pos: usize, n: usize) { self.held = (self.held.0.max((pos + n).saturating_sub(self.ring)), pos + n); }
+
+    // ------------------------------------------------------------ the draft model
+    /// y = W x, both of up to 16 tokens; returns in how many parts y is.
+    fn draft_mul(&self, m: &Mat, x: Ptr, y: Ptr, n: usize, scale: f32) -> i32 {
+        let wide = m.k > H;
+        let parts = if m.k == MIDDLE { DOWN_PARTS } else { 1 };
+        assert_eq!(m.k / 32 % (if wide { 16 } else { 4 } * parts), 0, "columns would be left out");
+        self.main.launch(if wide { self.k.f_mul_wide } else { self.k.f_mul }, (groups(m.n, 32), parts as u32), if wide { 512 } else { 128 }, &Mul { w: m.w, s: m.s, x, sx: 0, y, sy: 0, t: n as i32, k: m.k as i32, n: m.n as i32, stride: m.rows as i32, scale, parts: parts as i32 });
+        parts as i32
+    }
+    fn look_args(&self, f: &Flash, layer: usize, pos: usize, from: usize) -> Look {
+        let (l, sc) = (&f.d.layers[layer], &self.sc);
+        Look { y: sc.y, wq: l.q_norm, wk: l.k_norm, turns: sc.turns, k: f.kv[layer].0, v: f.kv[layer].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, pos: pos as i32, from: from as i32, ring: self.ring as i32, stride: QKV as i32, heads: HEADS as i32 }
+    }
+    /// Shows it `n` tokens of the pass just queued, from the pass's token `first` on, which has position `pos`.
+    fn remember(&mut self, first: usize, pos: usize, n: usize) {
+        if n == 0 { return; }
+        let Some(f) = &mut self.flash else { return };
+        if pos > f.seen.1 || pos < f.seen.0 { f.seen.0 = pos; }
+        f.seen.1 = pos + n;
+        f.top = f.top.max(pos + n);
+        let (f, s, sc) = (self.flash.as_ref().unwrap(), &self.main, &self.sc);
+        for at in (0..n).step_by(WIDEST) {
+            let t = (n - at).min(WIDEST);
+            self.draft_mul(&f.d.fc, f.taps + ((first + at) * TAPS.len() * H * 2) as Ptr, sc.y, t, 1.0);
+            s.launch(self.k.m_turn, (t as u32, 1), 256, &Turn { y: 0, wy: 0, h: sc.y, wx: f.d.seen_norm, x: sc.x, sx: 0, tap: 0, parts: 1 });
+            for (i, l) in f.d.layers.iter().enumerate() {
+                self.draft_mul(&l.kv, sc.x, sc.y, t, 1.0);
+                s.launch(self.k.f_prep, ((DKEYS / HD) as u32, t as u32), 128, &Look { stride: 2 * DKEYS as i32, heads: 0, ..self.look_args(f, i, pos + at, 0) });
+            }
+        }
+    }
+    /// Queues a guess of what follows `last`, the token at the present position.
+    fn sketch(&mut self, last: u32) {
+        let pos = self.tokens.len();
+        let ring = self.ring;
+        let f = self.flash.as_mut().unwrap();
+        f.seq = f.seq.wrapping_add(1).max(1);
+        f.top = f.top.max(pos + BLOCK);
+        let from = f.seen.0.max((pos + BLOCK).saturating_sub(WINDOW)).max(f.top.saturating_sub(ring)).next_multiple_of(16).min(pos / 16 * 16);
+        unsafe { for i in 0..BLOCK { *f.ids.add(i) = if i == 0 { last } else { f.d.mask }; } }
+        let (f, s, sc, k, n) = (self.flash.as_ref().unwrap(), &self.main, &self.sc, &self.k, BLOCK as u32);
+        // more room of the same buffers: the mixed input, and the factors
+        let (x2, dyns) = (sc.x + (2 * BLOCK * H * 2) as Ptr, sc.y + (4 << 20));
+        s.launch(k.m_embed, (n, 1), 256, &Embed { table: self.m.table, ids: p(f.ids), h: sc.h, plain: 1 });
+        s.launch(k.m_turn, (n, 1), 256, &Turn { y: 0, wy: 0, h: sc.h, wx: f.d.layers[0].norm, x: sc.x, sx: 0, tap: 0, parts: 1 });
+        for (i, l) in f.d.layers.iter().enumerate() {
+            self.draft_mul(&l.conv, sc.x, dyns, BLOCK, 1.0);
+            s.launch(k.f_conv, (n, 1), 256, &Conv { x: sc.x, dyns, base: l.base, o: x2 });
+            self.draft_mul(&l.qkv, x2, sc.y, BLOCK, 1.0);
+            let a = self.look_args(f, i, pos, from);
+            s.launch(k.f_prep, ((HEADS + DKEYS / HD) as u32, n), 128, &a);
+            s.launch(k.f_attn, ((DKEYS / HD * SPLIT) as u32, 1), 128, &a);
+            s.launch(k.f_join, (HEADS as u32, n), 128, &a);
+            let parts = self.draft_mul(&l.out, sc.att, sc.y, BLOCK, 1.0);
+            s.launch(k.f_turn, (n, 1), 256, &Mix { y: sc.y, dyns, base: l.base, h: sc.h, wx: l.ffn_norm, x: sc.x, parts });
+            self.draft_mul(&l.ffn_conv, sc.x, dyns, BLOCK, 1.0);
+            s.launch(k.f_conv, (n, 1), 256, &Conv { x: sc.x, dyns, base: l.ffn_base, o: x2 });
+            s.launch(k.f_ffn, (groups(l.pair.n, 64), 1), 512, &Mul { w: l.pair.w, s: l.pair.s, x: x2, sx: 0, y: sc.mid, sy: 0, t: BLOCK as i32, k: H as i32, n: l.pair.n as i32, stride: MIDDLE as i32, scale: 1.0, parts: 1 });
+            let parts = self.draft_mul(&l.down, sc.mid, sc.y, BLOCK, MIDDLE_SCALE);
+            s.launch(k.f_turn, (n, 1), 256, &Mix { y: sc.y, dyns, base: l.ffn_base, h: sc.h, wx: f.d.layers.get(i + 1).map_or(f.d.norm, |l| l.norm), x: sc.x, parts });
+            if i == 0 { s.record(self.ev[2]); } // the GPU may begin
+        }
+        // without the model's scale and bend: with them, half as many guesses came true
+        let h = &self.m.head;
+        s.launch(k.f_head, (groups(h.n, 128), 1), 256, &Mul { w: h.w, s: h.s, x: sc.x, sx: 0, y: sc.logits, sy: 0, t: BLOCK as i32, k: H as i32, n: h.n as i32, stride: VOCAB as i32, scale: 1.0, parts: 1 });
+        self.draft_mul(&f.d.gate, sc.x, sc.y, BLOCK, 1.0);
+        let a = Pick { logits: sc.logits, seg: f.pad, cand: f.pad + (1 << 17), unary: f.pad + (1 << 17) + 4096, gate: sc.y, prev: f.d.prev, next: f.d.next, ids: p(f.ids), host_ids: p(f.best), host_scores: p(f.scores) };
+        s.launch(k.f_top, (groups(VOCAB, 8192), n - 1), 256, &a);
+        s.launch(k.f_pick, (n - 1, 1), 256, &a);
+        s.launch(k.f_score, (n - 1, 1), 256, &a);
+        s.launch(k.d_flag, (1, 1), 1, &Flag { flag: p(f.flag), v: f.seq });
+        s.record(self.ev[2]);
+    }
+    /// The most likely way through the candidates, as long as the chance that all of it is right is at least `bar`.
+    fn walk(&self, most: usize, bar: f32) -> Vec<u32> {
+        let f = self.flash.as_ref().unwrap();
+        let flag = unsafe { AtomicU32::from_ptr(f.flag) };
+        while flag.load(Acquire) != f.seq { std::hint::spin_loop(); }
+        let (best, scores) = unsafe { (std::slice::from_raw_parts(f.best, BLOCK * 16), std::slice::from_raw_parts(f.scores, BLOCK * RANK)) };
+        let (mut out, mut before, mut all) = (vec![], 0, 1.0);
+        for t in 1..=most.min(BLOCK - 1) {
+            let row = &scores[t * RANK + before * 16..][..16];
+            let j = (0..16).fold(0, |b, i| if row[i] > row[b] { i } else { b });
+            all /= row.iter().map(|x| (x - row[j]).exp()).sum::<f32>();
+            if all < bar || !all.is_finite() { break; }
+            out.push(best[t * 16 + j]);
+            before = j;
+        }
+        out
+    }
 
     /// Time of every kernel of a writing pass: each kind over all blocks, a few times in a row.
     fn timeline(&self) {
@@ -201,6 +314,7 @@ impl Engine {
                 s.launch(k.a_flash, ((HEADS / 8 * PARTS) as u32, n as u32), 64, &a);
                 s.launch(k.a_sum, (HEADS as u32, n as u32), 128, &a);
             });
+            if self.flash.is_some() { let me = self as *const Engine as *mut Engine; time("draft", 0, &|| unsafe { (*me).sketch(1000) }); time("what it remembers", 0, &|| unsafe { let f = (*me).flash.as_mut().unwrap(); let old = (f.seen, f.top); (*me).remember(0, pos, n); let f = (*me).flash.as_mut().unwrap(); (f.seen, f.top) = old; }); }
             time("between", 0, &|| for b in &m.blocks { for _ in 0..2 { s.launch(k.m_turn, (n as u32, 1), 256, &Turn { y: sc.y, wy: b.post, h: sc.h, wx: b.norm, x: sc.x, sx: sc.sx, tap: 0, parts: 1 }); } });
             println!("{n:2} tokens, {pos} before: {:.1} ms = {}", all, told.join(", "));
         }
@@ -218,6 +332,7 @@ impl Engine {
         if let Some((sp, us, adjust)) = sample { self.draw(n, sp, us, adjust); }
         self.main.record(self.ev[3]);
         self.wrote(pos, n);
+        if self.flash.is_some() && self.opt.guess > 0 { self.remember(0, pos, n); self.main.record(self.ev[3]); }
     }
     /// Queues the draw of a token from each of the first `n` rows of logits.
     fn draw(&self, n: usize, sp: &Sampling, us: &[f32], adjust: &[usize]) {
@@ -271,11 +386,13 @@ impl Engine {
         let mut repeats = Repeats::new(sp.penalty, self.usual.clone(), self.tokens.iter().copied().chain([first]).collect());
         if repeats.is_some() && self.h_adjust.is_null() { self.h_adjust = hip::host_alloc(WIDEST * PENALIZED * 8, true) as _; }
         if most > 0 { self.look.start(&self.tokens, first); }
+        let drafts = self.flash.is_some() && self.opt.guess > 0;
         let (mut input, mut got) = (first, 0);
         while got < max {
             let pos = self.tokens.len();
             let text = if most > 0 { self.look.guess(most.min(max - got - 1)) } else { vec![] }; // also judged when not used
-            let guess = if !text.is_empty() && self.look.rate[self.look.class] > 0.3 { text.clone() } else { vec![] };
+            let sure = if drafts { 0.8 } else { 0.3 }; // what repeats is better than the draft model's guess only if it nearly always comes true
+            let guess = if !text.is_empty() && self.look.rate[self.look.class] > sure { text.clone() } else if drafts && got + 1 < max { self.sketch(input); self.walk(max - got - 1, LEAST) } else { vec![] };
             let ids: Vec<u32> = std::iter::once(input).chain(guess.iter().copied()).collect();
             let us: Vec<f32> = (0..ids.len()).map(|t| uniform(sp.seed, pos + t)).collect();
             let mut adjust = vec![];
@@ -342,30 +459,33 @@ impl Engine {
         if same.saturating_sub(WINDOW) < self.held.0 {
             pos = self.marks.last().map_or(0, |m| m.pos);
             if let Some(m) = self.marks.last() { self.window(m.pos, m.buf, true); self.main.sync(); }
+            let seen = self.marks.last().map_or(0, |m| m.seen);
+            if let Some(f) = &mut self.flash { f.seen = (seen, pos); f.top = pos; }
             self.held.0 = pos.saturating_sub(WINDOW);
         }
         self.held.1 = pos;
+        if let Some(f) = &mut self.flash { f.seen = (f.seen.0.min(pos), f.seen.1.min(pos)); }
         self.tokens.truncate(pos);
     }
     /// Copies what the blocks with a window need to go on from `pos`: to `buf`, or `back` from there.
     fn window(&self, pos: usize, buf: *mut u8, back: bool) {
         let (from, to) = (pos.saturating_sub(WINDOW) / 16 * 16, pos.next_multiple_of(16));
         let mut at = buf;
-        for (i, kv) in self.kv.iter().enumerate() {
-            if full(i) { continue; }
+        let drafts = self.flash.iter().flat_map(|f| f.kv.iter().map(|kv| (kv, DSLOT)));
+        for (kv, size) in self.kv.iter().enumerate().filter(|x| !full(x.0)).map(|x| (x.1, SLOT)).chain(drafts) {
             for part in [kv.0, kv.1] {
                 let mut a = from;
                 while a < to { // in one piece, or two around the ring's end
                     let slot = a % self.ring;
                     let n = (to - a).min(self.ring - slot);
-                    let gpu = part + (slot * SLOT) as Ptr;
-                    if back { self.main.copy_h2d(gpu, at, n * SLOT); } else { self.main.copy_d2h(at, gpu, n * SLOT); }
-                    at = unsafe { at.add(n * SLOT) };
+                    let gpu = part + (slot * size) as Ptr;
+                    if back { self.main.copy_h2d(gpu, at, n * size); } else { self.main.copy_d2h(at, gpu, n * size); }
+                    at = unsafe { at.add(n * size) };
                     a += n;
                 }
             }
         }
-        debug_assert!(at as usize - buf as usize <= HELD);
+        debug_assert!(at as usize - buf as usize <= HELD + if self.flash.is_some() { DHELD } else { 0 });
     }
     /// Keeps a checkpoint at the present position.
     fn mark(&mut self, base: bool) {
@@ -383,7 +503,8 @@ impl Engine {
         self.main.sync(); // a copy queued right after an event record can overtake the kernels before it
         self.window(pos, buf, false);
         self.main.sync();
-        self.marks.push(Checkpoint { pos, buf, base });
+        let seen = self.flash.as_ref().map_or(0, |f| f.seen.0);
+        self.marks.push(Checkpoint { pos, buf, base, seen });
     }
     /// Reads tokens in chunks; `logits` also gets the logits of every position from the given one on (for checks; slow).
     fn prefill(&mut self, ids: &[u32], mut logits: Option<(usize, &mut dyn FnMut(&[f32]))>) {
@@ -398,6 +519,8 @@ impl Engine {
             let place = unsafe { self.h_ids.add(now) };
             unsafe { std::ptr::copy_nonoverlapping(ids[at..].as_ptr(), place, t) };
             self.graph(p(place), now, t, true, logits.is_none());
+            // the draft model needs the last WINDOW tokens before the end, or before a checkpoint
+            if logits.is_none() { let from = split.map_or(end, |s| now + s).saturating_sub(WINDOW).clamp(now, now + t); self.remember(from - now, from, now + t - from); }
             self.main.record(self.ev[sent % 2]);
             sent += 1;
             self.wrote(now, t);
@@ -423,7 +546,7 @@ impl crate::run::Engine for Engine {
     fn feed(&mut self, ids: &[u32], n: usize, logits: Option<&mut dyn FnMut(&[f32])>) { Engine::feed(self, ids, n, logits) }
     fn prefill(&mut self, ids: &[u32]) { Engine::prefill(self, ids, None) }
     fn prefill_logits(&mut self, ids: &[u32], from: usize, f: &mut dyn FnMut(&[f32])) { Engine::prefill(self, ids, Some((from, f))) }
-    fn reset(&mut self) { self.main.sync(); self.tokens.clear(); self.held = (0, 0); while let Some(m) = self.marks.pop() { self.spare.push(m.buf); } }
+    fn reset(&mut self) { self.main.sync(); if let Some(f) = &mut self.flash { f.seen = (0, 0); f.top = 0; } self.tokens.clear(); self.held = (0, 0); while let Some(m) = self.marks.pop() { self.spare.push(m.buf); } }
     fn switch_to(&mut self, _ids: &[u32]) -> bool { false }
     fn split_at(&mut self, pos: usize) { if pos >= 1024 { self.splits.push(pos); } }
     fn open_eyes(&mut self, _file: Option<&std::path::Path>, _pictures: &[(usize, Arc<Picture>)]) -> Result<(), String> { Err("Pyroclast cannot read pictures with Muse Glimmer yet".into()) }

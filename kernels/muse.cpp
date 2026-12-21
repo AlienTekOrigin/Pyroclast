@@ -28,7 +28,8 @@ DEV int slot_of(int t) { return (t & 1) * 8 + (t >> 1); }
 
 // ================================================================ passes: matrix times up to 16 tokens
 struct MulArgs { const u8* w; const u8* s; const f16* x; const f32* sx; f32* y; f32* sy; i32 T, K, N, stride; f32 scale; i32 parts; };
-template <int FMT> constexpr int BITS_OF = FMT == K4T ? 4 : FMT == K6T ? 6 : 8;
+#define Z4T 77                                             // 4 bits less 8, times a scale for each 32 (Q4_0): the draft model
+template <int FMT> constexpr int BITS_OF = FMT == K4T || FMT == Z4T ? 4 : FMT == K6T ? 6 : 8;
 
 // Weights 16 h + fa_col(n, 0 ..) of a block of 32 as whole numbers, exact in f16: q (8 bits), q - 8 (4 bits), q - 32 (6 bits).
 template <int FMT> DEV Operand whole_numbers(const u32x4* v, u32x2 e, int h, int n) {
@@ -39,7 +40,7 @@ template <int FMT> DEV Operand whole_numbers(const u32x4* v, u32x2 e, int h, int
         u32 c;
         f16 off;
         if constexpr (FMT == Q8T) { c = v[h][k] ^ 0x80808080u; off = (f16)1152; }
-        else { c = kq_codes<BITS_OF<FMT>>(v[0][k], e.x, e.y, k, h != 0); off = FMT == K4T ? (f16)1032 : (f16)1056; }
+        else { c = kq_codes<BITS_OF<FMT>>(v[0][k], e.x, e.y, k, h != 0); off = FMT != K6T ? (f16)1032 : (f16)1056; }
         p[2 * i] = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c, 0x04010400u)) - off;
         p[2 * i + 1] = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c, 0x04030402u)) - off;
     }
@@ -70,6 +71,9 @@ template <int FMT, class S> DEV void mul16(const MulArgs& a, typename S::Parts& 
             const i64 at = b + q * 16;
             if constexpr (FMT == Q8T) {
                 o.v[q][0] = ((const u32x4*)a.w)[at * 2]; o.v[q][1] = ((const u32x4*)a.w)[at * 2 + 1];
+                o.sc[q] = ((const u16*)a.s)[at];
+            } else if constexpr (FMT == Z4T) {
+                o.v[q][0] = ((const u32x4*)a.w)[at];
                 o.sc[q] = ((const u16*)a.s)[at];
             } else {
                 o.v[q][0] = ((const u32x4*)p.low)[at];
@@ -136,7 +140,7 @@ template <int FMT, class S, class Out> DEV void mul_all(const MulArgs& a, Out ou
 // Measured on an RX 7900 XTX with the model's weights, for each kind of matrix. The steps (K / 32) must divide by shares times parts.
 typedef Shape<4, 1, 2, 3> InQ8;                            // 128 lanes, 32 rows a group
 typedef Shape<16, 1, 2, 1> InDown;                         // 512 lanes, 32 rows; 3 parts
-typedef Shape<8, 1, 4, 2> InPair;                          // 256 lanes, 64 rows
+typedef Shape<16, 1, 4, 1> InPair;                         // 512 lanes, 64 rows
 typedef Shape<4, 2, 4, 1> InHead;                          // 256 lanes, 128 rows
 // y: [part][16 tokens][stride], `stride` being also the number of real rows.
 KERNEL WG(128) void d_mul_q8(MulArgs a) { mul_all<Q8T, InQ8>(a, [&](int t, int r, f32 v) { a.y[(i64)(gidy() * 16 + t) * a.stride + r] = v * a.scale; }); }
@@ -146,21 +150,22 @@ KERNEL WG(512) void d_mul_k6(MulArgs a) { mul_all<K6T, InDown>(a, [&](int t, int
 DEV f32 bend(f32 v) { return 20.0f * __ocml_tanh_f32(v * (1.0f / 20.0f)); }
 KERNEL WG(256) void d_head(MulArgs a) { mul_all<Q8T, InHead>(a, [&](int t, int r, f32 v) { a.y[(i64)t * VOCAB_ROW + r] = bend(v * a.scale); }); }
 // Gate and up together: 32 rows of one, 32 of the other, and so on. silu(gate) * up goes on as the next input, with its sums.
-KERNEL WG(256) void d_ffn1(MulArgs a) {
+template <int FMT> DEV void ffn(const MulArgs& a) {
     LDS InPair::Parts part;
-    mul16<K4T, InPair>(a, part);
+    mul16<FMT, InPair>(a, part);
     const int l = tid(), n = l & 31, at = gid() * 32;
 #pragma unroll
-    for (int t = l >> 5; t < 16; t += 8) {
+    for (int t = l >> 5; t < 16; t += 16) {
         const f32 g = whole_sum<InPair>(part, n, t), u = whole_sum<InPair>(part, 32 + n, t);
         const f16 v = (f16)(silu(g) * u * MID);
         const f32 sum = lane_sum<32>((f32)v);
         if (t < a.T) {
             ((f16*)a.y)[(i64)t * a.stride + at + n] = v;
-            if (n == 0) a.sy[(at >> 5) * 16 + slot_of(t)] = sum;
+            if (n == 0 && a.sy) a.sy[(at >> 5) * 16 + slot_of(t)] = sum;
         }
     }
 }
+KERNEL WG(512) void d_ffn1(MulArgs a) { ffn<K4T>(a); }
 
 // ================================================================ prompts: matrix times many tokens
 template <int FMT, class Out> DEV void pmul(const MulArgs& a, Out out) {
@@ -211,8 +216,8 @@ template <class F> DEV f32 mean_square(f32 (&r)[8], F f) {
     barrier();
     return s * (1.0f / WIDE);
 }
-// Tokens from the Q8_0 table in RAM, normed.
-struct EmbedArgs { const u8* table; const u32* ids; f32* h; };
+// Tokens from the Q8_0 table in RAM, normed unless `plain`.
+struct EmbedArgs { const u8* table; const u32* ids; f32* h; i32 plain; };
 KERNEL WG(256) void m_embed(EmbedArgs a) {
     LDS f32 r[8];
     const int t = gid(), l = tid();
@@ -225,14 +230,16 @@ KERNEL WG(256) void m_embed(EmbedArgs a) {
 #pragma unroll
         for (int i = 0; i < 16; ++i) { const u16 q = ((const u16*)(b + 2))[i]; v[i * 2] = (f32)(i32)(i8)q * sc; v[i * 2 + 1] = (f32)(i32)(i8)(q >> 8) * sc; }
     }
-    const f32 k = rsqrt(mean_square(r, [&](int i) { return v[i]; }) + 1e-5f);
+    f32 k = rsqrt(mean_square(r, [&](int i) { return v[i]; }) + 1e-5f);
+    if (a.plain) k = 1;
     if (l < LANES)
 #pragma unroll
         for (int i = 0; i < 32; ++i) a.h[(i64)t * WIDE + l * 32 + i] = v[i] * k;
 }
 // Ends one half of a block and begins the next: h += norm(y) * wy; x = norm(h) * wx, with the sums of x for `mul16` (sx may be 0).
-// y may be 0. `tap`: a copy of h for the draft model, or 0.
-struct TurnArgs { const f32* y; const f32* wy; f32* h; const f32* wx; f16* x; f32* sx; f32* tap; i32 parts; };
+// y may be 0. `tap`: a copy of h for the draft model, whose input is TAPS of them side by side, or 0.
+#define TAPS 5
+struct TurnArgs { const f32* y; const f32* wy; f32* h; const f32* wx; f16* x; f32* sx; f16* tap; i32 parts; };
 KERNEL WG(256) void m_turn(TurnArgs a) {
     LDS f32 r[8];
     const int t = gid(), l = tid(), at = l * 32;
@@ -257,7 +264,7 @@ KERNEL WG(256) void m_turn(TurnArgs a) {
     }
     if (a.tap && l < LANES)
 #pragma unroll
-        for (int i = 0; i < 32; ++i) a.tap[(i64)t * WIDE + at + i] = h[i];
+        for (int i = 0; i < 32; ++i) a.tap[(i64)t * TAPS * WIDE + at + i] = (f16)h[i];
     if (!a.wx) return;
     const f32 k = rsqrt(mean_square(r, [&](int i) { return h[i]; }) + 1e-5f);
     if (l >= LANES) return;
@@ -474,3 +481,5 @@ KERNEL WG(128) void a_sum(AttnArgs a) {
     const f32 all = lane_sum<32>((f32)v);
     if ((d & 31) == 0) a.sx[(h * 4 + (d >> 5)) * 16 + slot_of(t)] = all;
 }
+
+#include "dflash.h"

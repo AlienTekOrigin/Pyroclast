@@ -640,6 +640,233 @@ KERNEL WG(32) void p_gdn(PGdnArgs a) {
 #pragma unroll
     for (int r = 0; r < 4; ++r) *(f32x4*)(a.ssm_out + base + r * D) = s[r];
 }
+// ---------------------------------------------------------------- the same on the matrix units, 16 tokens at a time
+// Lane layout of the matrix units (prelude.h): operand lane n holds row n % 16, columns fa_col(n, j); result lane n,
+// component i is [row fa_row(n, i)][column n % 16].
+#if RDNA4
+#define FA_OP 8
+DEV int fa_col(int n, int j) { return 8 * (n >> 4) + j; }
+DEV int fa_row(int n, int i) { return 8 * (n >> 4) + i; }
+#else
+#define FA_OP 16
+DEV int fa_col(int n, int j) { return j; }
+DEV int fa_row(int n, int i) { return 2 * i + (n >> 4); }
+#endif
+// Element fa_row(n, i) of an operand lane n holds. A shift: indexing by the lane's half becomes 15 comparisons per element.
+DEV f16 fa_own(Operand v, int i) {
+#if RDNA4
+    return v[i];
+#else
+    struct W { u32 w[8]; };
+    return __builtin_bit_cast(f16, (u16)(__builtin_bit_cast(W, v).w[i] >> (tid() & 16)));
+#endif
+}
+DEV f32 two_pow(int e) { return as_f32((u32)(e + 127) << 23); }   // e in -126..127
+// With g_t the sum of the log decays from the block's start to t, S the state before the block (value x key), k and q normalized:
+//   A[t][i] = beta_t e^(g_t - g_i) k_t.k_i  (i < t),   P[t][i] = e^(g_t - g_i) q_t.k_i  (i <= t),   T = (1 + A)^-1 diag(beta)
+//   Y = v - e^g (S k),   updates D = T Y,   outputs = e^g (S q) + (P T) Y,   S' = e^g15 S + (e^(g15 - g) D)^T k
+// which is the token by token recurrence written out. T and P T do not depend on the state: p_gdn_blocks works them out for all
+// blocks at once; p_gdn_scan walks the blocks. Nothing is cut to f16: k and q go into the products as they are (their norms are
+// put into T, P T and e^g), and FP32 operands are two f16 each, x and the rest x - hi. Tokens past the end: decay 1, beta 0.
+// A block in the prep buffer, in f16: k [head][t][c], q [head][t][c], k [head][c][t], v [head][r][t],
+// [head][T hi, T lo, PT hi, PT lo][t][i], then as f32 [head][64]: {e^g / |k|, e^g / |q|} of the 16 tokens, e^g15.
+// Real states are small (half of them below 0.001) and f16 has few digits there, so everything split in two is scaled by a power
+// of two: state and Y by GS (room up to 511; the largest seen is 3), T / |k| by GT (1 / |k| is at most 1000), P T by GP (below 0.1).
+#define GS 128.0f
+#define GT 32.0f
+#define GP 256.0f
+#define GB_K 0
+#define GB_Q 32768
+#define GB_KT 65536
+#define GB_V 98304
+#define GB_M 163840
+#define GB_S 196608
+#define GB 200704                                          // f16 per block of 16 tokens; the engine knows this number too
+KERNEL WG(32) void p_gdn_blocks(PGdnArgs a) {
+    LDS f32 A[16][16], P[16][16], nks[16], nqs[16], ga[16], be[16];
+    const int h = gid(), hk = h % HK, ch = gidy(), n = tid(), r = n & 15, t0 = ch * 16, t = t0 + r;
+    const bool ok = t < a.T;
+    const f16* src = a.c + (i64)(ok ? t : t0) * GCONV;
+    f16* out = (f16*)a.prep + (i64)ch * GB;
+    Operand ko[8], qo[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        ko[j] = *(const Operand*)(src + 2048 + hk * D + j * 16 + fa_col(n, 0));
+        qo[j] = *(const Operand*)(src + hk * D + j * 16 + fa_col(n, 0));
+        if (!ok) { ko[j] = (Operand)(f16)0; qo[j] = (Operand)(f16)0; }
+    }
+    f32x8 kk = {0, 0, 0, 0, 0, 0, 0, 0}, qk = kk;
+    f32 nk = 0, nq = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        kk = mmul(ko[j], ko[j], kk);
+        qk = mmul(qo[j], ko[j], qk);
+#pragma unroll
+        for (int e = 0; e < FA_OP; ++e) { nk += (f32)ko[j][e] * (f32)ko[j][e]; nq += (f32)qo[j][e] * (f32)qo[j][e]; }
+    }
+#if RDNA4
+    nk += as_f32(swap16(as_u32(nk))); nq += as_f32(swap16(as_u32(nq)));
+#endif
+    nk = rsqrt(nk + 1e-6f); nq = rsqrt(nq + 1e-6f) * 0.08838834764831845f;   // 1/sqrt(128)
+    if (n < 16) {
+        const f16* x = a.x + (i64)(ok ? t : t0) * GDIM;
+        nks[r] = nk; nqs[r] = nq;
+        ga[r] = ok ? a.a_neg[h] * softplus((f32)x[GALPHA + h] + a.dt_bias[h]) : 0.0f;
+        be[r] = ok ? sigmoid((f32)x[GBETA + h]) : 0.0f;
+    }
+    barrier();
+    f32 g[16], sum = 0;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) { sum += ga[i]; g[i] = sum; }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int tt = fa_row(n, i);
+        const f32 e = r <= tt ? __ocml_exp_f32(g[tt] - g[r]) * nks[r] : 0.0f;
+        A[tt][r] = r < tt ? be[tt] * e * nks[tt] * kk[i] : 0.0f;
+        P[tt][r] = e * nqs[tt] * qk[i];
+    }
+    barrier();
+    if (n < 16) {                                          // lane r: column r of T and of P T
+        f32 x[16];
+        f16* m = out + GB_M + h * 1024 + r;
+#pragma unroll
+        for (int tt = 0; tt < 16; ++tt) {
+            f32 v = tt == r ? be[r] : 0.0f, y = 0;
+#pragma unroll
+            for (int i = 0; i < tt; ++i) v -= A[tt][i] * x[i];     // x[i] is 0 above the diagonal
+            x[tt] = v;
+#pragma unroll
+            for (int i = 0; i <= tt; ++i) y += P[tt][i] * x[i];
+            const f32 w = v * __ocml_exp_f32(g[15] - g[tt]) * (nks[tt] * GT);
+            y *= GP;
+            const f16 wh = (f16)w, yh = (f16)y;
+            m[tt * 16] = wh; m[256 + tt * 16] = (f16)(w - (f32)wh);
+            m[512 + tt * 16] = yh; m[768 + tt * 16] = (f16)(y - (f32)yh);
+        }
+        f32* s = (f32*)(out + GB_S) + h * 64;
+        const f32 e = __ocml_exp_f32(g[r]);
+        s[r * 2] = e * nk; s[r * 2 + 1] = e * nq * GP;
+        if (r == 0) s[32] = __ocml_exp_f32(g[15]);
+    }
+    // operands in the order the scan reads them (RDNA 3: both halves of the wave hold the same, the first one writes)
+    if (h < HK) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (RDNA4 || n < 16) {
+                *(Operand*)(out + GB_K + hk * 2048 + r * D + j * 16 + fa_col(n, 0)) = ko[j];
+                *(Operand*)(out + GB_Q + hk * 2048 + r * D + j * 16 + fa_col(n, 0)) = qo[j];
+            }
+#pragma unroll
+            for (int e = 0; e < 8; ++e) out[GB_KT + hk * 2048 + (j * 16 + fa_row(n, e)) * 16 + r] = fa_own(ko[j], e);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {                         // v: the two halves of the wave take turns
+        const int row = j * 8 + (n >> 4) * 4;
+        const f16x4 v = *(const f16x4*)(src + 4096 + h * D + row);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) out[GB_V + h * 2048 + (row + e) * 16 + r] = ok ? v[e] : (f16)0;
+    }
+}
+// Result order -> operand order: lane n holds [row fa_row(n, i)][column n % 16] and gets row n % 16 of the transposed matrix.
+DEV Operand turned(f16x8 v) {
+#if RDNA4
+    return v;
+#else
+    const u32x4 o = __builtin_bit_cast(u32x4, v);
+    const bool up = (tid() & 16) != 0;
+    const u32 even = up ? 0x01000504u : 0x05040100u, odd = up ? 0x03020706u : 0x07060302u;   // low halves of both, high halves of both
+    u32 w[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) { const u32 p = swap16(o[i]); w[2 * i] = __builtin_amdgcn_perm(p, o[i], even); w[2 * i + 1] = __builtin_amdgcn_perm(p, o[i], odd); }
+    return __builtin_bit_cast(Operand, w);
+#endif
+}
+DEV void halves(f32x8 v, Operand& hi, Operand& lo) {
+    f16x8 a, b;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) { a[i] = (f16)v[i]; b[i] = (f16)(v[i] - (f32)a[i]); }
+    hi = turned(a); lo = turned(b);
+}
+// One wave: 16 rows (values) of a head's state, all 128 columns (keys). Registers are tight (the state alone takes 64 of 256):
+// k and q are fetched AHEAD tiles before their turn, the rest once the first tiles are done with. Rows of a.o up to the next
+// multiple of 16 tokens are written.
+KERNEL WG(32) void p_gdn_scan(PGdnArgs a) {
+    const int h = gid(), hk = h % HK, n = tid(), r = n & 15, row = gidy() * 16 + r, blocks = (a.T + 15) / 16;
+    const i64 base = ((i64)h * D + row) * D;
+    constexpr int AHEAD = 3;
+    f32x8 s[8];                                            // the state times GS
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) s[j][i] = a.ssm_in[base + j * 16 + fa_row(n, i)] * GS;
+    const f16* b = (const f16*)a.prep;
+    f16* o = a.o + (i64)h * D + row;
+    const int kat = hk * 2048 + r * D + fa_col(n, 0);
+    Operand k[8], q[8];
+    auto fetch = [&](const f16* b, int j) { k[j] = *(const Operand*)(b + GB_K + kat + j * 16); q[j] = *(const Operand*)(b + GB_Q + kat + j * 16); };
+#pragma unroll
+    for (int j = 0; j < AHEAD; ++j) fetch(b, j);
+#pragma unroll 1
+    for (int ch = 0; ch < blocks; ++ch) {
+        const f32x8 zero = {0, 0, 0, 0, 0, 0, 0, 0};
+        f32x8 x = zero, x2 = zero, xl = zero, y = zero;
+        Operand kt[8], th, tl, ph, pl, v;
+        f32 sx[8], sy[8];
+        const f32* sc = (const f32*)(b + GB_S) + h * 64;
+        const f16* mp = b + GB_M + h * 1024 + r * 16 + fa_col(n, 0);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {                      // S k and S q
+            if (j + AHEAD < 8) fetch(b, j + AHEAD);
+            if (j == 5) { th = *(const Operand*)mp; tl = *(const Operand*)(mp + 256); v = *(const Operand*)(b + GB_V + h * 2048 + row * 16 + fa_col(n, 0)); }
+            if (j == 6) { ph = *(const Operand*)(mp + 512); pl = *(const Operand*)(mp + 768); }
+            if (j == 7)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) { const u32x2 p = *(const u32x2*)(sc + fa_row(n, i) * 2); sx[i] = as_f32(p.x); sy[i] = as_f32(p.y); }
+            __asm__ volatile("" ::: "memory");             // keeps the fetches where they are
+            Operand hi, lo;
+            halves(s[j], hi, lo);
+            // A matrix unit rounds its sum 8 times on the way. Several short sums, small values apart: less of that in the result.
+            if (j & 1) x2 = mmul(k[j], hi, x2); else x = mmul(k[j], hi, x);
+            y = mmul(q[j], hi, y);
+            xl = mmul(k[j], lo, xl);
+            y = mmul(q[j], lo, y);
+        }
+        const f32 decay = sc[32];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) kt[j] = *(const Operand*)(b + GB_KT + hk * 2048 + (j * 16 + r) * 16 + fa_col(n, 0));
+        __asm__ volatile("" ::: "memory");
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            x[i] = (f32)fa_own(v, i) * GS - (x[i] + x2[i] + xl[i]) * sx[i];
+            y[i] = y[i] * sy[i];
+        }
+        Operand hi, lo;
+        halves(x, hi, lo);
+        f32x8 d = mmul(tl, hi, zero);
+        y = mmul(pl, hi, y);
+        d = mmul(th, lo, d);
+        y = mmul(ph, lo, y);
+        d = mmul(th, hi, d);
+        y = mmul(ph, hi, y);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o[(i64)(ch * 16 + fa_row(n, i)) * (HV * D)] = (f16)(y[i] * (1.0f / (GS * GP)));
+        d *= 1.0f / GT;
+        halves(d, hi, lo);
+        if (ch + 1 < blocks) b += GB;                      // after the last block: fetches nobody uses
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const f32x8 u = mmul(kt[j], hi, mmul(kt[j], lo, zero));   // not added to the state inside the matrix unit: 16 roundings instead of one
+#pragma unroll
+            for (int i = 0; i < 8; ++i) s[j][i] = __builtin_fmaf(s[j][i], decay, u[i]);
+            if (j >= 8 - AHEAD) { fetch(b, j - (8 - AHEAD)); __asm__ volatile("" ::: "memory"); }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) a.ssm_out[base + j * 16 + fa_row(n, i)] = s[j][i] * (1.0f / GS);
+}
 // Norm per head and gate, in place on o.
 KERNEL WG(32) void p_gdn_norm(PGdnArgs a) {
     const int h = gid(), t = gidy(), lane = tid(), d0 = h * D + lane * 4;
@@ -793,6 +1020,28 @@ KERNEL WG(256) void p_low(PMulArgs a) {
     Acc<2, 2> c;
     gemm<Q8, 4, 2, 2, 2, 64>(m, a.w, a.s, a.K, r0, a.N, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * a.K; }, c);
     gemm_out<4, 2, 2>(c, [&](int t, int r, f32 v) { if (t0 + t < a.T) a.y[(i64)(t0 + t) * LOW + r0 + r] = (f16)silu(v * 0.25f); });
+}
+// The same in two steps: a group multiplies all rows with an eighth of the columns, so that every input is fetched once and not
+// once per 64 rows; then the eighths are added. y: [token][eighth][row], FP32.
+#define LOW_SPLIT 8
+struct PLowArgs { const u8* w; const u8* s; const f16* x; f32* part; f16* y; i32 T; };
+KERNEL WG(256) void p_low1(PLowArgs a) {
+    LDS Tile<128, 256, 64> m;
+    const int t0 = gid() * 128, e = gidy(), k0 = e * (WIDE / LOW_SPLIT);
+    Acc<4, 4> c;
+    gemm<Q8, 2, 4, 4, 4, 64>(m, a.w + k0, a.s + k0 / 16, WIDE, 0, LOW, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * WIDE + k0; }, c, WIDE / LOW_SPLIT);
+    gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t0 + t < a.T) a.part[((i64)(t0 + t) * LOW_SPLIT + e) * LOW + r] = v; });
+}
+KERNEL WG(256) void p_low2(PLowArgs a) {
+    const int t = gid(), r = tid();
+    f32 v[LOW_SPLIT];
+#pragma unroll
+    for (int e = 0; e < LOW_SPLIT; ++e) v[e] = a.part[((i64)t * LOW_SPLIT + e) * LOW + r];
+#pragma unroll
+    for (int d = LOW_SPLIT / 2; d; d >>= 1)
+#pragma unroll
+        for (int e = 0; e < d; ++e) v[e] += v[e + d];
+    a.y[(i64)t * LOW + r] = (f16)silu(v[0] * 0.25f);
 }
 KERNEL WG(128) void p_mul(PMulArgs a) { pmul<F16P>(a); }
 
@@ -1118,16 +1367,6 @@ KERNEL WG(256) void p_attn_sum(AttnArgs a) { attn_sum<f16>(a); }
 // through LDS (in the same order in every wave, so all get the same score), and each wave sums its share of the values.
 // Lane layout of the matrix units (prelude.h): operand lane n holds row n % 16, columns fa_col(n, j); result lane n,
 // component i is [row fa_row(n, i)][column n % 16].
-#if RDNA4
-#define FA_OP 8
-DEV int fa_col(int n, int j) { return 8 * (n >> 4) + j; }
-DEV int fa_row(int n, int i) { return 8 * (n >> 4) + i; }
-#else
-#define FA_OP 16
-DEV int fa_col(int n, int j) { return j; }
-DEV int fa_row(int n, int i) { return 2 * i + (n >> 4); }
-#endif
-DEV f32 two_pow(int e) { return as_f32((u32)(e + 127) << 23); }   // e in -126..127
 DEV f32 lane_f32(f32 v, int lane) { return as_f32(__builtin_amdgcn_readlane(as_u32(v), lane)); }
 #define FA_SPLIT 8
 #define FA_W 4                                                     // waves per workgroup

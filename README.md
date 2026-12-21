@@ -23,6 +23,11 @@
   <a href="#limits">Limits</a>
 </p>
 
+> [!NOTE]
+> **This is the branch `rdna2`: experimental support for the RX 6000 series.** It passes all checks on an RX 7900 XTX that runs the RDNA 2 code,
+> but nobody has run it on a real RX 6000 yet. For any other card, use the [`main` branch](https://github.com/AlienTekOrigin/Pyroclast).
+> [Have an RX 6000? Please try it.](#testing-on-an-rx-6000)
+
 Pyroclast runs AI models that are larger than your graphics card's memory, entirely on your own PC. It splits the work between one
 Radeon and the processor and keeps both busy.
 
@@ -82,6 +87,35 @@ Pyroclast finds the card by itself. **Have one that is not tested?** Please run 
 It needs no model.
 
 The checks for cards other than the RX 7900 XTX were made with NemoChonk. Qwen4 has been compiled for all of these chips, but run only on the RX 7900 XTX.
+
+### Testing on an RX 6000
+
+The first test takes a minute and **needs no model**, only [Rust](https://rustup.rs) and ROCm. Linux is the better bet, see
+[Pyroclast on Linux](docs/LINUX-PORT.md) for what it needs:
+
+```sh
+git clone -b rdna2 https://github.com/AlienTekOrigin/Pyroclast
+cd Pyroclast
+export PYROCLAST_ROCM=/path/to/rocm
+cargo build --release
+./run.sh probe
+```
+
+On Windows, follow [Getting started](#getting-started), but clone with `-b rdna2`, and run `target\release\pyroclast.exe probe`.
+
+If that works and you have [a model](#models) and enough RAM (NemoChonk takes 47 GiB, Qwen4 in 4 bits 34 GiB), these two show whether the answers
+are right and how fast it is:
+
+```sh
+./run.sh check --at 3000 --n 12        # with Qwen4 in 4 bits, add: --model qwen4-4bit
+./run.sh bench --pp 8000 --tg 256
+```
+
+Please [open an issue](https://github.com/AlienTekOrigin/Pyroclast/issues) with what they print, your card, processor, RAM, system and ROCm version, also if
+it does not work.
+
+**How fast will it be?** Nobody knows yet. An RX 7900 XTX running this code with only 16 GB of its memory reads 2,418 tok/s and writes 150 with
+NemoChonk, 3,583 and 248 with Qwen4 in 4 bits. [A real RX 6000 will be slower.](docs/bench-results/2026-12-21-rdna2/README.md)
 
 ## Supported processors
 

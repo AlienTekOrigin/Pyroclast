@@ -15,15 +15,17 @@ pub struct Sampling { pub temp: f32, pub top_p: f32, pub min_p: f32, pub top_k: 
 pub struct Penalty { pub repeat: f32, pub window: usize, pub frequency: f32, pub presence: f32 }
 impl Default for Penalty { fn default() -> Penalty { Penalty { repeat: 1.0, window: 64, frequency: 0.0, presence: 0.0 } } }
 
-/// How keys and values are kept (--kv): as f16, which is exact, or at 4.5 bits per element for more context (Qwen4 only; see
-/// src/qwen4/kv4.rs).
+/// How keys and values are kept (--kv): as f16, which is exact, or at 8.25 or 4.5 bits per element for more context (Qwen4 only;
+/// see src/qwen4/kvq.rs).
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
-pub enum Kv { #[default] F16, Nvfp4, Q4 }
+pub enum Kv { #[default] F16, Nvfp4, Q4, Int8 }
 impl Kv {
     pub fn parse(s: &str) -> Result<Kv, String> {
-        match s.to_ascii_lowercase().as_str() { "f16" => Ok(Kv::F16), "nvfp4" => Ok(Kv::Nvfp4), "q4_0" | "q4" => Ok(Kv::Q4), _ => Err(format!("--kv: '{s}' is none of f16, nvfp4, q4_0")) }
+        match s.to_ascii_lowercase().as_str() { "f16" => Ok(Kv::F16), "nvfp4" => Ok(Kv::Nvfp4), "q4_0" | "q4" => Ok(Kv::Q4), "int8" | "i8" => Ok(Kv::Int8), _ => Err(format!("--kv: '{s}' is none of f16, int8, nvfp4, q4_0")) }
     }
-    pub fn name(self) -> &'static str { match self { Kv::F16 => "f16", Kv::Nvfp4 => "nvfp4", Kv::Q4 => "q4_0" } }
+    /// Bits of an element of a key or value, scales apart.
+    pub fn bits(self) -> usize { match self { Kv::F16 => 16, Kv::Int8 => 8, _ => 4 } }
+    pub fn name(self) -> &'static str { match self { Kv::F16 => "f16", Kv::Nvfp4 => "nvfp4", Kv::Q4 => "q4_0", Kv::Int8 => "int8" } }
 }
 pub struct Options { pub chunk: usize, pub reserve: f64, pub card: usize, pub threads: usize, pub ctx: usize, pub swaps: usize, pub checkpoints: usize, pub park: usize, /// GiB of RAM for the experts of a file that goes to VRAM first
     pub ram: Option<f64>, pub kv: Kv, pub guess: usize, pub copy: usize, pub bar: f32, pub memory: f32, pub profile: Option<std::path::PathBuf> }

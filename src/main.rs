@@ -39,7 +39,7 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B or Qwen4 35B-A3B on this PC,
 Common: --model nemochonk|qwen4|DIR  --ctx 524288  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16  --guess 3 (tokens guessed per pass, 0 = off)  --draft DIR|off (draft head)
         --gpu N (which graphics card, if there are several)  --card GIB (use no more VRAM than a card of this size has)
         --threads N (default: the processor's cores, at most 16)  --simd avx2|avx512 (default: the best the processor has)
-        --kv f16|nvfp4|q4_0 (Qwen4: keys and values of the context in 16 bits, or in 4: not exact, 2.6 times as many tokens fit)
+        --kv f16|int8|nvfp4|q4_0 (Qwen4: keys and values of the context in 16 bits, or in 8 or 4: not exact, 1.7 or 2.6 times as many tokens fit)
         --ram GIB (files with NVFP4 experts: RAM for experts, which can then leave VRAM; the others stay in VRAM for good)
 Sampling: --n 2048  --temp 0.7  --top-p 0.95  --min-p 0.005  --top-k 0  --seed N  --repeat 1.0 --window 64  --frequency 0  --presence 0";
 
@@ -136,7 +136,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let mut e: Box<dyn Engine> = match m { Loaded::N(m) => Box::new(nemochonk::engine::Engine::new(m, opt)?), Loaded::Q(m) => Box::new(qwen4::engine::Engine::new(m, opt)?) };
     e.set_usual(tk.usual());
     show("with the engine", e.vram_bytes());
-    if e.opt().kv != run::Kv::F16 { eprintln!("  --kv {}: keys and values of the context in 4 bits, which is not exact: answers can differ from those with f16", e.opt().kv.name()); }
+    if e.opt().kv != run::Kv::F16 { eprintln!("  --kv {}: keys and values of the context in {} bits, which is not exact: answers can differ from those with f16", e.opt().kv.name(), e.opt().kv.bits()); }
     eprintln!("  ready after {:.1} s: {} of {} experts in VRAM, context up to {}, prompts in chunks of {}, {:.0} us per expert over PCIe", t0.elapsed().as_secs_f32(), e.vram_experts(), e.all_experts(), e.max_ctx(), e.opt().chunk.min(chunk), e.pcie());
     Ok((e, tk))
 }

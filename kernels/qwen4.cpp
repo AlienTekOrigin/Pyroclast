@@ -1449,30 +1449,35 @@ DEV f16& kv_v(u8* end, int layer, u32 pos, int c) { return kv_v4(end, layer, pos
 DEV f16* kv_r(u8* end, int layer, u32 pos) { return kv_block(end, layer, pos) + KV_POS * 2 * AK * AD + (pos % KV_POS) * ID; }
 DEV f16* kv_b(u8* end, int layer, u32 blk) { return kv_block(end, layer, blk * 4) + KV_POS * (2 * AK * AD + ID) + (blk % (KV_POS / 4)) * ID; }
 
-// --kv nvfp4, --kv q4_0: keys and values at 4.5 bits per element instead of 16, so that more context fits; the indexer's keys stay
-// as they are. Not exact: what the f16 KV would hold is rounded once more (src/qwen4/kv4.rs has the same in Rust, and the tests).
+// --kv int8, --kv nvfp4, --kv q4_0: keys and values at 8.25 or 4.5 bits per element instead of 16, so that more context fits; the
+// indexer's keys stay as they are. Not exact: what the f16 KV would hold is rounded once more (src/qwen4/kvq.rs has the same in
+// Rust, and the tests).
+//   int8:  64 elements share a scale d, an f16; an element is q d, q = -127 .. 127 (the rule of Strata's int8 KV).
 //   NVFP4: 16 elements share a scale of 4 + 3 bits (`ue4m3`); an element is 0, 1, 2, 3, 4, 6, 8 or 12 times it, with a sign.
-//   Q4_0: 32 elements share a scale d, an f16 of no more than 8 leading bits; an element is (q - 8) d, q = 0 .. 15.
-// Every element is exactly an f16, so decode and prompts read the same numbers. Eight elements lie in four bytes, byte j holding
-// elements j and j + 4 (upper half). One head of a key: 128 bytes of elements, then 16 of scales. One head of the values of four
-// positions: [8 elements][byte j][position], then [scale][position]: a position owns whole bytes, and the four values of an
-// element are still one read.
-enum { KF16, KNV4, KQ4 };
-#define KVS(M) M(, KF16) M(_n, KNV4) M(_q, KQ4)            // the kernels that read or write keys and values exist once per kind
-#define K4_HEAD (AD / 2 + 16)                              // bytes of one head of a key
-#define K4_LAYER (KV_POS * (2u * AK * K4_HEAD + 2u * ID + ID / 2u))
-#define K4_BLOCK (10ull * K4_LAYER)
-DEV u8* k4_block(u8* end, int layer, u32 pos) { return end - ((pos / KV_POS) + 1) * K4_BLOCK + (u64)layer * K4_LAYER; }
-DEV u8* k4_k(u8* end, int layer, u32 pos) { return k4_block(end, layer, pos) + (pos % KV_POS) * (AK * K4_HEAD); }
-DEV u8* k4_v4(u8* end, int layer, u32 pos) { return k4_block(end, layer, pos) + KV_POS * AK * K4_HEAD + (pos % KV_POS / 4) * (4 * AK * K4_HEAD); }
+//   Q4_0:  32 elements share a scale d, an f16 of no more than 8 leading bits; an element is (q - 8) d, q = 0 .. 15.
+// Decode and prompts read the same numbers. At 4 bits every element is exactly an f16, which all kernels get in the same way.
+// At 8 bits it is q d itself, which FP32 holds exactly: no kernel rounds it, and the matrix units get q, not q d (see p_int8).
+// 4 bits: eight elements lie in four bytes, byte j holding elements j and j + 4 (upper half). One head of a key: 128 bytes of
+// elements, then 16 of scales. One head of the values of four positions: [8 elements][byte j][position], then [scale][position]:
+// a position owns whole bytes, and the four values of an element are still one read.
+// 8 bits: a byte per element, q + 128. One head of a key: 256 bytes, then its 4 scales; of the values of four positions:
+// [element][position], then [scale][position].
+enum { KF16, KNV4, KQ4, KI8 };
+#define KVS(M) M(, KF16) M(_n, KNV4) M(_q, KQ4)            // kernels that f16 and 4 bits share a template for; 8 bits have their own
+template <int KV> constexpr int KQ_EL = KV == KI8 ? AD : AD / 2;                        // bytes of the elements of one head of a key
+template <int KV> constexpr int KQ_HEAD = KQ_EL<KV> + (KV == KI8 ? 8 : 16);             // and with its scales
+template <int KV> constexpr u32 KQ_LAYER = KV_POS * (2u * AK * KQ_HEAD<KV> + 2u * ID + ID / 2u);
+template <int KV> DEV u8* kq_block(u8* end, int layer, u32 pos) { return end - ((pos / KV_POS) + 1) * (10ull * KQ_LAYER<KV>) + (u64)layer * KQ_LAYER<KV>; }
+template <int KV> DEV u8* kq_k(u8* end, int layer, u32 pos) { return kq_block<KV>(end, layer, pos) + (pos % KV_POS) * (AK * KQ_HEAD<KV>); }
+template <int KV> DEV u8* kq_v4(u8* end, int layer, u32 pos) { return kq_block<KV>(end, layer, pos) + KV_POS * AK * KQ_HEAD<KV> + (pos % KV_POS / 4) * (4 * AK * KQ_HEAD<KV>); }
 // The indexer's keys, wherever the kind of KV leaves them.
 template <int KV> DEV f16* kv_raw(u8* end, int layer, u32 pos) {
     if constexpr (KV == KF16) return kv_r(end, layer, pos);
-    else return (f16*)(k4_block(end, layer, pos) + KV_POS * 2 * AK * K4_HEAD) + (pos % KV_POS) * ID;
+    else return (f16*)(kq_block<KV>(end, layer, pos) + KV_POS * 2 * AK * KQ_HEAD<KV>) + (pos % KV_POS) * ID;
 }
 template <int KV> DEV f16* kv_blk(u8* end, int layer, u32 blk) {
     if constexpr (KV == KF16) return kv_b(end, layer, blk);
-    else return (f16*)(k4_block(end, layer, blk * 4) + KV_POS * (2 * AK * K4_HEAD + 2 * ID)) + (blk % (KV_POS / 4)) * ID;
+    else return (f16*)(kq_block<KV>(end, layer, blk * 4) + KV_POS * (2 * AK * KQ_HEAD<KV> + 2 * ID)) + (blk % (KV_POS / 4)) * ID;
 }
 // Reading. Four elements from the lower (or upper) halves of w's bytes, before scaling: the f16 of all their values have a
 // zero low byte, so a look-up of bytes gives them (as `mx_hi` does for MXFP4, whose values NVFP4 shares).
@@ -1563,6 +1568,17 @@ template <int KV> DEV Code4 code4(f32 x) {
         return {(u32)q | xmask<4>((u32)q) << 4, (u32)__builtin_bit_cast(u16, dh)};
     }
 }
+// --kv int8. x is one of a head's 256 elements, one per thread; a and b are the largest sizes in its wave and in the other wave
+// of its 64 elements (as whole numbers, which sizes of floats are). The rule of Strata's int8 KV: the scale is the f16 nearest
+// to a 127th of the largest size, and the element the nearest whole number of such scales (of two as near, the even one).
+// byte: that number + 128.
+DEV Code4 code8(f32 x, u32 a, u32 b) {
+    const f16 dh = (f16)(as_f32(a > b ? a : b) / 127.0f);
+    const f32 d = (f32)dh;
+    int q = 0;
+    if (d > 0.0f) { q = (int)__builtin_rintf(x / d); q = q < -127 ? -127 : q > 127 ? 127 : q; }
+    return {(u32)(q + 128), (u32)__builtin_bit_cast(u16, dh)};
+}
 
 struct AttnArgs {
     const void* x;                                         // the fused projection
@@ -1621,10 +1637,23 @@ template <class F, int KV> DEV void attn_prep(const AttnArgs& a) {
         if constexpr (KV == KF16) {
             kv_k(a.kv, a.layer, pos)[h * AD + l] = (f16)v;
             kv_v(a.kv, a.layer, pos, h * AD + l) = (f16)x[PV + h * AD + l];
+        } else if constexpr (KV == KI8) {
+            LDS u32 tops[2][8];                            // the largest key and the largest value of each wave
+            const f32 xk = (f32)(f16)v, xv = (f32)(f16)x[PV + h * AD + l];
+            const u32 tk = lane_max<32>(as_u32(__builtin_fabsf(xk))), tv = lane_max<32>(as_u32(__builtin_fabsf(xv)));
+            const int w = l >> 5;
+            if ((l & 31) == 0) { tops[0][w] = tk; tops[1][w] = tv; }
+            barrier();
+            const Code4 ck = code8(xk, tops[0][w], tops[0][w ^ 1]), cv = code8(xv, tops[1][w], tops[1][w ^ 1]);
+            u8* k = kq_k<KV>(a.kv, a.layer, pos) + h * KQ_HEAD<KV>;
+            u8* v4 = kq_v4<KV>(a.kv, a.layer, pos) + h * (4 * KQ_HEAD<KV>);
+            const int p4 = pos & 3;
+            k[l] = (u8)ck.byte; v4[l * 4 + p4] = (u8)cv.byte;
+            if ((l & 63) == 0) { ((u16*)(k + AD))[l >> 6] = (u16)ck.scale; ((u16*)(v4 + 4 * AD))[(l >> 6) * 4 + p4] = (u16)cv.scale; }
         } else {
             const Code4 ck = code4<KV>((f32)(f16)v), cv = code4<KV>((f32)(f16)x[PV + h * AD + l]);
-            u8* k = k4_k(a.kv, a.layer, pos) + h * K4_HEAD;
-            u8* v4 = k4_v4(a.kv, a.layer, pos) + h * (4 * K4_HEAD);
+            u8* k = kq_k<KV>(a.kv, a.layer, pos) + h * KQ_HEAD<KV>;
+            u8* v4 = kq_v4<KV>(a.kv, a.layer, pos) + h * (4 * KQ_HEAD<KV>);
             const int j = (l >> 3) * 4 + (l & 3), p4 = pos & 3;
             if ((l & 4) == 0) { k[j] = (u8)ck.byte; v4[j * 4 + p4] = (u8)cv.byte; }
             if constexpr (KV == KNV4) {
@@ -1650,6 +1679,7 @@ template <class F, int KV> DEV void attn_prep(const AttnArgs& a) {
     KERNEL WG(256) void d_attn_prep##S(AttnArgs a) { attn_prep<f32, KV>(a); }    \
     KERNEL WG(256) void p_attn_prep##S(AttnArgs a) { attn_prep<f16, KV>(a); }
 KVS(KPREP)
+KPREP(_i, KI8)
 
 // Score of B blocks: the sum over 4 heads of max(0, q . k). T consecutive tokens share one read of the keys.
 template <int T, int B, int KV> DEV void idx_scores(const AttnArgs& a, int tf) {
@@ -1685,10 +1715,13 @@ template <int T, int B, int KV> DEV void idx_scores(const AttnArgs& a, int tf) {
 #define IDX(T) KERNEL WG(32) void d_idx_score_t##T(AttnArgs a) { idx_scores<T, 16, KF16>(a, 0); }
 PER_T(IDX)
 KERNEL WG(32) void p_idx_score(AttnArgs a) { idx_scores<1, 128, KF16>(a, gidy()); }
-// The same where keys and values take 4 bits: both such kinds leave the indexer's keys in the same place.
+// The same where keys and values take 4 bits (both such kinds leave the indexer's keys in the same place), and where they take 8.
 #define IDX4(T) KERNEL WG(32) void d_idx_score4_t##T(AttnArgs a) { idx_scores<T, 16, KNV4>(a, 0); }
 PER_T(IDX4)
 KERNEL WG(32) void p_idx_score4(AttnArgs a) { idx_scores<1, 128, KNV4>(a, gidy()); }
+#define IDX8(T) KERNEL WG(32) void d_idx_score8_t##T(AttnArgs a) { idx_scores<T, 16, KI8>(a, 0); }
+PER_T(IDX8)
+KERNEL WG(32) void p_idx_score8(AttnArgs a) { idx_scores<1, 128, KI8>(a, gidy()); }
 
 // The positions of the chosen blocks, then those of the open one.
 KERNEL WG(256) void a_list(AttnArgs a) {
@@ -1828,8 +1861,8 @@ template <int KV> DEV void dot(const AttnArgs& a) {
             const f16* kp = kv_k(a.kv, a.layer, p) + lane * 8;
             k0 = *(const f16x8*)kp; k1 = *(const f16x8*)(kp + AD);
         } else {
-            const u8* kp = k4_k(a.kv, a.layer, p);
-            k0 = eight<KV>(kp, lane); k1 = eight<KV>(kp + K4_HEAD, lane);
+            const u8* kp = kq_k<KV>(a.kv, a.layer, p);
+            k0 = eight<KV>(kp, lane); k1 = eight<KV>(kp + KQ_HEAD<KV>, lane);
         }
         f32 mine = 0;
 #pragma unroll
@@ -1919,9 +1952,9 @@ template <int KV> DEV void val4k(const AttnArgs& a) {
     const f32* dots = a.dots + (i64)t * AH * KEYS;
     for (int i = i0; i < i1; i += 4) {
         const u32 p = a.list ? a.list[(i64)t * KEYS + i] : i;
-        const u8* vp = k4_v4(a.kv, a.layer, p);
+        const u8* vp = kq_v4<KV>(a.kv, a.layer, p);
         f16x4 va[8], vb[8];
-        vals8<KV>(vp, lane, va); vals8<KV>(vp + 4 * K4_HEAD, lane, vb);
+        vals8<KV>(vp, lane, va); vals8<KV>(vp + 4 * KQ_HEAD<KV>, lane, vb);
         const int m = i1 - i < 4 ? i1 - i : 4;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
@@ -2029,11 +2062,11 @@ template <bool LIST, int KV> DEV void flash(const AttnArgs& a) {
 #pragma unroll
             for (int q4 = 0; q4 < FA_OP / 4; ++q4) vg[q4] = kv_v4(a.kv, a.layer, gp[q4]) + (g * AD + d0 + r) * 4;
         } else {
-            const u8* kr = k4_k(a.kv, a.layer, kp) + g * K4_HEAD;
+            const u8* kr = kq_k<KV>(a.kv, a.layer, kp) + g * KQ_HEAD<KV>;
 #pragma unroll
             for (int s = 0; s < FA_S; ++s) ko[s] = operand<KV>(kr, (d0 + s * 16 + fa_col(n, 0)) >> 3);
 #pragma unroll
-            for (int q4 = 0; q4 < FA_OP / 4; ++q4) vh[q4] = k4_v4(a.kv, a.layer, gp[q4]) + g * (4 * K4_HEAD);
+            for (int q4 = 0; q4 < FA_OP / 4; ++q4) vh[q4] = kq_v4<KV>(a.kv, a.layer, gp[q4]) + g * (4 * KQ_HEAD<KV>);
         }
         where(i0 + 16 < nk ? i0 + 16 : i0, kp, gp);              // the positions of the next step (after the last: unused)
         f32x8 sc = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
@@ -2209,7 +2242,7 @@ template <int KV> DEV void attn_exact(const AttnArgs& a) {
     const f32* q = a.q + ((i64)t * AH + h) * AD;
     const i32* list = a.list ? a.list + (i64)t * KEYS : nullptr;
     for (int i = l; i < n; i += 256) {
-        const u8* k = k4_k(a.kv, a.layer, list ? (u32)list[i] : (u32)i) + g * K4_HEAD;
+        const u8* k = kq_k<KV>(a.kv, a.layer, list ? (u32)list[i] : (u32)i) + g * KQ_HEAD<KV>;
         double d = 0;
         for (int u = 0; u < AD / 8; ++u) {
             const f16x8 e = eight<KV>(k, u);
@@ -2233,13 +2266,385 @@ template <int KV> DEV void attn_exact(const AttnArgs& a) {
     double o = 0;
     for (int i = 0; i < n; ++i) {
         const u32 p = list ? (u32)list[i] : (u32)i;
-        o += w[i] * (double)(f32)val4<KV>(k4_v4(a.kv, a.layer, p) + g * (4 * K4_HEAD), l)[p & 3];
+        o += w[i] * (double)(f32)val4<KV>(kq_v4<KV>(a.kv, a.layer, p) + g * (4 * KQ_HEAD<KV>), l)[p & 3];
     }
     const double gate = (double)(f32)((const f16*)a.x)[(i64)t * ADIM + h * 512 + 256 + l];
     ((f16*)a.y)[((i64)t * AH + h) * AD + l] = (f16)(o / s / (1.0 + __ocml_exp_f64(-gate)));
 }
 KERNEL WG(256) void p_attn_exact_n(AttnArgs a) { attn_exact<KNV4>(a); }
 KERNEL WG(256) void p_attn_exact_q(AttnArgs a) { attn_exact<KQ4>(a); }
+// ================================================================ attention on keys and values in bytes (--kv int8)
+// An element is (byte - 128) times the scale of its 64: a product that FP32 holds exactly. The FP32 kernels work it out in one
+// step; the matrix units never do: they multiply the whole numbers, which are exactly f16, and the scales follow in FP32.
+DEV f32 i8_f32(u32 w, int j, f32 s, f32 o) { return __builtin_fmaf((f32)((w >> (8 * j)) & 255u), s, o); }   // o = -128 s
+// Elements 8u .. 8u + 7 of one head of a key; and of one head of a group's values, at its four positions.
+DEV void i8_eight(const u8* head, int u, f32* k) {
+    const u32x2 w = ((const u32x2*)head)[u];
+    const f32 s = (f32)((const f16*)(head + AD))[u >> 3], o = -128.0f * s;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) { k[j] = i8_f32(w.x, j, s, o); k[4 + j] = i8_f32(w.y, j, s, o); }
+}
+DEV void i8_vals8(const u8* head, int u, f32x4* v) {
+    const u32x4 w0 = ((const u32x4*)head)[u * 2], w1 = ((const u32x4*)head)[u * 2 + 1];
+    const f16x4 sh = ((const f16x4*)(head + 4 * AD))[u >> 3];
+    f32x4 s, o;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) { s[k] = (f32)sh[k]; o[k] = -128.0f * s[k]; }
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+        for (int k = 0; k < 4; ++k) { v[j][k] = i8_f32(w0[j], k, s[k], o[k]); v[4 + j][k] = i8_f32(w1[j], k, s[k], o[k]); }
+}
+// a_dot, a_val and p_attn_exact for bytes: the same sums in the same order.
+KERNEL WG(32) void a_dot_i(AttnArgs a) {
+    const int t = gidy(), lane = tid(), n = keys_of(a, t), i0 = gid() * a.chunk;
+    if (i0 >= n) return;
+    f32 q[AH][8];
+#pragma unroll
+    for (int h = 0; h < AH; ++h) {
+        const f32x4* p = (const f32x4*)(a.q + ((i64)t * AH + h) * AD + lane * 8);
+        const f32x4 u = p[0], v = p[1];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { q[h][i] = u[i]; q[h][4 + i] = v[i]; }
+    }
+    const int i1 = i0 + a.chunk < n ? i0 + a.chunk : n;
+    f32* out = a.dots + (i64)t * AH * KEYS;
+#pragma unroll 2
+    for (int i = i0; i < i1; ++i) {
+        const u32 p = a.list ? a.list[(i64)t * KEYS + i] : i;
+        const u8* kp = kq_k<KI8>(a.kv, a.layer, p);
+        f32 k0[8], k1[8];
+        i8_eight(kp, lane, k0); i8_eight(kp + KQ_HEAD<KI8>, lane, k1);
+        f32 mine = 0;
+#pragma unroll
+        for (int h = 0; h < AH; ++h) {
+            f32 d = 0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) d += q[h][j] * (h < 8 ? k0[j] : k1[j]);
+            d = lane_sum<32>(d);
+            if (lane == h) mine = d;
+        }
+        if (lane < AH) out[lane * KEYS + i] = mine;
+    }
+}
+KERNEL WG(32) void a_val_i(AttnArgs a) {
+    const int t = gidy(), lane = tid(), n = keys_of(a, t), g = gid(), i0 = g * a.chunk;
+    if (i0 >= n) return;
+    const int chunks = KEYS / a.chunk;
+    f32x4 acc[AH][2];
+#pragma unroll
+    for (int h = 0; h < AH; ++h) acc[h][0] = acc[h][1] = (f32x4){0, 0, 0, 0};
+    const int i1 = i0 + a.chunk < n ? i0 + a.chunk : n;
+    const f32* dots = a.dots + (i64)t * AH * KEYS;
+    for (int i = i0; i < i1; i += 4) {
+        const u32 p = a.list ? a.list[(i64)t * KEYS + i] : i;  // the first of four consecutive positions
+        const u8* vp = kq_v4<KI8>(a.kv, a.layer, p);
+        f32x4 va[8], vb[8];                                // elements lane * 8 + j of both heads, four positions each
+        i8_vals8(vp, lane, va); i8_vals8(vp + 4 * KQ_HEAD<KI8>, lane, vb);
+        const int m = i1 - i < 4 ? i1 - i : 4;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            if (k >= m) break;
+#pragma unroll
+            for (int h = 0; h < AH; ++h) {
+                const f32 w = dots[h * KEYS + i + k];
+                const f32x4* v = h < 8 ? va : vb;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) { acc[h][0][j] += v[j][k] * w; acc[h][1][j] += v[4 + j][k] * w; }
+            }
+        }
+    }
+    f32* out = a.part + ((i64)t * chunks + g) * AH * AD;
+#pragma unroll
+    for (int h = 0; h < AH; ++h) { f32x4* o = (f32x4*)(out + h * AD + lane * 8); o[0] = acc[h][0]; o[1] = acc[h][1]; }
+}
+DEV double i8_f64(u32 byte, f16 s) { return (double)((f32)((i32)byte - 128) * (f32)s); }
+KERNEL WG(256) void p_attn_exact_i(AttnArgs a) {
+    LDS double w[KEYS];
+    LDS double red[256];
+    const int h = gid(), t = gidy(), l = tid(), n = keys_of(a, t), g = h / 8;
+    const f32* q = a.q + ((i64)t * AH + h) * AD;
+    const i32* list = a.list ? a.list + (i64)t * KEYS : nullptr;
+    for (int i = l; i < n; i += 256) {
+        const u8* k = kq_k<KI8>(a.kv, a.layer, list ? (u32)list[i] : (u32)i) + g * KQ_HEAD<KI8>;
+        double d = 0;
+        for (int j = 0; j < AD; ++j) d += (double)q[j] * i8_f64(k[j], ((const f16*)(k + AD))[j >> 6]);
+        w[i] = d;
+    }
+    double m = -1e300;
+    for (int i = l; i < n; i += 256) m = w[i] > m ? w[i] : m;
+    red[l] = m;
+    barrier();
+    m = -1e300;
+    for (int i = 0; i < 256; ++i) m = red[i] > m ? red[i] : m;
+    barrier();
+    double s = 0;
+    for (int i = l; i < n; i += 256) { w[i] = __ocml_exp_f64(w[i] - m); s += w[i]; }
+    red[l] = s;
+    barrier();
+    s = 0;
+    for (int i = 0; i < 256; ++i) s += red[i];
+    double o = 0;
+    for (int i = 0; i < n; ++i) {
+        const u32 p = list ? (u32)list[i] : (u32)i;
+        const u8* v = kq_v4<KI8>(a.kv, a.layer, p) + g * (4 * KQ_HEAD<KI8>);
+        o += w[i] * i8_f64(v[l * 4 + (p & 3)], ((const f16*)(v + 4 * AD))[(l >> 6) * 4 + (p & 3)]);
+    }
+    const double gate = (double)(f32)((const f16*)a.x)[(i64)t * ADIM + h * 512 + 256 + l];
+    ((f16*)a.y)[((i64)t * AH + h) * AD + l] = (f16)(o / s / (1.0 + __ocml_exp_f64(-gate)));
+}
+
+// ---------------------------------------------------------------- the same on the matrix units
+// p_flash's plan (its parts, its softmax on the fly, a kernel that joins the parts), built for bytes. A wave's 64 elements
+// are the 64 that share a scale, so a scale is one number per wave and key:
+//   operands: the whole numbers behind the bytes. Under the high byte 0x64 a byte b is the f16 1024 + b, and b is q + 128, so
+//             one move of bytes and one subtraction give two elements; nothing is rounded before the FP32 sums.
+//   scores:   queries x keys, the other way round than p_flash: a lane holds the sums of its own key for eight rows and
+//             multiplies them by that key's scale, with no word from other lanes. They change places on their way through
+//             LDS, where the waves' shares meet anyway.
+//   values:   a key's scale goes into its weight before that is split in two f16. Weights times scales stay below 2^14
+//             by a power of two that follows the largest scale met so far; the sums move with it (rarely: scales are alike).
+// Queries and weights are two f16 each, as in p_flash: the sums keep 22 of f32's 24 bits. Scores are kept as powers of two:
+// a weight is 2^(score x scale - maximum), fused, in two instructions.
+typedef u32 u32x8 __attribute__((ext_vector_type(8)));
+struct Bytes { u32 w[FA_OP / 4]; };                                // the FA_OP elements of an operand
+DEV Operand i8_operand(Bytes b) {
+    u32x2 h[FA_OP / 4];
+#pragma unroll
+    for (int j = 0; j < FA_OP / 4; ++j) h[j] = (u32x2){__builtin_amdgcn_perm(0x64646464u, b.w[j], 0x04010400u), __builtin_amdgcn_perm(0x64646464u, b.w[j], 0x04030402u)};
+    return __builtin_bit_cast(Operand, h) - (f16)1152;
+}
+// 2^x in one instruction. Below 2^-126 it gives 0 where exp2f takes four more instructions to give the tiny number: as a weight
+// next to one of 1, or as what is left of sums that began 126 powers of two below the largest score, it changes nothing.
+DEV f32 two_to(f32 x) { return __builtin_amdgcn_exp2f(x); }
+// Where a lane's eight keys lie in a row of 16 sums in LDS: together, in the order of its components.
+#if RDNA4
+DEV int fa_slot(int key) { return key; }
+#else
+DEV int fa_slot(int key) { return (key & 1) * 8 + (key >> 1); }
+#endif
+template <bool LIST> DEV void flash8(const AttnArgs& a) {
+    LDS f32 ex[2][FA_W][16][16];                                   // [step & 1][wave][row][fa_slot(key)]: shares of the scores
+    const int g = gid() & 1, sp = gid() >> 1, t = gidy(), l = tid(), w = l >> 5, n = l & 31, r = n & 15, half = n >> 4;
+    const int all = keys_of(a, t), span = ((all + FA_SPLIT - 1) / FA_SPLIT + 15) & ~15, k0 = sp * span;
+    const int nk = all < k0 + span ? all : k0 + span, d0 = w * (AD / FA_W);   // keys k0 .. nk - 1
+    const i64 at = ((i64)t * FA_SPLIT + sp) * AH + g * 8;         // this part's first head in a.part and a.dots
+    const i32* list = a.list + (i64)t * KEYS;                     // LIST: the chosen positions, else 0 .. all - 1
+    // Queries: this lane's row r is head g * 8 + r % 8, its f16 part (r < 8) or the rest.
+    const f32* q = a.q + ((i64)t * AH + g * 8 + (r & 7)) * AD + d0;
+    f32 big = 0;
+#pragma unroll
+    for (int s = 0; s < FA_S; ++s)
+#pragma unroll
+        for (int j = 0; j < FA_OP; ++j) big = __builtin_fmaxf(big, __builtin_fabsf(q[s * 16 + fa_col(n, j)]));
+#if RDNA4
+    big = __builtin_fmaxf(big, as_f32(swap16(as_u32(big))));                 // the other half of the columns
+#endif
+    // one power of two for the whole head, not one per wave: the waves' shares of a score are added before it is undone.
+    // (Through the half of ex that the first step leaves alone.)
+    ex[1][w][half][r] = big;
+    barrier();
+#pragma unroll
+    for (int v = 0; v < FA_W; ++v) big = __builtin_fmaxf(big, ex[1][v][half][r]);
+    const int ex2 = (int)((as_u32(big) >> 23) & 255) - 126;        // big = f * 2^ex2, f in [0.5, 1)
+    int e = big > 0 ? 15 - ex2 : 0;                                // big * 2^e < 2^15
+    e = e < -100 ? -100 : e > 100 ? 100 : e;
+    const f32 up = two_pow(e), down = two_pow(-e) * 1.44269504088896341f;   // back, and to powers of two: 2^x is one instruction
+    Operand qo[FA_S];
+#pragma unroll
+    for (int s = 0; s < FA_S; ++s)
+#pragma unroll
+        for (int j = 0; j < FA_OP; ++j) {
+            const f32 v = q[s * 16 + fa_col(n, j)] * up;
+            const f16 hi = (f16)v;
+            qo[s][j] = r < 8 ? hi : (f16)(v - (f32)hi);
+        }
+    f32x8 acc[FA_S];
+#pragma unroll
+    for (int s = 0; s < FA_S; ++s) acc[s] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+    f32 m = -3.4e38f, sum = 0;                                     // running maximum (as a power of two) and sum of this lane's head
+    f32 top = 0;                                                   // the largest scale of a value so far (the same in the whole wave)
+    int ev = 0;                                                    // acc holds weights x scales x 2^ev x values
+    // The positions of a step: key row r is key i0 + r; value group q4 starts at key i0 + fa_col(n, 4 q4). Past the end:
+    // one of ours (the last key, the step's first group), whose score becomes -infinity and whose scale is taken as 0.
+    auto where = [&](int i0, u32& kp, u32 (&gp)[FA_OP / 4]) {
+        const u32 ki = (u32)(i0 + r) < (u32)(nk - 1) ? (u32)(i0 + r) : (u32)(nk - 1);   // past the end: the last key
+        kp = LIST ? *(const u32*)((const u8*)list + ki * 4u) : ki;
+#pragma unroll
+        for (int q4 = 0; q4 < FA_OP / 4; ++q4) { const int gi = i0 + fa_col(n, q4 * 4) < nk ? i0 + fa_col(n, q4 * 4) : i0; gp[q4] = LIST ? (u32)list[gi] : (u32)gi; }
+    };
+    u32 kp, gp[FA_OP / 4];
+    if (k0 < nk) where(k0, kp, gp);
+    // A key's bytes for this wave: the layer's place in the last block of positions, less whole blocks, plus what fits in 32 bits.
+    const u8* last = kq_block<KI8>(a.kv, a.layer, 0);
+    const u32 kat = (u32)(g * KQ_HEAD<KI8> + d0 + fa_col(n, 0)), sat = (u32)(g * KQ_HEAD<KI8> + AD + 2 * w);
+#if !RDNA4
+    // Which bytes of two registers make a pair of f16: a lane's own weights (f16 part, rest) and its twin's in the other half as
+    // the two keys of its row; of a group's four scales, the two of this half's keys.
+    const u32 pick = r < 8 ? (half ? 0x01000504u : 0x05040100u) : (half ? 0x03020706u : 0x07060302u);
+    const u32 pick2 = half ? 0x07060302u : 0x05040100u;
+#endif
+    for (int i0 = k0, st = 0; i0 < nk; i0 += 16, ++st) {
+        // this step's key of this lane: its bytes in this wave's 64 elements, and their scale
+        const u8* kblock = last - (u64)(kp / KV_POS) * (10ull * KQ_LAYER<KI8>);
+        const u32 kin = (kp % KV_POS) * (u32)(AK * KQ_HEAD<KI8>);
+        const u8* kr = kblock + (kin + kat);
+        Bytes kb[FA_S];
+#pragma unroll
+        for (int s = 0; s < FA_S; ++s) kb[s] = *(const Bytes*)(kr + s * 16);
+        const f32 ks = (f32)*(const f16*)(kblock + (kin + sat));
+        const u8* vh[FA_OP / 4];                                   // this head of each group of values
+#pragma unroll
+        for (int q4 = 0; q4 < FA_OP / 4; ++q4) vh[q4] = kq_v4<KI8>(a.kv, a.layer, gp[q4]) + g * (4 * KQ_HEAD<KI8>);
+        where(i0 + 16 < nk ? i0 + 16 : i0, kp, gp);              // the positions of the next step (after the last: unused)
+        f32x8 sc = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int s = 0; s < FA_S; ++s) sc = mmul(qo[s], i8_operand(kb[s]), sc);   // [row fa_row(n, i)][this lane's key]
+        // the values, asked for now: their wait overlaps the softmax. Element d0 + s2 * 16 + r at the four positions of a group
+        Bytes vb[FA_S];
+        f16x4 vd[FA_OP / 4];                                       // the groups' scales for this wave's elements
+#pragma unroll
+        for (int q4 = 0; q4 < FA_OP / 4; ++q4) {
+#pragma unroll
+            for (int s2 = 0; s2 < FA_S; ++s2) vb[s2].w[q4] = ((const u32*)vh[q4])[d0 + s2 * 16 + r];
+            vd[q4] = ((const f16x4*)(vh[q4] + 4 * AD))[w];
+        }
+        // every share times its key's scale, to where the lane of its row looks for it; a key past the end: -infinity (its
+        // share is a number, the first key's). Then all shares added in wave order
+        const bool ours = i0 + r < nk;
+        const f32 kso = ours ? ks : 0.0f, off = ours ? 0.0f : -__builtin_inff();
+#pragma unroll
+        for (int i = 0; i < 8; ++i) ex[st & 1][w][fa_row(n, i)][fa_slot(r)] = __builtin_fmaf(sc[i], kso, off);
+        barrier();
+        f32 s[8], mx = -__builtin_inff();
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {                              // key fa_row(n, i)
+            f32 h = ex[st & 1][0][r][half * 8 + i];
+#pragma unroll
+            for (int v = 1; v < FA_W; ++v) h += ex[st & 1][v][r][half * 8 + i];
+            s[i] = h + as_f32(xmask<8>(as_u32(h)));                // f16 part + rest (rows r and r ^ 8), still times the head's scale
+        }
+        const bool tail = i0 + 16 > nk;                            // the same in all lanes: only a part's last step
+#pragma unroll
+        for (int i = 0; i < 8; ++i) mx = __builtin_fmaxf(mx, s[i]);
+        mx = __builtin_fmaxf(mx, as_f32(swap16(as_u32(mx)))) * down;         // the other 8 keys; the head's scale undone
+        const f32 mn = __builtin_fmaxf(m, mx);
+        const f32 alpha = two_to(m - mn);
+        // the scales of the values of this lane's eight keys; keys past the end (also those past the token in its open group)
+        // count as 0, whatever lies there
+        f32 vs[8], vm = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+#if RDNA4
+            vs[i] = (f32)vd[i >> 2][i & 3];
+#else
+            if (i & 1) continue;                                   // keys 2i + half and 2i + 2 + half: one group
+            const u32x2 d = __builtin_bit_cast(u32x2, vd[i >> 1]);
+            const f16x2 two = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(d.y, d.x, pick2));
+            vs[i] = (f32)two.x; vs[i + 1] = (f32)two.y;
+#endif
+        }
+        if (tail) {
+            __asm__ volatile("");                                  // a branch, taken once per part: not eight choices in every step
+#pragma unroll
+            for (int i = 0; i < 8; ++i) if (i0 + fa_row(n, i) >= nk) vs[i] = 0.0f;
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) vm = __builtin_fmaxf(vm, vs[i]);
+        vm = __builtin_fmaxf(vm, as_f32(swap16(as_u32(vm))));                // all 16 keys: the same in every lane
+        int e2 = ev;
+        if (vm > top) { top = vm; e2 = 140 - (int)(as_u32(vm) >> 23); }      // top * 2^e2 in [2^13, 2^14)
+        const f32 pw = two_pow(e2);
+        f32 ps = 0;
+#if RDNA4
+        f16 pv[8];
+#else
+        u32x8 pairs;
+#endif
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const f32 p = two_to(__builtin_fmaf(s[i], down, -mn));   // a key past the end: 2^-infinity = 0
+            ps += p;
+            const f32 v = p * (vs[i] * pw);
+            const f16 hi = (f16)v, lo = (f16)(v - (f32)hi);
+#if RDNA4
+            pv[i] = r < 8 ? hi : lo;
+#else
+            const u32 mine = __builtin_bit_cast(u32, (f16x2){hi, lo});
+            pairs[i] = __builtin_amdgcn_perm(swap16(mine), mine, pick);   // keys 2i and 2i + 1: this half's and the other's
+#endif
+        }
+        ps = ps + as_f32(swap16(as_u32(ps)));
+        sum = sum * alpha + ps;
+        m = mn;
+        // weights as matrix rows (row r, columns = keys)
+#if RDNA4
+        Operand po;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) po[j] = pv[j];               // fa_col(n, j) == fa_row(n, j)
+#else
+        const Operand po = __builtin_bit_cast(Operand, pairs);     // key 2i lies in the first half of the wave
+#endif
+        // earlier sums to the new maximum and the new power of two
+        if (e2 != ev || __builtin_amdgcn_ballot_w32(alpha != 1.0f) != 0) {
+            f32 al[8];
+#pragma unroll
+            for (int h = 0; h < 8; ++h) al[h] = lane_f32(alpha, h);    // lane h holds head h
+            const f32 mv = two_pow(e2 - ev);
+#pragma unroll
+            for (int s2 = 0; s2 < FA_S; ++s2)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+#if RDNA4
+                    acc[s2][i] *= al[i] * mv;
+#else
+                    acc[s2][i] *= (half ? al[(2 * i + 1) & 7] : al[(2 * i) & 7]) * mv;
+#endif
+                }
+        }
+        ev = e2;
+        // values: matrix row d is element d0 + s * 16 + d, columns = keys, the groups side by side
+#pragma unroll
+        for (int s2 = 0; s2 < FA_S; ++s2) acc[s2] = mmul(po, i8_operand(vb[s2]), acc[s2]);   // [row][element]
+    }
+    // this part: f16 part + rest of each head's row, times 2^14 as in p_flash, and the head's maximum and sum; an
+    // empty part (k0 >= all) leaves zeros and a maximum that weighs nothing
+    if (w == 0 && n < 8) { a.dots[(at + n) * 2] = m; a.dots[(at + n) * 2 + 1] = sum; }   // lane n holds head n
+    const f32 back = two_pow(14 - ev);
+#pragma unroll
+    for (int s2 = 0; s2 < FA_S; ++s2) {
+        const int d = d0 + s2 * 16 + r;
+#if RDNA4
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const f32 o = (acc[s2][i] + as_f32(swap16(as_u32(acc[s2][i])))) * back;   // half 0 holds rows 0-7, half 1 rows 8-15
+            if (half == 0) a.part[(at + i) * AD + d] = o;
+        }
+#else
+#pragma unroll
+        for (int i = 0; i < 4; ++i) a.part[(at + 2 * i + half) * AD + d] = (acc[s2][i] + acc[s2][i + 4]) * back;   // rows 2i + half, 2i + 8 + half
+#endif
+    }
+}
+KERNEL WG(32 * FA_W) void p_int8(AttnArgs a) { flash8<false>(a); }       // every position so far
+KERNEL WG(32 * FA_W) void p_int8_list(AttnArgs a) { flash8<true>(a); }   // the positions in a.list
+// The parts of p_int8, as p_flash_sum joins those of p_flash: their maxima are powers of two here.
+KERNEL WG(256) void p_int8_sum(AttnArgs a) {
+    const int h = gid(), t = gidy(), d = tid();
+    const i64 at = (i64)t * FA_SPLIT * AH + h;
+    f32 mx = -3.4e38f;
+#pragma unroll
+    for (int s = 0; s < FA_SPLIT; ++s) mx = __builtin_fmaxf(mx, a.dots[(at + s * AH) * 2]);
+    f32 sum = 0, o = 0;
+#pragma unroll
+    for (int s = 0; s < FA_SPLIT; ++s) {
+        const f32 w = two_to(a.dots[(at + s * AH) * 2] - mx);
+        sum += w * a.dots[(at + s * AH) * 2 + 1];
+        o += w * a.part[(at + s * AH) * AD + d];
+    }
+    const f16* x = (const f16*)a.x + (i64)t * ADIM;
+    ((f16*)a.y)[((i64)t * AH + h) * AD + d] = (f16)(o * (1.0f / 16384.0f) / sum * sigmoid((f32)x[h * 512 + 256 + d]));
+}
 // ================================================================ draft head
 // Its input: for every stream, the embedding of a token next to the model's own residual stream for the token before it, both
 // normalized. y [pair * 4 + stream][4096]. One group per pair.

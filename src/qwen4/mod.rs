@@ -5,7 +5,7 @@ pub mod chat;
 pub mod experts;
 pub mod eyes;
 pub mod kq;
-pub mod kv4;
+pub mod kvq;
 pub mod maths;
 pub mod model;
 pub mod nv;

@@ -4,7 +4,7 @@
 // A block: mix the four streams into one vector, linear attention or attention, add the result back to the streams, mix again,
 // experts, add. Adding back and the next mixer's normalization are one kernel ("enter").
 
-use super::kv4;
+use super::kvq;
 use crate::picture::Places;
 const KX: usize = 8;
 const LOW: usize = 256; // a mixer's narrow middle
@@ -31,7 +31,7 @@ const KEYS: usize = 2304; // room for their positions and the open block
 const KV_LAYER: usize = KV_POS * 2 * (4 * 256 + 128 + 32); // keys and values as f16: the draft head's always are
 const KV_BLOCK: usize = ATTN * KV_LAYER;
 /// Bytes of a block of 4096 positions of the model's context.
-fn kv_block(kv: Kv) -> Result<usize, String> { Ok(ATTN * KV_POS * kv4::per_position(kv)) }
+fn kv_block(kv: Kv) -> Result<usize, String> { Ok(ATTN * KV_POS * kvq::per_position(kv)) }
 const VT: usize = 4; // most tokens in one decode pass: one real token and the guesses
 const DRAFTS: usize = 3; // guesses in a row from the draft head
 const SEEN: usize = 2048; // pairs the draft head attends to; kernels know this number too
@@ -76,17 +76,19 @@ kernels! {
     p_mix_q8 m_join m_join_many m_cast m_prep m_prep_many m_sum m_pick d_stamp v_put
     d_attn_prep_n p_attn_prep_n a_dot_n a_val_n p_flash_n p_flash_list_n p_attn_exact_n
     d_attn_prep_q p_attn_prep_q a_dot_q a_val_q p_flash_q p_flash_list_q p_attn_exact_q p_idx_score4
+    d_attn_prep_i p_attn_prep_i a_dot_i a_val_i p_int8 p_int8_list p_int8_sum p_attn_exact_i p_idx_score8
 }
 /// The attention kernels that read or write keys and values: one set for each way of keeping them (--kv). The draft head's own
 /// are always f16.
-#[derive(Clone, Copy)] struct Look { d_prep: Kernel, p_prep: Kernel, dot: Kernel, val: Kernel, flash: Kernel, flash_list: Kernel, exact: Kernel, d_score: [Kernel; VT], p_score: Kernel }
+#[derive(Clone, Copy)] struct Look { d_prep: Kernel, p_prep: Kernel, dot: Kernel, val: Kernel, flash: Kernel, flash_list: Kernel, flash_sum: Kernel, exact: Kernel, d_score: [Kernel; VT], p_score: Kernel }
 impl Engine {
     fn look(&self) -> Look {
         let (k, kt) = (self.k, self.kt);
         match self.opt.kv {
-            Kv::F16 => Look { d_prep: k.d_attn_prep, p_prep: k.p_attn_prep, dot: k.a_dot, val: k.a_val, flash: k.p_flash, flash_list: k.p_flash_list, exact: k.p_attn_exact, d_score: kt.d_idx_score, p_score: k.p_idx_score },
-            Kv::Nvfp4 => Look { d_prep: k.d_attn_prep_n, p_prep: k.p_attn_prep_n, dot: k.a_dot_n, val: k.a_val_n, flash: k.p_flash_n, flash_list: k.p_flash_list_n, exact: k.p_attn_exact_n, d_score: kt.d_idx_score4, p_score: k.p_idx_score4 },
-            Kv::Q4 => Look { d_prep: k.d_attn_prep_q, p_prep: k.p_attn_prep_q, dot: k.a_dot_q, val: k.a_val_q, flash: k.p_flash_q, flash_list: k.p_flash_list_q, exact: k.p_attn_exact_q, d_score: kt.d_idx_score4, p_score: k.p_idx_score4 },
+            Kv::F16 => Look { d_prep: k.d_attn_prep, p_prep: k.p_attn_prep, dot: k.a_dot, val: k.a_val, flash: k.p_flash, flash_list: k.p_flash_list, flash_sum: k.p_flash_sum, exact: k.p_attn_exact, d_score: kt.d_idx_score, p_score: k.p_idx_score },
+            Kv::Nvfp4 => Look { d_prep: k.d_attn_prep_n, p_prep: k.p_attn_prep_n, dot: k.a_dot_n, val: k.a_val_n, flash: k.p_flash_n, flash_list: k.p_flash_list_n, flash_sum: k.p_flash_sum, exact: k.p_attn_exact_n, d_score: kt.d_idx_score4, p_score: k.p_idx_score4 },
+            Kv::Q4 => Look { d_prep: k.d_attn_prep_q, p_prep: k.p_attn_prep_q, dot: k.a_dot_q, val: k.a_val_q, flash: k.p_flash_q, flash_list: k.p_flash_list_q, flash_sum: k.p_flash_sum, exact: k.p_attn_exact_q, d_score: kt.d_idx_score4, p_score: k.p_idx_score4 },
+            Kv::Int8 => Look { d_prep: k.d_attn_prep_i, p_prep: k.p_attn_prep_i, dot: k.a_dot_i, val: k.a_val_i, flash: k.p_int8, flash_list: k.p_int8_list, flash_sum: k.p_int8_sum, exact: k.p_attn_exact_i, d_score: kt.d_idx_score8, p_score: k.p_idx_score8 },
         }
     }
 }
@@ -115,15 +117,16 @@ pub fn attn_test(pos: usize, t: usize, chosen: bool, kind: Kv) -> Result<(), Str
     const AD: usize = 256;
     if pos + t > KV_POS { return Err(format!("attn-test: positions up to {KV_POS}")); }
     let module = Module::load(code())?;
-    // --kv nvfp4 or q4_0: the kernels for keys and values at 4 bits, on what the made-up ones are rounded to (see kv4.rs)
-    let of = ["", "_n", "_q"][kind as usize];
-    let k: Vec<_> = [if chosen { "p_flash_list" } else { "p_flash" }, "a_dot", "", "a_val", "", "", "p_attn_exact"].iter().zip(["", "", "a_soft", "", "p_attn_sum", "p_flash_sum", ""]).map(|(n, same)| module.get(&if n.is_empty() { same.to_string() } else { format!("{n}{of}") })).collect();
+    // --kv int8, nvfp4 or q4_0: the kernels for keys and values at 8 or 4 bits, on what the made-up ones are rounded to (see kvq.rs)
+    let of = ["", "_n", "_q", "_i"][kind as usize];
+    let units = match (kind, chosen) { (Kv::Int8, true) => "p_int8_list", (Kv::Int8, false) => "p_int8", (_, true) => "p_flash_list", (_, false) => "p_flash" };
+    let k: Vec<_> = [units, "a_dot", "", "a_val", "", "", "p_attn_exact"].iter().zip(["", "", "a_soft", "", "p_attn_sum", if kind == Kv::Int8 { "p_int8_sum" } else { "p_flash_sum" }, ""]).map(|(n, same)| module.get(&if n.is_empty() { same.to_string() } else if n.starts_with("p_int8") { n.to_string() } else { format!("{n}{of}") })).collect();
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
     let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; ((seed >> 40) as f32 / 16777216.0) * 2.0 - 1.0 };
     // one KV block, layer 0: keys [pos][2 x 256], values in groups of four positions [pos / 4][2 x 256][4]; the rest NaN
     let top = pos + t;
     let outliers = std::env::var_os("PYROCLAST_ATTN_OUTLIERS").is_some();
-    let (per, kvb) = (kv4::per_position(kind), kv_block(kind)?);
+    let (per, kvb, head) = (kvq::per_position(kind), kv_block(kind)?, kvq::head(kind));
     let mut kv = vec![0x7E00u16; KV_POS * per / 2];
     if kind != Kv::F16 { kv.fill(0xFFFF); } // scales that are no numbers
     let (mut kk, mut vv) = (vec![0f32; top * 512], vec![0f32; top * 512]);
@@ -137,12 +140,12 @@ pub fn attn_test(pos: usize, t: usize, chosen: bool, kind: Kv) -> Result<(), Str
         }
         if kind != Kv::F16 {
             let bytes = unsafe { std::slice::from_raw_parts_mut(kv.as_mut_ptr() as *mut u8, kv.len() * 2) };
-            let (keys, values) = bytes.split_at_mut(KV_POS * 2 * kv4::HEAD);
+            let (keys, values) = bytes.split_at_mut(KV_POS * 2 * head);
             for h in 0..2 {
-                let (x, k, v) = (p * 512 + h * AD, &mut keys[(p * 2 + h) * kv4::HEAD..][..kv4::HEAD], &mut values[(p / 4 * 2 + h) * 4 * kv4::HEAD..][..4 * kv4::HEAD]);
-                kv4::put_key(kind, &kk[x..x + AD], k);
-                kv4::put_values(kind, &vv[x..x + AD], v, p % 4);
-                for e in 0..AD { (kk[x + e], vv[x + e]) = (kv4::key(kind, k, e), kv4::values(kind, v, e, p % 4)); }
+                let (x, k, v) = (p * 512 + h * AD, &mut keys[(p * 2 + h) * head..][..head], &mut values[(p / 4 * 2 + h) * 4 * head..][..4 * head]);
+                kvq::put_key(kind, &kk[x..x + AD], k);
+                kvq::put_values(kind, &vv[x..x + AD], v, p % 4);
+                for e in 0..AD { (kk[x + e], vv[x + e]) = (kvq::key(kind, k, e), kvq::values(kind, v, e, p % 4)); }
             }
         }
     }
@@ -189,7 +192,8 @@ pub fn attn_test(pos: usize, t: usize, chosen: bool, kind: Kv) -> Result<(), Str
     let (mut y, mut y2) = (vec![0u16; t * 16 * AD], vec![0u16; t * 16 * AD]);
     s.copy_d2h(y.as_mut_ptr() as _, dy, y.len() * 2);
     s.copy_d2h(y2.as_mut_ptr() as _, dy2, y2.len() * 2);
-    // the FP32 sums before the f16 output, joined here in f64: p_flash's parts, and the old kernels' chunks of weights x values
+    // the FP32 sums before the f16 output, joined here in f64: p_flash's parts (p_int8's maxima are powers of two), and the old
+    // kernels' chunks of weights x values
     let chunks = KEYS / 64;
     let (mut ml, mut parts, mut old_parts) = (vec![0f32; t * FA_SPLIT as usize * 16 * 2], vec![0f32; t * FA_SPLIT as usize * 16 * AD], vec![0f32; t * chunks * 16 * AD]);
     s.launch(k[0], (2 * FA_SPLIT, t as u32), 64 * 2, &a);
@@ -202,7 +206,7 @@ pub fn attn_test(pos: usize, t: usize, chosen: bool, kind: Kv) -> Result<(), Str
     let inner = |tt: usize, h: usize, d: usize| -> (f64, f64) {
         let mx = (0..fs).map(|p| ml[((tt * fs + p) * 16 + h) * 2] as f64).fold(f64::MIN, f64::max);
         let (mut num, mut den) = (0f64, 0f64);
-        for p in 0..fs { let i = (tt * fs + p) * 16 + h; let w = (ml[i * 2] as f64 - mx).exp(); den += w * ml[i * 2 + 1] as f64; num += w * parts[i * AD + d] as f64; }
+        for p in 0..fs { let i = (tt * fs + p) * 16 + h; let w = if kind == Kv::Int8 { (ml[i * 2] as f64 - mx).exp2() } else { (ml[i * 2] as f64 - mx).exp() }; den += w * ml[i * 2 + 1] as f64; num += w * parts[i * AD + d] as f64; }
         let used = keys[tt].len().div_ceil(64);
         (num / 16384.0 / den, (0..used).map(|c| old_parts[((tt * chunks + c) * 16 + h) * AD + d] as f64).sum())
     };
@@ -260,8 +264,8 @@ pub fn attn_test(pos: usize, t: usize, chosen: bool, kind: Kv) -> Result<(), Str
     Ok(())
 }
 
-/// `pyroclast kv-test [T]`: what the kernels write as keys and values at 4 bits (--kv nvfp4, q4_0), for T made-up tokens without
-/// the model. It must be, to the last bit, what kv4.rs makes of the keys and values that the f16 kernels write for the same
+/// `pyroclast kv-test [T]`: what the kernels write as keys and values at 8 or 4 bits (--kv int8, nvfp4, q4_0), for T made-up tokens
+/// without the model. It must be, to the last bit, what kvq.rs makes of the keys and values that the f16 kernels write for the same
 /// tokens, with the indexer's keys the same and nothing else touched. Decode's kernel (FP32 in) and the prompts' (f16 in), in two
 /// passes that split a group of four positions.
 pub fn kv_test(t: usize) -> Result<(), String> {
@@ -286,11 +290,11 @@ pub fn kv_test(t: usize) -> Result<(), String> {
     for (path, input, width) in [("decode", dx, 4), ("prompts", dxh, 2)] {
         // one layer's block as the kernel leaves it; what it does not write stays 0xA5
         let run = |kind: Kv| {
-            let (per, kvb) = (kv4::per_position(kind), kv_block(kind).unwrap());
+            let (per, kvb) = (kvq::per_position(kind), kv_block(kind).unwrap());
             let block = hip::malloc(kvb);
             let mut out = vec![0xA5u8; KV_POS * per];
             s.copy_h2d(block, out.as_ptr(), out.len());
-            let k = module.get(&format!("{}_attn_prep{}", &path[..1], ["", "_n", "_q"][kind as usize]));
+            let k = module.get(&format!("{}_attn_prep{}", &path[..1], ["", "_n", "_q", "_i"][kind as usize]));
             for (from, n) in [(0, first), (first, t - first)] {
                 s.launch(k, (23, n as u32), 256, &AttnA { x: input + (from * ADIM * width) as Ptr, kv: block + kvb as Ptr, q: dq, iq: diq, nq: dw, nk: dw + (AD * 4) as Ptr, niq: dw + (2 * AD * 4) as Ptr, nik: dw + ((2 * AD + 128) * 4) as Ptr, rot: drot,
                     y: 0, score: 0, blocks: 0, list: 0, dots: 0, part: 0, layer: 0, pos: (pos + from) as i32, t: n as i32, chunk: 32, stride: 1, eps: 1e-6, placed: 0, shift: 0, place: 0 });
@@ -302,28 +306,28 @@ pub fn kv_test(t: usize) -> Result<(), String> {
         };
         let f = run(Kv::F16);
         let half = |at: usize| f16_to_f32(u16::from_le_bytes([f[at], f[at + 1]]));
-        for kind in [Kv::Nvfp4, Kv::Q4] {
-            let got = run(kind);
+        for kind in [Kv::Int8, Kv::Nvfp4, Kv::Q4] {
+            let (got, head) = (run(kind), kvq::head(kind));
             let mut want = vec![0xA5u8; got.len()];
-            let (kv, idx) = want.split_at_mut(KV_POS * 4 * kv4::HEAD);
-            let (keys, values) = kv.split_at_mut(KV_POS * 2 * kv4::HEAD);
+            let (kv, idx) = want.split_at_mut(KV_POS * 4 * head);
+            let (keys, values) = kv.split_at_mut(KV_POS * 2 * head);
             let (mut worst, mut size) = ([0f64; 2], [0f64; 2]);
             for p in pos..pos + t {
                 for h in 0..2 {
                     let k: Vec<f32> = (0..AD).map(|e| half((p * 512 + h * AD + e) * 2)).collect();
                     let v: Vec<f32> = (0..AD).map(|e| half(KV_POS * 1024 + (p / 4 * 2048 + (h * AD + e) * 4 + p % 4) * 2)).collect();
-                    let (kr, vr) = (&mut keys[(p * 2 + h) * kv4::HEAD..][..kv4::HEAD], &mut values[(p / 4 * 2 + h) * 4 * kv4::HEAD..][..4 * kv4::HEAD]);
-                    kv4::put_key(kind, &k, kr);
-                    kv4::put_values(kind, &v, vr, p % 4);
+                    let (kr, vr) = (&mut keys[(p * 2 + h) * head..][..head], &mut values[(p / 4 * 2 + h) * 4 * head..][..4 * head]);
+                    kvq::put_key(kind, &k, kr);
+                    kvq::put_values(kind, &v, vr, p % 4);
                     for e in 0..AD {
-                        for (i, (a, b)) in [(k[e], kv4::key(kind, kr, e)), (v[e], kv4::values(kind, vr, e, p % 4))].into_iter().enumerate() { worst[i] += ((a - b) as f64).powi(2); size[i] += (a as f64).powi(2); }
+                        for (i, (a, b)) in [(k[e], kvq::key(kind, kr, e)), (v[e], kvq::values(kind, vr, e, p % 4))].into_iter().enumerate() { worst[i] += ((a - b) as f64).powi(2); size[i] += (a as f64).powi(2); }
                     }
                 }
             }
             idx.copy_from_slice(&f[KV_POS * 2048..]); // the indexer's keys: the same bytes, in the same order
             let wrong = want.iter().zip(&got).filter(|(a, b)| a != b).count();
             let at = want.iter().zip(&got).position(|(a, b)| a != b);
-            println!("  {path}, {}: {wrong} of {} bytes differ from kv4.rs{}; on these numbers keys are off by {:.1} %, values by {:.1} % of their size", kind.name(), got.len(),
+            println!("  {path}, {}: {wrong} of {} bytes differ from kvq.rs{}; on these numbers keys are off by {:.1} %, values by {:.1} % of their size", kind.name(), got.len(),
                 at.map_or(String::new(), |a| format!(" (the first at {a}: {:#04x}, not {:#04x})", got[a], want[a])), (worst[0] / size[0]).sqrt() * 100.0, (worst[1] / size[1]).sqrt() * 100.0);
             failed |= wrong > 0;
         }
@@ -761,7 +765,7 @@ static STAMP_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 fn stamps() -> Option<usize> { *STAMPS.get_or_init(|| std::env::var("PYROCLAST_STAMPS").ok().map(|_| hip::host_alloc(1 << 20, true) as usize)) }
 const PHASES: [&str; 8] = ["mixers (enter, mix, linear attn / attn, n-grams)", "router + route + copy", "shared expert", "waiting for the CPU's lists", "experts in VRAM", "experts fetched ahead", "experts streamed now", "enter after experts"];
 // Decode kernels that exist once per number of tokens in the pass; index with T - 1.
-batch_kernels! { d_mul_2048 d_mul_4096 d_mulq_4096 d_head d_head6 d_low d_lowh d_lin d_proj d_mix d_mix_head d_ffn_a d_ffn2 d_idx_score d_idx_score4 }
+batch_kernels! { d_mul_2048 d_mul_4096 d_mulq_4096 d_head d_head6 d_low d_lowh d_lin d_proj d_mix d_mix_head d_ffn_a d_ffn2 d_idx_score d_idx_score4 d_idx_score8 }
 
 /// VRAM scratch. The fixed one is just large enough for decode; while a prompt is read, a large one takes the place of
 /// some experts (see `room`).
@@ -901,9 +905,9 @@ impl Engine {
     }
     /// Keys, softmax and values of a prompt's tokens on the matrix units: per token, key head and part of the keys, then the parts joined.
     fn flash(&self, t: &AttnA) {
-        let (k, lk, s, c) = (self.k, self.look(), self.main, t.t as u32);
+        let (lk, s, c) = (self.look(), self.main, t.t as u32);
         s.launch(if t.list != 0 { lk.flash_list } else { lk.flash }, (2 * FA_SPLIT, c), 128, t);
-        s.launch(k.p_flash_sum, (16, c), 256, t);
+        s.launch(lk.flash_sum, (16, c), 256, t);
     }
     /// With more than BEST blocks behind them, the tokens of `t` choose theirs (positions to sc.list). Returns the most keys a token has.
     fn choose(&self, t: &mut AttnA, per: usize, score: impl Fn(&AttnA, u32)) -> usize {
@@ -1416,7 +1420,7 @@ impl Engine {
         let mut worst = 0f32;
         for j in (0..nb).step_by((nb / 400).max(1)) {
             // the blocks' keys are the last part of a layer, however keys and values are kept
-            let at = self.kv_end - ((j * 4 / KV_POS + 1) * self.kvb) as Ptr + (a.layer * (self.kvb / ATTN) + KV_POS * (kv4::per_position(self.opt.kv) - 64) + j % (KV_POS / 4) * 256) as Ptr;
+            let at = self.kv_end - ((j * 4 / KV_POS + 1) * self.kvb) as Ptr + (a.layer * (self.kvb / ATTN) + KV_POS * (kvq::per_position(self.opt.kv) - 64) + j % (KV_POS / 4) * 256) as Ptr;
             let k: Vec<f32> = get(at, 256).iter().flat_map(|&x| [x as u16, (x >> 16) as u16]).map(crate::gguf::f16_to_f32).collect();
             let s: f32 = (0..4).map(|h| (0..128).map(|i| q[h * 128 + i] * k[i]).sum::<f32>().max(0.0)).sum();
             worst = worst.max((s - score[j]).abs());

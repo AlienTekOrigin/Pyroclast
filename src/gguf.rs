@@ -30,16 +30,19 @@ pub const Q6_K: u32 = 14;
 pub const IQ4_NL: u32 = 20;
 pub const BF16: u32 = 30;
 pub const MXFP4: u32 = 39;
+pub const NVFP4: u32 = 40; // 64 weights: four scales, then 4 bits each
+pub const F8: u32 = 43; // FP8 (E4M3), a byte per number
 
 impl Tensor {
     pub fn count(&self) -> usize { self.dims.iter().product() }
     /// Bytes of `n` consecutive elements (a multiple of the block size).
     pub fn bytes_of(&self, n: usize) -> usize {
-        match self.ty { F32 => n * 4, F16 | BF16 => n * 2, Q8_0 => n / 32 * 34, MXFP4 => n / 32 * 17, Q4_K => n / 256 * 144, Q5_K => n / 256 * 176, Q6_K => n / 256 * 210, IQ4_NL => n / 32 * 18, t => panic!("{}: tensor type {t} is not supported", self.name) }
+        match self.ty { F32 => n * 4, F16 | BF16 => n * 2, Q8_0 => n / 32 * 34, MXFP4 => n / 32 * 17, NVFP4 => n / 64 * 36, F8 => n, Q4_K => n / 256 * 144, Q5_K => n / 256 * 176, Q6_K => n / 256 * 210, IQ4_NL => n / 32 * 18, t => panic!("{}: tensor type {t} is not supported", self.name) }
     }
 }
 
-pub struct Gguf { pub meta: HashMap<String, Value>, pub tensors: HashMap<String, Tensor>, files: Vec<File>, pub dir: PathBuf }
+pub struct Gguf { pub meta: HashMap<String, Value>, pub tensors: HashMap<String, Tensor>, files: Vec<File>, pub dir: PathBuf, /// what it was opened with
+    pub path: PathBuf }
 
 struct Rd(BufReader<File>);
 impl Rd {
@@ -100,7 +103,7 @@ fn shards(path: &Path) -> Result<Vec<PathBuf>, String> {
 impl Gguf {
     pub fn open(path: &Path) -> Result<Gguf, String> {
         let list = shards(path)?;
-        let mut g = Gguf { meta: HashMap::new(), tensors: HashMap::new(), files: vec![], dir: list[0].parent().unwrap().into() };
+        let mut g = Gguf { meta: HashMap::new(), tensors: HashMap::new(), files: vec![], dir: list[0].parent().unwrap().into(), path: path.into() };
         for (fi, p) in list.iter().enumerate() {
             let f = File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
             let size = f.metadata().map_err(|e| e.to_string())?.len();
@@ -155,7 +158,7 @@ impl Gguf {
         }
         Ok(&buf.slice()[skip..skip + len])
     }
-    /// A small tensor as f32 (F32 or F16).
+    /// A small tensor as f32 (F32, F16 or BF16).
     pub fn floats(&self, name: &str) -> Result<Vec<f32>, String> {
         let t = self.tensor(name)?;
         let mut b = Aligned::new();
@@ -163,6 +166,7 @@ impl Gguf {
         Ok(match t.ty {
             F32 => d.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
             F16 => d.chunks_exact(2).map(|c| f16_to_f32(u16::from_le_bytes(c.try_into().unwrap()))).collect(),
+            BF16 => d.chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes(c.try_into().unwrap()) as u32) << 16)).collect(),
             t => return Err(format!("{name}: expected floats, found type {t}")),
         })
     }

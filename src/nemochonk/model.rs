@@ -236,6 +236,10 @@ impl Model {
     pub fn cost(&self) -> (f64, f64) { super::experts::COST }
     pub fn weights(&self, id: usize) -> *const u8 { self.expert(id) }
     pub fn expert(&self, id: usize) -> *const u8 { unsafe { self.experts.add(id * SLOT) } }
+    /// All experts of this model are in RAM from the start (what the engine asks about files that go to VRAM first, see qwen4).
+    pub fn late(&self) -> bool { false }
+    pub fn in_ram(&self, _id: usize) -> bool { true }
+    pub fn settle(&mut self, _ram: &[bool], _slot: &(dyn Fn(usize) -> crate::hip::Ptr + Sync)) -> Result<(), String> { Ok(()) }
 }
 
 impl Draft {

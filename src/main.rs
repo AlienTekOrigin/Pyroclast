@@ -39,6 +39,7 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B or Qwen4 35B-A3B on this PC,
 Common: --model nemochonk|qwen4|DIR  --ctx 524288  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16  --guess 3 (tokens guessed per pass, 0 = off)  --draft DIR|off (draft head)
         --gpu N (which graphics card, if there are several)  --card GIB (use no more VRAM than a card of this size has)
         --threads N (default: the processor's cores, at most 16)  --simd avx2|avx512 (default: the best the processor has)
+        --ram GIB (files with NVFP4 experts: RAM for experts, which can then leave VRAM; the others stay in VRAM for good)
 Sampling: --n 2048  --temp 0.7  --top-p 0.95  --min-p 0.005  --top-k 0  --seed N  --repeat 1.0 --window 64  --frequency 0  --presence 0";
 
 pub struct Args { pub pos: Vec<String>, opt: HashMap<String, String> }
@@ -128,7 +129,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     eprintln!("  weights loaded after {:.1} s ({:.2} GiB in VRAM)", t0.elapsed().as_secs_f32(), vram as f64 / (1u64 << 30) as f64);
     let opt = Options {
         chunk: a.num("chunk", 16384usize)?.clamp(256, 16384).next_multiple_of(128), reserve, card: (card * (1u64 << 30) as f64) as usize, threads: a.num("threads", if cpu::cores().is_empty() { 16 } else { cpu::cores().len() })?.clamp(1, 16), ctx: a.num("ctx", 524288)?,
-        swaps: a.num("swaps", 16)?, guess: a.num("guess", 3)?, copy: a.num("copy", 7)?, bar: a.num("bar", 0.35)?, memory: a.num("memory", 160.0)?, checkpoints: a.num("checkpoints", 16)?, park: (a.num("park", 8.0f64)? * (1u64 << 30) as f64) as usize, profile: Some(g.dir.join(if qwen { "qwen4.eprof" } else { "nemochonk.eprof" })),
+        swaps: a.num("swaps", 16)?, guess: a.num("guess", 3)?, copy: a.num("copy", 7)?, bar: a.num("bar", 0.35)?, memory: a.num("memory", 160.0)?, checkpoints: a.num("checkpoints", 16)?, park: (a.num("park", 8.0f64)? * (1u64 << 30) as f64) as usize, ram: a.str("ram").map(|_| a.num("ram", 0.0f64)).transpose()?, profile: Some(g.dir.join(if qwen { "qwen4.eprof" } else { "nemochonk.eprof" })),
     };
     let chunk = opt.chunk;
     let mut e: Box<dyn Engine> = match m { Loaded::N(m) => Box::new(nemochonk::engine::Engine::new(m, opt)?), Loaded::Q(m) => Box::new(qwen4::engine::Engine::new(m, opt)?) };
@@ -457,6 +458,7 @@ fn main() {
         Some("low-test") => { hip::init(gpu_wanted(&a)?)?; qwen4::engine::low_test(a.pos.get(1).and_then(|n| n.parse().ok()).unwrap_or(200)) }
         Some("choose-test") => { hip::init(gpu_wanted(&a)?)?; qwen4::engine::choose_test() }
         Some("kq-test") => { hip::init(gpu_wanted(&a)?)?; qwen4::engine::kq_test() }
+        Some("nv-test") => { hip::init(gpu_wanted(&a)?)?; qwen4::engine::nv_test() }
         Some("gdn-test") => { hip::init(gpu_wanted(&a)?)?; qwen4::engine::gdn_test(a.pos.get(1).and_then(|n| n.parse().ok()).unwrap_or(37)) }
         Some("tokens") => {
             let tk = tok::Tokenizer::load(&gguf::Gguf::open(&model_dir(&a)?)?)?;

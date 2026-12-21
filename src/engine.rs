@@ -1,4 +1,6 @@
 // The engine: one sequence, one GPU, all experts in RAM and the busiest ones also in VRAM.
+// A file whose experts go to VRAM first (Qwen4 with NVFP4 experts, for PCs with little RAM) has only as many of them in RAM as
+// there is room for; the others are in VRAM for good ("pinned"), at the start of the arena, and nothing ever moves them.
 //
 // Decode: whole tokens are queued ahead of the GPU. The GPU picks its experts, finds them in its own residency table and
 // mails the CPU only the ones that are not in VRAM; a service thread answers through page-locked memory.
@@ -54,7 +56,7 @@ macro_rules! batch_kernels { ($($n:ident)*) => { #[derive(Clone, Copy)] struct B
 /// Which experts are in VRAM, and how busy every expert has been lately.
 struct Cache {
     table: Vec<i32>, // expert -> slot or -1 (what the GPU's table will say once the queue has run)
-    slots: Vec<i32>, // slot -> expert, -1 empty, -2 staging
+    slots: Vec<i32>, // slot -> expert, -1 empty, -2 staging, -3 on its way, PINNED
     heat: Vec<f32>,  // share of recent tokens that used the expert
     prior: Vec<f32>,
     stage: Vec<Vec<u32>>,
@@ -62,12 +64,13 @@ struct Cache {
     ahead: Vec<u32>, // slots for experts of the next layer of a prompt, fetched before anyone asked for them
 }
 const PRIOR: f32 = 0.15;
+const PINNED: i32 = -4; // a slot whose expert is nowhere else: the table has it from the start, and it never changes
 impl Cache {
     fn score(&self, e: usize) -> f32 { self.heat[e] + PRIOR * self.prior[e] }
     fn coldest(&self, below: usize) -> Option<(usize, f32)> {
         let mut best: Option<(usize, f32)> = None;
         for (s, &e) in self.slots[..below].iter().enumerate() {
-            if e == -2 { continue; }
+            if e == -2 || e == PINNED { continue; }
             let v = if e < 0 { -1.0 } else { self.score(e as usize) };
             if best.is_none_or(|b| v < b.1) { best = Some((s, v)); }
         }
@@ -79,7 +82,7 @@ impl Cache {
     /// What may go while a prompt is read. Not the draft head's experts: nothing uses them then, so they only look idle.
     fn idlest(&self) -> Option<(usize, f32)> { self.resident().min_by(|a, b| a.1.total_cmp(&b.1)) }
     fn resident(&self) -> impl Iterator<Item = (usize, f32)> + '_ {
-        self.slots.iter().enumerate().filter(|x| *x.1 != -2 && *x.1 < (MOE * EXPERTS) as i32).map(|(s, &e)| (s, if e < 0 { -1.0 } else { self.score(e as usize) }))
+        self.slots.iter().enumerate().filter(|x| *x.1 != -2 && *x.1 != PINNED && *x.1 < (MOE * EXPERTS) as i32).map(|(s, &e)| (s, if e < 0 { -1.0 } else { self.score(e as usize) }))
     }
 }
 
@@ -160,6 +163,7 @@ pub struct Engine {
     kv_end: Ptr,
     table: Ptr,
     n_slots: usize,
+    pinned: usize,       // the first so many slots hold experts that are in VRAM only
     state: [Ptr; RING],
     ring: usize, // the state after `tokens`
     tokens: Vec<u32>,
@@ -255,11 +259,30 @@ impl Engine {
         let reserve = (opt.reserve * (1u64 << 30) as f64) as usize;
         let room = total.saturating_sub(reserve + m.vram + v.total);
         let arena_len = room & !((2 << 20) - 1);
+        // Experts that are still in the file: as many as there is RAM for can come and go like those of other files. The others
+        // go to VRAM for good, and what is left of the arena is what the rest of this function calls `free`.
+        let (mut m, g) = (m, (1u64 << 30) as f64);
+        let all = (MOE + m.draft.is_some() as usize) * EXPERTS;
+        let movable = if m.late() {
+            let avail = crate::mem::available();
+            opt.park = opt.park.min(avail / 8);
+            // besides the experts: the engine's own buffers and the system's needs, checkpoints, conversations set aside
+            let spare = avail.saturating_sub((5 << 30) / 2 + opt.checkpoints * STATE + opt.park);
+            let ram = opt.ram.map_or(spare, |r| (r * g) as usize);
+            eprintln!("  {:.1} GiB of RAM is free, {:.1} of it for experts{}", avail as f64 / g, ram as f64 / g, if opt.ram.is_some() { " (--ram)" } else { "" });
+            (ram / m.slot()).min(all)
+        } else { all };
+        let pinned = if m.late() { all - movable } else { 0 };
+        let free = arena_len.saturating_sub(pinned * m.slot());
         // Big chunks read fastest, but their buffers push experts out of VRAM while a prompt is read: small cards take small ones.
-        while opt.chunk > 256 && sc.size(opt.chunk) > arena_len / 3 { opt.chunk = (opt.chunk / 2).next_multiple_of(128); }
+        while opt.chunk > 256 && sc.size(opt.chunk) > free / 3 { opt.chunk = (opt.chunk / 2).next_multiple_of(128); }
         let c = opt.chunk;
-        let (least, g) = (sc.size(c) + FEWEST * m.slot() + 2 * KV_BLOCK, (1u64 << 30) as f64);
-        if arena_len < least {
+        let least = sc.size(c) + FEWEST * m.slot() + 2 * KV_BLOCK;
+        if free < least && pinned > 0 {
+            return Err(format!("{pinned} of the {all} experts have to stay in VRAM, because there is RAM for only {movable} (1000 take {:.2} GiB): that takes {:.2} of the {:.2} GiB of VRAM that is left for experts and context, and {:.2} more is needed.\nClose other programs, give the experts more RAM with --ram GIB, or lower --reserve at your own risk.",
+                (1000 * m.slot()) as f64 / g, (pinned * m.slot()) as f64 / g, room as f64 / g, least as f64 / g));
+        }
+        if free < least {
             return Err(format!("{:.2} GiB of VRAM is left for experts and context, at least {:.2} is needed: the card has {:.1}, the model's other weights take {:.2}, working memory {:.2}, and {:.2} stay free for Windows and other programs.\nClose programs that use the graphics card, or lower --reserve at your own risk.",
                 room as f64 / g, least as f64 / g, total as f64 / g, m.vram as f64 / g, v.total as f64 / g, opt.reserve));
         }
@@ -271,14 +294,25 @@ impl Engine {
         prior.resize(ALL, if m.draft.is_some() { 0.1 } else { -1.0 });
         let n_slots = (arena_len - KV_BLOCK) / m.slot();
         let mut cache = Cache { table: vec![-1; ALL], slots: vec![-1; n_slots], heat: vec![0.0; ALL], prior, stage: vec![vec![]; PARTS], staged: vec![vec![-1; STAGE]; PARTS], ahead: vec![] };
-        for i in 0..PARTS * STAGE { cache.slots[i] = -2; cache.stage[i / STAGE].push(i as u32); }
+        if m.late() {
+            // RAM for the experts that are needed least: they are the ones that leave VRAM when the context grows
+            let mut order: Vec<usize> = (0..all).collect();
+            order.sort_by(|&a, &b| cache.prior[a].total_cmp(&cache.prior[b]).then((a % EXPERTS).cmp(&(b % EXPERTS))).then(a.cmp(&b)));
+            let mut ram = vec![false; ALL];
+            for &e in &order[..movable] { ram[e] = true; }
+            let mut at = 0;
+            for e in 0..all { if !ram[e] { cache.table[e] = at as i32; cache.slots[at] = PINNED; at += 1; } }
+            let (table, size) = (&cache.table, m.slot());
+            m.settle(&ram, &|e| arena + (table[e] as usize * size) as Ptr)?;
+        }
+        for i in 0..PARTS * STAGE { cache.slots[pinned + i] = -2; cache.stage[i / STAGE].push((pinned + i) as u32); }
         let svc = Arc::new(Service {
             line: Mutex::new(Timeline { gap: [0.0; MOE], reply: [0.0; MOE], cold: [0; MOE], n: 0, launch: 0.0, launches: 0, worst: vec![] }),
             target: AtomicU32::new(0), reset: Mutex::new(None), done: AtomicU32::new(0), memory: AtomicU32::new(opt.memory.to_bits()), on: AtomicBool::new(false),
             cache: Mutex::new((cache, Stats::default())),
         });
         let mut e = Engine {
-            own, k, kt, small: sc, look: Lookup::default(), pace: [(1.0, 8.5), (1.6, 10.5)], rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)),
+            own, k, kt, small: sc, look: Lookup::default(), pace: [(1.0, 8.5), (1.6, 10.5)], rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, table, n_slots, pinned, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)),
             svc, pool: Pool::new(opt.threads), mails: co((MOE + 1) * VT * MAIL) as _, replies: co(MOE * VT * XO * 4) as _, reply_flags: co(MOE * 64) as _, outs: co(8192) as _,
             step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS).map(|_| Event::new()).collect(), swap: Swap::Idle, swap_ev: Event::new(), moving: vec![], part_ready: (0..MAX_PARTS).map(|_| Event::new()).collect(), coming: vec![], ahead_ready: Event::new(), ahead_done: Event::new(), back: Stream::new(), lat_ready: Event::new(), lat_copied: Event::new(),
             h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
@@ -297,15 +331,18 @@ impl Engine {
 
     /// Cards with fewer or faster PCIe lanes than the usual x16 of generation 4 get their own measured time.
     fn time_pcie(&self) -> f64 {
-        let run = || { let t = Instant::now(); for i in 0..PARTS * STAGE { self.bring(i, self.slot(i)); } self.copy.sync(); t.elapsed().as_secs_f64() * 1e6 / (PARTS * STAGE) as f64 };
-        let us = (0..4).map(|_| run()).fold(f64::MAX, f64::min); // the staging slots: nothing is kept there
         let usual = PCIE * self.m.slot() as f64;
+        let from: Vec<usize> = (0..ALL).filter(|&e| self.m.in_ram(e)).take(PARTS * STAGE).collect();
+        if from.len() < PARTS * STAGE { return usual; } // (nearly) every expert is in VRAM for good: nothing will ever be brought
+        let run = || { let t = Instant::now(); for (i, &e) in from.iter().enumerate() { self.bring(e, self.slot(self.pinned + i)); } self.copy.sync(); t.elapsed().as_secs_f64() * 1e6 / (PARTS * STAGE) as f64 };
+        let us = (0..4).map(|_| run()).fold(f64::MAX, f64::min); // the staging slots: nothing is kept there
         if (usual * 0.7..usual * 1.4).contains(&us) { usual } else { us * 1.1 }
     }
     /// Tokens over which expert use is averaged.
     pub fn set_memory(&mut self, tokens: f32) { self.opt.memory = tokens; self.svc.memory.store(tokens.to_bits(), Relaxed); }
     pub fn trust(&self) -> String { self.trust.iter().map(|r| r.iter().map(|x| format!("{x:.2}")).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(" | ") }
-    pub fn vram_experts(&self) -> usize { self.svc.cache.lock().unwrap().0.slots.iter().filter(|&&e| e >= 0).count() }
+    /// Of the model's own experts: the draft head's are not counted, as they are not in `all_experts` either.
+    pub fn vram_experts(&self) -> usize { self.svc.cache.lock().unwrap().0.table[..MOE * EXPERTS].iter().filter(|&&s| s >= 0).count() }
     pub fn stats(&self) -> Stats { self.svc.cache.lock().unwrap().1 }
 
     // ------------------------------------------------------------ expert cache
@@ -405,6 +442,7 @@ impl Engine {
         let svc = self.svc.clone();
         let mut g = svc.cache.lock().unwrap();
         let c = &mut g.0;
+        assert!(n >= self.pinned + c.stage.len() * STAGE + c.ahead.len(), "the context and a prompt's buffers would overwrite experts that are in VRAM only");
         if n < c.slots.len() {
             for s in n..c.slots.len() {
                 match c.slots[s] {
@@ -424,7 +462,7 @@ impl Engine {
         self.push_table(c);
     }
     /// Room for experts if the context grew to `pos`; used to refuse contexts that cannot fit.
-    pub fn max_ctx(&self) -> usize { (((self.arena_len - FEWEST * self.m.slot() - self.small.size(self.opt.chunk)) / KV_BLOCK) * KV_POS).min(self.opt.ctx).min(self.m.ctx) }
+    pub fn max_ctx(&self) -> usize { (((self.arena_len - (self.pinned + FEWEST) * self.m.slot() - self.small.size(self.opt.chunk)) / KV_BLOCK) * KV_POS).min(self.opt.ctx).min(self.m.ctx) }
 
     /// Between two tokens: keep the busiest experts in VRAM without ever stalling the GPU. A batch of swaps takes three steps:
     /// 1. the victims leave the GPU's table, in stream order; 2. once every token that could still use them has finished
@@ -755,7 +793,7 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         let ids: Vec<u32> = (0..65).map(|i| 2000 + i * 7).collect();
         self.prepare(&ids);
         let swaps = std::mem::replace(&mut self.opt.swaps, 0);
-        let live: Vec<i32> = { let g = self.svc.cache.lock().unwrap(); (0..g.0.slots.len()).filter(|&s| g.0.slots[s] >= 0).map(|s| s as i32).collect() };
+        let live: Vec<i32> = { let g = self.svc.cache.lock().unwrap(); (0..g.0.slots.len()).filter(|&s| g.0.slots[s] >= 0 || g.0.slots[s] == PINNED).map(|s| s as i32).collect() };
         let t: Vec<i32> = (0..ALL).map(|e| live[e % live.len()]).collect();
         for n in 1..=VT {
             self.reset(); // a growing context would bring the real table back
@@ -916,7 +954,7 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
     /// Loads the picture reader into RAM if it is not there yet. Needed before a prompt with these pictures (and their places).
     pub fn open_eyes(&mut self, file: Option<&std::path::Path>, pictures: &[(usize, Arc<Picture>)]) -> Result<(), String> {
         for (at, p) in pictures {
-            if Eyes::room(p) + at.div_ceil(KV_POS).max(1) * KV_BLOCK + FEWEST * self.m.slot() > self.arena_len { return Err("this picture needs more VRAM than this graphics card can spare: send a smaller one".into()); }
+            if Eyes::room(p) + at.div_ceil(KV_POS).max(1) * KV_BLOCK + (self.pinned + FEWEST) * self.m.slot() > self.arena_len { return Err("this picture needs more VRAM than this graphics card can spare: send a smaller one".into()); }
         }
         if self.eyes.is_none() { self.eyes = Some(Eyes::load(file.ok_or("there is no picture reader")?)?); }
         Ok(())
@@ -1046,7 +1084,7 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
             self.prompt_room(t);
             // at most an eighth of the experts in VRAM, and no more than a layer streams
             let streamed = self.missing().saturating_sub(self.svc.cache.lock().unwrap().0.ahead.len());
-            self.ring_of((t / 128).min(self.n_slots / (8 * STAGE)).min(streamed.div_ceil(STAGE)).clamp(PARTS, MAX_PARTS));
+            self.ring_of((t / 128).min((self.n_slots - self.pinned) / (8 * STAGE)).min(streamed.div_ceil(STAGE)).clamp(PARTS, MAX_PARTS));
             if self.svc.cache.lock().unwrap().0.slots.contains(&-1) { self.fill(); }
             self.last_chunk = at + t == ids.len();
             { let svc = self.svc.clone(); let g = svc.cache.lock().unwrap(); self.fetch_ahead(&g.0, 0); }
@@ -1085,7 +1123,7 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         self.room(pos, size);
         let mut at = self.kv_end - (pos.div_ceil(KV_POS).max(1) * KV_BLOCK + size) as Ptr;
         self.sc = self.small.sized(&mut |n| { let p = at; at += n.next_multiple_of(4096) as Ptr; p }, c, 0);
-        self.set_ahead((t / AHEAD_TOKENS).min(self.missing() * 4 / 3).min(self.n_slots / 8));
+        self.set_ahead((t / AHEAD_TOKENS).min(self.missing() * 4 / 3).min((self.n_slots - self.pinned) / 8));
     }
     /// How many experts of a layer are not in VRAM, on average.
     fn missing(&self) -> usize { (MOE * EXPERTS).saturating_sub(self.n_slots).div_ceil(MOE) }

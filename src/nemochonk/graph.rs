@@ -10,6 +10,8 @@ const XM: usize = I;
 const XO: usize = L;
 const XG: (u32, u32) = (16, 3);
 const XT: (usize, u32) = (64, 128); // tokens of one expert per GPU group, and its threads
+const XT_WIDE: (usize, u32) = (128, 256); // the same for long prompts, where most experts have that many
+const WIDE_FROM: usize = 4096; // tokens of a chunk; with 2,000 it was no faster
 const MAIL: usize = 4096; // bytes per mail
 const LOGITS: usize = VOCAB; // floats per row of logits
 const IMG: u32 = crate::tok::IMG;
@@ -46,9 +48,9 @@ const STATE: usize = 32 * (CONV + SSM);
 
 kernels! {
     d_wide p_wide d_embed d_route d_table
-    d_merge d_gdp p_gemm p_gemm_act p_gate p_route p_expert1 p_expert2 p_merge p_conv p_gdp p_gdp_norm d_attn_prep p_attn_prep d_idx_norm
+    d_merge d_gdp p_gemm p_gemm_act p_gate p_route p_expert1 p_expert2 p_expert1_wide p_expert2_wide p_merge p_conv p_gdp p_gdp_norm d_attn_prep p_attn_prep d_idx_norm
     p_idx_norm p_idx_score a_dot a_soft a_val d_attn_sum p_attn_sum t_hist t_pick t_count t_emit v_put s_adjust s_max s_gum s_sum s_pick d_token
-    d_copy d_flag m_norm m_sum m_pick
+    d_copy d_flag m_norm m_norm_many m_norm_half m_sum m_pick
 }
 
 // Decode kernels that exist once per number of tokens in the pass; index with T - 1.
@@ -91,6 +93,10 @@ impl Scratch {
 
 impl Engine {
     fn expert_args(&self, _layer: usize, b: &Batch) -> ExpertA { let sc = &self.sc; ExpertA { groups: sc.groups + (b.g0 * 16) as Ptr, tasks: sc.tasks + (b.t0 * 4) as Ptr, lat: sc.lat, inter: sc.inter, part: sc.part } }
+    /// How the experts of a prompt chunk of `t` tokens run: tokens per group, threads per group, the two kernels.
+    fn expert_shape(&self, t: usize) -> (usize, u32, Kernel, Kernel) {
+        if t >= WIDE_FROM { (XT_WIDE.0, XT_WIDE.1, self.k.p_expert1_wide, self.k.p_expert2_wide) } else { (XT.0, XT.1, self.k.p_expert1, self.k.p_expert2) }
+    }
     fn gemv(&self, m: &Mat, x: Ptr, y: Ptr, t: usize) {
         let (k, per, th) = match m.k { 768 => (self.kt.d_gemv_768, 16, 96), 1536 => (self.kt.d_gemv_1536, 8, 96), 3072 => (self.kt.d_gemv_3072, 4, 96), 4096 => (self.kt.d_gemv_4096, 4, 128), 6144 => (self.kt.d_gemv_6144, 4, 192), 12288 => (self.kt.d_gemv_12288, 4, 384), _ => unreachable!() };
         self.main.launch(k[t - 1], (groups(m.n, per), 1), th, &Gemv { w: m.w, s: m.s, x, y, rows: m.n as i32 });
@@ -138,6 +144,7 @@ impl Engine {
         self.wide(k.d_wide, n, None, r1, r2);
         let mut gi = 0;
         for (b, blk) in m.blocks.iter().enumerate() {
+            self.hand_over(b);
             if let Ffn::Moe(q) = &blk.ffn {
                 s.launch(kt.d_router[i], (128 + 192, 1), 96, &Router { gate: q.gate, dw: q.down.w, ds: q.down.s, x: sc.xr, logits: sc.logits, lat: sc.lat });
                 s.launch(k.d_route, (tn, 1), 32, &RouteA {
@@ -368,20 +375,20 @@ impl Engine {
         t("dense up", 8, mac(&du), &|| self.gemm(&du, sc.xr, sc.inter, n, true));
         t("dense down", 8, mac(&dd), &|| self.gemm(&dd, sc.inter, sc.us, n, false));
         // 160 experts with 128 tokens each = 20480 pairs = one chunk of 2048
-        for cap in [TASKS] {
-            let mut w = Lists { hg: self.h_groups, ht: self.h_tasks, ng: 0, nt: 0, g0: 0, t0: 0, cap, batches: vec![] };
+        for (name, wide, each) in [("routed experts, 128 each", false, 128), ("  128 tokens per group", true, 128), ("routed experts, 40 each", false, 40), ("  128 tokens per group", true, 40)] {
+            let shape = self.expert_shape(if wide { usize::MAX } else { 0 });
+            let mut w = Lists { hg: self.h_groups, ht: self.h_tasks, ng: 0, nt: 0, g0: 0, t0: 0, cap: TASKS, per: shape.0, batches: vec![] };
             let mut i = 0u32;
-            for e in 0..160 { let v: Vec<u32> = (0..128).map(|_| { i += 1; (i - 1) % (n * KX) as u32 }).collect(); w.add(&v, self.slot(30 + e * 7), None); }
+            for e in 0..160 { let v: Vec<u32> = (0..each).map(|_| { i += 1; (i - 1) % (n * KX) as u32 }).collect(); w.add(&v, self.slot(30 + e * 7), None); }
             w.close(None);
             s.copy_h2d(sc.groups, self.h_groups as *const u8, w.ng * 16);
             s.copy_h2d(sc.tasks, self.h_tasks as *const u8, w.nt * 4);
             s.sync();
             {
-                let f2 = k.p_expert2;
-                t("routed experts", 56, w.nt as f64 * (2 * I * L) as f64, &|| for b in &w.batches {
+                t(name, if wide || each < 128 { 0 } else { 56 }, w.nt as f64 * (2 * I * L) as f64, &|| for b in &w.batches {
                     let x = ExpertA { groups: sc.groups + (b.g0 * 16) as Ptr, tasks: sc.tasks + (b.t0 * 4) as Ptr, lat: sc.lat, inter: sc.inter, part: sc.part };
-                    s.launch(k.p_expert1, ((b.g1 - b.g0) as u32, 16), 128, &x);
-                    s.launch(f2, ((b.g1 - b.g0) as u32, 3), 128, &x);
+                    s.launch(shape.2, ((b.g1 - b.g0) as u32, XG.0), shape.1, &x);
+                    s.launch(shape.3, ((b.g1 - b.g0) as u32, XG.1), shape.1, &x);
                 });
             }
         }
@@ -588,17 +595,35 @@ impl Engine {
 
     /// After a chunk of the prompt (`ids[at..at + t]`): the final hidden states of all its tokens go to sc.xa.
     fn hidden(&self, t: usize) { self.wide(self.k.d_wide, t, None, Some((self.sc.xa, &self.m.head_read)), None); }
+    /// Shows the draft head the pairs `from..to` of a chunk whose hidden states are in sc.xa, on the matrix units. Only their keys and
+    /// values count. The buffers of the routed experts are free by then; rows of sc.st before `to` are overwritten.
+    fn many_pairs(&mut self, d: &Draft, from: usize, to: usize) {
+        #[repr(C)] #[derive(Clone, Copy)] struct Many { x: Ptr, w: Ptr, y: Ptr, xs: i32, ys: i32, eps: f32 }
+        const N: usize = 256;
+        let (k, s, sc, eps, h) = (self.k, self.main, self.sc, self.m.eps, H as i32);
+        let (x, y) = (sc.part, sc.part + (N * 2 * H * 2) as Ptr);
+        let z = y + (N * H * 2) as Ptr;
+        let mut i = from;
+        while i < to {
+            let n = N.min(self.opt.chunk).min(to - i).min(SEEN - self.pairs % SEEN); // its cache is a ring of SEEN pairs
+            s.launch(k.d_embed, (n as u32, 1), 96, &Embed { table: self.m.embed_dev, ids: p(self.h_ids) + (i * 4 + 4) as Ptr, st: sc.st });
+            s.launch(k.m_norm_many, (n as u32, 1), 256, &Many { x: sc.st, w: d.e_norm, y: x, xs: 3 * h, ys: 2 * h, eps });
+            s.launch(k.m_norm_many, (n as u32, 1), 256, &Many { x: sc.xa + (i * H * 4) as Ptr, w: d.h_norm, y: x + (H * 2) as Ptr, xs: h, ys: 2 * h, eps });
+            self.gemm(&d.join, x, y, n, false);
+            s.launch(k.m_norm_half, (n as u32, 1), 256, &Many { x: y, w: d.attn_norm, y: z, xs: h, ys: h, eps });
+            self.gemm(&d.attn.proj, z, sc.proj, n, false);
+            s.launch(k.p_attn_prep, (n as u32, 1), 256, &self.draft_attn(d, self.pairs, n));
+            self.pairs += n;
+            i += n;
+        }
+    }
     /// After a chunk of the prompt: the draft head sees its last pairs.
     fn prompt_pairs(&mut self, ids: &[u32], at: usize, t: usize) {
         if let Some(d) = &self.m.clone().draft {
             // the draft head sees the last SEEN pairs of the prompt
             self.wide(self.k.d_wide, t, None, Some((self.sc.xa, &self.m.head_read)), None);
             let st = ids.len().saturating_sub(SEEN).max(at) - at;
-            for i in (st..t.saturating_sub(1)).step_by(VT) {
-                let n = VT.min(t - 1 - i);
-                self.draft_in(d, p(self.h_ids) + (i * 4 + 4) as Ptr, self.sc.xa + (i * H * 4) as Ptr, n, self.pairs);
-                self.pairs += n;
-            }
+            self.many_pairs(d, st, t - 1);
             if at + t == ids.len() {
                 let r = &self.m.head_read;
                 self.main.launch(self.k.d_wide, (1, 1), 256, &Wide { st: self.sc.st + ((t - 1) * 3 * H * 4) as Ptr, u1: 0, u2: 0, n1: r.norm, o1: self.small.xa, n2: 0, o2: 0, wr: [0.0; 3], rt: [0.0; 3], r1: r.r, r2: [0.0; 3], eps: self.m.eps });

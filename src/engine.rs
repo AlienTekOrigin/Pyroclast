@@ -16,7 +16,7 @@ use crate::hip::{self, Event, Ferry, Kernel, Module, Ptr, Stream};
 use super::eyes::Eyes;
 use crate::picture::{Picture, Reader};
 use crate::run::{Options, Penalty, Sampling, Stats};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -31,6 +31,7 @@ const TASKS: usize = 16384; // routed (token, expert) pairs per prefill batch
 const STAGE: usize = 12; // experts per part of the PCIe staging area, which is a ring of parts
 const PARTS: usize = 2; // parts while writing; a prompt borrows more, see `ring_of`
 const FEWEST: usize = 64; // expert slots that always stay, the staging area included
+const REFILL: usize = 64; // experts per batch that go back to VRAM after a prompt
 const CPU_TASKS: usize = 24576; // routed pairs the CPU may take per layer pass
 
 // ---------------------------------------------------------------- kernel arguments (same layout as in kernels/)
@@ -181,6 +182,9 @@ pub struct Engine {
     swap: Swap,
     swap_ev: Event,
     moving: Vec<(usize, usize)>, // expert, slot
+    refill: VecDeque<(Event, Vec<(usize, usize)>)>, // the same for batches on their way since the end of a prompt
+    refill_ev: Vec<Event>,
+    eager: bool, // the GPU has nothing to do: hand it the next pass in pieces
     part_ready: Vec<Event>,
     coming: Vec<usize>,  // the experts that are in, or on their way to, the cache's `ahead` slots
     ahead_ready: Event,
@@ -280,7 +284,7 @@ impl Engine {
         let mut e = Engine {
             own, k, kt, small: sc, look: Lookup::default(), pace: [(1.0, 8.5), (1.6, 10.5)], rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)),
             svc, pool: Pool::new(opt.threads), mails: co((MOE + 1) * VT * MAIL) as _, replies: co(MOE * VT * XO * 4) as _, reply_flags: co(MOE * 64) as _, outs: co(8192) as _,
-            step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS).map(|_| Event::new()).collect(), swap: Swap::Idle, swap_ev: Event::new(), moving: vec![], part_ready: (0..MAX_PARTS).map(|_| Event::new()).collect(), coming: vec![], ahead_ready: Event::new(), ahead_done: Event::new(), back: Stream::new(), lat_ready: Event::new(), lat_copied: Event::new(),
+            step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS).map(|_| Event::new()).collect(), swap: Swap::Idle, swap_ev: Event::new(), moving: vec![], refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS).map(|_| Event::new()).collect(), coming: vec![], ahead_ready: Event::new(), ahead_done: Event::new(), back: Stream::new(), lat_ready: Event::new(), lat_copied: Event::new(),
             h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
             h_groups: co(1 << 20) as _, h_tasks: co(c * KX * 4 + 4096) as _, h_table: co(ALL * 4) as _, flag: co(4096) as _, flag_seq: 0,
             h_adjust: std::ptr::null_mut(), adjust: [0; VT], usual: 0..VOCAB as u32, pictures: vec![], eyes: None, placed: (0, 0, 0),
@@ -328,10 +332,12 @@ impl Engine {
         self.copy.sync();
         self.push_table(c);
     }
-    /// Brings up to `n` of the busiest missing experts in at once, for the least busy ones. About 0.12 ms each.
+    /// Brings up to `n` of the busiest missing experts in, for the least busy ones. That takes about 0.12 ms each, but nobody waits
+    /// for it: they come in batches, the busiest first, and `refilled` tells the GPU about those that have arrived.
     fn rebalance(&mut self, n: usize) {
         self.finish_swap();
         self.main.sync();
+        let mut all = vec![];
         let svc = self.svc.clone();
         let mut g = svc.cache.lock().unwrap();
         let (c, st) = &mut *g;
@@ -342,13 +348,26 @@ impl Engine {
         for ((hot, e), (low, s)) in want.into_iter().zip(have).take(n) {
             if hot < low * 1.1 + 0.002 { break; }
             if c.slots[s] >= 0 { let old = c.slots[s] as usize; c.table[old] = -1; }
-            self.bring(e, self.slot(s));
-            c.slots[s] = e as i32;
-            c.table[e] = s as i32;
+            c.slots[s] = -3;
+            c.table[e] = -2;
+            all.push((e, s));
             st.swaps += 1;
         }
-        self.copy.sync();
-        self.push_table(c);
+        self.push_table(c); // from here on the GPU leaves those slots alone
+        for b in all.chunks(REFILL) {
+            for &(e, s) in b { self.bring(e, self.slot(s)); }
+            let ev = self.refill_ev.pop().unwrap_or_else(Event::new);
+            self.copy.record(ev);
+            self.refill.push_back((ev, b.to_vec()));
+        }
+    }
+    /// Publishes the batches of `rebalance` that have arrived.
+    fn refilled(&mut self) {
+        while self.refill.front().is_some_and(|b| b.0.done()) {
+            let (ev, b) = self.refill.pop_front().unwrap();
+            self.refill_ev.push(ev);
+            self.publish(&b);
+        }
     }
     /// Sets the size of the staging ring. A part is free again only once the GPU has used it, and while reading a long prompt it
     /// gets there late: with two parts the copies, and then the GPU, spent their time waiting for each other. The parts are the
@@ -378,7 +397,7 @@ impl Engine {
         }
     }
     fn push_table(&self, c: &Cache) {
-        unsafe { std::ptr::copy_nonoverlapping(c.table.as_ptr(), self.h_table, c.table.len()) };
+        for (i, &s) in c.table.iter().enumerate() { unsafe { *self.h_table.add(i) = s.max(-1) }; } // the GPU knows a slot or none
         self.main.copy_h2d(self.table, self.h_table as *const u8, c.table.len() * 4);
         self.main.sync();
     }
@@ -430,13 +449,14 @@ impl Engine {
     /// 1. the victims leave the GPU's table, in stream order; 2. once every token that could still use them has finished
     /// (`seen` results have arrived), the copy queue overwrites their slots; 3. once the data is there, the table gets the new ones.
     fn swap_in(&mut self, launched: u64, seen: u64) {
+        if !self.refill.is_empty() { return self.refilled(); }
         match self.swap {
             Swap::Retired(at) if seen >= at => {
                 for &(e, s) in &self.moving { self.bring(e, self.slot(s)); }
                 self.copy.record(self.swap_ev);
                 self.swap = Swap::Copying;
             }
-            Swap::Copying if self.swap_ev.done() => self.publish(),
+            Swap::Copying if self.swap_ev.done() => self.arrived(),
             Swap::Idle => {
                 let svc = self.svc.clone();
                 let mut g = svc.cache.lock().unwrap();
@@ -466,27 +486,32 @@ impl Engine {
             _ => {}
         }
     }
-    fn publish(&mut self) {
-        let svc = self.svc.clone();
-        let mut g = svc.cache.lock().unwrap();
-        let mut t = Table { table: self.table, n: 0, pad: 0, idx: [0; 32], val: [0; 32] };
-        for (e, s) in self.moving.drain(..) {
-            g.0.slots[s] = e as i32;
-            g.0.table[e] = s as i32;
-            t.idx[t.n as usize] = e as u32;
-            t.val[t.n as usize] = s as i32;
-            t.n += 1;
+    /// These experts are in their slots now: from the next pass on the GPU uses them.
+    fn publish(&self, new: &[(usize, usize)]) {
+        let mut g = self.svc.cache.lock().unwrap();
+        for part in new.chunks(32) {
+            let mut t = Table { table: self.table, n: part.len() as u32, pad: 0, idx: [0; 32], val: [0; 32] };
+            for (i, &(e, s)) in part.iter().enumerate() {
+                g.0.slots[s] = e as i32;
+                g.0.table[e] = s as i32;
+                (t.idx[i], t.val[i]) = (e as u32, s as i32);
+            }
+            self.main.launch(self.k.d_table, (1, 1), 32, &t);
         }
-        self.main.launch(self.k.d_table, (1, 1), 32, &t);
+    }
+    fn arrived(&mut self) {
+        let new = std::mem::take(&mut self.moving);
+        self.publish(&new);
         self.swap = Swap::Idle;
     }
     /// Completes a batch that is under way. Call before anything else touches the slots.
     fn finish_swap(&mut self) {
+        if !self.refill.is_empty() { self.copy.sync(); self.refilled(); }
         if self.moving.is_empty() { return; }
         self.main.sync();
         if let Swap::Retired(_) = self.swap { for &(e, s) in &self.moving { self.bring(e, self.slot(s)); } }
         self.copy.sync();
-        self.publish();
+        self.arrived();
     }
 
     // ------------------------------------------------------------ draft head
@@ -505,6 +530,7 @@ impl Engine {
     /// position `pos` on. The weights are read once for all of them. With `sample`, draws the successor of every token.
     fn pass(&mut self, ids: Ptr, pos: usize, n: usize, sample: Option<(&Sampling, &[f32])>, want_logits: bool) {
         let (m, k, s, sc, step) = (self.m.clone(), self.k, self.main, &self.sc, self.step);
+        self.svc.target.store(seq_of(self.step + 1, 0), Release); // the GPU may start before all is queued, and then needs answers
         self.graph(ids, pos, n);
         let lg = self.logits_at(step, n, 0);
         if want_logits || sample.is_some() { self.gemv(&m.head, sc.xa, lg, n); }
@@ -529,7 +555,6 @@ impl Engine {
         self.ring = (self.ring + n) % RING;
         (self.last_h, self.last_n) = (self.for_draft(), n);
         self.step += 1;
-        self.svc.target.store(seq_of(self.step, 0), Release);
         s.record(self.ev[(step % 8) as usize]); // hands the pass to the GPU
     }
     /// Where the logits of token `t` of a pass go. Single tokens are run ahead, so they take turns.
@@ -605,11 +630,13 @@ impl Engine {
                     let drafted = sure.len();
                     let (n, pos, step) = (1 + guess.len(), self.tokens.len(), self.step);
                     self.fit_kv(pos + n);
-                    self.swap_in(sent, seen);
                     let us: Vec<f32> = (0..n).map(|t| uniform(pos + t)).collect();
                     if let Some(r) = &mut repeats { self.penalize(r, &guess); }
+                    self.eager = true;
                     self.pass(ids, pos, n, Some((sp, &us)), false);
+                    self.eager = false;
                     sent += 1;
+                    self.swap_in(sent, seen); // the GPU is busy now
                     let (mut used, mut stop) = (0, false);
                     for t in 0..n {
                         let drawn = self.drawn(step, t);
@@ -732,6 +759,7 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
     }
     /// Feeds tokens through the decode path, `n` per pass, without sampling. With `logits`, returns them for every token.
     pub fn feed(&mut self, ids: &[u32], n: usize, mut logits: Option<&mut dyn FnMut(&[f32])>) {
+        self.finish_swap();
         self.service(true);
         for c in ids.chunks(16 * n) {
             unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), self.h_ids, c.len()) };
@@ -754,6 +782,7 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         self.reset();
         let ids: Vec<u32> = (0..65).map(|i| 2000 + i * 7).collect();
         self.prepare(&ids);
+        self.finish_swap();
         let swaps = std::mem::replace(&mut self.opt.swaps, 0);
         let live: Vec<i32> = { let g = self.svc.cache.lock().unwrap(); (0..g.0.slots.len()).filter(|&s| g.0.slots[s] >= 0).map(|s| s as i32).collect() };
         let t: Vec<i32> = (0..ALL).map(|e| live[e % live.len()]).collect();
@@ -1023,6 +1052,9 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         self.flag_seq
     }
     fn flush(&self) { self.main.record(self.ev[7]); }
+    /// Before block `b` of a pass. Queued work reaches the GPU only when it is handed over: if the GPU has nothing else to do, it
+    /// gets the first blocks at once instead of waiting until the last one is queued.
+    fn hand_over(&self, b: usize) { if self.eager && matches!(b, 1 | 4 | 12) { self.flush(); } }
     /// After the router: the experts' inputs of `t` tokens (sc.lat) to RAM beside the main queue. The CPU waits for them in
     /// `experts`; nothing writes sc.lat before the layer has taken the CPU's results.
     fn lat_to_ram(&self, t: usize) {
@@ -1169,10 +1201,11 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         let on = unsafe { std::slice::from_raw_parts_mut(self.h_on, t * KX) };
         on.fill(1);
 
+        let shape = self.expert_shape(t);
         // GPU work lists: resident experts first, then the streamed ones part by part.
         let ring = c.stage.len();
         hot.sort_by_key(|&e| c.table[lay + e]);
-        let mut w = Lists { hg: self.h_groups, ht: self.h_tasks, ng: 0, nt: 0, g0: 0, t0: 0, cap: TASKS, batches: vec![] };
+        let mut w = Lists { hg: self.h_groups, ht: self.h_tasks, ng: 0, nt: 0, g0: 0, t0: 0, cap: TASKS, per: shape.0, batches: vec![] };
         let of = |e: usize| &tasks[start[e] as usize..start[e + 1] as usize];
         for &e in &hot { w.add(of(e), self.slot(c.table[lay + e] as usize), None); }
         w.close(None);
@@ -1190,8 +1223,8 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         self.stamp();
         let go = |b: &Batch| {
             let x = self.expert_args(mi, b);
-            main.launch(k.p_expert1, ((b.g1 - b.g0) as u32, XG.0), XT.1, &x);
-            main.launch(k.p_expert2, ((b.g1 - b.g0) as u32, XG.1), XT.1, &x);
+            main.launch(shape.2, ((b.g1 - b.g0) as u32, XG.0), shape.1, &x);
+            main.launch(shape.3, ((b.g1 - b.g0) as u32, XG.1), shape.1, &x);
         };
         for b in w.batches.iter().filter(|b| b.part.is_none()) { go(b); }
         self.stamp();
@@ -1315,14 +1348,14 @@ impl crate::run::Engine for Engine {
 }
 
 struct Batch { g0: usize, g1: usize, t0: usize, part: Option<usize> }
-/// Work lists for p_expert1/2: groups of up to XT.0 tokens of one expert, in batches whose activations fit the scratch buffer.
-struct Lists { hg: *mut Group, ht: *mut u32, ng: usize, nt: usize, g0: usize, t0: usize, cap: usize, batches: Vec<Batch> }
+/// Work lists for p_expert1/2: groups of up to `per` tokens of one expert, in batches whose activations fit the scratch buffer.
+struct Lists { hg: *mut Group, ht: *mut u32, ng: usize, nt: usize, g0: usize, t0: usize, cap: usize, per: usize, batches: Vec<Batch> }
 impl Lists {
     fn add(&mut self, mut tasks: &[u32], at: Ptr, part: Option<usize>) {
         while !tasks.is_empty() {
             let room = self.cap - (self.nt - self.t0);
             if room == 0 { self.close(part); continue; }
-            let n = tasks.len().min(XT.0).min(room);
+            let n = tasks.len().min(self.per).min(room);
             unsafe {
                 *self.hg.add(self.ng) = Group { expert: at, off: (self.nt - self.t0) as u32, cnt: n as u32 };
                 std::ptr::copy_nonoverlapping(tasks.as_ptr(), self.ht.add(self.nt), n);

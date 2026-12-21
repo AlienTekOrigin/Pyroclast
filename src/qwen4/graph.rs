@@ -594,6 +594,8 @@ impl Scratch {
 impl Engine {
     fn expert_args(&self, layer: usize, b: &Batch) -> ExpertA { let sc = &self.sc; ExpertA { groups: sc.groups + (b.g0 * 16) as Ptr, tasks: sc.tasks + (b.t0 * 4) as Ptr, lat: sc.lat, inter: sc.inter, part: sc.part, kind: self.m.kinds[layer] as i32 } }
     /// The projections at the start of a linear attention and of an attention, for `n` tokens.
+    /// How the experts of a prompt chunk run: tokens per group, threads per group, the two kernels.
+    fn expert_shape(&self, _t: usize) -> (usize, u32, Kernel, Kernel) { (XT.0, XT.1, self.k.p_expert1, self.k.p_expert2) }
     fn lin(&self, g: &Gdn, n: usize) {
         let sc = &self.sc;
         if g.ba.w == 0 { return self.gemv(&g.proj, sc.xa, sc.proj, n); }
@@ -711,6 +713,7 @@ impl Engine {
         self.enter(k.d_enter, 0, n, Some(&m.blocks[0].amix), EnterA::default());
         let mut gi = 0;
         for (b, blk) in m.blocks.iter().enumerate() {
+            self.hand_over(b);
             self.mix(&blk.amix, sc.xa, n);
             match &blk.mixer {
                 Mixer::Gdn(g) => {
@@ -1152,7 +1155,7 @@ impl Engine {
         t("shared expert 1", 80, mac(&q.s1), &|| s.launch(k.p_shared1, (groups(n, 128), 8), 128, &PFirst { w: q.s1.w, x: sc.lat, y: sc.inter, t: n as i32, scale: 1.0 }));
         t("shared expert 2", 80, mac(&q.s2), &|| self.gemm(&q.s2, sc.inter, sc.us, n, H));
         // 128 experts with 128 tokens each = 16384 pairs = one chunk of 2048
-        let mut w = Lists { hg: self.h_groups, ht: self.h_tasks, ng: 0, nt: 0, g0: 0, t0: 0, cap: TASKS, batches: vec![] };
+        let mut w = Lists { hg: self.h_groups, ht: self.h_tasks, ng: 0, nt: 0, g0: 0, t0: 0, cap: TASKS, per: XT.0, batches: vec![] };
         for e in 0..128u32 { let v: Vec<u32> = (0..128).map(|i| e * 128 + i).collect(); w.add(&v, self.slot(30 + e as usize * 7), None); }
         w.close(None);
         s.copy_h2d(sc.groups, self.h_groups as *const u8, w.ng * 16);

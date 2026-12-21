@@ -473,6 +473,25 @@ KERNEL WG(128) void p_expert2(ExpertArgs a) {
     gemm_out<1>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * L + r0 + r] = v; });
 }
 
+// The same for up to 128 tokens: twice as many share each read and unpacking of the weights. The numbers come out the same.
+KERNEL WG(256) void p_expert1_wide(ExpertArgs a) {
+    LDS Tile<128, 256, 32> m;
+    const Group g = a.groups[gid()];
+    const int r0 = gidy() * 256;
+    Acc<4, 4> c;
+    gemm<MX4, 2, 4, 4, 4, 32>(m, g.expert, g.expert + W_NIB, L, r0, I, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
+    gemm_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * I + r0 + r] = (f16)act(v); });
+}
+KERNEL WG(256) void p_expert2_wide(ExpertArgs a) {
+    LDS Tile<128, 256, 64> m;
+    const Group g = a.groups[gid()];
+    const int r0 = gidy() * 256;
+    const u8* w = g.expert + W_NIB + W_SCL;
+    Acc<4, 4> c;
+    gemm<MX4C, 2, 4, 4, 4, 64>(m, w, w + W_NIB, I, r0, L, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
+    gemm_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * L + r0 + r] = v; });
+}
+
 // on_gpu[task] = 1 where `part` holds a GPU result; the CPU's experts are already summed per token in `cpu`.
 struct PMergeArgs { const f32* wts; const u8* on_gpu; const f32* part; const f32* cpu; const f32* norm; f16* out; f32 eps; };
 KERNEL WG(256) void p_merge(PMergeArgs a) {
@@ -832,6 +851,27 @@ KERNEL WG(256) void m_norm(NormArgs a) {
         if (a.o2) a.o2[(i64)t * a.os + h] = v[i] * s * a.n2[h];
     }
 }
+// For the many pairs of a prompt: one normalized read, rounded to f16 for the matrix units.
+struct PNormArgs { const void* x; const f32* w; f16* y; i32 xs, ys; f32 eps; };
+template <class F> DEV void norm_many(const PNormArgs& a) {
+    LDS f32 sums[8];
+    const int l = tid(), t = gid();
+    const F* x = (const F*)a.x + (i64)t * a.xs;
+    f32 v[12], s = 0;
+#pragma unroll
+    for (int i = 0; i < 12; ++i) { v[i] = (f32)x[l + i * 256]; s += v[i] * v[i]; }
+    s = lane_sum<32>(s);
+    if ((l & 31) == 0) sums[l >> 5] = s;
+    barrier();
+    s = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) s += sums[i];
+    s = rsqrt(s / (f32)H + a.eps);
+#pragma unroll
+    for (int i = 0; i < 12; ++i) a.y[(i64)t * a.ys + l + i * 256] = (f16)(v[i] * s * a.w[l + i * 256]);
+}
+KERNEL WG(256) void m_norm_many(PNormArgs a) { norm_many<f32>(a); }
+KERNEL WG(256) void m_norm_half(PNormArgs a) { norm_many<f16>(a); }
 // Softmax sums of the n groups s_max looked at, for the probability of a guess.
 // For `pyroclast probe`: one MXFP4 expert layer per launch.
 KERNEL WG(32) void x_mx1(GemvArgs a) { gemv<MX4, 8, 3, 16, 1, true>(a.w, a.s, a.x, gid(), a.rows, [&](int r, f32 v) { a.y[r] = v; }); }

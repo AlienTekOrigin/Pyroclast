@@ -41,5 +41,9 @@ Rules of the road:
   `cargo test --release speed -- --ignored --nocapture`.
 - NemoChonk: an expert's second matrix lies column by column (`pack2` in `experts.rs`), because most of its inputs are exactly zero. RAM and VRAM hold the
   same bytes: a change of layout means `pack2`, `layer2`, `columns` in `nemochonk.cpp` and `MX4C` in `gemm.h` together.
+- Decode passes with guesses are handed to the GPU in pieces (`hand_over`) while they are still being queued: `target` must be set before the
+  first piece, or the GPU waits for answers nobody is working on. Experts that return after a prompt (`rebalance`) arrive while the
+  answer is being written: whatever touches slots or the table calls `finish_swap` first.
+- NemoChonk's `p_expert*` and `p_expert*_wide` must give the same bits (compare `logits` files of a prompt over 4,096 tokens).
 - Before calling a change done: `cargo test --release`, `python tools/server_test.py` against a
   running server, and `tools\run.ps1 "same --at 5000" 150` with the server stopped.

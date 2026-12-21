@@ -640,7 +640,7 @@ impl Engine {
     fn mix(&self, m: &Mix, y: Ptr, n: usize) {
         let (s, sc) = (self.main, &self.sc);
         s.launch(self.kt.d_low[n - 1], (groups(LOW, 2), 1), 256, &Low { w: m.down.w, s: m.down.s, x: sc.xn, y: sc.lo });
-        s.launch(if m.up.q8() { self.kt.d_mix_head } else { self.kt.d_mix }[n - 1], (groups(H, 4), 1), 32, &MixA { w: m.up.w, s: m.up.s, lo: sc.lo, xn: sc.xn, y, scale: m.up.scale });
+        s.launch(if m.up.q8() { self.kt.d_mix_head } else { self.kt.d_mix }[n - 1], (H as u32, 1), 32, &MixA { w: m.up.w, s: m.up.s, lo: sc.lo, xn: sc.xn, y, scale: m.up.scale });
     }
     /// The same for many tokens, f16.
     fn mix_many(&self, m: &Mix, y: Ptr, n: usize) {
@@ -1066,7 +1066,7 @@ impl Engine {
         let f = self.ffn_args(q);
         t("enter", 41, 0, &|| self.enter(k.d_enter, 0, 1, Some(&b0.fmix), EnterA { u: sc.um, ..e0 }));
         t("mixer, squeeze", 81, b0.amix.down.bytes(), &|| s.launch(kt.d_low[0], (128, 1), 256, &Low { w: b0.amix.down.w, s: b0.amix.down.s, x: sc.xn, y: sc.lo }));
-        t("mixer, gates", 81, b0.amix.up.bytes(), &|| s.launch(if b0.amix.up.q8() { kt.d_mix_head } else { kt.d_mix }[0], (512, 1), 32, &MixA { w: b0.amix.up.w, s: b0.amix.up.s, lo: sc.lo, xn: sc.xn, y: sc.xa, scale: 1.0 }));
+        t("mixer, gates", 81, b0.amix.up.bytes(), &|| s.launch(if b0.amix.up.q8() { kt.d_mix_head } else { kt.d_mix }[0], (H as u32, 1), 32, &MixA { w: b0.amix.up.w, s: b0.amix.up.s, lo: sc.lo, xn: sc.xn, y: sc.xa, scale: 1.0 }));
         t("linear attention, projection", 30, g.proj.bytes() + g.ba.bytes(), &|| self.lin(g, 1));
         t("linear attention, recurrence", 30, 2 * SSM, &|| s.launch(k.d_gdn, (32, 1), 256, &GdnA { x: sc.proj, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, out: sc.o, st: self.state, c: 0, s: (GDNS * CONV) as u64, ring: 0, t: 1, eps }));
         t("linear attention, output", 30, g.out.bytes(), &|| self.gemv(&g.out, sc.o, sc.um, 1));

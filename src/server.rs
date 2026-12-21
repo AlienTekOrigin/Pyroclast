@@ -215,10 +215,12 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
         match (rq.method.as_str(), path) {
             ("OPTIONS", _) => reply(&mut s, Some(&rq), 204, "")?,
             ("GET", "/health") => {
+                // llama.cpp contract: 503 with an error body while the model loads, so llama-swap keeps polling instead of
+                // calling it ready at once. Progress is not reported: set healthCheckTimeout in llama-swap for slow loads.
+                let ctx = match sh.ready.get() { Some(x) => x.1, None => { reply(&mut s, Some(&rq), 503, "{\"error\":{\"message\":\"Loading model\",\"type\":\"server_error\"},\"message\":\"loading model\"}")?; continue } };
                 // `arch` and `shim` are what opencode's engine-switch plugin and engines\nemochonk.ps1 look for
-                let (status, ctx) = sh.ready.get().map_or(("loading", 0), |x| ("ok", x.1));
                 let (name, arch) = model(sh);
-                let b = format!("{{\"status\":\"{status}\",\"engine\":\"pyroclast\",\"model\":\"{name}\",\"arch\":\"{arch}\",\"shim\":\"{arch}-tools\",\"tools\":true,\"vision\":{},\"max_ctx\":{ctx},\"vram_experts\":{},\"total_experts\":{}}}", sh.sees.load(SeqCst), sh.vram_experts.load(SeqCst), sh.all_experts.load(SeqCst));
+                let b = format!("{{\"status\":\"ok\",\"engine\":\"pyroclast\",\"model\":\"{name}\",\"arch\":\"{arch}\",\"shim\":\"{arch}-tools\",\"tools\":true,\"vision\":{},\"max_ctx\":{ctx},\"vram_experts\":{},\"total_experts\":{}}}", sh.sees.load(SeqCst), sh.vram_experts.load(SeqCst), sh.all_experts.load(SeqCst));
                 reply(&mut s, Some(&rq), 200, &b)?
             }
             ("GET", "/stats") => {

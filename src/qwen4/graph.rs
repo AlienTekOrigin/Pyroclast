@@ -22,6 +22,9 @@ const MAX_PARTS: usize = PARTS; // of the staging ring while a prompt is read: f
 const ABATCH: usize = 128; // prompt tokens per attention batch
 const FA_SPLIT: u32 = 8; // parts of the keys of a prompt token, each its own workgroup; kernels know this number too
 const BEST: usize = 512; // blocks of 4 positions a token attends to
+const SCORED: usize = 16; // blocks a group scores in decode (128 in prompts, which fill the GPU anyway)
+const DOTTED: i32 = 8; // keys a group multiplies in decode
+const CHOOSE: usize = 32768; // blocks up to which decode's choice is a single kernel
 const KEYS: usize = 2304; // room for their positions and the open block
 const KV_LAYER: usize = KV_POS * 2 * (4 * 256 + 128 + 32);
 const KV_BLOCK: usize = ATTN * KV_LAYER;
@@ -65,7 +68,7 @@ kernels! {
     d_table d_token d_copy d_flag s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit b_hist b_pick b_count b_emit
     d_enter p_enter d_enter_moe p_enter_moe d_embed d_ple_rows p_ple_rows d_ple p_ple p_ple_conv d_gdn p_conv p_gdn_prep p_gdn p_gdn_blocks p_gdn_scan p_gdn_norm
     d_route d_ffn1 p_mul_q8 p_low1 p_low2 p_mul p_mix p_router p_route p_shared1 p_expert1 p_expert2
-    d_attn_prep p_attn_prep p_idx_score a_list a_dot a_soft a_val d_attn_sum p_attn_sum p_flash p_flash_list p_flash_sum p_attn_exact
+    d_attn_prep p_attn_prep p_idx_score a_list d_choose a_dot a_soft a_val d_attn_sum p_attn_sum p_flash p_flash_list p_flash_sum p_attn_exact
     p_mix_q8 m_join m_join_many m_cast m_prep m_prep_many m_sum m_pick d_stamp
 }
 /// `pyroclast attn-test [POS] [T] [chosen 0|1]`: the attention of a prompt alone, on made-up keys and values for T tokens from
@@ -267,6 +270,57 @@ pub fn low_test(t: usize) -> Result<(), String> {
     for p in [dx, dw, ds, part, y] { hip::free(p); }
     if !(errors[1] < errors[0] * 1.02 && errors[1] < 4e-4) { return Err("low-test: FAIL".into()); }
     println!("low-test: PASS");
+    Ok(())
+}
+
+/// `pyroclast choose-test`: decode's choice of blocks in one kernel, alone on made-up scores, against a plain sort.
+pub fn choose_test() -> Result<(), String> {
+    let module = Module::load(code())?;
+    let s = Stream::new();
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 40) as f32 / 16777216.0 };
+    const T: usize = 4;
+    const GUARD: usize = 1024;
+    let (score, list, blocks) = (hip::malloc((CHOOSE + 1) * T * 4), hip::malloc((T * KEYS + GUARD) * 4), hip::malloc((T * BEST + GUARD) * 4));
+    let mut bad = 0;
+    for len in [3usize, 2045, 2049, 2052, 2801, 8190, 20001, 32771, 65535, CHOOSE * 4 - 1] {
+        let (mut ms, mut wrong) = (f64::MAX, 0);
+        for kind in 0..5 {
+            let stride = (len + T) / 4;
+            let v: Vec<f32> = (0..stride * T).map(|_| { let r = rnd(); match kind { 0 => r * 12.0, 1 => (r - 0.7).max(0.0), 2 => 0.0, 3 => (r * 6.0).floor(), _ => r * 1e-3 - 5e-4 } }).collect();
+            let fill = vec![0xFFFF_FFFFu32; T * KEYS + GUARD];
+            s.copy_h2d(score, v.as_ptr() as _, v.len() * 4);
+            s.copy_h2d(list, fill.as_ptr() as _, fill.len() * 4);
+            s.copy_h2d(blocks, fill.as_ptr() as _, (T * BEST + GUARD) * 4);
+            s.sync();
+            let a = AttnA { x: 0, kv: 0, q: 0, iq: 0, nq: 0, nk: 0, niq: 0, nik: 0, rot: 0, y: 0, score, blocks, list, dots: 0, part: 0, layer: 0, pos: len as i32 - 1, t: T as i32, chunk: 0, stride: stride as i32, eps: 0.0 };
+            let t0 = Instant::now();
+            for _ in 0..50 { s.launch(module.get("d_choose"), (T as u32, 1), 256, &a); }
+            s.sync();
+            ms = ms.min(t0.elapsed().as_secs_f64() * 1000.0 / 50.0);
+            let (mut l, mut b) = (vec![0u32; T * KEYS + GUARD], vec![0u32; T * BEST + GUARD]);
+            s.copy_d2h(l.as_mut_ptr() as _, list, l.len() * 4);
+            s.copy_d2h(b.as_mut_ptr() as _, blocks, b.len() * 4);
+            s.sync();
+            let (mut wl, mut wb) = (fill.clone(), fill[..T * BEST + GUARD].to_vec());
+            for t in 0..T {
+                let (len, row) = (len + t, &v[t * stride..]);
+                let n = len / 4;
+                let mut best: Vec<u32> = (0..n as u32).collect();
+                best.sort_by(|&x, &y| row[y as usize].total_cmp(&row[x as usize]).then(x.cmp(&y)));
+                best.truncate(BEST);
+                best.sort();
+                for (i, &x) in best.iter().enumerate() { wb[t * BEST + i] = x; for c in 0..4 { wl[t * KEYS + i * 4 + c] = x * 4 + c as u32; } }
+                for i in 0..len % 4 { wl[t * KEYS + best.len() * 4 + i] = (n * 4 + i) as u32; }
+            }
+            wrong += l.iter().zip(&wl).chain(b.iter().zip(&wb)).filter(|(a, b)| a != b).count();
+        }
+        println!("{len:7} positions, {T} tokens: {:.1} us, {wrong} wrong", ms * 1000.0);
+        bad += wrong;
+    }
+    for p in [score, list, blocks] { hip::free(p); }
+    if bad > 0 { return Err("choose-test: FAIL".into()); }
+    println!("choose-test: PASS");
     Ok(())
 }
 
@@ -610,12 +664,13 @@ impl Engine {
         AttnA { x: sc.proj, kv: self.kv_end, q: sc.aq, iq: sc.iq, nq: a.nq, nk: a.nk, niq: a.niq, nik: a.nik, rot: self.m.rot, y: sc.o, score: sc.score, blocks: sc.blocks, list: 0, dots: sc.dots, part: sc.apart,
             layer: a.layer as i32, pos: pos as i32, t: n as i32, chunk: chunk as i32, stride: ((pos + n) / 4).max(1) as i32, eps: self.m.eps }
     }
-    /// Keys, softmax, values for the tokens of `t`, whose queries are ready; `score` computes the scores of the blocks.
-    fn look_up(&self, t: &mut AttnA, sum: Kernel, score: impl Fn(&AttnA, u32)) {
+    /// Keys, softmax, values for the tokens of `t`, whose queries are ready; `score` computes the scores of the blocks, `per` in a group.
+    fn look_up(&self, t: &mut AttnA, sum: Kernel, per: usize, score: impl Fn(&AttnA, u32)) {
         let (k, s, n) = (self.k, self.main, t.t as u32);
-        let keys = self.choose(t, score);
+        let keys = self.choose(t, per, score);
         let g = (groups(keys, t.chunk as usize), n);
-        s.launch(k.a_dot, g, 32, t);
+        let d = AttnA { chunk: if per == SCORED { DOTTED } else { t.chunk }, ..*t };
+        s.launch(k.a_dot, (groups(keys, d.chunk as usize), n), 32, &d);
         s.launch(k.a_soft, (16, n), 256, t);
         s.launch(k.a_val, g, 32, t);
         s.launch(sum, (16, n), 256, t);
@@ -627,10 +682,15 @@ impl Engine {
         s.launch(k.p_flash_sum, (16, c), 256, t);
     }
     /// With more than BEST blocks behind them, the tokens of `t` choose theirs (positions to sc.list). Returns the most keys a token has.
-    fn choose(&self, t: &mut AttnA, score: impl Fn(&AttnA, u32)) -> usize {
+    fn choose(&self, t: &mut AttnA, per: usize, score: impl Fn(&AttnA, u32)) -> usize {
         let end = (t.pos + t.t) as usize;
         if end / 4 <= BEST { return end; }
-        score(t, groups(end / 4, 128));
+        score(t, groups(end / 4, per));
+        if per == SCORED && end / 4 <= CHOOSE {
+            t.list = self.sc.list;
+            self.main.launch(self.k.d_choose, (t.t as u32, 1), 256, t);
+            return BEST * 4 + 3;
+        }
         self.top_blocks(t.score, t.blocks, t.stride as usize, t.pos as usize + 1, t.t as usize);
         t.list = self.sc.list;
         self.main.launch(self.k.a_list, (t.t as u32, 1), 256, t);
@@ -661,7 +721,7 @@ impl Engine {
                     self.heads(a, n);
                     let mut t = self.attn_args(a, pos, n, 32);
                     s.launch(k.d_attn_prep, (23, tn), 256, &t);
-                    self.look_up(&mut t, k.d_attn_sum, |t, g| s.launch(kt.d_idx_score[i], (g, 1), 32, t));
+                    self.look_up(&mut t, k.d_attn_sum, SCORED, |t, g| s.launch(kt.d_idx_score[i], (g, 1), 32, t));
                     self.gemv(&a.out, sc.o, sc.um, n);
                 }
             }
@@ -927,9 +987,9 @@ impl Engine {
             let mut t = AttnA { x: off(sc.proj, ADIM * 2), q: off(sc.aq, 4096 * 4), iq: off(sc.iq, 512 * 4), y: off(sc.o, 4096 * 2), pos: (pos + o) as i32, t: c as i32, ..base };
             let score = |t: &AttnA, g| s.launch(k.p_idx_score, (g, c as u32), 32, t);
             match prompt_attn() {
-                PromptAttn::Flash => { self.choose(&mut t, score); self.flash(&t); }
-                PromptAttn::Fp32 => self.look_up(&mut t, k.p_attn_sum, score),
-                PromptAttn::Exact => { self.choose(&mut t, score); s.launch(k.p_attn_exact, (16, c as u32), 256, &t); }
+                PromptAttn::Flash => { self.choose(&mut t, 128, score); self.flash(&t); }
+                PromptAttn::Fp32 => self.look_up(&mut t, k.p_attn_sum, 128, score),
+                PromptAttn::Exact => { self.choose(&mut t, 128, score); s.launch(k.p_attn_exact, (16, c as u32), 256, &t); }
             }
         }
         self.gemm(&a.out, sc.o, um, n, H);
@@ -983,7 +1043,18 @@ impl Engine {
         t("attention, projection", 10, a.proj.bytes() + a.idx.bytes(), &|| self.heads(a, 1));
         let at = self.attn_args(a, 4095, 1, 32);
         t("attention, queries and keys", 10, 0, &|| s.launch(k.d_attn_prep, (23, 1), 256, &at));
-        t("attention, choose and look up", 10, 0, &|| self.look_up(&mut at.clone(), k.d_attn_sum, |t, g| s.launch(kt.d_idx_score[0], (g, 1), 32, t)));
+        t("attention, choose and look up", 10, 0, &|| self.look_up(&mut at.clone(), k.d_attn_sum, SCORED, |t, g| s.launch(kt.d_idx_score[0], (g, 1), 32, t)));
+        {
+            // the parts of the look-up; `at` has 1,024 blocks behind it, so that 512 are chosen
+            let x = AttnA { list: sc.list, ..at };
+            let g = (groups(BEST * 4 + 3, 32), 1);
+            t("  scores of the blocks", 0, 0, &|| s.launch(kt.d_idx_score[0], (groups(1024, SCORED), 1), 32, &x));
+            t("  choice", 0, 0, &|| s.launch(k.d_choose, (1, 1), 256, &x));
+            for c in [32, 16, 8, 4] { t(&format!("  queries times keys, {c}"), 0, 0, &|| s.launch(k.a_dot, (groups(BEST * 4 + 3, c), 1), 32, &AttnA { chunk: c as i32, ..x })); }
+            t("  softmax", 0, 0, &|| s.launch(k.a_soft, (16, 1), 256, &x));
+            t("  weights times values", 0, 0, &|| s.launch(k.a_val, g, 32, &x));
+            t("  sum of the parts", 0, 0, &|| s.launch(k.d_attn_sum, (16, 1), 256, &x));
+        }
         t("attention, output", 10, a.out.bytes(), &|| self.gemv(&a.out, sc.o, sc.um, 1));
         t("output head", 1, m.head.bytes(), &|| self.gemv(&m.head, sc.xa, sc.vocab, 1));
         if let Some(d) = &m.draft { t("draft head, one guess", 0, 0, &|| { self.draft_step(d, p(self.h_ids), sc.xn, 1, 2048, sc.token + 68, p(self.guess_at(0)), p(self.mails) + (MOE * VT * MAIL) as Ptr); }); }
@@ -1071,10 +1142,7 @@ impl Engine {
         let a = self.m.blocks.iter().rev().find_map(|b| if let Mixer::Attn(a) = &b.mixer { Some(a) } else { None }).unwrap();
         self.main.sync();
         let mut t = self.attn_args(a, n - 1, 1, 32);
-        self.main.launch(self.kt.d_idx_score[0], (groups(nb, 128), 1), 32, &t);
-        self.top_blocks(t.score, t.blocks, t.stride as usize, n, 1);
-        t.list = sc.list;
-        self.main.launch(self.k.a_list, (1, 1), 256, &t);
+        self.choose(&mut t, SCORED, |t, g| self.main.launch(self.kt.d_idx_score[0], (g, 1), 32, t));
         self.main.sync();
         let get = |p: Ptr, bytes: usize| { let mut v = vec![0u32; bytes / 4]; self.main.copy_d2h(v.as_mut_ptr() as *mut u8, p, bytes); self.main.sync(); v };
         let f = |v: Vec<u32>| v.into_iter().map(f32::from_bits).collect::<Vec<f32>>();

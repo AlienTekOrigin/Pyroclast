@@ -439,12 +439,28 @@ KERNEL WG(256) void d_enter_moe(EnterArgs a) {
     const f32* part = a.part + (i64)t * KX * H;
     enter<f32>(a, [&](f32* v) {
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int h = i * 256 + l;
-            f32 x = cold ? a.cpu[t * H + h] : 0.0f;
+        for (int i = 0; i < 8; ++i) v[i] = 0.0f;
+        if (cold) {                                        // all eight on their way over PCIe at once
 #pragma unroll
-            for (int k = 0; k < KX; ++k) if (route->slots[k] >= 0) x += route->wts[k] * part[k * H + h];
-            v[i] = x + ((const f32*)a.u)[t * H + h];
+            for (int i = 0; i < 8; ++i) v[i] = a.cpu[t * H + i * 256 + l];
+        }
+        // Everything is loaded, also what an expert outside VRAM left from before, and then added only where it counts:
+        // a branch around each load would make each wait for the one before.
+        bool on[KX]; f32 w[KX], q[KX][8], u[8];
+#pragma unroll
+        for (int k = 0; k < KX; ++k) { on[k] = route->slots[k] >= 0; w[k] = route->wts[k]; }
+#pragma unroll
+        for (int k = 0; k < KX; ++k)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) q[k][i] = part[k * H + i * 256 + l];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) u[i] = ((const f32*)a.u)[t * H + i * 256 + l];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            f32 x = v[i];
+#pragma unroll
+            for (int k = 0; k < KX; ++k) { const f32 y = x + w[k] * q[k][i]; x = on[k] ? y : x; }
+            v[i] = x + u[i];
         }
     });
 }
@@ -465,9 +481,19 @@ KERNEL WG(256) void p_enter_moe(EnterArgs a) {
     g = sigmoid(g);
     enter<f16>(a, [&](f32* v) {
 #pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = 0.0f;
+        // Only a token that the CPU did something for has a row to fetch over PCIe; that of any other would be zeros.
+        bool all = true;
+#pragma unroll
+        for (int k = 0; k < KX; ++k) all &= a.on_gpu[t * KX + k] != 0;
+        if (a.cpu && !all) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) v[i] = a.cpu[t * H + i * 256 + l];
+        }
+#pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int h = i * 256 + l;
-            f32 x = a.cpu ? a.cpu[t * H + h] : 0.0f;
+            f32 x = v[i];
 #pragma unroll
             for (int k = 0; k < KX; ++k) if (a.on_gpu[t * KX + k]) x += a.wts[t * KX + k] * a.part[(t * KX + k) * H + h];
             v[i] = x + g * (f32)((const f16*)a.u)[t * H + h];
@@ -1371,9 +1397,9 @@ template <class F> DEV void attn_prep(const AttnArgs& a) {
 KERNEL WG(256) void d_attn_prep(AttnArgs a) { attn_prep<f32>(a); }
 KERNEL WG(256) void p_attn_prep(AttnArgs a) { attn_prep<f16>(a); }
 
-// Score of 128 blocks: the sum over 4 heads of max(0, q . k). T consecutive tokens share one read of the keys.
-template <int T> DEV void idx_scores(const AttnArgs& a, int tf) {
-    const int lane = tid(), sub = lane & 15, j0 = gid() * 128;
+// Score of B blocks: the sum over 4 heads of max(0, q . k). T consecutive tokens share one read of the keys.
+template <int T, int B> DEV void idx_scores(const AttnArgs& a, int tf) {
+    const int lane = tid(), sub = lane & 15, j0 = gid() * B;
     if (j0 >= (a.pos + tf + T) / 4) return;
     f32 q[T][IH][8];
 #pragma unroll
@@ -1382,9 +1408,9 @@ template <int T> DEV void idx_scores(const AttnArgs& a, int tf) {
         for (int h = 0; h < IH; ++h)
 #pragma unroll
             for (int i = 0; i < 8; ++i) q[t][h][i] = a.iq[((tf + t) * IH + h) * ID + sub * 8 + i];
-    const f16* base = kv_b(a.kv, a.layer, j0);             // 128 keys never cross a KV block
+    const f16* base = kv_b(a.kv, a.layer, j0);             // B keys never cross a KV block
 #pragma unroll 4
-    for (int r = 0; r < 64; ++r) {
+    for (int r = 0; r < B / 2; ++r) {
         const int j = r * 2 + (lane >> 4);
         const f16x8 k = *(const f16x8*)(base + j * ID + sub * 8);
 #pragma unroll
@@ -1402,9 +1428,9 @@ template <int T> DEV void idx_scores(const AttnArgs& a, int tf) {
         }
     }
 }
-#define IDX(T) KERNEL WG(32) void d_idx_score_t##T(AttnArgs a) { idx_scores<T>(a, 0); }
+#define IDX(T) KERNEL WG(32) void d_idx_score_t##T(AttnArgs a) { idx_scores<T, 16>(a, 0); }
 PER_T(IDX)
-KERNEL WG(32) void p_idx_score(AttnArgs a) { idx_scores<1>(a, gidy()); }
+KERNEL WG(32) void p_idx_score(AttnArgs a) { idx_scores<1, 128>(a, gidy()); }
 
 // The positions of the chosen blocks, then those of the open one.
 KERNEL WG(256) void a_list(AttnArgs a) {
@@ -1416,6 +1442,110 @@ KERNEL WG(256) void a_list(AttnArgs a) {
         else if (j < TOPB * 4) out[j] = a.blocks[(i64)t * TOPB + j / 4] * 4 + (j & 3);
         else if (j < TOPB * 4 + n % 4) out[j] = nb * 4 + j - TOPB * 4;
     }
+}
+
+// Decode: b_hist to b_emit and a_list in one group per token, for up to 32,768 blocks. The same choice in the same order.
+DEV u32 before(u32& sum) {                                 // the sum over the lower lanes of the wave; `sum` becomes that of all 32
+    const int lane = tid() & 31;
+    u32 pre = 0, o;
+    o = xmask<1>(sum); if (lane & 1) pre += o; sum += o;
+    o = xmask<2>(sum); if (lane & 2) pre += o; sum += o;
+    o = xmask<4>(sum); if (lane & 4) pre += o; sum += o;
+    o = xmask<8>(sum); if (lane & 8) pre += o; sum += o;
+    o = swap16(sum); if (lane & 16) pre += o; sum += o;
+    return pre;
+}
+KERNEL WG(256) void d_choose(AttnArgs a) {
+    LDS u32 hb[2048];
+    LDS u32 w[8][2];
+    LDS u32 sel[2];
+    const int t = gid(), l = tid(), wave = l >> 5, len = a.pos + t + 1, n = len / 4;
+    i32* out = a.list + (i64)t * KEYS;
+    i32* blocks = (i32*)a.blocks + (i64)t * TOPB;
+    if (n <= TOPB) {
+        for (int j = l; j < len; j += 256) out[j] = j;
+        for (int j = l; j < n; j += 256) blocks[j] = j;
+        return;
+    }
+    const f32* v = a.score + (i64)t * a.stride;
+    u32 th = 0, rem = TOPB;                                // the digits found so far, and how many are still to come from here on
+#pragma unroll 1
+    for (int level = 0; level < 3; ++level) {
+        const int sh = lshift(level);
+        const u32 mask = level == 0 ? 0u : ~0u << lshift(level - 1), dm = level == 2 ? 1023 : 2047;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) hb[i * 256 + l] = 0;
+        barrier();
+#pragma unroll 1
+        for (int i = l; i < n; i += 2048) {                // eight loads on their way at a time
+            f32 f[8];
+#pragma unroll
+            for (int q = 0; q < 8; ++q) { const int j = i + q * 256; f[q] = v[j < n ? j : 0]; }
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                const u32 k = okey(f[q]);
+                if (i + q * 256 < n && (k & mask) == th) __atomic_fetch_add(&hb[(k >> sh) & dm], 1u, __ATOMIC_RELAXED);
+            }
+        }
+        barrier();
+        u32 b[8], own = 0;                                 // lane l owns bins 2047 - 8 l downwards
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { b[i] = hb[2047 - l * 8 - i]; own += b[i]; }
+        u32 sum = own, pre = before(sum);
+        if ((l & 31) == 0) w[wave][0] = sum;
+        barrier();
+#pragma unroll
+        for (int i = 0; i < 7; ++i) { const u32 x = w[i][0]; pre += i < wave ? x : 0; }
+        if (pre < rem && pre + own >= rem) {
+            u32 r = rem - pre;
+            int i = 0;
+            while (i < 7 && b[i] < r) r -= b[i++];
+            sel[0] = 2047 - l * 8 - i; sel[1] = r;
+        }
+        barrier();
+        th |= sel[0] << sh; rem = sel[1];
+        barrier();
+    }
+    // Now `th` is the smallest key taken and `rem` how many of its ties. A run of blocks per lane keeps the order.
+    const int run = (n + 255) / 256;
+    u32 gm[4] = {0, 0, 0, 0}, em[4] = {0, 0, 0, 0};
+#pragma unroll 1
+    for (int i = 0; i < run; i += 8) {
+        f32 f[8];
+#pragma unroll
+        for (int q = 0; q < 8; ++q) { const int j = l * run + i + q; f[q] = v[i + q < run && j < n ? j : 0]; }
+        u32 g = 0, e = 0;
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            const bool in = i + q < run && l * run + i + q < n;
+            const u32 k = okey(f[q]);
+            g |= (u32)(in && k > th) << q; e |= (u32)(in && k == th) << q;
+        }
+#pragma unroll
+        for (int q = 0; q < 4; ++q) if (q == i >> 5) { gm[q] |= g << (i & 31); em[q] |= e << (i & 31); }
+    }
+    u32 gs = 0, es = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) { gs += __builtin_popcount(gm[i]); es += __builtin_popcount(em[i]); }
+    u32 gt = before(gs), eq = before(es);
+    if ((l & 31) == 0) { w[wave][0] = gs; w[wave][1] = es; }
+    barrier();
+#pragma unroll
+    for (int i = 0; i < 7; ++i) { const u32 x = w[i][0], y = w[i][1]; gt += i < wave ? x : 0; eq += i < wave ? y : 0; }
+#pragma unroll
+    for (int q = 0; q < 4; ++q)
+        for (u32 m = gm[q] | em[q]; m; m &= m - 1) {
+            const int i = __builtin_ctz(m), j = l * run + q * 32 + i;
+            const bool above = gm[q] >> i & 1;
+            const u32 at = gt + (eq < rem ? eq : rem);
+            if (above || eq < rem) {
+                blocks[at] = j;
+#pragma unroll
+                for (int c = 0; c < 4; ++c) out[at * 4 + c] = j * 4 + c;
+            }
+            if (above) ++gt; else ++eq;
+        }
+    if (l < len % 4) out[TOPB * 4 + l] = n * 4 + l;
 }
 
 // q . k for `chunk` keys and all 16 heads; heads 0-7 use the first key head, 8-15 the second. list == null: every position so far.
@@ -1515,6 +1645,7 @@ template <class F> DEV void attn_sum(const AttnArgs& a) {
     const int t = gidy(), h = gid(), i = tid(), d = h * AD + i, n = keys_of(a, t);
     const int chunks = KEYS / a.chunk, used = (n + a.chunk - 1) / a.chunk;
     f32 s = 0;
+#pragma unroll 8
     for (int c = 0; c < used; ++c) s += a.part[((i64)t * chunks + c) * AH * AD + d];
     ((F*)a.y)[(i64)t * AH * AD + d] = (F)(s * sigmoid((f32)((const F*)a.x)[(i64)t * ADIM + h * 512 + 256 + i]));
 }

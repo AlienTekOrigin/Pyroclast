@@ -1261,6 +1261,7 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
             self.pool.run(t.div_ceil(32), &|j| unsafe {
                 let mut sum = [0f32; XO];
                 for x in j * 32..((j + 1) * 32).min(t) {
+                    if at[x * KX..(x + 1) * KX].iter().all(|&n| n == u32::MAX) { continue; } // the GPU does not read this row
                     sum.fill(0.0);
                     for i in x * KX..(x + 1) * KX {
                         if at[i] != u32::MAX { cpu::axpy(*(wts as *const f32).add(i), (cp as *const f32).add(at[i] as usize * XO), sum.as_mut_ptr(), XO); }

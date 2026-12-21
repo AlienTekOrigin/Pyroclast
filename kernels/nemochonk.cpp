@@ -479,11 +479,19 @@ KERNEL WG(256) void p_merge(PMergeArgs a) {
     LDS f32 sums[8];
     const int l = tid(), wave = l >> 5;
     const i64 t = gid();
-    f32 v[3], s = 0;
+    f32 v[3] = {0, 0, 0}, s = 0;
+    // Only a token that the CPU did something for has a row to fetch over PCIe; that of any other would be zeros.
+    bool all = true;
+#pragma unroll
+    for (int k = 0; k < KX; ++k) all &= a.on_gpu[t * KX + k] != 0;
+    if (a.cpu && !all) {
+#pragma unroll
+        for (int i = 0; i < 3; ++i) v[i] = a.cpu[t * L + l + i * 256];
+    }
 #pragma unroll
     for (int i = 0; i < 3; ++i) {
         const int r = l + i * 256;
-        f32 x = a.cpu ? a.cpu[t * L + r] : 0.0f;
+        f32 x = v[i];
 #pragma unroll
         for (int k = 0; k < KX; ++k) if (a.on_gpu[t * KX + k]) x += a.wts[t * KX + k] * a.part[(t * KX + k) * L + r];
         v[i] = x;

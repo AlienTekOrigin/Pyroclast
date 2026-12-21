@@ -218,7 +218,7 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
                 // `arch` and `shim` are what opencode's engine-switch plugin and engines\nemochonk.ps1 look for
                 let (status, ctx) = sh.ready.get().map_or(("loading", 0), |x| ("ok", x.1));
                 let (name, arch) = model(sh);
-                let b = format!("{{\"status\":\"{status}\",\"engine\":\"pyroclast\",\"model\":\"{name}\",\"arch\":\"{arch}\",\"shim\":\"{arch}-tools\",\"tools\":true,\"vision\":{},\"max_ctx\":{ctx},\"vram_experts\":{},\"total_experts\":{}}}", sh.sees.load(SeqCst), sh.vram_experts.load(SeqCst), sh.all_experts.load(SeqCst));
+                let b = format!("{{\"status\":\"{status}\",\"engine\":\"pyroclast\",\"version\":\"{}\",\"model\":\"{name}\",\"arch\":\"{arch}\",\"shim\":\"{arch}-tools\",\"tools\":true,\"vision\":{},\"max_ctx\":{ctx},\"vram_experts\":{},\"total_experts\":{}}}", crate::VERSION, sh.sees.load(SeqCst), sh.vram_experts.load(SeqCst), sh.all_experts.load(SeqCst));
                 reply(&mut s, Some(&rq), 200, &b)?
             }
             ("GET", "/stats") => {

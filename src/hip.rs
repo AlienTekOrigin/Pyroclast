@@ -133,7 +133,9 @@ impl Gpu {
     fn codes(&self) -> Option<&'static Code> { CODES.iter().find(|c| c.0 == self.chip) }
     /// Whether the matrix units are of the RDNA 4 kind (or, in the test build, act like it).
     pub fn rdna4(&self) -> bool { cfg!(feature = "as-rdna4") || self.chip.starts_with("gfx12") }
-    pub fn family(&self) -> &'static str { if self.chip.starts_with("gfx12") { "RDNA 4" } else if self.chip.starts_with("gfx115") { "RDNA 3.5" } else { "RDNA 3" } }
+    /// Whether there are no matrix units (or, in the test build, as if).
+    pub fn rdna2(&self) -> bool { cfg!(feature = "as-rdna2") || self.chip.starts_with("gfx103") }
+    pub fn family(&self) -> &'static str { if self.chip.starts_with("gfx12") { "RDNA 4" } else if self.chip.starts_with("gfx103") { "RDNA 2" } else if self.chip.starts_with("gfx115") { "RDNA 3.5" } else { "RDNA 3" } }
     pub fn nemochonk(&self) -> &'static [u8] { self.codes().unwrap().1 }
     pub fn qwen4(&self) -> &'static [u8] { self.codes().unwrap().2 }
     pub fn qwen4k(&self) -> &'static [u8] { self.codes().unwrap().4 }
@@ -143,7 +145,7 @@ impl Gpu {
 fn choose(want: Option<usize>, all: Vec<Gpu>) -> Result<Gpu, String> {
     let list = all.iter().map(|g| format!("\n  --gpu {}  {} ({}, {:.0} GiB){}", g.index, g.name, g.chip, g.total as f64 / (1u64 << 30) as f64, if g.codes().is_some() { "" } else { "  not supported" })).collect::<String>();
     let chips = CODES.iter().map(|c| c.0).collect::<Vec<_>>().join(", ");
-    let none = || format!("no supported graphics card. This program has GPU code for {chips} (RDNA 3 and RDNA 4). Found:{}", if list.is_empty() { " no AMD card at all" } else { &list });
+    let none = || format!("no supported graphics card. This program has GPU code for {chips} (RDNA 2, 3 and 4). Found:{}", if list.is_empty() { " no AMD card at all" } else { &list });
     match want {
         Some(n) => {
             let g = all.into_iter().find(|g| g.index as usize == n).ok_or_else(|| format!("--gpu {n}: there is no such card. Found:{list}"))?;
@@ -324,7 +326,10 @@ mod tests {
         assert_eq!(pick(None, vec![g(0, "gfx1100", 24, false), g(1, "gfx1101", 24, false)]), Ok(0)); // equal: the first one
         assert_eq!(pick(Some(1), vec![g(0, "gfx1100", 24, false), g(1, "gfx1101", 16, false)]), Ok(1));
         assert!(pick(Some(5), vec![g(0, "gfx1100", 24, false)]).unwrap_err().contains("no such card"));
-        assert!(pick(None, vec![g(0, "gfx1030", 16, false)]).unwrap_err().contains("not supported"));
+        assert_eq!(pick(None, vec![g(0, "gfx1036", 48, true), g(1, "gfx1030", 16, false)]), Ok(1));
+        assert_eq!(pick(None, vec![g(0, "gfx1030", 16, false), g(1, "gfx1100", 24, false)]), Ok(1));
+        assert!(pick(None, vec![g(0, "gfx1036", 48, true)]).unwrap_err().contains("not supported")); // never the small one by accident
+        assert!(pick(None, vec![g(0, "gfx1012", 8, false)]).unwrap_err().contains("not supported"));
         assert!(pick(None, vec![]).unwrap_err().contains("no AMD card"));
     }
 }

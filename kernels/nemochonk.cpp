@@ -1,4 +1,4 @@
-// Pyroclast GPU kernels for NemoChonk on RDNA 3 and RDNA 4 (wave32).
+// Pyroclast GPU kernels for NemoChonk on RDNA 2, 3 and 4 (wave32).
 //
 // Decode kernels (d_*) run one token, FP32 throughout, and are queued whole tokens ahead of the GPU.
 // Prefill kernels (p_*) run many tokens with f16 activations on the WMMA matrix units, FP32 sums.

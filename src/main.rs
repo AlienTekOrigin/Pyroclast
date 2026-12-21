@@ -1,4 +1,4 @@
-// Pyroclast: a from-scratch inference engine for NemoChonk Nano 95B and Qwen4 35B-A3B on one Radeon (RDNA 3 or RDNA 4) and a Ryzen.
+// Pyroclast: a from-scratch inference engine for NemoChonk Nano 95B and Qwen4 35B-A3B on one Radeon (RDNA 2, 3 or 4) and a Ryzen.
 mod cpu;
 mod gguf;
 mod grammar;
@@ -22,7 +22,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
-const USAGE: &str = "Pyroclast - NemoChonk Nano 95B or Qwen4 35B-A3B on this PC, with one Radeon (RDNA 3 or RDNA 4)
+const USAGE: &str = "Pyroclast - NemoChonk Nano 95B or Qwen4 35B-A3B on this PC, with one Radeon (RDNA 2, 3 or 4)
 
   pyroclast serve [--port 8083,8082] [--park 8]                      OpenAI-compatible server (--park: GiB of RAM for conversations set aside)
   pyroclast chat TEXT [--file DOCUMENT] [--picture FILE] [--system TEXT] [--effort none|low|high|max]   one answer, printed as it is written

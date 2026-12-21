@@ -1,4 +1,4 @@
-// Pyroclast GPU kernels for Qwen4 35B-A3B on RDNA 3 and RDNA 4 (wave32).
+// Pyroclast GPU kernels for Qwen4 35B-A3B on RDNA 2, 3 and 4 (wave32).
 //
 // Decode kernels (d_*) run 1 to 4 tokens, FP32 throughout, and are queued whole tokens ahead of the GPU.
 // Prompt kernels (p_*) run many tokens with f16 activations on the matrix units, FP32 sums.

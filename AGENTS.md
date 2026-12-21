@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Pyroclast: a from-scratch inference engine in Rust (no crates) with HIP C++ kernels, written for two
-models, NemoChonk Nano 95B A7B (MXFP4_MOE) and Qwen4 35B-A3B (UD-Q8_K_XL), on one Radeon with RDNA 3 or RDNA 4. Developed and tested on one PC with Windows;
+models, NemoChonk Nano 95B A7B (MXFP4_MOE) and Qwen4 35B-A3B (UD-Q8_K_XL), on one Radeon with RDNA 2, 3 or 4. Developed and tested on one PC with Windows;
 the Linux version (docs/LINUX-PORT.md) was tested by its author only, on one PC. Every other number comes from this PC:
 Radeon RX 7900 XTX, Ryzen 9 9950X3D, 96 GB RAM.
 See [README.md](README.md) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
@@ -19,8 +19,9 @@ Layout:
   `src/prompt.rs` chat layout and tool calls; `src/tok.rs` tokenizer; `src/json.rs` JSON
 - `src/grammar.rs` answers that must be JSON (schema to byte rules); `src/picture.rs` pictures: opening, cutting up, the picture reader
 - `kernels/nemochonk.cpp`, `kernels/qwen4.cpp` (sharing `gemv.h`, `gemm.h`, `sample.h`), `kernels/probe.cpp` HIP kernels, compiled by `build.rs` with the ROCm 10.2 in `..\rocm-10.2`
-  (override with `PYROCLAST_ROCM`) once per chip: RDNA 3 (gfx1100 to 1103), 3.5 (gfx1150 to 1153), 4 (gfx1200, 1201).
-  `src/hip.rs` picks the card and its code. What differs on RDNA 4 is behind `RDNA4` in `kernels/prelude.h`
+  (override with `PYROCLAST_ROCM`) once per chip: RDNA 2 (gfx1030 to 1032), 3 (gfx1100 to 1103), 3.5 (gfx1150 to 1153), 4 (gfx1200, 1201).
+  `src/hip.rs` picks the card and its code. What differs on RDNA 4 is behind `RDNA4` in `kernels/prelude.h`,
+  what replaces the matrix units on RDNA 2 behind `RDNA2` (`mmuls`)
 - `tools/server_test.py` checks a running server from outside; `tools/bench.py` the standard benchmark
 
 Rules of the road:
@@ -32,8 +33,9 @@ Rules of the road:
 - Speed must never come from lower precision, skipped experts or approximations: `check` (both paths
   agree) and `same` (guessing changes speed, not text) must keep passing after engine changes.
 - Only the RX 7900 XTX is tested. Never claim that another card works, or how fast it is, without a run on that card.
-- RDNA 4 changes must not touch RDNA 3: compare the disassembly of the gfx1100 code object before and after.
+- RDNA 2 and RDNA 4 changes must not touch RDNA 3: compare the disassembly of the gfx1100 code object before and after.
   Test RDNA 4 code with `--features as-rdna4`: logits must be bit-identical to the normal build's.
+  Test RDNA 2 code with `--features as-rdna2`: `check`, `same` and the server test must pass (its sums round differently).
 - Windows limits page-locked RAM per program (76 GiB with 96 GB of RAM, about 46.5 with 64). Anything big that is only copied
   must also work unlocked (`Ferry`). To test: `docs/bench-results/2026-12-20-page-lock-limit/less-page-locking.patch`.
 - `avx512.rs` and `avx2.rs` must give the same results to the last bit (test `both_kinds_of_kernels_agree`): change both together.

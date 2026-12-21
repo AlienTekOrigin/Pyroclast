@@ -232,7 +232,7 @@ fn spin(f: impl Fn() -> bool) {
 
 impl Engine {
     pub fn new(m: Model, mut opt: Options) -> Result<Engine, String> {
-        if hip::gpu().rdna4() { crate::probe::matrix_units()?; } // rather no answer than a wrong one
+        if hip::gpu().rdna4() || hip::gpu().rdna2() { crate::probe::matrix_units()?; } // rather no answer than a wrong one
         let module = Module::load(m.code())?;
         let (k, kt) = (Kernels::new(&module), Batched::new(&module));
         std::mem::forget(module);

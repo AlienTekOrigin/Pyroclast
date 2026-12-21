@@ -4,8 +4,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-/// Every RDNA 3 (gfx110x), RDNA 3.5 (gfx115x) and RDNA 4 (gfx120x) chip this compiler knows as a product.
-const CHIPS: [&str; 10] = ["gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1153", "gfx1200", "gfx1201"];
+/// Every RDNA 3 (gfx110x), RDNA 3.5 (gfx115x) and RDNA 4 (gfx120x) chip this compiler knows as a product, and the RDNA 2 cards with
+/// 8 GB or more (gfx1030 to 1032). RDNA 2 inside processors is far too slow.
+const CHIPS: [&str; 13] = ["gfx1030", "gfx1031", "gfx1032", "gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1153", "gfx1200", "gfx1201"];
 
 fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -29,9 +30,11 @@ fn main() {
         .unwrap_or_else(|| panic!("amdgcn bitcode not found under {} (set PYROCLAST_ROCM)", rocm.display()));
     // The test build runs the RDNA 4 code on an RDNA 3 card, see kernels/prelude.h.
     let as_rdna4 = std::env::var_os("CARGO_FEATURE_AS_RDNA4").is_some();
+    let as_rdna2 = std::env::var_os("CARGO_FEATURE_AS_RDNA2").is_some(); // the same for RDNA 2
+    if as_rdna2 && as_rdna4 { panic!("as-rdna2 and as-rdna4 exclude each other"); }
     let chips: Vec<String> = match std::env::var("PYROCLAST_CHIPS") {
         Ok(c) => c.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
-        Err(_) => CHIPS.iter().filter(|c| !as_rdna4 || c.starts_with("gfx110")).map(|c| c.to_string()).collect(),
+        Err(_) => CHIPS.iter().filter(|c| !(as_rdna4 || as_rdna2) || c.starts_with("gfx110")).map(|c| c.to_string()).collect(),
     };
     if let Some(c) = chips.iter().find(|c| !CHIPS.contains(&c.as_str())) { panic!("PYROCLAST_CHIPS: {c} is not one of {}", CHIPS.join(", ")); }
     // the long ones first, so that the short ones fill the gaps
@@ -48,6 +51,7 @@ fn main() {
                 .args(["-nogpuinc", "-nostdinc", "-O3", "-std=c++20", "-ffp-contract=fast", "-fno-math-errno"])
                 .args(["-mno-wavefrontsize64", "-Wall", "-Wno-unused-function"])
                 .args(as_rdna4.then_some("-DAS_RDNA4"))
+                .args(as_rdna2.then_some("-DAS_RDNA2"))
                 .args((*name == "qwen4k").then_some("-DK4"))
                 .arg(format!("--rocm-path={}", rocm.display()))
                 .arg(format!("--rocm-device-lib-path={}", bitcode.display()))

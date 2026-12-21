@@ -5,7 +5,7 @@
 // ================================================================ prefill GEMM on the WMMA units
 // Each wave computes P*16 tokens x Q*16 weight rows in registers; TW x NW waves share one staged tile of KS columns in LDS.
 // The matrix unit does 70 T mult-adds/s, fetching operands from LDS is what limits it: big register tiles reuse each fetch.
-// How operands and results lie in the lanes differs between RDNA 3 and RDNA 4: see `mmul` in prelude.h.
+// How operands and results lie in the lanes differs between RDNA 3 and RDNA 4: see `mmul` in prelude.h, also for RDNA 2.
 // Indexed [8 columns][row], so that the lanes of a wave read adjacent 16-byte pieces: no LDS bank conflicts.
 template <int T, int N, int KS> struct Tile { f16x8 x[KS / 8][T]; f16x8 w[KS / 8][N]; };
 template <int P, int Q> struct Acc { f32x8 c[P][Q]; };
@@ -162,6 +162,10 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                 fb[i].hi = m.w[st * 2 + 1][n0 + i * 16 + n];
             }
 #endif
+#if RDNA2
+#pragma unroll
+            for (int j = 0; j < P; ++j) mmuls<FMT == BF16P, Q>(__builtin_bit_cast(Row16, fa[j]), (const Row16 (&)[Q])fb, acc.c[j]);
+#else
 #pragma unroll
             for (int j = 0; j < P; ++j)
 #pragma unroll
@@ -169,6 +173,7 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                     if constexpr (FMT == BF16P) acc.c[j][i] = mmul_b(__builtin_bit_cast(OperandB, fa[j]), __builtin_bit_cast(OperandB, fb[i]), acc.c[j][i]);
                     else acc.c[j][i] = mmul(fa[j], fb[i], acc.c[j][i]);
                 }
+#endif
         }
         barrier();
     }

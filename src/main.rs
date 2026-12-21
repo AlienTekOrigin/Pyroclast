@@ -38,6 +38,7 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B or Qwen4 35B-A3B on this PC,
 
 Common: --model nemochonk|qwen4|DIR  --ctx 524288  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16  --guess 3 (tokens guessed per pass, 0 = off)  --draft DIR|off (draft head)
         --gpu N (which graphics card, if there are several)  --card GIB (use no more VRAM than a card of this size has)
+        --threads N (default: the processor's cores, at most 16)  --simd avx2|avx512 (default: the best the processor has)
 Sampling: --n 2048  --temp 0.7  --top-p 0.95  --min-p 0.005  --top-k 0  --seed N  --repeat 1.0 --window 64  --frequency 0  --presence 0";
 
 pub struct Args { pub pos: Vec<String>, opt: HashMap<String, String> }
@@ -92,6 +93,7 @@ fn eyes_file(a: &Args) -> Option<PathBuf> {
 
 fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let t0 = Instant::now();
+    cpu::choose(a.str("simd"))?;
     let g = gguf::Gguf::open(&model_dir(a)?)?;
     let tk = tok::Tokenizer::load(&g)?;
     // Windows moves VRAM to system RAM when programs together ask for too much, and everything crawls from then on.
@@ -104,7 +106,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     // (least reserve, what stays free besides the other programs' share): cards with little VRAM cannot spare as much
     let (least, more) = if card > 19.0 { (4.0, 2.0) } else if card > 14.0 { (2.5, 2.0) } else { (1.5, 1.25) };
     let reserve = a.num("reserve", f64::max(least, ((others + more) * 4.0).ceil() / 4.0))?;
-    eprintln!("Pyroclast on {} ({}, {}, {card:.0} GiB) | other programs hold {others:.1} GiB of VRAM, reserving {reserve:.2}", gpu.name, gpu.chip, gpu.family());
+    eprintln!("Pyroclast on {} ({}, {}, {card:.0} GiB), processor with {} cores, {} | other programs hold {others:.1} GiB of VRAM, reserving {reserve:.2}", gpu.name, gpu.chip, gpu.family(), cpu::cores().len(), cpu::kind());
     let qwen = tk.family == tok::Family::Qwen;
     enum Loaded { N(nemochonk::model::Model), Q(qwen4::model::Model) }
     let (m, vram) = if qwen {
@@ -125,7 +127,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     show("with the weights", vram);
     eprintln!("  weights loaded after {:.1} s ({:.2} GiB in VRAM)", t0.elapsed().as_secs_f32(), vram as f64 / (1u64 << 30) as f64);
     let opt = Options {
-        chunk: a.num("chunk", 16384usize)?.clamp(256, 16384).next_multiple_of(128), reserve, card: (card * (1u64 << 30) as f64) as usize, threads: a.num("threads", 16usize)?.clamp(1, 16), ctx: a.num("ctx", 524288)?,
+        chunk: a.num("chunk", 16384usize)?.clamp(256, 16384).next_multiple_of(128), reserve, card: (card * (1u64 << 30) as f64) as usize, threads: a.num("threads", if cpu::cores().is_empty() { 16 } else { cpu::cores().len() })?.clamp(1, 16), ctx: a.num("ctx", 524288)?,
         swaps: a.num("swaps", 16)?, guess: a.num("guess", 3)?, copy: a.num("copy", 7)?, bar: a.num("bar", 0.35)?, memory: a.num("memory", 160.0)?, checkpoints: a.num("checkpoints", 16)?, park: (a.num("park", 8.0f64)? * (1u64 << 30) as f64) as usize, profile: Some(g.dir.join(if qwen { "qwen4.eprof" } else { "nemochonk.eprof" })),
     };
     let chunk = opt.chunk;

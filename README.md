@@ -279,7 +279,7 @@ Pyroclast was built and tested on one PC. The further yours is from it, the less
 | | Tested | Others |
 | --- | --- | --- |
 | **Graphics card** | Radeon RX 7900 XTX, 24 GB | See [the list at the top](#supported-graphics-cards). |
-| **Processor** | Ryzen 9 9950X3D (16 cores) | AVX-512 is required. Other Ryzen 9000: untested. Ryzen 7000: set `target-cpu=znver4` in `.cargo/config.toml`, untested. With fewer than 16 cores, start with `--threads` and the number of cores. |
+| **Processor** | Ryzen 9 9950X3D (16 cores) | AVX2 is required, which nearly every PC processor since 2015 has. AVX-512 is used where there is any. On the test PC, AVX2 is [as fast to within about 1%](docs/bench-results/2026-12-21-avx2/README.md) and gives the same results to the last bit. No processor without AVX-512 was tested. |
 | **RAM** | 96 GB | NemoChonk takes 47 GiB, Qwen4 34 GiB in 4 bits and 53 GiB in 8 bits, parked chats up to 8 GiB more (`--park`). Qwen4 with 64 GB is untested; the 8-bit file will be very tight there. With 64 GB Windows lets a program lock less RAM; Pyroclast then locks what it may. With NemoChonk that is [tested with the limit lowered](docs/bench-results/2026-12-20-page-lock-limit/README.md), not on a PC with 64 GB. |
 | **System** | Windows 11 | Linux and macOS: no. |
 | **GPU software** | ROCm 10.2 for Windows | Other versions are untested. |
@@ -349,8 +349,7 @@ hf download unsloth/Qwen4-35B-A3B-GGUF MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --local-d
 move models\Qwen4-35B-A3B-GGUF\MTP\mtp-Qwen4-35B-A3B-Q8_0.gguf models\Qwen4-35B-A3B-GGUF\UD-Q8_K_XL
 ```
 
-**3. Build it.** You need [Rust](https://rustup.rs). On any processor other than a Ryzen 9000, first change `target-cpu` in
-`.cargo/config.toml`. In the `AI` folder:
+**3. Build it.** You need [Rust](https://rustup.rs). In the `AI` folder:
 
 ```powershell
 git clone https://github.com/AlienTekOrigin/Pyroclast
@@ -428,7 +427,8 @@ Add this to `opencode.json` (tested with opencode 2.5.1), then pick the model th
 | `--ctx` | 524288 | longest chat, in tokens |
 | `--reserve` | 4 or more; less on cards under 20 GB | GiB of graphics memory left for Windows and other programs |
 | `--gpu` | the largest supported card | which graphics card to use, by number |
-| `--threads` | 16 | processor threads for the experts; no more than the processor has cores |
+| `--threads` | the processor's cores, at most 16 | processor threads for the experts |
+| `--simd` | the best there is | `avx2` or `avx512`: instructions for the experts on the processor |
 | `--card` | all there is | use no more graphics memory than a card with this many GiB has |
 | `--park` | 8 | GiB of RAM for keeping other chats ready (0 = off) |
 | `--port` | 8083,8082 | ports to listen on |
@@ -553,7 +553,7 @@ of ordinary text the two files agree on the most likely next token 956 times.
 | Where | What |
 | --- | --- |
 | `src/engine.rs` | the engine: reading, writing, expert cache, guessing |
-| `src/nemochonk/`, `src/qwen4/` | each model's weights, its layers and its experts on the processor (AVX-512) |
+| `src/nemochonk/`, `src/qwen4/` | each model's weights, its layers and its experts on the processor (`avx512.rs`, `avx2.rs`) |
 | `kernels/` | the GPU code (C++/HIP), compiled by `build.rs` |
 | `src/picture.rs`, `src/qwen4/eyes.rs` | opening pictures; the picture readers |
 | `src/grammar.rs` | JSON schemas as rules for the next token |

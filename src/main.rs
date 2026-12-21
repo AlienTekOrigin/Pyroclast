@@ -106,7 +106,9 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         // the draft head lies next to the model: mtp-*.gguf
         let file = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => std::fs::read_dir(&g.dir).ok().and_then(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| { let n = n.to_string_lossy(); n.starts_with("mtp-") && n.ends_with(".gguf") }))) };
         let dg = file.map(|f| gguf::Gguf::open(&f)).transpose()?;
-        let m = qwen4::model::Model::load(&g, dg.as_ref(), 16)?; let v = m.vram; (Loaded::Q(m), v) } else {
+        // or it is part of the file
+        let own = dg.is_none() && a.str("draft") != Some("off") && g.tensors.contains_key("blk.40.nextn.eh_proj.weight");
+        let m = qwen4::model::Model::load(&g, dg.as_ref().or(own.then_some(&g)), 16)?; let v = m.vram; (Loaded::Q(m), v) } else {
         // the draft head lies next to the model: models\NemoChonk-MTP
         let dir = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => g.dir.parent().map(|p| p.join("NemoChonk-MTP")).filter(|d| d.is_dir()) };
         let dg = dir.map(|d| gguf::Gguf::open(&d)).transpose()?;
@@ -413,6 +415,7 @@ fn main() {
         Some("profile") => load(&a).map(|(mut e, _)| e.profile()),
         Some("attn-test") => { hip::init(gpu_wanted(&a)?)?; let n = |i: usize, d: usize| a.pos.get(i).and_then(|v| v.parse().ok()).unwrap_or(d); qwen4::engine::attn_test(n(1, 2600), n(2, 64), n(3, 1) == 1) }
         Some("low-test") => { hip::init(gpu_wanted(&a)?)?; qwen4::engine::low_test(a.pos.get(1).and_then(|n| n.parse().ok()).unwrap_or(200)) }
+        Some("kq-test") => { hip::init(gpu_wanted(&a)?)?; qwen4::engine::kq_test() }
         Some("gdn-test") => { hip::init(gpu_wanted(&a)?)?; qwen4::engine::gdn_test(a.pos.get(1).and_then(|n| n.parse().ok()).unwrap_or(37)) }
         Some("tokens") => {
             let tk = tok::Tokenizer::load(&gguf::Gguf::open(&model_dir(&a)?)?)?;

@@ -88,8 +88,8 @@ pub fn rocm_dir() -> Option<PathBuf> {
     exe.ancestors().map(|a| a.join("rocm-10.2")).find(|p| p.join("bin").join("amdhip64_7.dll").exists())
 }
 
-/// (chip, NemoChonk's kernels, Qwen4's, probe kernels), one entry per chip build.rs compiled for.
-type Code = (&'static str, &'static [u8], &'static [u8], &'static [u8]);
+/// (chip, NemoChonk's kernels, Qwen4's, probe kernels, Qwen4's for 4-bit files), one entry per chip build.rs compiled for.
+type Code = (&'static str, &'static [u8], &'static [u8], &'static [u8], &'static [u8]);
 static CODES: &[Code] = include!(concat!(env!("OUT_DIR"), "/codes.rs"));
 
 pub struct Gpu { index: i32, pub name: String, pub chip: String, pub total: usize, pub integrated: bool, pub luid: u64 }
@@ -116,6 +116,7 @@ impl Gpu {
     pub fn family(&self) -> &'static str { if self.chip.starts_with("gfx12") { "RDNA 4" } else if self.chip.starts_with("gfx115") { "RDNA 3.5" } else { "RDNA 3" } }
     pub fn nemochonk(&self) -> &'static [u8] { self.codes().unwrap().1 }
     pub fn qwen4(&self) -> &'static [u8] { self.codes().unwrap().2 }
+    pub fn qwen4k(&self) -> &'static [u8] { self.codes().unwrap().4 }
     pub fn probe(&self) -> &'static [u8] { self.codes().unwrap().3 }
 }
 /// The card to use: the wanted one, else the largest supported one, graphics inside a processor last.

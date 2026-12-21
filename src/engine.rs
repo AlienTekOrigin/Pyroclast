@@ -8,7 +8,7 @@
 //
 // This file is compiled once per model (see src/nemochonk/mod.rs, src/qwen4/mod.rs), each time together with that model's
 // graph.rs, which brings the widths, the kernels and the order in which they run.
-use super::experts::{self as maths, SLOT};
+use super::maths;
 use super::model::*;
 use crate::cpu::{self, Pool};
 use crate::grammar::Rules;
@@ -23,7 +23,7 @@ use std::time::Instant;
 const KV_POS: usize = 4096;
 const ALL: usize = (MOE + 1) * EXPERTS; // the model's experts, then the draft head's
 const DRAFT_WORTH: f32 = 0.5; // a draft expert in VRAM only makes a guess better, a main one saves the CPU its work
-const PCIE: f64 = 128.0;
+const PCIE: f64 = 128.0 / 3342336.0; // microseconds per byte
 const AHEAD: u64 = 2;
 const SUB: usize = 2048; // prefill tokens per mixer pass
 const TASKS: usize = 16384; // routed (token, expert) pairs per prefill batch
@@ -230,7 +230,7 @@ fn spin(f: impl Fn() -> bool) {
 impl Engine {
     pub fn new(m: Model, mut opt: Options) -> Result<Engine, String> {
         if hip::gpu().rdna4() { crate::probe::matrix_units()?; } // rather no answer than a wrong one
-        let module = Module::load(code())?;
+        let module = Module::load(m.code())?;
         let (k, kt) = (Kernels::new(&module), Batched::new(&module));
         std::mem::forget(module);
         let (main, copy) = (Stream::new(), Stream::new());
@@ -255,7 +255,7 @@ impl Engine {
         // Big chunks read fastest, but their buffers push experts out of VRAM while a prompt is read: small cards take small ones.
         while opt.chunk > 256 && sc.size(opt.chunk) > arena_len / 3 { opt.chunk = (opt.chunk / 2).next_multiple_of(128); }
         let c = opt.chunk;
-        let (least, g) = (sc.size(c) + FEWEST * SLOT + 2 * KV_BLOCK, (1u64 << 30) as f64);
+        let (least, g) = (sc.size(c) + FEWEST * m.slot() + 2 * KV_BLOCK, (1u64 << 30) as f64);
         if arena_len < least {
             return Err(format!("{:.2} GiB of VRAM is left for experts and context, at least {:.2} is needed: the card has {:.1}, the model's other weights take {:.2}, working memory {:.2}, and {:.2} stay free for Windows and other programs.\nClose programs that use the graphics card, or lower --reserve at your own risk.",
                 room as f64 / g, least as f64 / g, total as f64 / g, m.vram as f64 / g, v.total as f64 / g, opt.reserve));
@@ -266,7 +266,7 @@ impl Engine {
         let co = |n: usize| hip::host_alloc(n, true);
         let mut prior = opt.profile.as_deref().and_then(read_profile).unwrap_or(vec![0.0; MOE * EXPERTS]);
         prior.resize(ALL, if m.draft.is_some() { 0.1 } else { -1.0 });
-        let n_slots = (arena_len - KV_BLOCK) / SLOT;
+        let n_slots = (arena_len - KV_BLOCK) / m.slot();
         let mut cache = Cache { table: vec![-1; ALL], slots: vec![-1; n_slots], heat: vec![0.0; ALL], prior, stage: vec![vec![]; PARTS], staged: vec![vec![-1; STAGE]; PARTS], ahead: vec![] };
         for i in 0..PARTS * STAGE { cache.slots[i] = -2; cache.stage[i / STAGE].push(i as u32); }
         let svc = Arc::new(Service {
@@ -281,7 +281,7 @@ impl Engine {
             h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
             h_groups: co(1 << 20) as _, h_tasks: co(c * KX * 4 + 4096) as _, h_table: co(ALL * 4) as _, flag: co(4096) as _, flag_seq: 0,
             h_adjust: std::ptr::null_mut(), adjust: [0; VT], usual: 0..VOCAB as u32, pictures: vec![], eyes: None,
-            cpu_part: vec![0.0; CPU_TASKS * XO], cpu_lat: vec![0.0; c * XI], opt, pcie: PCIE, times: [0.0; 6], m: Arc::new(m),
+            cpu_part: vec![0.0; CPU_TASKS * XO], cpu_lat: vec![0.0; c * XI], opt, pcie: 0.0, times: [0.0; 6], m: Arc::new(m),
         };
         // only ever copied: ordinary RAM will do if Windows allows no more page-locked RAM
         e.spare = (0..e.opt.checkpoints).map(|_| hip::try_host_alloc(STATE, false).unwrap_or_else(|_| Box::leak(vec![0u8; STATE].into_boxed_slice()).as_mut_ptr())).collect();
@@ -296,7 +296,8 @@ impl Engine {
     fn time_pcie(&self) -> f64 {
         let run = || { let t = Instant::now(); for i in 0..PARTS * STAGE { self.bring(i, self.slot(i)); } self.copy.sync(); t.elapsed().as_secs_f64() * 1e6 / (PARTS * STAGE) as f64 };
         let us = (0..4).map(|_| run()).fold(f64::MAX, f64::min); // the staging slots: nothing is kept there
-        if (90.0..180.0).contains(&us) { PCIE } else { us * 1.1 }
+        let usual = PCIE * self.m.slot() as f64;
+        if (usual * 0.7..usual * 1.4).contains(&us) { usual } else { us * 1.1 }
     }
     /// Tokens over which expert use is averaged.
     pub fn set_memory(&mut self, tokens: f32) { self.opt.memory = tokens; self.svc.memory.store(tokens.to_bits(), Relaxed); }
@@ -378,10 +379,10 @@ impl Engine {
         self.main.copy_h2d(self.table, self.h_table as *const u8, c.table.len() * 4);
         self.main.sync();
     }
-    fn slot(&self, s: usize) -> Ptr { self.arena + (s * SLOT) as Ptr }
+    fn slot(&self, s: usize) -> Ptr { self.arena + (s * self.m.slot()) as Ptr }
     /// Queues the copy of an expert from RAM into VRAM.
     fn bring(&self, e: usize, to: Ptr) {
-        if e < self.m.locked { self.copy.copy_h2d(to, self.m.expert(e), SLOT); } else { self.ferry.copy_h2d(&self.copy, to, self.m.expert(e), SLOT); }
+        if e < self.m.locked { self.copy.copy_h2d(to, self.m.expert(e), self.m.size(e)); } else { self.ferry.copy_h2d(&self.copy, to, self.m.expert(e), self.m.size(e)); }
     }
 
     /// Makes room for KV up to `pos` positions (experts at that end of the arena give way), or hands it back.
@@ -389,7 +390,7 @@ impl Engine {
     /// The same with `extra` bytes between the experts and the KV for the buffers of a prompt.
     fn room(&mut self, pos: usize, extra: usize) {
         let blocks = pos.div_ceil(KV_POS).max(1);
-        let n = (self.arena_len - (blocks * KV_BLOCK + extra).min(self.arena_len)) / SLOT;
+        let n = (self.arena_len - (blocks * KV_BLOCK + extra).min(self.arena_len)) / self.m.slot();
         if n == self.n_slots { return; }
         self.n_slots = n;
         self.finish_swap();
@@ -420,7 +421,7 @@ impl Engine {
         self.push_table(c);
     }
     /// Room for experts if the context grew to `pos`; used to refuse contexts that cannot fit.
-    pub fn max_ctx(&self) -> usize { (((self.arena_len - FEWEST * SLOT - self.small.size(self.opt.chunk)) / KV_BLOCK) * KV_POS).min(self.opt.ctx).min(self.m.ctx) }
+    pub fn max_ctx(&self) -> usize { (((self.arena_len - FEWEST * self.m.slot() - self.small.size(self.opt.chunk)) / KV_BLOCK) * KV_POS).min(self.opt.ctx).min(self.m.ctx) }
 
     /// Between two tokens: keep the busiest experts in VRAM without ever stalling the GPU. A batch of swaps takes three steps:
     /// 1. the victims leave the GPU's table, in stream order; 2. once every token that could still use them has finished
@@ -840,11 +841,11 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
                     let (cold, lat, of) = (&cold, &lat, &of);
                     pool.run(nu * per, &|j| unsafe {
                         let (o, q) = (&of[j / per], j % per);
-                        for &e in &o.1[..o.2] { maths::layer1(m.expert(o.0), lat[cold[e].2].as_ptr(), q * XM / per, (q + 1) * XM / per, (ip as *mut f32).add(e * XM)); }
+                        for &e in &o.1[..o.2] { maths::layer1(m.weights(o.0), lat[cold[e].2].as_ptr(), q * XM / per, (q + 1) * XM / per, (ip as *mut f32).add(e * XM)); }
                     });
                     pool.run(nu * pieces, &|j| unsafe {
                         let (o, q) = (&of[j / pieces], j % pieces);
-                        for &e in &o.1[..o.2] { maths::layer2(m.expert(o.0), (ip as *const f32).add(e * XM), q, (pp as *mut f32).add(e * XO)); }
+                        for &e in &o.1[..o.2] { maths::layer2(m.weights(o.0), (ip as *const f32).add(e * XM), q, (pp as *mut f32).add(e * XO)); }
                     });
                     for t in 0..batch {
                         let mut sum = [0f32; XO];
@@ -911,7 +912,7 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
     /// Loads the picture reader into RAM if it is not there yet. Needed before a prompt with these pictures (and their places).
     pub fn open_eyes(&mut self, file: Option<&std::path::Path>, pictures: &[(usize, Arc<Picture>)]) -> Result<(), String> {
         for (at, p) in pictures {
-            if Eyes::room(p) + at.div_ceil(KV_POS).max(1) * KV_BLOCK + FEWEST * SLOT > self.arena_len { return Err("this picture needs more VRAM than this graphics card can spare: send a smaller one".into()); }
+            if Eyes::room(p) + at.div_ceil(KV_POS).max(1) * KV_BLOCK + FEWEST * self.m.slot() > self.arena_len { return Err("this picture needs more VRAM than this graphics card can spare: send a smaller one".into()); }
         }
         if self.eyes.is_none() { self.eyes = Some(Eyes::load(file.ok_or("there is no picture reader")?)?); }
         Ok(())
@@ -1148,7 +1149,7 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         cold.retain(|&e| !coming.contains(&(lay + e)));
         // Missing experts: the CPU takes the least used ones, PCIe the rest, so that both finish together.
         cold.sort_by_key(|&e| count(e));
-        let (pcie, (read, per)) = (self.pcie, maths::COST); // microseconds: one transfer; one expert from RAM; one token of one expert
+        let (pcie, (read, per)) = (self.pcie, self.m.cost()); // microseconds: one transfer; one expert from RAM; one token of one expert
         let mut n_cpu = 0;
         let (mut us, mut taken) = (0.0, 0);
         while n_cpu < cold.len() {
@@ -1183,7 +1184,7 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         main.launch(k.d_copy, (groups(w.nt * 4, 4096), 1), 256, &Cp { dst: self.sc.tasks, src: p(self.h_tasks) });
         self.stamp();
         let go = |b: &Batch| {
-            let x = ExpertA { groups: self.sc.groups + (b.g0 * 16) as Ptr, tasks: self.sc.tasks + (b.t0 * 4) as Ptr, lat: self.sc.lat, inter: self.sc.inter, part: self.sc.part };
+            let x = self.expert_args(mi, b);
             main.launch(k.p_expert1, ((b.g1 - b.g0) as u32, XG.0), XT.1, &x);
             main.launch(k.p_expert2, ((b.g1 - b.g0) as u32, XG.1), XT.1, &x);
         };
@@ -1254,7 +1255,7 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
                 for part in of(e).chunks(32) {
                     let x: Vec<*const f32> = part.iter().map(|&i| (cl as *const f32).add(i as usize / KX * XI)).collect();
                     let y: Vec<*mut f32> = part.iter().map(|&i| (cp as *mut f32).add(at[i as usize] as usize * XO)).collect();
-                    TMP.with(|tmp| maths::expert(m.expert(lay + e), &x, &y, &mut tmp.borrow_mut()));
+                    TMP.with(|tmp| maths::expert(m.weights(lay + e), &x, &y, &mut tmp.borrow_mut()));
                 }
             });
             self.pool.run(t.div_ceil(32), &|j| unsafe {

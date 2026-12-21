@@ -56,6 +56,35 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                 m.w[off / 8][r] = lo;
                 m.w[off / 8 + 1][r] = hi;
             }
+        } else if constexpr (FMT == K4T || FMT == K5T || FMT == K6T) { // whole tiles, laid out as for Q8T
+            constexpr int BITS = FMT == K4T ? 4 : FMT == K5T ? 5 : 6;
+            const KParts p = kq_parts(w, (i64)rows * K);
+#pragma unroll
+            for (int q = l; q < NN * (KS / 32); q += NT) {
+                const int r = q / (KS / 32), off = (q % (KS / 32)) * 32;
+                const i64 b = ((i64)row0 * K + (i64)k0 * NN + r * KS + off) >> 5;
+                const u32x4 v = ((const u32x4*)p.low)[b];
+                const KScale k = kq_scale<BITS>(p.sc[b], ((const f16x2*)p.sup)[(i64)(row0 + r) * (K / 256) + ((k0 + off) >> 8)]);
+                u32 e0 = 0, e1 = 0;
+                if constexpr (BITS == 5) e0 = p.ext[b];
+                if constexpr (BITS == 6) { const u32x2 e = ((const u32x2*)p.ext)[b]; e0 = e.x; e1 = e.y; }
+                // the byte q below 0x64 is the f16 number 1024 + q; one multiply-add then gives the weight, rounded to f16 once
+                const f32 c0 = -(k.c0 + 1024.0f * k.a0), c1 = -(k.c1 + 1024.0f * k.a1);
+                f16x8 e[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const u32 c = kq_codes<BITS>(v[i], e0, e1, i, h);
+                        const f16x2 x = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c, 0x04010400u)), y = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c, 0x04030402u));
+                        const f32 a = h ? k.a1 : k.a0, o = h ? c1 : c0;
+                        f16x8& d = e[h * 2 + (i >> 1)];
+                        const int at = (i & 1) * 4;
+                        d[at] = (f16)((f32)x.x * a + o); d[at + 1] = (f16)((f32)x.y * a + o); d[at + 2] = (f16)((f32)y.x * a + o); d[at + 3] = (f16)((f32)y.y * a + o);
+                    }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
+            }
         } else if constexpr (FMT == MX4) {
 #pragma unroll
             for (int q = l; q < NN * (KS / 32); q += NT) {

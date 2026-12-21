@@ -18,7 +18,7 @@ pub fn pair_row(up: usize, r: usize) -> usize { (r >> 5) * 64 + up * 32 + (r & 3
 
 /// x / (1 + e^-x)
 #[inline(always)]
-unsafe fn silu16(x: __m512) -> __m512 {
+pub(super) unsafe fn silu16(x: __m512) -> __m512 {
     let s = _mm512_set1_ps;
     let t = _mm512_max_ps(_mm512_min_ps(_mm512_sub_ps(_mm512_setzero_ps(), x), s(88.0)), s(-100.0));
     let n = _mm512_roundscale_ps::<0>(_mm512_mul_ps(t, s(std::f32::consts::LOG2_E)));

@@ -17,7 +17,28 @@ DEV f32 act(f32 x) { return x; }
 #endif
 
 // ================================================================ weight formats
-enum { Q8, MX4, F16P, BF16P, Q8T, MX4C };                  // Q8T: Q8 stored in the tiles that `gemm` reads, see there; MX4C: MXFP4 by columns, NemoChonk's second expert matrix
+enum { Q8, MX4, F16P, BF16P, Q8T, MX4C, K6, K4T, K5T, K6T }; // Q8T: Q8 stored in the tiles that `gemm` reads, see there; MX4C: MXFP4 by columns, NemoChonk's second expert matrix; K*: see below
+
+// The K formats of 4-bit files, 4 to 6 bits per weight (see src/qwen4/kq.rs): the low four bits of 32 weights in 16 bytes, byte j
+// holding weights j and j + 16; two bytes per 32 weights to scale them; two f16 per 256 weights of a row; the upper bits.
+// Word i of the low bits has weights 4i .. 4i + 3 (`second`: 16 more); a byte of the result is one weight's whole number q.
+template <int BITS> DEV u32 kq_codes(u32 low, u32 e0, u32 e1, int i, bool second) {
+    u32 q = (second ? low >> 4 : low) & 0x0F0F0F0Fu;
+    if constexpr (BITS >= 5) q |= (e0 >> (second ? 4 + i : i) & 0x01010101u) << 4;
+    if constexpr (BITS == 6) q |= (e1 >> (second ? 4 + i : i) & 0x01010101u) << 5;
+    return q;
+}
+// weight = a * q - c, for the first and for the second 16 of a block.
+struct KScale { f32 a0, a1, c0, c1; };
+template <int BITS, class Two> DEV KScale kq_scale(u32 sc, Two d) {
+    KScale k;
+    if constexpr (BITS == 6) { k.a0 = (f32)d.x * (f32)(i32)(i8)sc; k.a1 = (f32)d.x * (f32)(i32)(i8)(sc >> 8); k.c0 = 32.0f * k.a0; k.c1 = 32.0f * k.a1; }
+    else { k.a0 = k.a1 = (f32)d.x * (f32)(sc & 255); k.c0 = k.c1 = (f32)d.y * (f32)(sc >> 8 & 255); }
+    return k;
+}
+// The parts of a matrix of n weights.
+struct KParts { const u8* low; const u16* sc; const u8* sup; const u32* ext; };
+DEV KParts kq_parts(const u8* w, i64 n) { return {w, (const u16*)(w + n / 2), w + n / 2 + n / 16, (const u32*)(w + n / 2 + n / 16 + n / 64)}; }
 
 // MXFP4 block: 16 bytes, byte j = element j (low nibble) and element j + 16 (high nibble).
 // 2*|value| as f16 has a zero low byte for all 8 codes, so one v_perm looks up four weights.

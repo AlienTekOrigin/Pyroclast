@@ -229,6 +229,12 @@ impl Model {
         Ok(Model { draft, blocks, head, head_read, embed_dev, experts, locked, eps, ctx, vram })
     }
     pub fn moe_blocks(&self) -> Vec<usize> { self.blocks.iter().enumerate().filter(|b| matches!(b.1.ffn, Ffn::Moe(_))).map(|b| b.0).collect() }
+    pub fn code(&self) -> &'static [u8] { crate::hip::gpu().nemochonk() }
+    pub fn slot(&self) -> usize { SLOT }
+    pub fn size(&self, _id: usize) -> usize { SLOT }
+    /// Microseconds a thread pool needs for one expert from RAM, and for one token of one expert.
+    pub fn cost(&self) -> (f64, f64) { super::experts::COST }
+    pub fn weights(&self, id: usize) -> *const u8 { self.expert(id) }
     pub fn expert(&self, id: usize) -> *const u8 { unsafe { self.experts.add(id * SLOT) } }
 }
 

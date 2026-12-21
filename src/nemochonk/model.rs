@@ -16,6 +16,8 @@ pub const DSA: [usize; 8] = [3, 7, 12, 17, 22, 27, 32, 36];
 const NO_FFN: [usize; 8] = [2, 6, 11, 16, 21, 26, 31, 35];
 const DENSE: [usize; 4] = [0, 1, 38, 39];
 pub const GDIM: usize = 18528;
+/// The keep16 cut: some quants (unsloth's) keep tensors this small at F32; mat() converts them instead of refusing.
+const KEEP16: usize = 65_536;
 
 /// A Q8 matrix in VRAM: int8 [n][k], then one f16 scale per 32 columns.
 #[derive(Clone, Copy, Default)]
@@ -79,6 +81,7 @@ impl Loader<'_> {
         Ok(self.dev(unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }))
     }
     /// Stacks Q8_0 tensors with the same number of columns into one matrix.
+    /// Tensors the file keeps at F32 and no bigger than KEEP16 convert here, so every row of a Mat is Q8_0 however it shipped.
     fn mat(&mut self, names: &[(String, usize)], k: usize) -> Result<Mat, String> {
         let n: usize = names.iter().map(|x| x.1).sum();
         let w = self.v.get(n * k / 32 * 34);
@@ -87,15 +90,27 @@ impl Loader<'_> {
         for (name, rows) in names {
             if name.is_empty() { at += rows; continue; } // unused rows that only keep the layout
             let t = self.g.tensor(name)?;
-            if t.ty != gguf::Q8_0 || t.dims[0] != k || t.count() != k * rows { return Err(format!("{name}: expected Q8_0 {k} x {rows}, found type {} {:?}", t.ty, t.dims)); }
-            let step = (8 << 20) / k;
-            for from in (0..*rows).step_by(step) {
-                self.jobs.push(Job::Q8 { name: name.clone(), from, rows: step.min(rows - from), to: m, at: at + from });
+            let convert = t.ty == gguf::F32 && t.count() <= KEEP16;
+            if t.dims[0] != k || t.count() != k * rows || (t.ty != gguf::Q8_0 && !convert) {
+                return Err(format!("{name}: expected Q8_0 {k} x {rows}, found type {} {:?}", t.ty, t.dims));
+            }
+            if convert {
+                let x = self.g.floats(name)?;
+                let (q, d) = q8_0(&x);
+                self.s.copy_h2d(m.w + (at * k) as Ptr, q.as_ptr(), q.len());
+                self.s.copy_h2d(m.s + (at * k / 32 * 2) as Ptr, d.as_ptr(), d.len());
+                self.s.sync();
+            } else {
+                let step = (8 << 20) / k;
+                for from in (0..*rows).step_by(step) {
+                    self.jobs.push(Job::Q8 { name: name.clone(), from, rows: step.min(rows - from), to: m, at: at + from });
+                }
             }
             at += rows;
         }
         Ok(m)
     }
+
     fn attn(&mut self, b: usize, layer: usize) -> Result<Attn, String> {
         let n = |s: &str| format!("blk.{b}.{s}.weight");
         let proj = self.mat(&[(n("attn_q"), 4096), (n("attn_k"), 256), (n("attn_v"), 256), (n("indexer.attn_k"), 128), (if b < BLOCKS { n("indexer.proj") } else { String::new() }, 4)], H)?;
@@ -291,4 +306,41 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, experts
         }
     }
     Ok(())
+}
+
+/// F32 values as Q8_0 blocks: one f16 scale per 32 (the amax over 127), then rounded values (the rounding of qwen4's as_q8).
+fn q8_0(x: &[f32]) -> (Vec<u8>, Vec<u8>) {
+    let (mut q, mut d) = (vec![0u8; x.len()], Vec::with_capacity(x.len() / 32 * 2));
+    for (b, c) in x.chunks_exact(32).enumerate() {
+        let s = f32_to_f16(c.iter().fold(0f32, |a, x| a.max(x.abs())) / 127.0);
+        let up = gguf::f16_to_f32(s).recip();
+        d.extend(s.to_le_bytes());
+        for (j, v) in c.iter().enumerate() { q[b * 32 + j] = if s == 0 { 0 } else { (v * up).round().clamp(-127.0, 127.0) as i8 as u8 }; }
+    }
+    (q, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::q8_0;
+    use crate::gguf;
+
+    #[test]
+    fn f32_becomes_q8_0_blocks() {
+        let mut x = vec![0.0f32; 64];
+        x[0] = 1.0; x[1] = -2.0; x[2] = 0.5;
+        let (q, d) = q8_0(&x);
+        assert_eq!(q.len(), 64);
+        assert_eq!(d.len(), 4); // two blocks, one f16 scale each
+        let s = gguf::f16_to_f32(u16::from_le_bytes([d[0], d[1]]));
+        assert!((s - 2.0 / 127.0).abs() < 0.001, "scale {s}");
+        assert_eq!(q[1], (-127i8) as u8); // -2 rides the clamp: 2 is the block amax
+        assert_eq!(q[3], 0);
+        for (i, v) in x.iter().enumerate() {
+            let back = (q[i] as i8) as f32 * s;
+            assert!((back - *v).abs() <= s / 2.0 + 1e-6, "{i}: {v} -> {back}");
+        }
+        assert_eq!(&d[2..], &[0, 0]); // the all-zero block keeps a zero scale
+        assert!(q[32..].iter().all(|&b| b == 0));
+    }
 }

@@ -28,6 +28,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const USAGE: &str = "Pyroclast - NemoChonk Nano 95B or Qwen4 35B-A3B on this PC, with one Radeon (RDNA 3 or RDNA 4)
 
   pyroclast serve [--port 8083,8082] [--park 8]                      OpenAI-compatible server (--park: GiB of RAM for conversations set aside)
+                  [--tailscale on|off]                               discover this machine's Tailscale Serve name (default off)
                   [--hosts NAME,NAME]                                names under which a proxy on this PC is reached
   pyroclast chat TEXT [--file DOCUMENT] [--picture FILE] [--system TEXT] [--effort none|low|high|max]   one answer, printed as it is written
   pyroclast bench [--pp 4096] [--tg 256] [--rounds 3]                speed of reading and writing
@@ -440,11 +441,51 @@ fn served_name(a: &Args) -> Result<String, String> {
     Ok(n.split_once("-00001-of-").map_or(n, |x| x.0).to_string())
 }
 
+fn tailscale_name(status: &str) -> Result<String, String> {
+    let status = json::J::parse(status)?;
+    if status.get("BackendState").and_then(json::J::str) != Some("Running") {
+        return Err("Tailscale is not connected".into());
+    }
+    let name = status.get("Self").and_then(|n| n.get("DNSName")).and_then(json::J::str)
+        .unwrap_or("").trim_end_matches('.');
+    if name.is_empty() || name.split('.').any(|label| label.is_empty() || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) {
+        return Err("Tailscale has no valid MagicDNS name".into());
+    }
+    Ok(name.to_ascii_lowercase())
+}
+
+fn tailscale_host(mode: Option<&str>) -> Result<Option<String>, String> {
+    match mode {
+        None | Some("off") => return Ok(None),
+        Some("on") => {}
+        _ => return Err("--tailscale expects on or off".into()),
+    }
+    let output = std::process::Command::new("tailscale").args(["status", "--json"]).output()
+        .map_err(|e| format!("cannot run tailscale status: {e}"))?;
+    if !output.status.success() { return Err("tailscale status failed".into()); }
+    tailscale_name(&String::from_utf8_lossy(&output.stdout)).map(Some)
+}
+
+#[test]
+fn tailscale_discovery() {
+    assert_eq!(tailscale_host(None).unwrap(), None);
+    assert_eq!(tailscale_host(Some("off")).unwrap(), None);
+    assert!(tailscale_host(Some("yes")).is_err());
+    let ok = r#"{"BackendState":"Running","Self":{"DNSName":"Node.Example."}}"#;
+    assert_eq!(tailscale_name(ok).unwrap(), "node.example");
+    for bad in ["", ".", "https://node.example", "a,b", "node:443"] {
+        assert!(tailscale_name(&ok.replace("Node.Example.", bad)).is_err());
+    }
+    assert!(tailscale_name(&ok.replace("Running", "Stopped")).is_err());
+    assert!(tailscale_name(r#"{"BackendState":"Running"}"#).is_err());
+}
+
 fn serve(a: &Args) -> Result<(), String> {
     let ports: Vec<u16> = a.str("port").unwrap_or("8083,8082").split(',').map(|p| p.trim().parse().map_err(|_| format!("--port: '{p}' is not a port"))).collect::<Result<_, _>>()?;
     // what the folder says until the model's own tokenizer is read
     let hosts = a.str("hosts").unwrap_or("").split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
-    let s = server::Server::open(&ports, model_dir(a)?.to_string_lossy().to_lowercase().contains("qwen"), served_name(a)?, hosts)?;
+    let https_host = tailscale_host(a.str("tailscale"))?;
+    let s = server::Server::open(&ports, model_dir(a)?.to_string_lossy().to_lowercase().contains("qwen"), served_name(a)?, hosts, https_host)?;
     // Without the engine nothing can be answered: if one of its threads fails, the whole program ends and says why.
     let old = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |i| { old(i); if !std::thread::current().name().is_some_and(|n| n.starts_with("http")) { std::process::exit(3); } }));

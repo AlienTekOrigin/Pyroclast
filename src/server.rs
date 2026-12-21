@@ -38,6 +38,7 @@ pub struct Shared {
     name: String,
     album: Album,
     words: OnceLock<Arc<Words>>,
+    https_host: Option<String>, // automatically discovered Tailscale Serve name
     hosts: Vec<String>, // names besides this PC's own that requests may carry
 }
 struct Job { begun: Vec<u32>, schemas: Vec<(String, J)>, ids: Vec<u32>, base: usize, start: prompt::Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, max: usize, sp: Sampling, rules: Option<Rules>, pictures: Vec<(usize, Arc<Picture>)>, to: Sender<Event>, cancel: Arc<AtomicBool> }
@@ -66,8 +67,8 @@ pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job> }
 
 impl Server {
     /// Takes the ports. Requests that come in while the model is loading wait for it.
-    pub fn open(ports: &[u16], qwen: bool, name: String, hosts: Vec<String>) -> Result<Server, String> {
-        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), tokens: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), qwen: AtomicBool::new(qwen), name, album: Album::default(), words: OnceLock::new(), hosts });
+    pub fn open(ports: &[u16], qwen: bool, name: String, hosts: Vec<String>, https_host: Option<String>) -> Result<Server, String> {
+        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), tokens: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), qwen: AtomicBool::new(qwen), name, album: Album::default(), words: OnceLock::new(), hosts, https_host });
         let (tx, jobs) = channel();
         // this PC only: nothing is reachable from the network
         let open = ports.iter().map(|&p| TcpListener::bind(("127.0.0.1", p)).map_err(|e| format!("port {p}: {e}"))).collect::<Result<Vec<_>, _>>()?;
@@ -188,11 +189,19 @@ fn bare(s: &str) -> String {
 /// a name that is its own and was pointed at 127.0.0.1 afterwards (DNS rebinding): only the Host header gives that away, and every
 /// connection comes from this PC. So names have to be known. An address is no such name, so it may stand in Host: a proxy on this PC,
 /// such as llama-swap, passes on what its client called. `hosts`: names the user trusts (--hosts), for both headers.
-fn welcome(host: &str, origin: Option<&str>, hosts: &[String]) -> Result<(), String> {
+fn welcome(host: &str, origin: Option<&str>, hosts: &[String], https_host: Option<&str>) -> Result<(), String> {
     let known = |h: &str| matches!(h, "127.0.0.1" | "localhost" | "[::1]") || hosts.iter().any(|x| x == h);
     let address = |h: &str| h.parse::<std::net::Ipv4Addr>().is_ok() || h.strip_prefix('[').and_then(|h| h.strip_suffix(']')).is_some_and(|h| h.parse::<std::net::Ipv6Addr>().is_ok());
     let h = bare(host);
-    let who = if !known(&h) && !address(&h) { h } else { match origin.map(bare) { Some(o) if !known(&o) => o, _ => return Ok(()) } };
+    // Tailscale Serve forwards the original host. Only add the matching HTTPS
+    // origin for requests to that name. Explicit --hosts entries keep their scope.
+    let https = https_host.filter(|n| host.eq_ignore_ascii_case(n) || host.eq_ignore_ascii_case(&format!("{n}:443")));
+    let who = if !known(&h) && !address(&h) && https.is_none() { h } else {
+        match origin {
+            Some(o) if !known(&bare(o)) && !https.is_some_and(|n| o.eq_ignore_ascii_case(&format!("https://{n}"))) => bare(o),
+            _ => return Ok(()),
+        }
+    };
     Err(format!("only programs on this PC may use this server; if '{who}' is a proxy of yours, start Pyroclast with --hosts {who}"))
 }
 fn reason(code: u16) -> &'static str { match code { 200 => "OK", 204 => "No Content", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 411 => "Length Required", 413 => "Content Too Large", 503 => "Service Unavailable", _ => "Error" } }
@@ -221,7 +230,7 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
     let mut r = BufReader::new(s.try_clone()?);
     loop {
         let rq = match read_request(&mut r)? { Ok(q) => q, Err((code, why)) => return reply(&mut s, None, code, &fail("invalid_request_error", why)) };
-        if let Err(why) = welcome(&rq.host, rq.origin.as_deref(), &sh.hosts) { return reply(&mut s, None, 403, &fail("forbidden", &why)); }
+        if let Err(why) = welcome(&rq.host, rq.origin.as_deref(), &sh.hosts, sh.https_host.as_deref()) { return reply(&mut s, None, 403, &fail("forbidden", &why)); }
         let path = rq.path.strip_prefix("/v1").unwrap_or(&rq.path);
         match (rq.method.as_str(), path) {
             ("OPTIONS", _) => reply(&mut s, Some(&rq), 204, "")?,
@@ -412,13 +421,25 @@ mod tests {
     }
 
     #[test]
+    fn tailscale_https_origin() {
+        let ok = |host, origin| welcome(host, origin, &[], Some("node.example")).is_ok();
+        assert!(ok("NODE.example", None));
+        assert!(ok("node.example:443", Some("https://node.example")));
+        assert!(!ok("node.example", Some("http://node.example")));
+        assert!(!ok("node.example:8080", None));
+        assert!(!ok("node.example", Some("https://unrelated.example")));
+        assert!(!ok("localhost", Some("https://node.example")));
+        assert!(!ok("node.example.other", None));
+    }
+
+    #[test]
     fn only_this_pc_and_trusted_names() {
         let mine = ["llm.lan".to_string()];
-        let ok = |h: &str, o: Option<&str>| welcome(h, o, &mine).is_ok();
+        let ok = |h: &str, o: Option<&str>| welcome(h, o, &mine, None).is_ok();
         for h in ["127.0.0.1:8083", "localhost", "LOCALHOST:8083", "[::1]:8083", "192.168.1.5:8080", "[fe80::1]:8080", "llm.lan:8080"] { assert!(ok(h, None), "{h}"); }
         for h in ["", "evil.example:8083", "127.0.0.1.evil.example", "localhost.evil.example", "1.2.3", "[evil]", "x.llm.lan"] { assert!(!ok(h, None), "{h}"); }
         for o in ["http://localhost:3000", "http://127.0.0.1", "https://llm.lan"] { assert!(ok("127.0.0.1:8083", Some(o)), "{o}"); }
         for o in ["https://evil.example", "null", "http://192.168.1.5:8080", "http://6.6.6.6"] { assert!(!ok("127.0.0.1:8083", Some(o)), "{o}"); }
-        assert!(welcome("llm.lan", None, &[]).is_err());
+        assert!(welcome("llm.lan", None, &[], None).is_err());
     }
 }

@@ -515,6 +515,7 @@ Add this to `opencode.json` (tested with opencode 2.5.1), then pick the model th
 | `--park` | 8 | GiB of RAM for keeping other chats ready (0 = off) |
 | `--ram` | what is free | GiB of RAM Pyroclast may use. If the experts do not fit, some are kept in graphics memory only |
 | `--port` | 8083,8082 | ports to listen on |
+| `--tailscale` | off | With `on`, read this PC's MagicDNS name from `tailscale status --json` at startup. Run `tailscale serve --bg 8083` separately to proxy HTTPS to the loopback server. This option does not change the listeners or configure Serve. Restart after a name change. |
 | `--hosts` | none | names under which a proxy on this PC, such as llama-swap, is reached, separated by commas. Not needed for `localhost` and plain addresses, except if a web page served by the proxy is to use Pyroclast |
 | `--model` | nemochonk | `nemochonk`, `qwen4` (8-bit), `qwen4-4bit`, or a model folder |
 | `--draft` | found by itself | draft head: a folder for NemoChonk, a file for Qwen4, or `off` |

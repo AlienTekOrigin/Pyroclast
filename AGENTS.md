@@ -40,6 +40,9 @@ Rules of the road:
   slots `Cache::lone` have no copy there: only `swap_in` may change who lives in them (`Swap::Saving` copies the victim to RAM first), prompts never
   touch them. `PYROCLAST_SUMS=1` makes `bench`, `same` and `check` compare every expert's bytes with the file at the end; `PYROCLAST_LOCK=GIB`
   imitates a lower page-lock limit. The draft head's experts can fill every slot that may give way, so `idlest` takes them last.
+- `same` prints a fingerprint of every text. To compare two builds give both `--text FILE`: the built-in sample is made of source files, so every
+  change of the code changes the prompt. Speeds of `bench` depend on the text too; compare ms per pass, not tok/s.
+- `draw` samples all tokens of a pass in one row of launches; `check` ends with `verify_sampler` (8 rows at once against one at a time).
 - `avx512.rs` and `avx2.rs` must give the same results to the last bit (test `both_kinds_of_kernels_agree`): change both together.
   AVX-512 instructions belong nowhere else, or the program no longer starts on other processors. Speed of both:
   `cargo test --release speed -- --ignored --nocapture`.

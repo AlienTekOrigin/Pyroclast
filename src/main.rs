@@ -336,6 +336,8 @@ fn check(a: &Args) -> Result<(), String> {
         e.reset();
         println!("{}", both_paths(&mut *e, &ids[..from + n], from));
     }
+    e.reset();
+    println!("drawing: {}", e.verify_sampler().unwrap_or_else(|x| format!("WRONG: {x}")));
     Ok(())
 }
 
@@ -372,8 +374,9 @@ fn same(a: &Args) -> Result<(), String> {
                 runs.push((out, t.elapsed().as_secs_f64(), s));
             }
             let eq = |x: &[u32], y: &[u32]| x.iter().zip(y).take_while(|(a, b)| a == b).count();
-            println!("prompt {from}, temperature {temp}: control {}/{n} identical, guessed {}/{n} identical ({} passes, {} guesses right, {:.0} against {:.0} tok/s)",
-                eq(&runs[0].0, &runs[1].0), eq(&runs[0].0, &runs[2].0), runs[2].2.passes, runs[2].2.right, n as f64 / runs[2].1, n as f64 / runs[1].1);
+            let mark = runs[0].0.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01B3)); // to compare two builds
+            println!("prompt {from}, temperature {temp}, text {:08x}: control {}/{n} identical, guessed {}/{n} identical ({} passes, {} guesses right, {:.0} against {:.0} tok/s)",
+                mark as u32, eq(&runs[0].0, &runs[1].0), eq(&runs[0].0, &runs[2].0), runs[2].2.passes, runs[2].2.right, n as f64 / runs[2].1, n as f64 / runs[1].1);
         }
         experts_whole(&mut *e)?;
     }

@@ -42,9 +42,9 @@ const CPU_TASKS: usize = 24576; // routed pairs the CPU may take per layer pass
 #[repr(C)] #[derive(Clone, Copy)] struct Table { table: Ptr, n: u32, pad: u32, idx: [u32; 32], val: [i32; 32] }
 #[repr(C)] #[derive(Clone, Copy)] struct Group { expert: Ptr, off: u32, cnt: u32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Top { v: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr, out: Ptr, stride: i32, n0: i32, inc: i32, level: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct SampleA { logits: Ptr, red: Ptr, list: Ptr, token: Ptr, out: Ptr, seq: u32, mode: i32, top_k: i32, inv_temp: f32, top_p: f32, min_p: f32, u: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct SampleA { logits: Ptr, red: Ptr, list: Ptr, token: Ptr, out: Ptr, seq: u32, mode: i32, top_k: i32, inv_temp: f32, top_p: f32, min_p: f32, u: [f32; ROWS] }
 
-#[repr(C)] #[derive(Clone, Copy)] struct Adjust { logits: Ptr, list: Ptr, n: i32, rep: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct Adjust { logits: Ptr, list: Ptr, n: [i32; ROWS], rep: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct TokenA { token: Ptr, v: u32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Guess { logits: Ptr, red: Ptr, token: Ptr, host: Ptr, n: i32 }
 
@@ -113,6 +113,7 @@ impl Parked {
     fn bytes(&self) -> usize { self.kv.len() + self.state.len() * (1 + self.marks.len()) }
 }
 
+const ROWS: usize = 8; // most tokens drawn in one launch; VT or more
 const PENALIZED: usize = 1 << 16; // most tokens the penalties can cover
 /// What the penalties count. Control tokens are exempt: an answer must be able to end.
 struct Repeats { p: Penalty, usual: std::ops::Range<u32>, text: Vec<u32>, near: HashMap<u32, u32>, said: HashMap<u32, u32> }
@@ -647,33 +648,63 @@ impl Engine {
     /// Queues one pass over `n` consecutive tokens (1 to VT), whose ids are at `ids` (GPU or page-locked memory), from
     /// position `pos` on. The weights are read once for all of them. With `sample`, draws the successor of every token.
     fn pass(&mut self, ids: Ptr, pos: usize, n: usize, sample: Option<(&Sampling, &[f32])>, want_logits: bool) {
-        let (m, k, s, sc, step) = (self.m.clone(), self.k, self.main, &self.sc, self.step);
+        let (m, s, sc, step) = (self.m.clone(), self.main, &self.sc, self.step);
         self.svc.target.store(seq_of(self.step + 1, 0), Release); // the GPU may start before all is queued, and then needs answers
         self.graph(ids, pos, n);
         let lg = self.logits_at(step, n, 0);
         if want_logits || sample.is_some() { self.gemv(&m.head, sc.xa, lg, n); }
-        if let Some((sp, us)) = sample {
-            let mode = if sp.temp <= 0.0 { 1 } else if sp.top_p >= 1.0 && sp.top_k <= 0 { 2 } else { 0 };
-            for t in 0..n {
-                let lg = self.logits_at(step, n, t);
-                let a = SampleA {
-                    logits: lg, red: sc.red, list: sc.list, token: sc.token + (t * 4) as Ptr, out: p(self.out_at(step, t) as *mut Out), seq: step as u32 + 1, mode,
-                    top_k: sp.top_k, inv_temp: if sp.temp > 0.0 { 1.0 / sp.temp } else { 1.0 }, top_p: sp.top_p, min_p: sp.min_p, u: us[t],
-                };
-                if self.adjust[t] > 0 { s.launch(k.s_adjust, (groups(self.adjust[t], 64), 1), 64, &Adjust { logits: lg, list: p(self.h_adjust) + (t * PENALIZED * 8) as Ptr, n: self.adjust[t] as i32, rep: sp.penalty.repeat }); }
-                s.launch(k.s_max, (64, 1), 256, &a);
-                match mode {
-                    0 => { s.launch(k.s_sum, (64, 1), 256, &a); self.top(lg, sc.list, LOGITS, LOGITS, 0, 1); }
-                    2 => s.launch(k.s_gum, (64, 1), 256, &a),
-                    _ => {}
-                }
-                s.launch(k.s_pick, (1, 1), 256, &a);
-            }
-        }
+        if let Some((sp, us)) = sample { self.draw(lg, step, n, sp, us); }
         self.ring = (self.ring + n) % RING;
         (self.last_h, self.last_n) = (self.for_draft(), n);
         self.step += 1;
         s.record(self.ev[(step % 8) as usize]); // hands the pass to the GPU
+    }
+    /// Queues the draw of a token from each of the `n` rows of logits at `lg`, one after another in memory.
+    fn draw(&self, lg: Ptr, step: u64, n: usize, sp: &Sampling, us: &[f32]) {
+        let (k, s, sc, tn) = (self.k, self.main, &self.sc, n as u32);
+        let mode = if sp.temp <= 0.0 { 1 } else if sp.top_p >= 1.0 && sp.top_k <= 0 { 2 } else { 0 };
+        let a = SampleA {
+            logits: lg, red: sc.red, list: sc.list, token: sc.token, out: p(self.out_at(step, 0) as *mut Out), seq: step as u32 + 1, mode,
+            top_k: sp.top_k, inv_temp: if sp.temp > 0.0 { 1.0 / sp.temp } else { 1.0 }, top_p: sp.top_p, min_p: sp.min_p, u: std::array::from_fn(|t| us.get(t).copied().unwrap_or(0.0)),
+        };
+        let most = self.adjust[..n].iter().copied().max().unwrap_or(0);
+        if most > 0 { s.launch(k.s_adjust, (groups(most, 64), tn), 64, &Adjust { logits: lg, list: p(self.h_adjust), n: std::array::from_fn(|t| self.adjust.get(t).map_or(0, |&x| x as i32)), rep: sp.penalty.repeat }); }
+        s.launch(k.s_max, (64, tn), 256, &a);
+        match mode {
+            0 => { s.launch(k.s_sum, (64, tn), 256, &a); self.top(lg, sc.list, LOGITS, LOGITS, 0, n); }
+            2 => s.launch(k.s_gum, (64, tn), 256, &a),
+            _ => {}
+        }
+        s.launch(k.s_pick, (1, tn), 256, &a);
+    }
+    /// For checks: the tokens drawn for 8 rows at once and one row at a time, from random logits, and how long both take.
+    pub fn verify_sampler(&mut self) -> Result<String, String> {
+        let (mut x, lg) = (1u64, self.sc.vocab);
+        let mut rnd = || { x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (x >> 40) as f32 / 16777216.0 };
+        let rows: Vec<f32> = (0..VT * LOGITS).map(|i| if i % LOGITS < VOCAB { let r = rnd(); 24.0 * r * r * r * r * r * r * r * r - 8.0 * rnd() } else { f32::NEG_INFINITY }).collect();
+        self.main.copy_h2d(lg, rows.as_ptr() as _, rows.len() * 4);
+        self.main.sync();
+        self.adjust = [0; VT];
+        let mut told = vec![];
+        for (name, temp, top_p, top_k) in [("nucleus", 0.7, 0.95, 0), ("top 40", 1.0, 0.9, 40), ("greedy", 0.0, 1.0, 0), ("all", 1.0, 1.0, 0)] {
+            let sp = Sampling { temp, top_p, min_p: 0.005, top_k, seed: 1, penalty: Default::default() };
+            let mut all = [vec![], vec![]];
+            for _ in 0..25 {
+                let us: Vec<f32> = (0..VT).map(|_| rnd()).collect();
+                let read = |e: &Engine, t: usize| { let o = unsafe { &*e.out_at(0, t) }; (o.token, o.overflow, o.max_logit.to_bits()) };
+                self.draw(lg, 0, VT, &sp, &us);
+                self.main.sync();
+                for t in 0..VT { all[0].push(read(self, t)); }
+                for t in 0..VT { self.draw(lg + (t * LOGITS * 4) as Ptr, 0, 1, &sp, &us[t..t + 1]); self.main.sync(); all[1].push(read(self, 0)); }
+            }
+            if all[0] != all[1] { return Err(format!("{name}: a row alone draws another token")); }
+            let kinds: std::collections::HashSet<u32> = all[0].iter().map(|x| x.0).collect();
+            let us = [0.5; VT];
+            let time = |n: usize, times: usize| { let t = Instant::now(); for _ in 0..200 { for i in 0..times { self.draw(lg + (i * LOGITS * 4) as Ptr, 0, n, &sp, &us[..n]); } } self.main.sync(); t.elapsed().as_secs_f64() * 5e3 };
+            time(1, 1);
+            told.push(format!("{name}: same ({} different tokens), 3 tokens {:.0} us instead of {:.0}", kinds.len(), time(3, 1), time(1, 3)));
+        }
+        Ok(told.join("; "))
     }
     /// Where the logits of token `t` of a pass go. Single tokens are run ahead, so they take turns.
     fn logits_at(&self, step: u64, n: usize, t: usize) -> Ptr { self.sc.vocab + ((if n == 1 { step as usize % VT } else { t }) * LOGITS * 4) as Ptr }
@@ -1461,6 +1492,7 @@ impl crate::run::Engine for Engine {
     fn lookups(&self) -> usize { MOE * KX }
     fn widest(&self) -> usize { VT }
     fn verify_indexer(&self) -> Result<String, String> { Engine::verify_indexer(self) }
+    fn verify_sampler(&mut self) -> Result<String, String> { Engine::verify_sampler(self) }
     fn verify_experts(&mut self) -> Result<String, String> { Engine::verify_experts(self) }
     fn profile(&mut self) { self.all_hot(); self.profile_decode(); self.profile_prefill(); }
     fn timeline(&self) { Engine::timeline(self) }

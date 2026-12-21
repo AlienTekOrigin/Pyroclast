@@ -226,15 +226,26 @@ TOP(t, 2048, 1)
 // ================================================================ sampling
 #define CAND 2048                                          // candidates of the sorted nucleus
 struct Out { volatile u32 seq; u32 token; u32 overflow; f32 max_logit; };
+// All tokens of a pass at once: row t of the launch draws the successor of token t.
+#define VOCAB_ROW 262144                                   // LOGITS in graph.rs
 struct SampleArgs {
     const f32* logits; f32* red; const i32* list; u32* token; Out* out;
-    u32 seq; i32 mode, top_k; f32 inv_temp, top_p, min_p, u;
+    u32 seq; i32 mode, top_k; f32 inv_temp, top_p, min_p, u[8];
 };
+DEV void own_row(SampleArgs& a) {
+    const int t = gidy();
+    a.logits += (i64)t * VOCAB_ROW; a.red += t * 512; a.list += t * 2048; a.token += t;
+    a.out = (Out*)((char*)a.out + t * 64);
+    a.u[0] = a.u[t];
+}
 // Repetition penalties, before anything is drawn. Each entry: token (top bit: also divide by `rep`), amount to subtract.
-struct AdjustArgs { f32* logits; const u32* list; i32 n; f32 rep; };
+// Row t has n[t] entries, ENTRIES apart.
+#define ENTRIES 65536                                      // PENALIZED in engine.rs
+struct AdjustArgs { f32* logits; const u32* list; i32 n[8]; f32 rep; };
 KERNEL WG(64) void s_adjust(AdjustArgs a) {
-    const int i = gid() * 64 + tid();
-    if (i >= a.n) return;
+    const int t = gidy(), i = gid() * 64 + tid();
+    if (i >= a.n[t]) return;
+    a.logits += (i64)t * VOCAB_ROW; a.list += (i64)t * ENTRIES * 2;
     const u32 e = a.list[i * 2];
     f32* l = a.logits + (e & 0x7FFFFFFFu);
     f32 v = *l;
@@ -242,6 +253,7 @@ KERNEL WG(64) void s_adjust(AdjustArgs a) {
     *l = v - as_f32(a.list[i * 2 + 1]);
 }
 KERNEL WG(256) void s_max(SampleArgs a) {                  // 64 groups of 4096: red[g] = {max, argmax}
+    own_row(a);
     LDS f32 r[8]; LDS u32 ri[8];
     const int g = gid(), l = tid();
     f32 m = -3.4e38f; u32 mi = 0;
@@ -268,6 +280,7 @@ DEV u32 rnd(u32 x, u32 y, u32 z) {                         // pcg3d hash
 }
 // Full-vocabulary sampling (no top-k, top-p = 1) by the Gumbel-max trick: exact, no sort. red[64 + g] = {key, token}
 KERNEL WG(256) void s_gum(SampleArgs a) {
+    own_row(a);
     LDS f32 r[8]; LDS u32 ri[8];
     const int g = gid(), l = tid();
     f32 m = -3.4e38f;
@@ -277,7 +290,7 @@ KERNEL WG(256) void s_gum(SampleArgs a) {
     for (int i = 0; i < 16; ++i) {
         const u32 j = g * 4096 + i * 256 + l;
         const f32 z = (a.logits[j] - m) * a.inv_temp;
-        const f32 w = ((f32)rnd(j, 0x9E3779B9u, as_u32(a.u)) + 0.5f) * 2.3283062e-10f;
+        const f32 w = ((f32)rnd(j, 0x9E3779B9u, as_u32(a.u[0])) + 0.5f) * 2.3283062e-10f;
         const f32 k = z - __ocml_log_f32(-__ocml_log1p_f32(w < 0.99999994f ? -w : -0.99999994f));
         if (__ocml_exp_f32(z) >= a.min_p && k > b) { b = k; bi = j; }
     }
@@ -294,6 +307,7 @@ KERNEL WG(256) void s_gum(SampleArgs a) {
     }
 }
 KERNEL WG(256) void s_sum(SampleArgs a) {                  // red[g].z = sum of exp((logit - max) / T)
+    own_row(a);
     LDS f32 r[8];
     const int g = gid(), l = tid();
     f32 m = -3.4e38f;
@@ -309,6 +323,7 @@ KERNEL WG(256) void s_sum(SampleArgs a) {                  // red[g].z = sum of 
 // Sorts the 2048 best logits, applies top-k / top-p / min-p and draws with the host-supplied uniform number u.
 // If the nucleus is larger than 2048 tokens it says so (overflow) and the host redraws from the full logits.
 KERNEL WG(256) void s_pick(SampleArgs a) {
+    own_row(a);
     LDS f32 v[CAND]; LDS u32 id[CAND];
     const int l = tid();
     u32 tok = 0, over = 0;
@@ -348,7 +363,7 @@ KERNEL WG(256) void s_pick(SampleArgs a) {
                 if (cum >= a.top_p * z) { cut = true; break; }
             }
             over = !cut;
-            f32 r = a.u * cum;
+            f32 r = a.u[0] * cum;
             int i = 0;
             for (; i < n - 1; ++i) { r -= __ocml_exp_f32((v[i] - m) * a.inv_temp); if (r < 0) break; }
             tok = id[i];

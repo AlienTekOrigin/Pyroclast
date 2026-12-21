@@ -50,6 +50,7 @@ pub trait Engine: Send {
     /// Most tokens in one decode pass.
     fn widest(&self) -> usize;
     fn verify_indexer(&self) -> Result<String, String>;
+    fn verify_sampler(&mut self) -> Result<String, String>;
     fn verify_experts(&mut self) -> Result<String, String>;
     fn profile(&mut self);
     fn timeline(&self);

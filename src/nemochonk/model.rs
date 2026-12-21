@@ -83,7 +83,7 @@ impl Loader<'_> {
         Ok(self.dev(unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }))
     }
     /// Stacks Q8_0 tensors with the same number of columns into one matrix.
-    /// Tensors the file keeps at F32 and no bigger than KEEP16 convert here, so every row of a Mat is Q8_0 however it shipped.
+    /// Tensors the file keeps at BF16/F16, or at F32 and no bigger than KEEP16, convert here, so every row of a Mat is Q8_0 however it shipped.
     fn mat(&mut self, names: &[(String, usize)], k: usize) -> Result<Mat, String> {
         let n: usize = names.iter().map(|x| x.1).sum();
         let w = self.v.get(n * k / 32 * 34);
@@ -92,9 +92,12 @@ impl Loader<'_> {
         for (name, rows) in names {
             if name.is_empty() { at += rows; continue; } // unused rows that only keep the layout
             let t = self.g.tensor(name)?;
+            // The official MXFP4 file keeps its dense weights at BF16; other files may use F16 or F32.
+            // Small F32 tensors convert synchronously here. BF16/F16 can far exceed KEEP16, so they convert in chunks via Job::Q8 (see run()).
             let convert = t.ty == gguf::F32 && t.count() <= KEEP16;
-            if t.dims[0] != k || t.count() != k * rows || (t.ty != gguf::Q8_0 && !convert) {
-                return Err(format!("{name}: expected Q8_0 {k} x {rows}, found type {} {:?}", t.ty, t.dims));
+            let chunked = t.ty == gguf::Q8_0 || t.ty == gguf::BF16 || t.ty == gguf::F16;
+            if t.dims[0] != k || t.count() != k * rows || (!convert && !chunked) {
+                return Err(format!("{name}: expected Q8_0, BF16 or F16 (F32 up to KEEP16) {k} x {rows}, found type {} {:?}", t.ty, t.dims));
             }
             if convert {
                 let x = self.g.floats(name)?;
@@ -194,8 +197,12 @@ impl Model {
             Some(gguf::Value::Str(s)) if s == b"nemochonk" => {}
             a => return Err(format!("Pyroclast only runs the nemochonk architecture, this file is {a:?}")),
         }
-        for (k, want) in [("block_count", BLOCKS), ("embedding_length", H), ("expert_count", EXPERTS), ("expert_used_count", 10)] {
+        for (k, want) in [("embedding_length", H), ("expert_count", EXPERTS), ("expert_used_count", 10)] {
             if g.int(&format!("nemochonk.{k}")).is_some_and(|v| v as usize != want) { return Err(format!("nemochonk.{k} is not {want}: only NemoChonk Nano 95B is supported")); }
+        }
+        // block_count is BLOCKS, or BLOCKS+1 when the file carries its own MTP block at blk.40
+        if let Some(v) = g.int("nemochonk.block_count") {
+            if v != BLOCKS as i64 && v != BLOCKS as i64 + 1 { return Err(format!("nemochonk.block_count is not {BLOCKS} or {BLOCKS}+1 (built-in MTP block): only NemoChonk Nano 95B is supported")); }
         }
         let mut l = Loader { g, jobs: vec![], v: Vram::new(), s: Stream::new() };
         let mut blocks = vec![];
@@ -284,20 +291,57 @@ impl Draft {
     }
 }
 
+/// Decode one element of a raw tensor read, at element index `ei`.
+#[inline]
+fn dec_el(ty: u32, d: &[u8], ei: usize) -> f32 {
+    match ty {
+        gguf::BF16 => gguf::bf16_to_f32(u16::from_le_bytes(d[ei * 2..ei * 2 + 2].try_into().unwrap())),
+        gguf::F16 => gguf::f16_to_f32(u16::from_le_bytes(d[ei * 2..ei * 2 + 2].try_into().unwrap())),
+        _ => f32::from_le_bytes(d[ei * 4..ei * 4 + 4].try_into().unwrap()),
+    }
+}
+
+/// Quantize 32 f32 values into one Q8_0 block, with the same rounding as q8_0():
+/// the max-abs scale is rounded to f16 first, then values are scaled by the reciprocal of that f16 scale.
+#[inline]
+fn q8_block(vals: &[f32; 32]) -> (u16, [i8; 32]) {
+    let s = f32_to_f16(vals.iter().fold(0f32, |m, &x| m.max(x.abs())) / 127.0);
+    let up = if s == 0 { 0.0 } else { gguf::f16_to_f32(s).recip() };
+    let mut q = [0i8; 32];
+    for i in 0..32 { q[i] = if s == 0 { 0 } else { (vals[i] * up).round().clamp(-127.0, 127.0) as i8 }; }
+    (s, q)
+}
+
 fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: &Store, embed: *mut u8) -> Result<(), String> {
     match j {
         Job::Q8 { name, from, rows, to, at } => {
             let k = to.k;
-            let d = g.read(g.tensor(name)?, from * k, rows * k, buf)?;
-            let nb = rows * k / 32;
-            let sc = unsafe { stage.add(rows * k) };
-            for b in 0..nb {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(d.as_ptr().add(b * 34), sc.add(b * 2), 2);
-                    std::ptr::copy_nonoverlapping(d.as_ptr().add(b * 34 + 2), stage.add(b * 32), 32);
+            let t = g.tensor(name)?;
+            let n = rows * k;
+            let nb = n / 32;
+            let d = g.read(t, from * k, n, buf)?;
+            let sc = unsafe { stage.add(n) };
+            if t.ty == gguf::Q8_0 {
+                for b in 0..nb {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(d.as_ptr().add(b * 34), sc.add(b * 2), 2);
+                        std::ptr::copy_nonoverlapping(d.as_ptr().add(b * 34 + 2), stage.add(b * 32), 32);
+                    }
+                }
+            } else {
+                // BF16 / F32 / F16 dense weights: decode, then quantize each 32-element block to Q8_0
+                let mut vals = [0f32; 32];
+                for b in 0..nb {
+                    for i in 0..32 { vals[i] = dec_el(t.ty, d, b * 32 + i); }
+                    let (sf, q) = q8_block(&vals);
+                    let sfb = sf.to_le_bytes();
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(sfb.as_ptr(), sc.add(b * 2), 2);
+                        std::ptr::copy_nonoverlapping(q.as_ptr() as *const u8, stage.add(b * 32), 32);
+                    }
                 }
             }
-            s.copy_h2d(to.w + (at * k) as Ptr, stage, rows * k);
+            s.copy_h2d(to.w + (at * k) as Ptr, stage, n);
             s.copy_h2d(to.s + (at * k / 32 * 2) as Ptr, sc, nb * 2);
             s.sync();
         }
@@ -319,8 +363,25 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
             }
         }
         Job::Embed { from, rows } => {
-            let d = g.read(g.tensor("token_embd.weight")?, from * H, rows * H, buf)?;
-            unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), embed.add(from * 96 * 34), d.len()) };
+            let t = g.tensor("token_embd.weight")?;
+            let n = rows * H;
+            let d = g.read(t, from * H, n, buf)?;
+            let out = unsafe { embed.add(from * 96 * 34) };
+            if t.ty == gguf::Q8_0 {
+                unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), out, d.len()) };
+            } else {
+                // BF16 / F32 / F16 token_embd: decode and quantize each block into the Q8_0-row layout
+                let mut vals = [0f32; 32];
+                for b in 0..n / 32 {
+                    for i in 0..32 { vals[i] = dec_el(t.ty, d, b * 32 + i); }
+                    let (sf, q) = q8_block(&vals);
+                    let sfb = sf.to_le_bytes();
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(sfb.as_ptr(), out.add(b * 34), 2);
+                        std::ptr::copy_nonoverlapping(q.as_ptr() as *const u8, out.add(b * 34 + 2), 32);
+                    }
+                }
+            }
         }
     }
     Ok(())

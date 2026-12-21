@@ -127,6 +127,95 @@ template <int N, int DIV> DEV void t_emit_(const TopArgs& a) {
     }
 }
 
+// All of the above for one row in one group of 256 threads: the same list in one launch instead of eight.
+DEV u32 before(u32& sum) {                                 // the sum over the lower lanes of the wave; `sum` becomes that of all 32
+    const int lane = tid() & 31;
+    u32 pre = 0, o;
+    o = xmask<1>(sum); if (lane & 1) pre += o; sum += o;
+    o = xmask<2>(sum); if (lane & 2) pre += o; sum += o;
+    o = xmask<4>(sum); if (lane & 4) pre += o; sum += o;
+    o = xmask<8>(sum); if (lane & 8) pre += o; sum += o;
+    o = swap16(sum); if (lane & 16) pre += o; sum += o;
+    return pre;
+}
+template <int N> DEV void top_row(const f32* v, i32* out, int n) {
+    LDS u32 hb[2048];
+    LDS u32 sel[2];
+    LDS u32 c[256][2];
+    const int l = tid();
+    if (n <= N) { for (int i = l; i < n; i += 256) out[i] = i; return; }
+    const int run = ((n + 255) / 256 + 15) & ~15, i0 = l * run, i1 = i0 + run < n ? i0 + run : n;   // this thread's values, a contiguous run
+    u32 pre = 0, rem = N;
+#pragma unroll 1
+    for (int level = 0; level < 3; ++level) {
+#pragma unroll
+        for (int i = l; i < 2048; i += 256) hb[i] = 0;
+        barrier();
+        const int sh = lshift(level);
+        const u32 mask = level == 0 ? 0u : ~0u << lshift(level - 1), dm = level == 2 ? 1023 : 2047;
+#pragma unroll 1
+        for (int i = i0; i < i1; i += 16) {
+            u32 k[16];
+#pragma unroll
+            for (int j = 0; j < 16; ++j) k[j] = okey(v[i + j < n ? i + j : n - 1]);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) if (i + j < n && (k[j] & mask) == pre) __atomic_fetch_add(&hb[(k[j] >> sh) & dm], 1u, __ATOMIC_RELAXED);
+        }
+        barrier();
+        if (l < 32) {                                      // the 64 bins, from the top, that hold the Nth largest value
+            u32 s = 0;
+#pragma unroll
+            for (int i = 0; i < 64; ++i) s += hb[2047 - l * 64 - i];
+            u32 all = s;
+            const u32 p = before(all);
+            if (p < rem && p + s >= rem) { sel[0] = l; sel[1] = rem - p; }
+        }
+        barrier();
+        const u32 first = 2047 - sel[0] * 64, r = sel[1];
+        barrier();
+        if (l < 32) {                                      // the bin
+            const u32 b0 = hb[first - 2 * l], b1 = hb[first - 2 * l - 1];
+            u32 all = b0 + b1;
+            const u32 p = before(all);
+            if (p < r && p + b0 >= r) { sel[0] = first - 2 * l; sel[1] = r - p; }
+            else if (p + b0 < r && p + b0 + b1 >= r) { sel[0] = first - 2 * l - 1; sel[1] = r - p - b0; }
+        }
+        barrier();
+        pre |= sel[0] << sh; rem = sel[1];
+        barrier();
+    }
+    // pre = the Nth largest value, rem = how many equal to it are kept
+    u32 gt = 0, eq = 0;
+#pragma unroll 1
+    for (int i = i0; i < i1; i += 16) {
+        u32 k[16];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) k[j] = okey(v[i + j < n ? i + j : n - 1]);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) if (i + j < n) { gt += k[j] > pre; eq += k[j] == pre; }
+    }
+    u32 gw = gt, ew = eq;
+    const u32 gp = before(gw), ep = before(ew);            // over the lower lanes; now the sums of the whole wave
+    if ((l & 31) == 0) { c[l >> 5][0] = gw; c[l >> 5][1] = ew; }
+    barrier();
+    u32 g = gp, e = ep;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) if (w < l >> 5) { g += c[w][0]; e += c[w][1]; }
+    if (gt | eq)
+#pragma unroll 1
+        for (int i = i0; i < i1; i += 16) {
+            u32 k[16];
+#pragma unroll
+            for (int j = 0; j < 16; ++j) k[j] = okey(v[i + j < n ? i + j : n - 1]);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) if (i + j < n) {
+                if (k[j] > pre) { out[g + (e < rem ? e : rem)] = i + j; ++g; }
+                else if (k[j] == pre) { if (e < rem) out[g + e] = i + j; ++e; }
+            }
+        }
+}
+KERNEL WG(256) void t_row(TopArgs a) { top_row<2048>(a.v + (i64)gid() * a.stride, a.out + (i64)gid() * 2048, a.n0 + (int)gid() * a.inc); }
+
 #define TOP(p, N, DIV)                                                     \
     KERNEL WG(256) void p##_hist(TopArgs a) { t_hist_<N, DIV>(a); }        \
     KERNEL WG(32) void p##_pick(TopArgs a) { t_pick_<N, DIV>(a); }         \

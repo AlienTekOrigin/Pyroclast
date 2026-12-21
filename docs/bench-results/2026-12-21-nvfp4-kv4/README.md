@@ -1,5 +1,9 @@
 # A Qwen4 file with NVFP4 experts in 32 GB of RAM, and the context's keys and values in 8 or 4 bits, 2026-12-21
 
+**Newer:** [2026-12-22-nvfp4-kv-on-main](../2026-12-22-nvfp4-kv-on-main/README.md) has the numbers of this code merged with `main`,
+whose expert store took the place of the one described here. Memory, the longest chat and `--ram` are different there;
+the logits are the same to the last bit, so [what 8 and 4 bits cost](#what-8-and-4-bits-cost) holds as it stands.
+
 One PC, Linux only: RX 7900 XTX 24 GB, Ryzen 9 7950X3D, 32 GB RAM (30.5 GiB usable), Ubuntu 26.04 (Linux 7.0), ROCm 10.1.
 Nothing of this was run on Windows or on another card.
 

@@ -27,8 +27,8 @@ impl Kv {
     pub fn bits(self) -> usize { match self { Kv::F16 => 16, Kv::Int8 => 8, _ => 4 } }
     pub fn name(self) -> &'static str { match self { Kv::F16 => "f16", Kv::Nvfp4 => "nvfp4", Kv::Q4 => "q4_0", Kv::Int8 => "int8" } }
 }
-pub struct Options { pub chunk: usize, pub reserve: f64, pub card: usize, pub threads: usize, pub ctx: usize, pub swaps: usize, pub checkpoints: usize, pub park: usize, /// GiB of RAM for the experts of a file that goes to VRAM first
-    pub ram: Option<f64>, pub kv: Kv, pub guess: usize, pub copy: usize, pub bar: f32, pub memory: f32, pub profile: Option<std::path::PathBuf> }
+/// `ram`: bytes of RAM the engine may still take, if known.
+pub struct Options { pub ram: Option<usize>, pub chunk: usize, pub reserve: f64, pub card: usize, pub threads: usize, pub ctx: usize, pub swaps: usize, pub checkpoints: usize, pub park: usize, pub kv: Kv, pub guess: usize, pub copy: usize, pub bar: f32, pub memory: f32, pub profile: Option<std::path::PathBuf> }
 
 /// One model on one GPU with one conversation at a time. src/engine.rs implements it once per model.
 pub trait Engine: Send {
@@ -62,6 +62,8 @@ pub trait Engine: Send {
     /// Most tokens in one decode pass.
     fn widest(&self) -> usize;
     fn verify_indexer(&self) -> Result<String, String>;
+    fn verify_sampler(&mut self) -> Result<String, String>;
+    fn verify_experts(&mut self) -> Result<String, String>;
     fn profile(&mut self);
     fn timeline(&self);
 }

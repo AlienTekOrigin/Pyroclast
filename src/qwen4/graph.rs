@@ -788,7 +788,7 @@ impl Scratch {
     fn fixed(v: &mut Vram) -> Scratch {
         Scratch {
             route: v.get(2048), sy: v.get(VT * XM * 4), ey: v.get(VT * KX * XM * 4), sg: v.get(256), hist: v.get(ABATCH * 2048 * 4), meta: v.get(ABATCH * 16), cnt: v.get(ABATCH * 1024),
-            red: v.get(2048), vocab: v.get(VT * LOGITS * 4), token: v.get(256), past: v.get((1 << 20) * 4 + 4096), place: v.get((16384 + 8) * 8),
+            red: v.get(VT * 2048), vocab: v.get(VT * LOGITS * 4), token: v.get(256), past: v.get((1 << 20) * 4 + 4096), place: v.get((16384 + 8) * 8),
             join: v.get(VT * 2 * WIDE * 4), dst: v.get(VT * WIDE * 4), dkv: v.get((KV_POS + SEEN) * 1024), ..Scratch::default()
         }
     }
@@ -812,6 +812,8 @@ impl Scratch {
 impl Engine {
     fn expert_args(&self, layer: usize, b: &Batch) -> ExpertA { let sc = &self.sc; ExpertA { groups: sc.groups + (b.g0 * 16) as Ptr, tasks: sc.tasks + (b.t0 * 4) as Ptr, lat: sc.lat, inter: sc.inter, part: sc.part, kind: self.m.kinds[layer] as i32 } }
     /// The projections at the start of a linear attention and of an attention, for `n` tokens.
+    /// How the experts of a prompt chunk run: tokens per group, threads per group, the two kernels.
+    fn expert_shape(&self, _t: usize) -> (usize, u32, Kernel, Kernel) { (XT.0, XT.1, self.k.p_expert1, self.k.p_expert2) }
     fn lin(&self, g: &Gdn, n: usize) {
         let sc = &self.sc;
         if g.ba.w == 0 { return self.gemv(&g.proj, sc.xa, sc.proj, n); }
@@ -858,7 +860,7 @@ impl Engine {
     fn mix(&self, m: &Mix, y: Ptr, n: usize) {
         let (s, sc) = (self.main, &self.sc);
         self.low(&m.down, n);
-        s.launch(if m.up.q8() { self.kt.d_mix_head } else { self.kt.d_mix }[n - 1], (groups(H, 4), 1), 32, &MixA { w: m.up.w, s: m.up.s, lo: sc.lo, xn: sc.xn, y, scale: m.up.scale });
+        s.launch(if m.up.q8() { self.kt.d_mix_head } else { self.kt.d_mix }[n - 1], (H as u32, 1), 32, &MixA { w: m.up.w, s: m.up.s, lo: sc.lo, xn: sc.xn, y, scale: m.up.scale });
     }
     /// A mixer's squeeze for `n` tokens, FP32: 8 bits, or f16 in files that have it as bf16.
     fn low(&self, m: &Mat, n: usize) {
@@ -937,6 +939,7 @@ impl Engine {
         self.enter(k.d_enter, 0, n, Some(&m.blocks[0].amix), EnterA::default());
         let mut gi = 0;
         for (b, blk) in m.blocks.iter().enumerate() {
+            self.hand_over(b);
             self.mix(&blk.amix, sc.xa, n);
             match &blk.mixer {
                 Mixer::Gdn(g) => {
@@ -1016,7 +1019,7 @@ impl Engine {
         self.enter(k.d_enter_moe, o, 1, Some(&d.head_mix), EnterA { u: sc.us, route: sc.route, part: sc.part, ..EnterA::default() });
         self.mix(&d.head_mix, sc.xa, 1);
         self.gemv_to(&Mat { n: SHORT, ..self.m.head }, sc.xa, sc.vocab, 1, LOGITS);
-        s.launch(k.s_max, ((SHORT / 4096) as u32, 1), 256, &SampleA { logits: sc.vocab, red: sc.red, list: 0, token: 0, out: 0, seq: 0, mode: 1, top_k: 0, inv_temp: 1.0, top_p: 1.0, min_p: 0.0, u: 0.0 });
+        s.launch(k.s_max, ((SHORT / 4096) as u32, 1), 256, &SampleA { logits: sc.vocab, red: sc.red, list: 0, token: 0, out: 0, seq: 0, mode: 1, top_k: 0, inv_temp: 1.0, top_p: 1.0, min_p: 0.0, u: [0.0; ROWS] });
         let ga = Guess { logits: sc.vocab, red: sc.red, token: out, host, n: (SHORT / 4096) as i32 };
         s.launch(k.m_sum, ((SHORT / 4096) as u32, 1), 256, &ga);
         s.launch(k.m_pick, (1, 1), 1, &ga);
@@ -1272,7 +1275,7 @@ impl Engine {
         let (b0, b3) = (&m.blocks[0], &m.blocks[3]);
         let (Mixer::Gdn(g), Mixer::Attn(a), q) = (&b0.mixer, &b3.mixer, &b0.moe) else { unreachable!() };
         let mut route = [0u32; 25];
-        { let c = self.svc.cache.lock().unwrap(); let have: Vec<u32> = (0..c.0.slots.len()).filter(|&x| c.0.slots[x] >= 0 || c.0.slots[x] == PINNED).map(|x| x as u32).collect(); for i in 0..8 { route[17 + i] = have[(i + 1) * have.len() / 9]; } }
+        { let c = self.svc.cache.lock().unwrap(); let have: Vec<u32> = (0..c.0.slots.len()).filter(|&x| c.0.slots[x] >= 0).map(|x| x as u32).collect(); for i in 0..8 { route[17 + i] = have[(i + 1) * have.len() / 9]; } }
         s.copy_h2d(sc.route, route.as_ptr() as *const u8, 100);
         s.sync();
         let mut total = 0.0;
@@ -1290,7 +1293,7 @@ impl Engine {
         let f = self.ffn_args(q);
         t("enter", 41, 0, &|| self.enter(k.d_enter, 0, 1, Some(&b0.fmix), EnterA { u: sc.um, ..e0 }));
         t("mixer, squeeze", 81, b0.amix.down.bytes(), &|| self.low(&b0.amix.down, 1));
-        t("mixer, gates", 81, b0.amix.up.bytes(), &|| s.launch(if b0.amix.up.q8() { kt.d_mix_head } else { kt.d_mix }[0], (512, 1), 32, &MixA { w: b0.amix.up.w, s: b0.amix.up.s, lo: sc.lo, xn: sc.xn, y: sc.xa, scale: 1.0 }));
+        t("mixer, gates", 81, b0.amix.up.bytes(), &|| s.launch(if b0.amix.up.q8() { kt.d_mix_head } else { kt.d_mix }[0], (H as u32, 1), 32, &MixA { w: b0.amix.up.w, s: b0.amix.up.s, lo: sc.lo, xn: sc.xn, y: sc.xa, scale: 1.0 }));
         t("linear attention, projection", 30, g.proj.bytes() + g.ba.bytes(), &|| self.lin(g, 1));
         t("linear attention, recurrence", 30, 2 * SSM, &|| s.launch(k.d_gdn, (32, 1), 256, &GdnA { x: sc.proj, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, out: sc.o, st: self.state, c: 0, s: (GDNS * CONV) as u64, ring: 0, t: 1, eps }));
         t("linear attention, output", 30, g.out.bytes(), &|| self.gemv(&g.out, sc.o, sc.um, 1));
@@ -1379,7 +1382,7 @@ impl Engine {
         t("shared expert 1", 80, mac(&q.s1), &|| s.launch(k.p_shared1, (groups(n, 128), 8), 128, &PFirst { w: q.s1.w, x: sc.lat, y: sc.inter, t: n as i32, scale: 1.0 }));
         t("shared expert 2", 80, mac(&q.s2), &|| self.gemm(&q.s2, sc.inter, sc.us, n, H));
         // 128 experts with 128 tokens each = 16384 pairs = one chunk of 2048
-        let mut w = Lists { hg: self.h_groups, ht: self.h_tasks, ng: 0, nt: 0, g0: 0, t0: 0, cap: TASKS, batches: vec![] };
+        let mut w = Lists { hg: self.h_groups, ht: self.h_tasks, ng: 0, nt: 0, g0: 0, t0: 0, cap: TASKS, per: XT.0, batches: vec![] };
         for e in 0..128u32 { let v: Vec<u32> = (0..128).map(|i| e * 128 + i).collect(); w.add(&v, self.slot(30 + e as usize * 7), None); }
         w.close(None);
         s.copy_h2d(sc.groups, self.h_groups as *const u8, w.ng * 16);

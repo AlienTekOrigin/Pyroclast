@@ -41,8 +41,7 @@ impl Tensor {
     }
 }
 
-pub struct Gguf { pub meta: HashMap<String, Value>, pub tensors: HashMap<String, Tensor>, files: Vec<File>, pub dir: PathBuf, /// what it was opened with
-    pub path: PathBuf }
+pub struct Gguf { pub meta: HashMap<String, Value>, pub tensors: HashMap<String, Tensor>, files: Vec<File>, pub dir: PathBuf }
 
 struct Rd(BufReader<File>);
 impl Rd {
@@ -103,7 +102,7 @@ fn shards(path: &Path) -> Result<Vec<PathBuf>, String> {
 impl Gguf {
     pub fn open(path: &Path) -> Result<Gguf, String> {
         let list = shards(path)?;
-        let mut g = Gguf { meta: HashMap::new(), tensors: HashMap::new(), files: vec![], dir: list[0].parent().unwrap().into(), path: path.into() };
+        let mut g = Gguf { meta: HashMap::new(), tensors: HashMap::new(), files: vec![], dir: list[0].parent().unwrap().into() };
         for (fi, p) in list.iter().enumerate() {
             let f = File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
             let size = f.metadata().map_err(|e| e.to_string())?.len();
@@ -166,7 +165,7 @@ impl Gguf {
         Ok(match t.ty {
             F32 => d.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
             F16 => d.chunks_exact(2).map(|c| f16_to_f32(u16::from_le_bytes(c.try_into().unwrap()))).collect(),
-            BF16 => d.chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes(c.try_into().unwrap()) as u32) << 16)).collect(),
+            BF16 => d.chunks_exact(2).map(|c| bf16_to_f32(u16::from_le_bytes(c.try_into().unwrap()))).collect(),
             t => return Err(format!("{name}: expected floats, found type {t}")),
         })
     }
@@ -180,6 +179,8 @@ pub fn f32_to_f16(x: f32) -> u16 {
     use std::arch::x86_64::*;
     unsafe { _mm_extract_epi16::<0>(_mm_cvtps_ph::<0>(_mm_set_ss(x))) as u16 }
 }
+/// BF16 is the top half of an f32; widening it is a shift.
+pub fn bf16_to_f32(b: u16) -> f32 { f32::from_bits((b as u32) << 16) }
 
 /// A 4096-byte aligned, growable byte buffer.
 pub struct Aligned { p: *mut u8, n: usize }

@@ -91,26 +91,17 @@ impl Reader for Eyes {
         unsafe { std::ptr::write_bytes(w, 0, size) };
         for j in &jobs {
             let t = g.tensor(&format!("{}.weight", j.0))?;
-            if (t.ty != gguf::BF16 && t.ty != gguf::F16) || t.count() != j.1 * j.2 { return Err(format!("{}: unexpected type or size", j.0)); }
+            if ![gguf::BF16, gguf::F16].contains(&t.ty) || t.count() != j.1 * j.2 { return Err(format!("{}: unexpected type or size", j.0)); }
             put(j.3 + full(j.1) * full(j.2) * 2, &floats(&format!("{}.bias", j.0), j.2)?);
         }
         let (next, err, to) = (AtomicUsize::new(0), Mutex::new(None), w as usize);
         std::thread::scope(|s| for _ in 0..8 {
             s.spawn(|| {
                 let mut buf = Aligned::new();
-                'jobs: while let Some(j) = jobs.get(next.fetch_add(1, Relaxed)) {
+                while let Some(j) = jobs.get(next.fetch_add(1, Relaxed)) {
                     let t = g.tensor(&format!("{}.weight", j.0)).unwrap();
-                    match g.read(t, 0, j.1 * j.2, &mut buf) {
-                        Ok(d) => for (r, row) in d.chunks_exact(j.1 * 2).enumerate() {
-                            let to = (to + j.3 + r * full(j.1) * 2) as *mut u8;
-                            if t.ty == gguf::BF16 { unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), to, row.len()) }; continue; }
-                            // A file in f16: the matrix units take bf16, which holds the same number if its last three bits are not used.
-                            for (i, h) in row.chunks_exact(2).enumerate() {
-                                let b = gguf::f16_to_f32(u16::from_le_bytes([h[0], h[1]])).to_bits();
-                                if b & 0xFFFF != 0 { *err.lock().unwrap() = Some(format!("{}: f16 weights that bf16 cannot hold exactly; use the picture reader's bf16 file", j.0)); break 'jobs; }
-                                unsafe { (to as *mut u16).add(i).write_unaligned((b >> 16) as u16) };
-                            }
-                        },
+                    match g.read(t, 0, j.1 * j.2, &mut buf).and_then(|d| crate::picture::as_bf16(d, t.ty, &j.0)) {
+                        Ok(d) => for (r, row) in d.chunks_exact(j.1 * 2).enumerate() { unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), (to + j.3 + r * full(j.1) * 2) as *mut u8, row.len()) }; },
                         Err(e) => { *err.lock().unwrap() = Some(e); break; }
                     }
                 }

@@ -1,8 +1,9 @@
 <p align="center">
-  <img src="docs/img/hero.svg" width="880" alt="Pyroclast: large AI models on one Radeon graphics card. Measured on an RX 7900 XTX. NemoChonk Nano 95B: writes 189 tokens per second, reads up to 3,912 tokens per second, 176 ms to the first token. Qwen4 35B-A3B in 4 bits: writes 271 tokens per second, reads up to 6,743 tokens per second, 131 ms to the first token.">
+  <img src="docs/img/hero.svg" width="880" alt="Pyroclast: large AI models on one Radeon graphics card. Measured on an RX 7900 XTX. NemoChonk Nano 95B: writes 192 tokens per second, reads up to 4,791 tokens per second, 173 ms to the first token. Qwen4 35B-A3B in 4 bits: writes 272 tokens per second, reads up to 6,933 tokens per second, 131 ms to the first token.">
 </p>
 
 <p align="center">
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.2.0-257de0" alt="Version 0.2.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-noncommercial-lightgrey" alt="License: noncommercial"></a>
   <a href="#models"><img src="https://img.shields.io/badge/models-NemoChonk%2095B%20%7C%20Qwen4%2035B-d9581c" alt="Models: NemoChonk 95B and Qwen4 35B"></a>
   <a href="#supported-graphics-cards"><img src="https://img.shields.io/badge/GPU-RDNA%203%20%7C%20RDNA%204%20(experimental)-ED1C24?logo=amd" alt="GPU: Radeon RDNA 3, RDNA 4 experimental"></a>
@@ -16,6 +17,7 @@
   <a href="#supported-graphics-cards">Graphics cards</a> ·
   <a href="#supported-processors">Processors</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#versions">Versions</a> ·
   <a href="#what-it-can-do">Features</a> ·
   <a href="#will-it-run-on-my-pc">Compatibility</a> ·
   <a href="#getting-started">Getting started</a> ·
@@ -38,17 +40,18 @@ OpenAI, except that nothing leaves your computer.
 | **Version that runs** | "Uncensored", from [AtomicChat](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF) | from [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | the same |
 | **Quantization** | MXFP4_MOE | UD-Q4_K_XL | UD-Q8_K_XL |
 | **Size** | 95 billion parameters, 53 GB | 35 billion parameters, 36 GB | 35 billion parameters, 62 GB |
-| **Writes** | **189 tok/s** | **271 tok/s** | **187 tok/s** |
-| **Reads** | up to **3,912 tok/s** | up to **6,743 tok/s** | up to **6,288 tok/s** |
-| **First token after** | 176 ms | 131 ms | 168 ms |
+| **Writes** | **192 tok/s** | **272 tok/s** | **186 tok/s** |
+| **Reads** | up to **4,791 tok/s** | up to **6,933 tok/s** | up to **6,606 tok/s** |
+| **First token after** | 173 ms | 131 ms | 166 ms |
 | **Longest chat** | 524,288 tokens; tested with 249,554 | 524,288 tokens; tested with 32,000 | 524,288 tokens; tested with 32,000 |
 | **Text, tools, JSON, thinking** | ✅ | ✅ | ✅ |
 | **Pictures** | ✅ | ✅ | ✅ |
 | **Start it with** | `pyroclast serve` | `pyroclast serve --model qwen4-4bit` | `pyroclast serve --model qwen4` |
 
-*Measured on an RX 7900 XTX with a Ryzen 9 9950X3D. A token is a piece of text, on average about three quarters of an English word.*
+*Version 0.2.0, measured on an RX 7900 XTX with a Ryzen 9 9950X3D. A token is a piece of text, on average about three quarters of an English word.*
 
-One model runs at a time. Other models, and other quantizations of these, do not work. **Which Qwen4?** The 4-bit file is faster and needs less
+One model runs at a time. NemoChonk also runs from Unsloth's UD-Q4_K_XL file (`--model` with its folder; tested by
+[noctrex](https://github.com/noctrex)). Other models, and other quantizations of these, do not work. **Which Qwen4?** The 4-bit file is faster and needs less
 RAM, the 8-bit file is closer to the original model. [More about the models](#more-about-the-models)
 
 ## Supported graphics cards
@@ -113,13 +116,13 @@ after the other, with [BetterBench](https://github.com/GGZ14/BetterBench) `--qui
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/overview-dark.svg">
-  <img src="docs/img/overview-light.svg" width="880" alt="How many times as fast Pyroclast is. NemoChonk against Avalon-TP: writing 1.72, reading 4.38 at 2K tokens, 2.65 at 8K, 2.16 at 16K, 2.15 at 32K. Qwen4 4-bit against Avalon: writing 1.73, reading 3.42 at 2K tokens, 1.38 at 8K, 1.54 at 16K, 1.26 at 32K. Qwen4 8-bit against Avalon: writing 1.53, reading 5.08 at 2K tokens, 1.85 at 8K, 1.09 at 16K, 0.99 at 32K.">
+  <img src="docs/img/overview-light.svg" width="880" alt="How many times as fast Pyroclast is. NemoChonk against Avalon-TP: writing 1.74, reading 4.90 at 2K tokens, 3.23 at 8K, 2.64 at 16K, 2.63 at 32K. Qwen4 4-bit against Avalon: writing 1.74, reading 3.39 at 2K tokens, 1.43 at 8K, 1.58 at 16K, 1.29 at 32K. Qwen4 8-bit against Avalon: writing 1.52, reading 5.03 at 2K tokens, 1.92 at 8K, 1.14 at 16K, 1.01 at 32K.">
 </picture>
 
-- **Writing:** Pyroclast is 1.72 times as fast with NemoChonk, 1.73 times with Qwen4 in 4 bits and 1.53 times in 8 bits.
-- **Reading:** at least twice as fast with NemoChonk and 1.26 to 3.42 times with Qwen4 in 4 bits. In 8 bits it is well ahead on short prompts;
-  **at 32K tokens the two are equal** (Avalon by 1%).
-- **First token:** 176 ms against 867 ms with NemoChonk, 131 ms against 171 ms with Qwen4 in 4 bits, 168 ms against 468 ms in 8 bits.
+- **Writing:** Pyroclast is 1.74 times as fast with NemoChonk and with Qwen4 in 4 bits, and 1.52 times in 8 bits.
+- **Reading:** 2.63 to 4.90 times as fast with NemoChonk and 1.29 to 3.39 times with Qwen4 in 4 bits. In 8 bits it is well ahead on short prompts;
+  **at 32K tokens the two are equal** (1.01 times).
+- **First token:** 173 ms against 867 ms with NemoChonk, 131 ms against 171 ms with Qwen4 in 4 bits, 166 ms against 468 ms in 8 bits.
 
 `--quick` is only five passes per task, so small differences mean nothing. NemoChonk and Qwen4 ran against different engines on
 different days, so compare each model with its rival, not the models with each other.
@@ -131,7 +134,7 @@ Against [Avalon-TP](https://github.com/chaples55/Avalon-TP), in two setups each 
 <a href="docs/img/nemochonk-wide-dark.svg">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/nemochonk-dark.svg">
-  <img src="docs/img/nemochonk-light.svg" width="880" alt="NemoChonk: Pyroclast against Avalon-TP. Writing: 189.0 tokens per second on weighted average, 1.72 times as fast. Reading: 2.15 to 4.38 times as fast. All numbers are in the tables below.">
+  <img src="docs/img/nemochonk-light.svg" width="880" alt="NemoChonk: Pyroclast against Avalon-TP. Writing: 191.9 tokens per second on weighted average, 1.74 times as fast. Reading: 2.63 to 4.90 times as fast. All numbers are in the tables below.">
 </picture>
 </a>
 
@@ -140,37 +143,37 @@ Against [Avalon-TP](https://github.com/chaples55/Avalon-TP), in two setups each 
 <details>
 <summary><b>All NemoChonk numbers and how they were measured</b></summary>
 
-**Writing** (tokens per second, median of 5 passes, for Pyroclast of 10, temperature 0.7)
+**Writing** (tokens per second, median of 5 passes, temperature 0.7)
 
 | Task | Pyroclast | Avalon-TP<br>DFlash2 drafts | Avalon-TP<br>MTP drafts | Pyroclast against<br>the faster one |
 | --- | ---: | ---: | ---: | ---: |
-| File edit | 222.7 | 125.1 | 113.3 | 1.78x |
-| Math | 209.3 | 126.7 | 115.7 | 1.65x |
-| JSON | 202.9 | 118.1 | 111.3 | 1.72x |
-| Code | 192.2 | 111.9 | 108.1 | 1.72x |
-| Summary | 184.6 | 116.6 | 112.4 | 1.58x |
+| File edit | 216.4 | 125.1 | 113.3 | 1.73x |
+| Math | 210.8 | 126.7 | 115.7 | 1.66x |
+| JSON | 209.2 | 118.1 | 111.3 | 1.77x |
+| Code | 196.8 | 111.9 | 108.1 | 1.76x |
+| Summary | 181.8 | 116.6 | 112.4 | 1.56x |
 | Reasoning | 180.7 | 94.6 | 104.5 | 1.73x |
-| Prose | 159.9 | 104.2 | 98.9 | 1.53x |
-| Chat | 153.9 | 82.8 | 85.3 | 1.80x |
-| **Weighted average** | **189.0** | **110.0** | **107.4** | **1.72x** |
+| Prose | 170.5 | 104.2 | 98.9 | 1.64x |
+| Chat | 161.3 | 82.8 | 85.3 | 1.89x |
+| **Weighted average** | **191.9** | **110.0** | **107.4** | **1.74x** |
 
-**Reading** (prompt tokens per second, median of 8, for Pyroclast of 16, nothing reused from earlier chats)
+**Reading** (prompt tokens per second, median of 8, nothing reused from earlier chats)
 
 | Prompt | Pyroclast | Avalon-TP<br>blocks of 16,384 | Avalon-TP<br>blocks of 4,096 | Pyroclast against<br>the faster one |
 | --- | ---: | ---: | ---: | ---: |
-| 2K tokens | 3,585 | 721 | 818 | 4.38x |
-| 8K tokens | 3,911 | 1,477 | 1,176 | 2.65x |
-| 16K tokens | 3,912 | 1,814 | 1,330 | 2.16x |
-| 32K tokens | 3,825 | 1,783 | 1,311 | 2.15x |
+| 2K tokens | 4,011 | 721 | 818 | 4.90x |
+| 8K tokens | 4,767 | 1,477 | 1,176 | 3.23x |
+| 16K tokens | 4,791 | 1,814 | 1,330 | 2.64x |
+| 32K tokens | 4,682 | 1,783 | 1,311 | 2.63x |
 
-**Time to the first token:** 176 ms against 867 ms (weighted median).
+**Time to the first token:** 173 ms against 867 ms (weighted median).
 
-Same thinking effort for both. Pyroclast was measured again after a speedup, Avalon-TP the night before. The old Pyroclast, run once
-more that evening, came within 1% of its own weighted result from that night, so the two fit together. Avalon-TP is tuned for other
+Same thinking effort for both. Pyroclast 0.2.0 ran on 21 December, Avalon-TP on the 20th, before the graphics card's power limit was lowered;
+that can only have helped Avalon-TP. Avalon-TP is tuned for other
 hardware (RX 7900 XT) and needed a small fix to finish the test here. Its author measured it on one and two RX 7900 XT:
 [those numbers](docs/BENCHMARKS.md#betterbench---quick-same-benchmark-as-the-avalon-tp-card).
 
-**Pyroclast's own benchmark** (temperature 0, median of 3)
+**Pyroclast's own benchmark** (before version 0.2.0, temperature 0, median of 3)
 
 | Prompt | Reads | Writes | First token after |
 | --- | ---: | ---: | ---: |
@@ -180,7 +183,7 @@ hardware (RX 7900 XT) and needed a small fix to finish the test here. Its author
 
 It also passed all 12 sanity checks: following instructions, finding a hidden value, calling tools.
 
-**Very long chats and pictures**, measured one by one, before the latest speedup:
+**Very long chats and pictures**, measured one by one with an early version:
 
 | | |
 | --- | --- |
@@ -189,7 +192,8 @@ It also passed all 12 sanity checks: following instructions, finding a hidden va
 | Looking at a 640 x 480 picture | 0.35 s |
 | Looking at a 1400 x 1000 picture | 2.8 s |
 
-Saved runs: [side by side with Avalon-TP](docs/bench-results/2026-12-20-betterbench-same-pc/README.md) ·
+Saved runs: [Pyroclast 0.2.0](docs/bench-results/v0.2.0/README.md) ·
+[side by side with Avalon-TP](docs/bench-results/2026-12-20-betterbench-same-pc/README.md) ·
 [old against new version](docs/bench-results/2026-12-20-betterbench-faster/README.md) ·
 [what made it faster](docs/bench-results/2026-12-20-skip-zeros/README.md) ·
 [own benchmark](docs/bench-results/2026-12-20-pyroclast-xtx-193756/README.md) ·
@@ -206,7 +210,7 @@ Against [Avalon](https://github.com/freriadoc/Avalon), set up for daily use on t
 <a href="docs/img/qwen4-4bit-wide-dark.svg">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/qwen4-4bit-dark.svg">
-  <img src="docs/img/qwen4-4bit-light.svg" width="880" alt="Qwen4 4-bit: Pyroclast against Avalon. Writing: 271.1 tokens per second on weighted average, 1.73 times as fast. Reading: 1.26 to 3.42 times as fast. All numbers are in the tables below.">
+  <img src="docs/img/qwen4-4bit-light.svg" width="880" alt="Qwen4 4-bit: Pyroclast against Avalon. Writing: 272.2 tokens per second on weighted average, 1.74 times as fast. Reading: 1.29 to 3.39 times as fast. All numbers are in the tables below.">
 </picture>
 </a>
 
@@ -215,7 +219,7 @@ Against [Avalon](https://github.com/freriadoc/Avalon), set up for daily use on t
 <a href="docs/img/qwen4-wide-dark.svg">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/qwen4-dark.svg">
-  <img src="docs/img/qwen4-light.svg" width="880" alt="Qwen4 8-bit: Pyroclast against Avalon. Writing: 186.9 tokens per second on weighted average, 1.53 times as fast. Reading: 5.08 times as fast at 2K tokens, 0.99 times at 32K. All numbers are in the tables below.">
+  <img src="docs/img/qwen4-light.svg" width="880" alt="Qwen4 8-bit: Pyroclast against Avalon. Writing: 186.0 tokens per second on weighted average, 1.52 times as fast. Reading: 5.03 times as fast at 2K tokens, 1.01 times at 32K. All numbers are in the tables below.">
 </picture>
 </a>
 
@@ -230,24 +234,24 @@ Against [Avalon](https://github.com/freriadoc/Avalon), set up for daily use on t
 
 | Task | Pyroclast | Avalon | Pyroclast against<br>Avalon |
 | --- | ---: | ---: | ---: |
-| Math | 320.4 | 177.4 | 1.81x |
-| File edit | 306.5 | 162.1 | 1.89x |
-| JSON | 300.7 | 173.8 | 1.73x |
-| Reasoning | 284.0 | 139.6 | 2.03x |
-| Summary | 278.6 | 165.9 | 1.68x |
-| Code | 257.9 | 164.7 | 1.57x |
-| Chat | 223.4 | 133.4 | 1.67x |
-| Prose | 221.9 | 137.5 | 1.61x |
-| **Weighted average** | **271.1** | **156.8** | **1.73x** |
+| Math | 301.3 | 177.4 | 1.70x |
+| JSON | 299.7 | 173.8 | 1.72x |
+| Summary | 287.1 | 165.9 | 1.73x |
+| File edit | 283.6 | 162.1 | 1.75x |
+| Reasoning | 278.0 | 139.6 | 1.99x |
+| Code | 273.0 | 164.7 | 1.66x |
+| Chat | 244.7 | 133.4 | 1.83x |
+| Prose | 217.8 | 137.5 | 1.58x |
+| **Weighted average** | **272.2** | **156.8** | **1.74x** |
 
 **Reading** (prompt tokens per second, median of 8, nothing reused from earlier chats)
 
 | Prompt | Pyroclast | Avalon | Pyroclast against<br>Avalon |
 | --- | ---: | ---: | ---: |
-| 2K tokens | 5,463 | 1,598 | 3.42x |
-| 8K tokens | 6,474 | 4,693 | 1.38x |
-| 16K tokens | 6,743 | 4,388 | 1.54x |
-| 32K tokens | 6,664 | 5,271 | 1.26x |
+| 2K tokens | 5,413 | 1,598 | 3.39x |
+| 8K tokens | 6,733 | 4,693 | 1.43x |
+| 16K tokens | 6,933 | 4,388 | 1.58x |
+| 32K tokens | 6,790 | 5,271 | 1.29x |
 
 **Time to the first token:** 131 ms against 171 ms (weighted median).
 
@@ -257,33 +261,79 @@ Against [Avalon](https://github.com/freriadoc/Avalon), set up for daily use on t
 
 | Task | Pyroclast | Avalon | Pyroclast against<br>Avalon |
 | --- | ---: | ---: | ---: |
-| Summary | 211.3 | 119.9 | 1.76x |
-| Math | 209.7 | 136.6 | 1.54x |
-| File edit | 195.0 | 126.6 | 1.54x |
-| Code | 193.1 | 126.3 | 1.53x |
-| JSON | 184.0 | 129.2 | 1.42x |
-| Reasoning | 182.3 | 122.8 | 1.48x |
-| Chat | 166.5 | 106.2 | 1.57x |
-| Prose | 162.1 | 106.6 | 1.52x |
-| **Weighted average** | **186.9** | **122.5** | **1.53x** |
+| Summary | 211.0 | 119.9 | 1.76x |
+| Math | 209.8 | 136.6 | 1.54x |
+| File edit | 199.5 | 126.6 | 1.58x |
+| JSON | 192.7 | 129.2 | 1.49x |
+| Code | 190.8 | 126.3 | 1.51x |
+| Reasoning | 173.1 | 122.8 | 1.41x |
+| Chat | 162.5 | 106.2 | 1.53x |
+| Prose | 160.9 | 106.6 | 1.51x |
+| **Weighted average** | **186.0** | **122.5** | **1.52x** |
 
 **Reading** (prompt tokens per second, median of 8, nothing reused from earlier chats)
 
 | Prompt | Pyroclast | Avalon | Pyroclast against<br>Avalon |
 | --- | ---: | ---: | ---: |
-| 2K tokens | 4,859 | 956 | 5.08x |
-| 8K tokens | 5,863 | 3,174 | 1.85x |
-| 16K tokens | 6,288 | 5,787 | 1.09x |
-| 32K tokens | 6,268 | 6,354 | 0.99x |
+| 2K tokens | 4,813 | 956 | 5.03x |
+| 8K tokens | 6,088 | 3,174 | 1.92x |
+| 16K tokens | 6,606 | 5,787 | 1.14x |
+| 32K tokens | 6,390 | 6,354 | 1.01x |
 
-**Time to the first token:** 168 ms against 468 ms (weighted median).
+**Time to the first token:** 166 ms against 468 ms (weighted median).
 
 The two engines were not set up identically: Avalon keeps its memory of the chat in 8 and 4 bits, Pyroclast in 16.
-[Exact settings, caveats and raw results](docs/bench-results/2026-12-21-betterbench-qwen4-4bit-8bit/README.md)
+[Exact settings, caveats and raw results](docs/bench-results/2026-12-21-betterbench-qwen4-4bit-8bit/README.md) ·
+[Pyroclast 0.2.0](docs/bench-results/v0.2.0/README.md)
 
 </details>
 
 Every number has a saved run behind it: [how they were measured](docs/BENCHMARKS.md).
+
+## Versions
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/versions-dark.svg">
+  <img src="docs/img/versions-light.svg" width="880" alt="Pyroclast 0.2.0 against 0.1.0. Reading, average of four prompt lengths: NemoChonk 22% faster, Qwen4 4-bit 2% faster, Qwen4 8-bit 2% faster. Writing: NemoChonk 2% faster, Qwen4 4-bit the same, Qwen4 8-bit 1% slower. All numbers are in the tables below.">
+</picture>
+
+What changed in each version is in the [changelog](CHANGELOG.md). `pyroclast --version` tells which one you have.
+
+<details>
+<summary><b>All versions in numbers</b></summary>
+
+Tokens per second, in brackets the change against the version before.
+
+<!-- versions: filled in by tools/readme_art.py -->
+
+**NemoChonk 95B**
+
+| Version | Writes | Reads 2K | Reads 8K | Reads 16K | Reads 32K | First token |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **0.2.0** | 191.9 (+2%) | 4,011 (+16%) | 4,767 (+24%) | 4,791 (+25%) | 4,682 (+25%) | 173 ms |
+| 0.1.0 | 187.3 | 3,452 | 3,855 | 3,838 | 3,746 | 176 ms |
+
+**Qwen4 4-bit**
+
+| Version | Writes | Reads 2K | Reads 8K | Reads 16K | Reads 32K | First token |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **0.2.0** | 272.2 (0%) | 5,413 (−1%) | 6,733 (+4%) | 6,933 (+3%) | 6,790 (+2%) | 131 ms |
+| 0.1.0 | 271.1 | 5,463 | 6,474 | 6,743 | 6,664 | 131 ms |
+
+**Qwen4 8-bit**
+
+| Version | Writes | Reads 2K | Reads 8K | Reads 16K | Reads 32K | First token |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **0.2.0** | 186.0 (−1%) | 4,813 (−1%) | 6,088 (+4%) | 6,606 (+5%) | 6,390 (+2%) | 166 ms |
+| 0.1.0 | 186.9 | 4,859 | 5,863 | 6,288 | 6,268 | 168 ms |
+
+<!-- end of versions -->
+
+One quick BetterBench run per version and model, on the same PC with the same model files. The texts the models write differ from run to run, so
+changes of a few percent mean nothing. Version 0.1.0 with NemoChonk is a run from 21 December, after the graphics card's power limit was lowered,
+so that both versions ran under the same conditions. Runs: [0.2.0](docs/bench-results/v0.2.0/README.md) · [0.1.0](docs/bench-results/v0.1.0/README.md)
+
+</details>
 
 ## What it can do
 
@@ -310,7 +360,7 @@ Pyroclast was built on one PC with Windows, and [tanc](https://github.com/tanc) 
 | --- | --- | --- |
 | **Graphics card** | Radeon RX 7900 XTX, 24 GB | See [the list at the top](#supported-graphics-cards). |
 | **Processor** | Ryzen 9 9950X3D (16 cores); Ryzen 9 5950X (16 cores), on Linux | AVX2 is required. See [the list at the top](#supported-processors). |
-| **RAM** | 96 GB | NemoChonk takes 47 GiB, Qwen4 34 GiB in 4 bits and 53 GiB in 8 bits, parked chats up to 8 GiB more (`--park`). Qwen4 with 64 GB is untested; the 8-bit file will be very tight there. With 64 GB Windows lets a program lock less RAM; Pyroclast then locks what it may. With NemoChonk that is [tested with the limit lowered](docs/bench-results/2026-12-20-page-lock-limit/README.md), not on a PC with 64 GB. |
+| **RAM** | 96 GB | NemoChonk takes 47 GiB, Qwen4 34 GiB in 4 bits and 53 GiB in 8 bits, parked chats up to 8 GiB more (`--park`). Qwen4 with 64 GB is untested; the 8-bit file will be very tight there. With 64 GB Windows lets a program lock less RAM; Pyroclast then locks what it may. With NemoChonk that is [tested with the limit lowered](docs/bench-results/2026-12-20-page-lock-limit/README.md), not on a PC with 64 GB. If RAM is short, some experts are kept in graphics memory only: Qwen4 in 4 bits then runs with 32 GB of RAM and a 20 GB card (tried by blocking the rest of the test PC's RAM), with up to 32K tokens of context and slower writing. |
 | **System** | Windows 11 | **Linux works too:** ported and tested by [tanc](https://github.com/tanc) on Fedora, with NemoChonk. See [Pyroclast on Linux](docs/LINUX-PORT.md). Qwen4 has not been tried there yet. macOS: no. |
 | **GPU software** | ROCm 10.2 for Windows | On Linux ROCm 10.2, an earlier version of the port also with 7.10. Other versions are untested. |
 
@@ -464,8 +514,9 @@ Add this to `opencode.json` (tested with opencode 2.5.1), then pick the model th
 | `--card` | all there is | use no more graphics memory than a card with this many GiB has |
 | `--park` | 8 | GiB of RAM for keeping other chats ready (0 = off) |
 | `--kv` | f16 | Qwen4: `int8` keeps the context's keys and values in 8 bits instead of 16, `nvfp4` or `q4_0` in 4, so 1.7 or 2.6 times as many tokens fit on the card. Not exact: answers can differ slightly |
-| `--ram` | what is free | Qwen4 files with NVFP4 experts: GiB of RAM for experts. Those can leave the graphics memory when a chat grows long; the others stay there for good |
+| `--ram` | what is free | GiB of RAM Pyroclast may use. If the experts do not fit, some are kept in graphics memory only |
 | `--port` | 8083,8082 | ports to listen on |
+| `--hosts` | none | names under which a proxy on this PC, such as llama-swap, is reached, separated by commas. Not needed for `localhost` and plain addresses, except if a web page served by the proxy is to use Pyroclast |
 | `--model` | nemochonk | `nemochonk`, `qwen4` (8-bit), `qwen4-4bit`, or a model folder or file |
 | `--draft` | found by itself | draft head: a folder for NemoChonk, a file for Qwen4, or `off` |
 | `--eyes` | found by itself | picture reader file, or `off` |
@@ -477,7 +528,8 @@ Add this to `opencode.json` (tested with opencode 2.5.1), then pick the model th
 <details>
 <summary><b>API reference</b></summary>
 
-`POST /v1/chat/completions`, streaming or not. Also `/v1/models`, `/health`, `/stats` and `/props`.
+`POST /v1/chat/completions`, streaming or not. Also `/v1/models`, `/health`, `/stats` and `/props`. While the model loads, `/health` answers with
+code 503 and `"status":"loading"`; chat requests wait until it is ready.
 
 | Setting | Notes |
 | --- | --- |
@@ -582,14 +634,17 @@ pyroclast serve --model path/to/model.gguf
 
 A draft head (`mtp-*.gguf`) and a picture reader (`mmproj-*.gguf`) beside the file are found by themselves.
 
-- **32 GB of RAM are enough.** The experts are read from the file straight into graphics memory and stay there. Only as many as spare RAM
-  can hold are kept in RAM as well (`--ram`), and only those make room when a chat grows long. RAM holds the word table (19.6 GiB) and about 3 GiB of experts.
-- **Longer chats with `--kv int8`, `--kv nvfp4` or `--kv q4_0`:** the context's keys and values take 8.25 or 4.5 bits instead of 16, and
-  about 330,000 or 500,000 tokens fit instead of about 190,000. This is the one setting that is not exact: on 100 positions after 6,000
-  tokens the most likely next token was the same as with 16 bits 97 to 99 times with `int8` and 94 to 98 times in 4 bits. Reading is as
-  fast as with 16 bits with `int8` and 4 to 6% slower in 4 bits. Leave it off if the chat fits without it.
+- **32 GB of RAM are enough.** RAM holds the word table (19.6 GiB) and about 3 GiB of experts. The other 8,300 to 8,800 experts live in
+  graphics memory alone, as with every file when RAM is short (`--ram` sets how much RAM to use).
+- **Longer chats with `--kv int8`, `--kv nvfp4` or `--kv q4_0`:** the context's keys and values take 8.25 or 4.5 bits instead of 16. With the
+  draft head, about 205,000 or 315,000 tokens fit instead of about 123,000. This is the one setting that is not exact: on 100 positions
+  after 6,000 tokens the most likely next token was the same as with 16 bits 97 to 99 times with `int8` and 94 to 98 times in 4 bits.
+  Reading is as fast as with 16 bits with `int8` and 2 to 7% slower in 4 bits. Leave it off if the chat fits without it.
+- **Longer chats with `--chunk`:** with so little RAM, smaller pieces of a prompt leave more graphics memory for the chat. `--chunk 8192`
+  makes room for about 164,000 tokens (287,000 with `int8`, 438,000 in 4 bits) and reads a prompt of 65,536 tokens 2% slower,
+  `--chunk 4096` for about 188,000 (328,000, 508,000) and reads it 7% slower.
 
-[Numbers and checks](docs/bench-results/2026-12-21-nvfp4-kv4/README.md)
+[Numbers and checks](docs/bench-results/2026-12-22-nvfp4-kv-on-main/README.md), [what 8 and 4 bits cost](docs/bench-results/2026-12-21-nvfp4-kv4/README.md#what-8-and-4-bits-cost)
 
 </details>
 
@@ -626,6 +681,7 @@ tools\run.ps1 "same --json any" 150       # the same for JSON answers
 tools\run.ps1 "check --at 9000" 150       # writing one by one and reading in blocks agree
 target\release\pyroclast.exe attn-test    # Qwen4's attention for prompts alone, against 64-bit arithmetic, without the model
 cargo build --release --features as-rdna4 --target-dir target\as-rdna4   # RDNA 4 code on an RDNA 3 card, slow, for tests
+python tools\version_bench.py --models ..\models   # BetterBench of this version with every model, for the charts
 python tools\readme_art.py                # redraws the charts from the saved results and prints the tables
 ```
 

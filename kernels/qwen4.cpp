@@ -7,6 +7,7 @@
 // the same values, in a format that both the vector and the matrix units take as it is.
 #include "gemm.h"
 #include "sample.h"
+#include "tiles.h"
 
 static constexpr int H = 2048, STREAMS = 4, WIDE = 8192, LOW = 256;
 static constexpr int HV = 32, HK = 16, D = 128;            // linear attention: value heads, key heads, their width
@@ -352,50 +353,40 @@ PER_T(MULS)
 
 // The second half of a mixer: the 256 numbers open a gate for every value of every stream; the mean of the gated streams goes on.
 struct MixArgs { const u8* w; const u8* s; const f32* lo; const f32* xn; f32* y; f32 scale; };
+// One value of the 2048 per group: a wave reads its four rows at once and before anything else, for they are what it waits for longest.
 template <int FMT, int T> DEV void mix(const MixArgs& a) {
-    const int g = gid(), lane = tid(), sub = lane & 7, st = lane >> 3;
-    f32 xr[T][32];
+    const int h = gid(), lane = tid(), sub = lane & 7, st = lane >> 3, row = mix_row(st, h);
+    u32x4 q[2]; f16x8 u[4]; f32 sc = 0, xr[T][32], xv[T], acc[T];
+    if constexpr (FMT == Q8) {
+        const u32x4* wp = (const u32x4*)(a.w + (i64)row * LOW + sub * 32);
+        q[0] = wp[0]; q[1] = wp[1];
+        sc = (f32)((const f16*)a.s)[row * (LOW / 32) + sub];
+    } else {
+        const f16x8* wp = (const f16x8*)((const f16*)a.w + (i64)row * LOW + sub * 32);
 #pragma unroll
-    for (int t = 0; t < T; ++t)
+        for (int i = 0; i < 4; ++i) u[i] = wp[i];
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        acc[t] = 0; xv[t] = a.xn[(i64)t * WIDE + st * H + h];
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const f32x4 v = ((const f32x4*)(a.lo + t * LOW + sub * 32))[i];
             xr[t][i * 4] = v.x; xr[t][i * 4 + 1] = v.y; xr[t][i * 4 + 2] = v.z; xr[t][i * 4 + 3] = v.w;
         }
-#pragma unroll 1
-    for (int r = 0; r < 4; ++r) {
-        const int h = g * 4 + r, row = mix_row(st, h);
-        f32 acc[T], xv[T];
+    }
 #pragma unroll
-        for (int t = 0; t < T; ++t) { acc[t] = 0; xv[t] = a.xn[(i64)t * WIDE + st * H + h]; }
-        if constexpr (FMT == Q8) {
-            const u32x4* wp = (const u32x4*)(a.w + (i64)row * LOW + sub * 32);
-            const u32x4 w0 = wp[0], w1 = wp[1];
-            const f32 sc = (f32)((const f16*)a.s)[row * (LOW / 32) + sub];
+    for (int i = 0; i < 32; ++i) {
+        const f32 w = FMT == Q8 ? (f32)(i32)(i8)(q[i >> 4][i >> 2 & 3] >> ((i & 3) * 8)) : (f32)u[i >> 3][i & 7];
 #pragma unroll
-            for (int i = 0; i < 32; ++i) {
-                const f32 w = (f32)(i32)(i8)((i < 16 ? w0[i >> 2 & 3] : w1[i >> 2 & 3]) >> ((i & 3) * 8));
+        for (int t = 0; t < T; ++t) acc[t] += w * xr[t][i];
+    }
 #pragma unroll
-                for (int t = 0; t < T; ++t) acc[t] += w * xr[t][i];
-            }
-#pragma unroll
-            for (int t = 0; t < T; ++t) acc[t] *= sc;
-        } else {
-            const f16x8* wp = (const f16x8*)((const f16*)a.w + (i64)row * LOW + sub * 32);
-            f16x8 u[4];
-#pragma unroll
-            for (int i = 0; i < 4; ++i) u[i] = wp[i];
-#pragma unroll
-            for (int t = 0; t < T; ++t)
-#pragma unroll
-                for (int i = 0; i < 32; ++i) acc[t] += (f32)u[i >> 3][i & 7] * xr[t][i];
-        }
-#pragma unroll
-        for (int t = 0; t < T; ++t) {
-            const f32 v = sigmoid(lane_sum<8>(acc[t]) * a.scale) * xv[t];
-            const f32 m = lane_sum<32>(sub == 0 ? v : 0.0f);
-            if (lane == 0) a.y[t * H + h] = m * 0.25f;
-        }
+    for (int t = 0; t < T; ++t) {
+        if constexpr (FMT == Q8) acc[t] *= sc;
+        const f32 v = sigmoid(lane_sum<8>(acc[t]) * a.scale) * xv[t];
+        const f32 m = lane_sum<32>(sub == 0 ? v : 0.0f);
+        if (lane == 0) a.y[t * H + h] = m * 0.25f;
     }
 }
 #define MIX(T)                                                             \
@@ -421,6 +412,14 @@ template <class F, class U> DEV void enter(const EnterArgs& a, U u) {
     for (int s = 0; s < STREAMS; ++s)
 #pragma unroll
         for (int i = 0; i < 8; ++i) { x[s][i] = st[s * H + i * 256 + l]; n[s][i] = a.norm ? a.norm[s * H + i * 256 + l] : 0.0f; }
+    f32 w[4][STREAMS][8];                                  // read here, not where they are used: that would be one more wait for VRAM
+    if (a.winj)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int s = 0; s < STREAMS; ++s)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) w[j][s][i] = a.winj[j * WIDE + s * H + i * 256 + l];
     if (a.inj) {
         f32 v[8];
         u(v);
@@ -464,7 +463,7 @@ template <class F, class U> DEV void enter(const EnterArgs& a, U u) {
 #pragma unroll
         for (int s = 0; s < STREAMS; ++s)
 #pragma unroll
-            for (int i = 0; i < 8; ++i) q += x[s][i] * a.winj[j * WIDE + s * H + i * 256 + l];
+            for (int i = 0; i < 8; ++i) q += x[s][i] * w[j][s][i];
         q = lane_sum<32>(q);
         if ((l & 31) == 0) sums[wave][j] = q;
     }
@@ -880,27 +879,6 @@ KERNEL WG(32) void p_gdn(PGdnArgs a) {
     for (int r = 0; r < 4; ++r) *(f32x4*)(a.ssm_out + base + r * D) = s[r];
 }
 // ---------------------------------------------------------------- the same on the matrix units, 16 tokens at a time
-// Lane layout of the matrix units (prelude.h): operand lane n holds row n % 16, columns fa_col(n, j); result lane n,
-// component i is [row fa_row(n, i)][column n % 16].
-#if RDNA4
-#define FA_OP 8
-DEV int fa_col(int n, int j) { return 8 * (n >> 4) + j; }
-DEV int fa_row(int n, int i) { return 8 * (n >> 4) + i; }
-#else
-#define FA_OP 16
-DEV int fa_col(int n, int j) { return j; }
-DEV int fa_row(int n, int i) { return 2 * i + (n >> 4); }
-#endif
-// Element fa_row(n, i) of an operand lane n holds. A shift: indexing by the lane's half becomes 15 comparisons per element.
-DEV f16 fa_own(Operand v, int i) {
-#if RDNA4
-    return v[i];
-#else
-    struct W { u32 w[8]; };
-    return __builtin_bit_cast(f16, (u16)(__builtin_bit_cast(W, v).w[i] >> (tid() & 16)));
-#endif
-}
-DEV f32 two_pow(int e) { return as_f32((u32)(e + 127) << 23); }   // e in -126..127
 // With g_t the sum of the log decays from the block's start to t, S the state before the block (value x key), k and q normalized:
 //   A[t][i] = beta_t e^(g_t - g_i) k_t.k_i  (i < t),   P[t][i] = e^(g_t - g_i) q_t.k_i  (i <= t),   T = (1 + A)^-1 diag(beta)
 //   Y = v - e^g (S k),   updates D = T Y,   outputs = e^g (S q) + (P T) Y,   S' = e^g15 S + (e^(g15 - g) D)^T k
@@ -1006,26 +984,6 @@ KERNEL WG(32) void p_gdn_blocks(PGdnArgs a) {
 #pragma unroll
         for (int e = 0; e < 4; ++e) out[GB_V + h * 2048 + (row + e) * 16 + r] = ok ? v[e] : (f16)0;
     }
-}
-// Result order -> operand order: lane n holds [row fa_row(n, i)][column n % 16] and gets row n % 16 of the transposed matrix.
-DEV Operand turned(f16x8 v) {
-#if RDNA4
-    return v;
-#else
-    const u32x4 o = __builtin_bit_cast(u32x4, v);
-    const bool up = (tid() & 16) != 0;
-    const u32 even = up ? 0x01000504u : 0x05040100u, odd = up ? 0x03020706u : 0x07060302u;   // low halves of both, high halves of both
-    u32 w[8];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) { const u32 p = swap16(o[i]); w[2 * i] = __builtin_amdgcn_perm(p, o[i], even); w[2 * i + 1] = __builtin_amdgcn_perm(p, o[i], odd); }
-    return __builtin_bit_cast(Operand, w);
-#endif
-}
-DEV void halves(f32x8 v, Operand& hi, Operand& lo) {
-    f16x8 a, b;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) { a[i] = (f16)v[i]; b[i] = (f16)(v[i] - (f32)a[i]); }
-    hi = turned(a); lo = turned(b);
 }
 // One wave: 16 rows (values) of a head's state, all 128 columns (keys). Registers are tight (the state alone takes 64 of 256):
 // k and q are fetched AHEAD tiles before their turn, the rest once the first tiles are done with. Rows of a.o up to the next
@@ -1736,16 +1694,6 @@ KERNEL WG(256) void a_list(AttnArgs a) {
 }
 
 // Decode: b_hist to b_emit and a_list in one group per token, for up to 32,768 blocks. The same choice in the same order.
-DEV u32 before(u32& sum) {                                 // the sum over the lower lanes of the wave; `sum` becomes that of all 32
-    const int lane = tid() & 31;
-    u32 pre = 0, o;
-    o = xmask<1>(sum); if (lane & 1) pre += o; sum += o;
-    o = xmask<2>(sum); if (lane & 2) pre += o; sum += o;
-    o = xmask<4>(sum); if (lane & 4) pre += o; sum += o;
-    o = xmask<8>(sum); if (lane & 8) pre += o; sum += o;
-    o = swap16(sum); if (lane & 16) pre += o; sum += o;
-    return pre;
-}
 KERNEL WG(256) void d_choose(AttnArgs a) {
     LDS u32 hb[2048];
     LDS u32 w[8][2];

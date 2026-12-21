@@ -53,23 +53,10 @@ pub fn lock(p: *mut u8, parts: usize, each: usize, spare: usize) -> usize {
     assert!(each % 4096 == 0);
     let Ok(hold) = big_host(spare) else { return 0 };
     let held = hip::host_register(hold, spare).is_ok();
+    // PYROCLAST_LOCK: GiB at most, to try what a PC with less RAM does
+    let parts = std::env::var("PYROCLAST_LOCK").ok().and_then(|v| v.parse::<f64>().ok()).map_or(parts, |g| parts.min((g * (1u64 << 30) as f64) as usize / each));
     let n = if held { (0..parts).take_while(|i| hip::host_register(unsafe { p.add(i * each) }, each).is_ok()).count() } else { 0 };
     if held { hip::host_unregister(hold); }
     free_host(hold, spare);
     n
-}
-
-/// RAM that programs can still have without anything being swapped out, in bytes.
-#[cfg(not(windows))]
-pub fn available() -> usize {
-    let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let kb = |key: &str| text.lines().find_map(|l| l.strip_prefix(key)?.trim().strip_suffix("kB")?.trim().parse::<usize>().ok());
-    kb("MemAvailable:").or(kb("MemFree:")).unwrap_or(0) << 10
-}
-#[cfg(windows)]
-pub fn available() -> usize {
-    #[repr(C)] struct Status { len: u32, load: u32, total: u64, avail: u64, rest: [u64; 5] }
-    #[link(name = "kernel32")] extern "system" { fn GlobalMemoryStatusEx(s: *mut Status) -> i32; }
-    let mut s = Status { len: 64, load: 0, total: 0, avail: 0, rest: [0; 5] };
-    if unsafe { GlobalMemoryStatusEx(&mut s) } == 0 { 0 } else { s.avail as usize }
 }

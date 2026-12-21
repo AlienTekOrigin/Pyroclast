@@ -1,4 +1,4 @@
-// Pyroclast: a from-scratch inference engine for NemoChonk Nano 95B and Qwen4 35B-A3B on one Radeon (RDNA 3 or RDNA 4) and a Ryzen.
+// Pyroclast: a from-scratch inference engine for NemoChonk Nano 95B, Qwen4 35B-A3B and Muse Glimmer 1.5 30B on one Radeon (RDNA 3 or RDNA 4) and a Ryzen.
 mod cpu;
 mod gguf;
 mod grammar;
@@ -26,7 +26,7 @@ use std::time::Instant;
 
 /// From Cargo.toml. CHANGELOG.md says what each version brought.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-const USAGE: &str = "Pyroclast - NemoChonk Nano 95B or Qwen4 35B-A3B on this PC, with one Radeon (RDNA 3 or RDNA 4)
+const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B or Muse Glimmer 1.5 30B on this PC, with one Radeon (RDNA 3 or RDNA 4)
 
   pyroclast serve [--port 8083,8082] [--park 8]                      OpenAI-compatible server (--park: GiB of RAM for conversations set aside)
                   [--hosts NAME,NAME]                                names under which a proxy on this PC is reached
@@ -42,7 +42,7 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B or Qwen4 35B-A3B on this PC,
   pyroclast probe                                                    hardware checks, no model needed
   pyroclast --version                                                which version this is
 
-Common: --model nemochonk|qwen4|DIR  --ctx 524288  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16 (8-bit Qwen4: 32)  --guess 3 (tokens guessed per pass, 0 = off)  --draft DIR|off (draft head)
+Common: --model nemochonk|qwen4|muse|DIR  --ctx 524288  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16 (8-bit Qwen4: 32)  --guess 3 (tokens guessed per pass, 0 = off)  --draft DIR|off (draft head or draft model)
         --gpu N (which graphics card, if there are several)  --card GIB (use no more VRAM than a card of this size has)  --ram GIB (use no more RAM than this)
         --threads N (default: the processor's cores, at most 16)  --simd avx2|avx512 (default: the best the processor has)
 Sampling: --n 2048  --temp 0.7  --top-p 0.95  --min-p 0.005  --top-k 0  --seed N  --repeat 1.0 --window 64  --frequency 0  --presence 0";
@@ -87,8 +87,15 @@ fn model_dir(a: &Args) -> Result<PathBuf, String> {
 
 fn gpu_wanted(a: &Args) -> Result<Option<usize>, String> { a.str("gpu").map(|_| a.num("gpu", 0)).transpose() }
 
+/// What the model's path says until its own tokenizer is read.
+fn family_guess(a: &Args) -> tok::Family {
+    let m = model_dir(a).map_or(String::new(), |m| m.to_string_lossy().to_lowercase());
+    if m.contains("qwen") { tok::Family::Qwen } else if m.contains("muse") { tok::Family::Muse } else { tok::Family::Tekken }
+}
+
 /// The picture reader's file: models\NemoChonk-llama\mmproj-*.gguf, for Qwen4 mmproj-*.gguf beside the model or one folder up, or --eyes FILE.
 fn eyes_file(a: &Args) -> Option<PathBuf> {
+    if family_guess(a) == tok::Family::Muse { return None; } // pictures for Muse are not supported yet
     match a.str("eyes") { Some("off") => return None, Some(f) => return Some(f.into()), None => {} }
     let model = model_dir(a).ok()?;
     let dir = if model.is_dir() { model } else { model.parent()?.to_path_buf() };
@@ -170,12 +177,25 @@ fn report(e: &dyn Engine, before: Stats, n: usize, secs: f64) -> String {
         + &guesses
 }
 
+/// One question to Muse.
+fn muse_chat(tk: &tok::Tokenizer, system: Option<&str>, effort: &str, text: &str) -> Result<Vec<u32>, String> {
+    let m = |r: &str, t: &str| format!("{{\"role\":\"{r}\",\"content\":{}}}", json::q(t));
+    let b = format!("{{\"reasoning_effort\":{},\"messages\":[{}{}]}}", json::q(effort), system.map_or(String::new(), |s| m("system", s) + ","), m("user", text));
+    Ok(prompt::build(&json::J::parse(&b)?, tk, &prompt::Memory::default(), None)?.ids)
+}
+
 fn chat(a: &Args) -> Result<(), String> {
     let mut text = a.pos.get(1).ok_or("chat needs a text")?.clone();
     if let Some(f) = a.str("file") { text = format!("{}\n\n{text}", std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?); }
-    let sp = a.sampling()?;
+    let mut sp = a.sampling()?;
     let (mut e, tk) = load(a)?;
-    let ids = if tk.family == tok::Family::Qwen {
+    let ids = if tk.family == tok::Family::Muse {
+        if a.str("picture").is_some() { return Err("pictures are not supported with this model yet".into()); }
+        if a.str("temp").is_none() { sp.temp = 1.0; }
+        if a.str("min-p").is_none() { sp.min_p = 0.0; }
+        if a.str("top-k").is_none() { sp.top_k = 64; }
+        muse_chat(&tk, a.str("system"), a.str("effort").unwrap_or("xhigh"), &text)?
+    } else if tk.family == tok::Family::Qwen {
         let pic = match a.str("picture") { None => None, Some(f) => Some(std::sync::Arc::new(picture::Picture::new(picture::Kind::Qwen, 1, &picture::open(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?)?)?)) };
         let (ids, at) = prompt::qwen_chat(&tk, a.str("system"), a.str("effort").unwrap_or("high"), &text, pic.as_deref())?;
         if let Some(p) = pic {
@@ -276,6 +296,7 @@ fn experts_whole(e: &mut dyn run::Engine) -> Result<(), String> {
 /// For checks: --picture FILE stands where `ids` have stand-ins for it already, or else after the 30th token.
 fn with_picture(a: &Args, e: &mut dyn run::Engine, tk: &tok::Tokenizer, ids: &mut Vec<u32>) -> Result<(), String> {
     let Some(f) = a.str("picture") else { return Ok(()) };
+    if tk.family == tok::Family::Muse { return Err("pictures are not supported with this model yet".into()); }
     let kind = if tk.family == tok::Family::Qwen { picture::Kind::Qwen } else { picture::Kind::Nemo };
     let p = std::sync::Arc::new(picture::Picture::new(kind, 1, &picture::open(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?)?)?);
     let at = ids.iter().position(|i| i >> 31 == 1).unwrap_or_else(|| { let at = ids.len().min(30); ids.splice(at..at, p.ids()); at });
@@ -417,7 +438,7 @@ fn tune(a: &Args) -> Result<(), String> {
         match what { "bar" => e.opt().bar = x, "memory" => e.set_memory(x), "swaps" => e.opt().swaps = x as usize, "guess" => e.opt().guess = x as usize, "copy" => e.opt().copy = x as usize, _ => return Err(format!("--set {what}: unknown setting")) }
         let (mut line, mut all, start) = (String::new(), 0.0, e.stats());
         for (i, c) in CHATS.iter().enumerate() {
-            let ids = if tk.family == tok::Family::Qwen { prompt::qwen_chat(&tk, None, "low", c, None)?.0 } else {
+            let ids = if tk.family == tok::Family::Muse { muse_chat(&tk, None, "low", c)? } else if tk.family == tok::Family::Qwen { prompt::qwen_chat(&tk, None, "low", c, None)?.0 } else {
                 let mut ids = vec![tok::BOS, tok::SETTINGS];
                 ids.extend(tk.encode("{\"reasoning_effort\": \"low\"}"));
                 ids.extend([tok::SETTINGS_END, tok::INST]);
@@ -446,7 +467,7 @@ fn tune(a: &Args) -> Result<(), String> {
 fn served_name(a: &Args) -> Result<String, String> {
     let m = model_dir(a)?;
     let file = |p: &std::path::Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut names: Vec<String> = if m.is_dir() { std::fs::read_dir(&m).map_err(|e| format!("{}: {e}", m.display()))?.filter_map(|e| e.ok()).map(|e| file(&e.path())).filter(|n| n.ends_with(".gguf") && !n.starts_with("mmproj") && !n.starts_with("mtp")).collect() } else { vec![file(&m)] };
+    let mut names: Vec<String> = if m.is_dir() { std::fs::read_dir(&m).map_err(|e| format!("{}: {e}", m.display()))?.filter_map(|e| e.ok()).map(|e| file(&e.path())).filter(|n| n.ends_with(".gguf") && !n.starts_with("mmproj") && !n.starts_with("mtp") && !n.starts_with("dflash")).collect() } else { vec![file(&m)] };
     names.sort();
     let n = names.first().map_or("model", |n| n.trim_end_matches(".gguf"));
     Ok(n.split_once("-00001-of-").map_or(n, |x| x.0).to_string())
@@ -454,9 +475,8 @@ fn served_name(a: &Args) -> Result<String, String> {
 
 fn serve(a: &Args) -> Result<(), String> {
     let ports: Vec<u16> = a.str("port").unwrap_or("8083,8082").split(',').map(|p| p.trim().parse().map_err(|_| format!("--port: '{p}' is not a port"))).collect::<Result<_, _>>()?;
-    // what the folder says until the model's own tokenizer is read
     let hosts = a.str("hosts").unwrap_or("").split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
-    let s = server::Server::open(&ports, model_dir(a)?.to_string_lossy().to_lowercase().contains("qwen"), served_name(a)?, hosts)?;
+    let s = server::Server::open(&ports, { model_dir(a)?; family_guess(a) }, served_name(a)?, hosts)?;
     // Without the engine nothing can be answered: if one of its threads fails, the whole program ends and says why.
     let old = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |i| { old(i); if !std::thread::current().name().is_some_and(|n| n.starts_with("http")) { std::process::exit(3); } }));

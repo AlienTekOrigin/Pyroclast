@@ -19,6 +19,8 @@ pub const WIDEST: usize = 16; // most tokens in one pass: the rows of a matrix o
 const CHUNK: usize = 1024; // prompt tokens per pass; 2048 read 1% faster, but their buffers take the room of 18000 tokens of context
 const BATCH: usize = 128; // of them per attention launch
 const PARTS: usize = 8; // FA_SPLIT in kernels/muse.cpp
+const PROMPT_BATCH: usize = 512; // the same two for prompts: PA_SPLIT, and tokens
+const PROMPT_PARTS: usize = 2;
 const LOGITS: usize = 262144; // floats per row of logits; those past the vocabulary are never drawn
 const DRAWN: usize = 8; // rows per launch of the drawing kernels
 const PENALIZED: usize = 1 << 16; // ENTRIES in kernels/sample.h
@@ -36,7 +38,7 @@ const SPLIT: usize = 8; // DSPLIT in kernels/dflash.h
 #[repr(C)] #[derive(Clone, Copy)] struct Mul { w: Ptr, s: Ptr, x: Ptr, sx: Ptr, y: Ptr, sy: Ptr, t: i32, k: i32, n: i32, stride: i32, scale: f32, parts: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Embed { table: Ptr, ids: Ptr, h: Ptr, plain: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Turn { y: Ptr, wy: Ptr, h: Ptr, wx: Ptr, x: Ptr, sx: Ptr, tap: Ptr, parts: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct Attn { y: Ptr, wq: Ptr, wk: Ptr, turns: Ptr, k: Ptr, v: Ptr, q: Ptr, part: Ptr, dots: Ptr, x: Ptr, sx: Ptr, pos: i32, window: i32, ring: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct Attn { y: Ptr, wq: Ptr, wk: Ptr, turns: Ptr, k: Ptr, v: Ptr, q: Ptr, part: Ptr, dots: Ptr, x: Ptr, sx: Ptr, pos: i32, window: i32, ring: i32, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Conv { x: Ptr, dyns: Ptr, base: Ptr, o: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct Mix { y: Ptr, dyns: Ptr, base: Ptr, h: Ptr, wx: Ptr, x: Ptr, parts: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Look { y: Ptr, wq: Ptr, wk: Ptr, turns: Ptr, k: Ptr, v: Ptr, q: Ptr, part: Ptr, dots: Ptr, x: Ptr, pos: i32, from: i32, ring: i32, stride: i32, heads: i32 }
@@ -48,7 +50,7 @@ const SPLIT: usize = 8; // DSPLIT in kernels/dflash.h
 #[repr(C, align(64))] struct Out { seq: AtomicU32, token: u32, overflow: u32, max_logit: f32 }
 
 macro_rules! kernels { ($($n:ident)*) => { struct Kernels { $($n: Kernel,)* } impl Kernels { fn new(m: &Module) -> Kernels { Kernels { $($n: m.get(stringify!($n)),)* } } } } }
-kernels! { d_mul_q8 d_mul_k4 d_mul_k6 d_head d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_ffn1 m_embed m_turn a_prep a_flash a_sum t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_head f_conv f_turn f_prep f_attn f_join f_top f_pick f_score d_flag }
+kernels! { d_mul_q8 d_mul_k4 d_mul_k6 d_head d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_ffn1 p_turn p_attn p_sum m_embed m_turn a_prep a_flash a_sum t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_head f_conv f_turn f_prep f_attn f_join f_top f_pick f_score d_flag }
 
 /// Buffers for one pass.
 struct Scratch { h: Ptr, x: Ptr, y: Ptr, mid: Ptr, q: Ptr, att: Ptr, part: Ptr, dots: Ptr, sx: Ptr, sums: Ptr, logits: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr, list: Ptr, red: Ptr, token: Ptr, turns: Ptr }
@@ -158,7 +160,7 @@ impl Engine {
     fn graph(&self, ids: Ptr, pos: usize, n: usize, prompt: bool, blind: bool) {
         let (m, s, k, sc) = (&self.m, &self.main, &self.k, &self.sc);
         let t = n as u32;
-        let turn = |y: Ptr, wy: Ptr, wx: Ptr, sums: bool, parts: usize, tap: Ptr| s.launch(k.m_turn, (t, 1), 256, &Turn { y, wy, h: sc.h, wx, x: sc.x, sx: if sums && !prompt { sc.sx } else { 0 }, tap, parts: if prompt { 1 } else { parts as i32 } });
+        let turn = |y: Ptr, wy: Ptr, wx: Ptr, sums: bool, parts: usize, tap: Ptr| s.launch(if prompt { k.p_turn } else { k.m_turn }, (t, 1), if prompt { 224 } else { 256 }, &Turn { y, wy, h: sc.h, wx, x: sc.x, sx: if sums && !prompt { sc.sx } else { 0 }, tap, parts: if prompt { 1 } else { parts as i32 } });
         s.launch(k.m_embed, (t, 1), 256, &Embed { table: m.table, ids, h: sc.h, plain: 0 });
         turn(0, 0, m.blocks[0].norm, false, 1, 0);
         for (i, b) in m.blocks.iter().enumerate() {
@@ -166,21 +168,26 @@ impl Engine {
             if !prompt && matches!(i, 1 | 6 | 20) { s.record(self.ev[3]); }
             self.mul(&b.qkgv, sc.x, 0, sc.y, n, 1.0, prompt);
             let (window, ring) = if full(i) { (1 << 30, self.ctx) } else { (WINDOW, self.ring) };
-            let a = Attn { y: sc.y, wq: b.q_norm, wk: b.k_norm, turns: if full(i) { 0 } else { sc.turns }, k: self.kv[i].0, v: self.kv[i].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, sx: if prompt { 0 } else { sc.sx }, pos: pos as i32, window: window as i32, ring: ring as i32 };
+            let a = Attn { y: sc.y, wq: b.q_norm, wk: b.k_norm, turns: if full(i) { 0 } else { sc.turns }, k: self.kv[i].0, v: self.kv[i].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, sx: if prompt { 0 } else { sc.sx }, pos: pos as i32, window: window as i32, ring: ring as i32, t: n as i32 };
             s.launch(k.a_prep, ((HEADS + KEYH) as u32, t), 128, &a);
             if blind && i + 1 == LAYERS { return; }
-            for from in (0..n).step_by(BATCH) {
-                let a = Attn { y: a.y + (from * QKGV * 4) as Ptr, q: a.q + (from * ATT * 4) as Ptr, x: a.x + (from * ATT * 2) as Ptr, pos: (pos + from) as i32, ..a };
-                let t = (n - from).min(BATCH) as u32;
-                s.launch(k.a_flash, ((HEADS / 8 * PARTS) as u32, t), 64, &a);
-                s.launch(k.a_sum, (HEADS as u32, t), 128, &a);
-            }
+            self.look(&a, n, prompt);
             self.mul(&b.out, sc.att, 0, sc.y, n, 1.0, prompt);
             turn(sc.y, b.post, b.ffn_norm, true, 1, 0);
             self.launch_mul(if prompt { k.p_ffn1 } else { k.d_ffn1 }, &b.pair, Mul { w: b.pair.w, s: 0, x: sc.x, sx: sc.sx, y: sc.mid, sy: sc.sums, t: n as i32, k: H as i32, n: b.pair.n as i32, stride: MIDDLE as i32, scale: 1.0, parts: 1 }, prompt);
             self.mul(&b.down, sc.mid, sc.sums, sc.y, n, MIDDLE_SCALE, prompt);
             let tap = match (&self.flash, TAPS.iter().position(|&l| l == i + 1)) { (Some(f), Some(at)) => f.taps + (at * H * 2) as Ptr, _ => 0 };
             turn(sc.y, b.ffn_post, if i + 1 < LAYERS { m.blocks[i + 1].norm } else { m.norm }, false, DOWN_PARTS, tap);
+        }
+    }
+    /// Attention of `n` tokens whose queries, keys and values are ready.
+    fn look(&self, a: &Attn, n: usize, prompt: bool) {
+        let (batch, parts) = if prompt { (PROMPT_BATCH, PROMPT_PARTS) } else { (BATCH, PARTS) };
+        for from in (0..n).step_by(batch) {
+            let t = (n - from).min(batch);
+            let a = Attn { y: a.y + (from * QKGV * 4) as Ptr, q: a.q + (from * ATT * 4) as Ptr, x: a.x + (from * ATT * 2) as Ptr, pos: a.pos + from as i32, t: t as i32, ..*a };
+            if prompt { self.main.launch(self.k.p_attn, ((HEADS / 8 * parts) as u32, groups(t, 4)), 128, &a); } else { self.main.launch(self.k.a_flash, ((HEADS / 8 * parts) as u32, t as u32), 64, &a); }
+            self.main.launch(if prompt { self.k.p_sum } else { self.k.a_sum }, (HEADS as u32, t as u32), 128, &a);
         }
     }
     /// The scores of up to WIDEST tokens from their inputs at `x`.
@@ -309,7 +316,7 @@ impl Engine {
             time("attention", 0, &|| for i in 0..LAYERS {
                 let b = &m.blocks[i];
                 let (window, ring) = if full(i) { (1 << 30, self.ctx) } else { (WINDOW, self.ring) };
-                let a = Attn { y: sc.y, wq: b.q_norm, wk: b.k_norm, turns: if full(i) { 0 } else { sc.turns }, k: self.kv[i].0, v: self.kv[i].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, sx: 0, pos: pos as i32, window: window as i32, ring: ring as i32 };
+                let a = Attn { y: sc.y, wq: b.q_norm, wk: b.k_norm, turns: if full(i) { 0 } else { sc.turns }, k: self.kv[i].0, v: self.kv[i].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, sx: 0, pos: pos as i32, window: window as i32, ring: ring as i32, t: n as i32 };
                 s.launch(k.a_prep, ((HEADS + KEYH) as u32, n as u32), 128, &a);
                 s.launch(k.a_flash, ((HEADS / 8 * PARTS) as u32, n as u32), 64, &a);
                 s.launch(k.a_sum, (HEADS as u32, n as u32), 128, &a);
@@ -318,6 +325,44 @@ impl Engine {
             time("between", 0, &|| for b in &m.blocks { for _ in 0..2 { s.launch(k.m_turn, (n as u32, 1), 256, &Turn { y: sc.y, wy: b.post, h: sc.h, wx: b.norm, x: sc.x, sx: sc.sx, tap: 0, parts: 1 }); } });
             println!("{n:2} tokens, {pos} before: {:.1} ms = {}", all, told.join(", "));
         }
+        self.prompt_timeline();
+    }
+    /// The same for a chunk of a prompt, with the multiply-adds a second.
+    fn prompt_timeline(&self) {
+        use crate::gguf::Q4_K;
+        let (m, k, sc, s, n) = (&self.m, &self.k, &self.sc, &self.main, self.opt.chunk);
+        let (mut all, mut told) = (0.0, vec![]);
+        let mut time = |name: &str, size: usize, f: &dyn Fn()| {
+            f();
+            s.sync();
+            let t = Instant::now();
+            for _ in 0..2 { f(); }
+            s.sync();
+            let ms = t.elapsed().as_secs_f64() * 500.0;
+            all += ms;
+            told.push(if size > 0 { format!("{name} {ms:.1} ms ({:.1} T/s)", (size * n) as f64 / ms / 1e9) } else { format!("{name} {ms:.1} ms") });
+        };
+        let sum = |f: &dyn Fn(&Block) -> usize| m.blocks.iter().map(f).sum::<usize>();
+        time("QKGV", sum(&|b| b.qkgv.n * b.qkgv.k), &|| for b in &m.blocks { self.mul(&b.qkgv, sc.x, 0, sc.y, n, 1.0, true); });
+        time("attention out", sum(&|b| b.out.n * b.out.k), &|| for b in &m.blocks { self.mul(&b.out, sc.att, 0, sc.y, n, 1.0, true); });
+        time("gate and up", sum(&|b| b.pair.n * b.pair.k), &|| for b in &m.blocks { self.launch_mul(k.p_ffn1, &b.pair, Mul { w: b.pair.w, s: 0, x: sc.x, sx: sc.sx, y: sc.mid, sy: sc.sums, t: n as i32, k: H as i32, n: b.pair.n as i32, stride: MIDDLE as i32, scale: 1.0, parts: 1 }, true); });
+        for (name, four) in [("down Q4", true), ("down Q6", false)] {
+            let of = |b: &Block| (b.down.ty == Q4_K) == four;
+            time(name, sum(&|b| if of(b) { b.down.n * b.down.k } else { 0 }), &|| for b in m.blocks.iter().filter(|b| of(b)) { self.mul(&b.down, sc.mid, sc.sums, sc.y, n, MIDDLE_SCALE, true); });
+        }
+        let pos = (self.tokens.len().max(n) - n) / 16 * 16;
+        let look = |i: usize| {
+            let b = &m.blocks[i];
+            let (window, ring) = if full(i) { (1 << 30, self.ctx) } else { (WINDOW, self.ring) };
+            Attn { y: sc.y, wq: b.q_norm, wk: b.k_norm, turns: if full(i) { 0 } else { sc.turns }, k: self.kv[i].0, v: self.kv[i].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, sx: 0, pos: pos as i32, window: window as i32, ring: ring as i32, t: n as i32 }
+        };
+        time("keys and queries", 0, &|| for i in 0..LAYERS { s.launch(k.a_prep, ((HEADS + KEYH) as u32, n as u32), 128, &look(i)); });
+        for (name, all) in [("attention, windows", false), ("attention, whole", true)] {
+            time(name, 0, &|| for i in (0..LAYERS).filter(|&i| full(i) == all) { self.look(&look(i), n, true); });
+        }
+        time("between", 0, &|| for b in &m.blocks { for _ in 0..2 { s.launch(k.p_turn, (n as u32, 1), 224, &Turn { y: sc.y, wy: b.post, h: sc.h, wx: b.norm, x: sc.x, sx: 0, tap: 0, parts: 1 }); } });
+        if self.flash.is_some() { let me = self as *const Engine as *mut Engine; time("draft model", 0, &|| unsafe { let f = (*me).flash.as_mut().unwrap(); let old = (f.seen, f.top); (*me).remember(0, pos, n); let f = (*me).flash.as_mut().unwrap(); (f.seen, f.top) = old; }); }
+        println!("prompt, {n} tokens, {pos} before: {all:.0} ms = {:.0} tok/s = {}", n as f64 / all * 1000.0, told.join(", "));
     }
 
     // ------------------------------------------------------------ writing

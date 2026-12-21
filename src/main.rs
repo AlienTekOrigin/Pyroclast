@@ -44,6 +44,7 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B or Qwen4 35B-A3B on this PC,
 Common: --model nemochonk|qwen4|DIR  --ctx 524288  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16 (8-bit Qwen4: 32)  --guess 3 (tokens guessed per pass, 0 = off)  --draft DIR|off (draft head)
         --gpu N (which graphics card, if there are several)  --card GIB (use no more VRAM than a card of this size has)  --ram GIB (use no more RAM than this)
         --threads N (default: the processor's cores, at most 16)  --simd avx2|avx512 (default: the best the processor has)
+Prefill: --prefill-cpu-cost 1  [--prefill-cpu-cost-1k N]            CPU cost relative to the model estimate
 Sampling: --n 2048  --temp 0.7  --top-p 0.95  --min-p 0.005  --top-k 0  --seed N  --repeat 1.0 --window 64  --frequency 0  --presence 0";
 
 pub struct Args { pub pos: Vec<String>, opt: HashMap<String, String> }
@@ -96,9 +97,30 @@ fn eyes_file(a: &Args) -> Option<PathBuf> {
     find(up.join("NemoChonk-llama"), picture::Kind::Nemo).or_else(|| find(dir, picture::Kind::Qwen)).or_else(|| find(up, picture::Kind::Qwen))
 }
 
+fn prefill_cost(a: &Args) -> Result<(f64, Option<f64>), String> {
+    let positive = |name| {
+        let v = a.num(name, 1.0f64)?;
+        if v.is_finite() && v > 0.0 { Ok(v) } else { Err(format!("--{name} must be positive and finite")) }
+    };
+    let fixed = positive("prefill-cpu-cost")?;
+    let per_1k = a.str("prefill-cpu-cost-1k").map(|_| positive("prefill-cpu-cost-1k")).transpose()?;
+    Ok((fixed, per_1k))
+}
+
+#[test]
+fn validate_prefill_cost() {
+    let parse = |s: &str| prefill_cost(&Args::parse(s.split_whitespace().map(str::to_owned))?);
+    assert_eq!(parse("").unwrap(), (1.0, None));
+    assert_eq!(parse("--prefill-cpu-cost 64 --prefill-cpu-cost-1k 4").unwrap(), (64.0, Some(4.0)));
+    for key in ["prefill-cpu-cost", "prefill-cpu-cost-1k"] {
+        for v in ["0", "-1", "NaN", "inf", "bad"] { assert!(parse(&format!("--{key} {v}")).is_err()); }
+    }
+}
+
 fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let t0 = Instant::now();
     cpu::choose(a.str("simd"))?;
+    let (prefill_cpu_cost, prefill_cpu_cost_1k) = prefill_cost(a)?;
     let g = gguf::Gguf::open(&model_dir(a)?)?;
     let tk = tok::Tokenizer::load(&g)?;
     // Windows moves VRAM to system RAM when programs together ask for too much, and everything crawls from then on.
@@ -138,7 +160,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     // Swaps per batch. Where half of the experts are missing and cheap to fetch, more of them fill the card sooner: 8-bit Qwen4 passes are
     // 5% shorter in the first chats. NemoChonk and 4-bit Qwen4 gained nothing from 32.
     let busy = match &m { Loaded::Q(m) if !m.four => 32, _ => 16 };
-    let opt = Options { ram,
+    let opt = Options { ram, prefill_cpu_cost, prefill_cpu_cost_1k,
         chunk: a.num("chunk", 16384usize)?.clamp(256, 16384).next_multiple_of(128), reserve, card: (card * (1u64 << 30) as f64) as usize, threads: a.num("threads", if cpu::cores().is_empty() { 16 } else { cpu::cores().len() })?.clamp(1, 16), ctx: a.num("ctx", 524288)?,
         swaps: a.num("swaps", busy)?, guess: a.num("guess", 3)?, copy: a.num("copy", 7)?, bar: a.num("bar", 0.35)?, memory: a.num("memory", 160.0)?, checkpoints: a.num("checkpoints", 16)?, park: (a.num("park", 8.0f64)? * (1u64 << 30) as f64) as usize, profile: Some(g.dir.join(if qwen { "qwen4.eprof" } else { "nemochonk.eprof" })),
     };

@@ -509,6 +509,8 @@ Add this to `opencode.json` (tested with opencode 2.5.1), then pick the model th
 | `--ctx` | 524288 | longest chat, in tokens |
 | `--reserve` | 4 or more; less on cards under 20 GB | GiB of graphics memory left for Windows and other programs |
 | `--gpu` | the largest supported card | which graphics card to use, by number |
+| `--prefill-cpu-cost` | 1 | Multiplier for the estimated CPU cost of missing experts during prefill. Higher values move more work to the GPU. |
+| `--prefill-cpu-cost-1k` | off | Scale the multiplier with the number of new tokens in a chunk, using at least 1,024 tokens and capping the result at `--prefill-cpu-cost`. For example, with `--prefill-cpu-cost 64 --prefill-cpu-cost-1k 4`, the multiplier is 4 up to 1K, 16 at 4K and 64 at 16K. |
 | `--threads` | the processor's cores, at most 16 | processor threads for the experts |
 | `--simd` | the best there is | `avx2` or `avx512`: instructions for the experts on the processor |
 | `--card` | all there is | use no more graphics memory than a card with this many GiB has |

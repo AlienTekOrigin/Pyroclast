@@ -29,9 +29,6 @@ It is an *inference engine*: the program that loads a model and makes it answer.
 GPU code for each model it supports, which is where the speed comes from. Chat apps and coding tools connect to it as they would to
 OpenAI, except that nothing leaves your computer.
 
-> [!NOTE]
-> Qwen4 support is new and lives on this branch, `qwen4`. The `main` branch runs NemoChonk only.
-
 ## Models
 
 | | **NemoChonk Nano 95B** | **Qwen4 35B-A3B, 4-bit** | **Qwen4 35B-A3B, 8-bit** |
@@ -356,7 +353,7 @@ move models\Qwen4-35B-A3B-GGUF\MTP\mtp-Qwen4-35B-A3B-Q8_0.gguf models\Qwen4-35B-
 `.cargo/config.toml`. In the `AI` folder:
 
 ```powershell
-git clone -b qwen4 https://github.com/AlienTekOrigin/Pyroclast
+git clone https://github.com/AlienTekOrigin/Pyroclast
 cd Pyroclast
 cargo build --release
 target\release\pyroclast.exe probe      # is the card recognized, and does it behave as expected?

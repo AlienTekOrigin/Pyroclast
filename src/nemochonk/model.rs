@@ -241,6 +241,10 @@ impl Model {
         }
         let head = l.mat(&[("output.weight".into(), VOCAB)], H)?;
         let head_read = l.read("hc_head_read.weight", "output_norm.weight")?;
+        let t = g.tensor("token_embd.weight")?;
+        if t.dims[0] != H || t.count() != VOCAB * H || ![gguf::Q8_0, gguf::BF16, gguf::F16, gguf::F32].contains(&t.ty) {
+            return Err(format!("token_embd.weight: expected Q8_0, BF16, F16 or F32 {H} x {VOCAB}, found type {} {:?}", t.ty, t.dims));
+        }
         for from in (0..VOCAB).step_by(4096) { l.jobs.push(Job::Embed { from, rows: 4096 }); }
 
         let t = std::time::Instant::now();
@@ -301,7 +305,7 @@ fn dec_el(ty: u32, d: &[u8], ei: usize) -> f32 {
     }
 }
 
-/// Quantize 32 f32 values into one Q8_0 block, with the same rounding as q8_0():
+/// Quantize 32 f32 values into one Q8_0 block:
 /// the max-abs scale is rounded to f16 first, then values are scaled by the reciprocal of that f16 scale.
 #[inline]
 fn q8_block(vals: &[f32; 32]) -> (u16, [i8; 32]) {
@@ -329,7 +333,7 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
                     }
                 }
             } else {
-                // BF16 / F32 / F16 dense weights: decode, then quantize each 32-element block to Q8_0
+                // BF16 / F16 dense weights: decode, then quantize each 32-element block to Q8_0
                 let mut vals = [0f32; 32];
                 for b in 0..nb {
                     for i in 0..32 { vals[i] = dec_el(t.ty, d, b * 32 + i); }
@@ -389,19 +393,18 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
 
 /// F32 values as Q8_0 blocks: one f16 scale per 32 (the amax over 127), then rounded values (the rounding of qwen4's as_q8).
 fn q8_0(x: &[f32]) -> (Vec<u8>, Vec<u8>) {
-    let (mut q, mut d) = (vec![0u8; x.len()], Vec::with_capacity(x.len() / 32 * 2));
-    for (b, c) in x.chunks_exact(32).enumerate() {
-        let s = f32_to_f16(c.iter().fold(0f32, |a, x| a.max(x.abs())) / 127.0);
-        let up = gguf::f16_to_f32(s).recip();
+    let (mut q, mut d) = (Vec::with_capacity(x.len()), Vec::with_capacity(x.len() / 32 * 2));
+    for c in x.chunks_exact(32) {
+        let (s, v) = q8_block(c.try_into().unwrap());
         d.extend(s.to_le_bytes());
-        for (j, v) in c.iter().enumerate() { q[b * 32 + j] = if s == 0 { 0 } else { (v * up).round().clamp(-127.0, 127.0) as i8 as u8 }; }
+        q.extend(v.map(|x| x as u8));
     }
     (q, d)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::q8_0;
+    use super::{dec_el, q8_0, q8_block};
     use crate::gguf;
 
     #[test]
@@ -421,5 +424,25 @@ mod tests {
         }
         assert_eq!(&d[2..], &[0, 0]); // the all-zero block keeps a zero scale
         assert!(q[32..].iter().all(|&b| b == 0));
+    }
+
+    /// What the loader makes of a BF16, F16 or F32 tensor's bytes is what q8_0 makes of the same values.
+    #[test]
+    fn dense_weights_become_q8_0_however_they_are_stored() {
+        // 8 significant digits, so that BF16, F16 and F32 all hold them exactly; the third block is zero
+        let x: Vec<f32> = (0..96).map(|i| if i >= 64 { 0.0 } else { ((i * 37 % 255) as f32 - 127.0) / 256.0 }).collect();
+        let bf16: Vec<u8> = x.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect();
+        let f16: Vec<u8> = x.iter().flat_map(|v| gguf::f32_to_f16(*v).to_le_bytes()).collect();
+        let f32s: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let (q, d) = q8_0(&x);
+        for (ty, bytes) in [(gguf::BF16, bf16), (gguf::F16, f16), (gguf::F32, f32s)] {
+            for b in 0..3 {
+                let vals: [f32; 32] = std::array::from_fn(|i| dec_el(ty, &bytes, b * 32 + i));
+                assert_eq!(vals[..], x[b * 32..b * 32 + 32], "type {ty}, block {b}");
+                let (s, v) = q8_block(&vals);
+                assert_eq!(s.to_le_bytes(), d[b * 2..b * 2 + 2]);
+                assert_eq!(v.map(|x| x as u8), q[b * 32..b * 32 + 32]);
+            }
+        }
     }
 }

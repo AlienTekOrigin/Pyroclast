@@ -279,10 +279,10 @@ Pyroclast was built and tested on one PC. The further yours is from it, the less
 | | Tested | Others |
 | --- | --- | --- |
 | **Graphics card** | Radeon RX 7900 XTX, 24 GB | See [the list at the top](#supported-graphics-cards). |
-| **Processor** | Ryzen 9 9950X3D (16 cores) | AVX2 is required, which nearly every PC processor since 2015 has. AVX-512 is used where there is any. On the test PC, AVX2 is [as fast to within about 1%](docs/bench-results/2026-12-21-avx2/README.md) and gives the same results to the last bit. No processor without AVX-512 was tested. |
+| **Processor** | Ryzen 9 9950X3D (16 cores) | AVX2 is required, which nearly every PC processor since 2015 has. AVX-512 is used where there is any. On the test PC, AVX2 is [as fast to within about 1%](docs/bench-results/2026-12-21-avx2/README.md) and gives the same results to the last bit. [tanc](https://github.com/tanc) ran an earlier AVX2 version of their own on a Ryzen 9 5950X; this one was not yet tried on a processor without AVX-512. |
 | **RAM** | 96 GB | NemoChonk takes 47 GiB, Qwen4 34 GiB in 4 bits and 53 GiB in 8 bits, parked chats up to 8 GiB more (`--park`). Qwen4 with 64 GB is untested; the 8-bit file will be very tight there. With 64 GB Windows lets a program lock less RAM; Pyroclast then locks what it may. With NemoChonk that is [tested with the limit lowered](docs/bench-results/2026-12-20-page-lock-limit/README.md), not on a PC with 64 GB. |
-| **System** | Windows 11 | Linux and macOS: no. |
-| **GPU software** | ROCm 10.2 for Windows | Other versions are untested. |
+| **System** | Windows 11 | Linux: ported by [tanc](https://github.com/tanc), who ran it on Fedora with ROCm 7.10; see [docs/LINUX-PORT.md](docs/LINUX-PORT.md). macOS: no. |
+| **GPU software** | ROCm 10.2 for Windows | On Linux ROCm 7.10. Other versions are untested. |
 
 **How much graphics memory?** Less graphics memory means that more experts stay with the processor, which makes writing slower but not worse. To see how much
 fits, an RX 7900 XTX was limited to the memory of smaller cards (`--card`), with NemoChonk. A real smaller card is also slower in itself:
@@ -578,6 +578,7 @@ Stop the server before `same` and `check`: only one engine fits on the graphics 
 text unless you pass `--text FILE`; compare two versions with the same file. The rules for changes are in [AGENTS.md](AGENTS.md).
 
 `pyroclast.ps1` starts and stops the server on the author's PC, together with other engines that are not part of this repository.
+On Linux `run.sh` and `tools/run.sh` take the place of the PowerShell scripts.
 
 </details>
 

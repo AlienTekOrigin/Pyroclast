@@ -5,7 +5,7 @@ edition = "2021"
 description = "A from-scratch inference engine for NemoChonk Nano 95B and Qwen4 35B-A3B on one Radeon (RDNA 3 or RDNA 4) and one Ryzen"
 build = "build.rs"
 
-# No dependencies, on purpose: the HIP runtime is loaded from its DLL at run time, everything else is in src/.
+# No dependencies, on purpose: the HIP runtime is loaded at run time (DLL on Windows, shared library on Linux), everything else is in src/.
 [dependencies]
 
 [features]

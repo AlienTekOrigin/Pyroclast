@@ -3,8 +3,17 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek};
+#[cfg(windows)]
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
+#[cfg(not(windows))]
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+
+/// Positioned read: Windows' `seek_read`, Linux's `read_at`.
+#[cfg(windows)]
+fn pread(f: &File, buf: &mut [u8], off: u64) -> std::io::Result<usize> { f.seek_read(buf, off) }
+#[cfg(not(windows))]
+fn pread(f: &File, buf: &mut [u8], off: u64) -> std::io::Result<usize> { f.read_at(buf, off) }
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)] // float lists are read past, never used
@@ -118,8 +127,13 @@ impl Gguf {
                 if t.off + t.bytes_of(t.count()) as u64 > size { return Err(format!("{}: {} is cut off (incomplete download?)", p.display(), t.name)); }
                 g.tensors.insert(t.name.clone(), t);
             }
-            // 0x20000000 = FILE_FLAG_NO_BUFFERING
-            g.files.push(OpenOptions::new().read(true).custom_flags(0x2000_0000).open(p).map_err(|e| format!("{}: {e}", p.display()))?);
+            #[cfg(windows)]
+            let f = OpenOptions::new().read(true).custom_flags(0x2000_0000).open(p); // FILE_FLAG_NO_BUFFERING
+            // 0x4000 = O_DIRECT (Linux's unbuffered flag): needs the aligned buffer and offsets below; the page cache
+            // takes over on filesystems that refuse it.
+            #[cfg(not(windows))]
+            let f = OpenOptions::new().read(true).custom_flags(0x4000).open(p).or_else(|_| File::open(p));
+            g.files.push(f.map_err(|e| format!("{}: {e}", p.display()))?);
         }
         Ok(g)
     }
@@ -135,7 +149,7 @@ impl Gguf {
         buf.reserve(want);
         let mut got = 0;
         while got < skip + len {
-            let r = self.files[t.file].seek_read(&mut buf.slice()[got..want], a + got as u64).map_err(|e| format!("reading {}: {e}", t.name))?;
+            let r = pread(&self.files[t.file], &mut buf.slice()[got..want], a + got as u64).map_err(|e| format!("reading {}: {e}", t.name))?;
             if r == 0 { return Err(format!("reading {}: unexpected end of file", t.name)); }
             got += r;
         }

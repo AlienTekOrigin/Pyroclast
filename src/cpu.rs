@@ -72,6 +72,7 @@ unsafe impl Send for Shared {}
 #[derive(Clone)]
 pub struct Pool { s: Arc<Shared> }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
     fn GetCurrentThread() -> isize;
@@ -79,10 +80,38 @@ extern "system" {
     fn SetThreadAffinityMask(t: isize, mask: usize) -> usize;
     fn GetLogicalProcessorInformationEx(what: u32, to: *mut u8, bytes: *mut u32) -> i32;
 }
-/// The hardware threads of every physical core, as Windows' masks, fast cores first.
+#[cfg(not(windows))]
+extern "C" {
+    fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const usize) -> i32;
+    fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+}
+/// The hardware threads of every physical core as a mask, bit n for thread n, fast cores first. Only the first 64 threads.
 pub fn cores() -> &'static [usize] {
     static CORES: OnceLock<Vec<usize>> = OnceLock::new();
-    CORES.get_or_init(|| unsafe {
+    CORES.get_or_init(find_cores)
+}
+/// A list of Linux like "0,16" or "0-1,8" as a mask.
+#[cfg(any(test, not(windows)))]
+fn mask_of(list: &str) -> usize {
+    let n = |x: &str| x.trim().parse::<usize>().ok();
+    list.trim().split(',').filter_map(|p| match p.split_once('-') { Some((a, b)) => Some((n(a)?, n(b)?)), None => Some((n(p)?, n(p)?)) })
+        .flat_map(|(a, b)| a..=b.min(63)).filter(|&i| i < 64).fold(0, |m, i| m | 1 << i)
+}
+#[cfg(not(windows))]
+fn find_cores() -> Vec<usize> {
+    let read = |i: usize, what: &str| std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{i}/{what}")).ok();
+    let mut all: Vec<(u32, usize)> = vec![];
+    for i in 0..64 {
+        let Some(m) = read(i, "topology/thread_siblings_list").map(|s| mask_of(&s)).filter(|&m| m != 0) else { continue };
+        // the capacity tells fast cores from slow ones where there are both; elsewhere there is no such file, or all are the same
+        if !all.iter().any(|c| c.1 == m) { all.push((read(i, "cpu_capacity").and_then(|s| s.trim().parse().ok()).unwrap_or(0), m)); }
+    }
+    all.sort_by_key(|c| std::cmp::Reverse(c.0));
+    all.into_iter().map(|c| c.1).collect()
+}
+#[cfg(windows)]
+fn find_cores() -> Vec<usize> {
+    unsafe {
         let mut n = 0u32;
         GetLogicalProcessorInformationEx(0, std::ptr::null_mut(), &mut n);
         let mut b = vec![0u64; n as usize / 8 + 1];
@@ -96,10 +125,18 @@ pub fn cores() -> &'static [usize] {
         }
         all.sort_by_key(|c| std::cmp::Reverse(c.0));
         all.into_iter().map(|c| c.1).collect()
-    })
+    }
 }
 /// Keeps the calling thread on one physical core, either hardware thread, at raised priority. Pinned to a single hardware
 /// thread at normal priority it now and then lost it to another program for a 25 ms time slice, and every token waited.
+#[cfg(not(windows))]
+pub fn pin(core: usize) {
+    unsafe {
+        if let Some(m) = cores().get(core) { sched_setaffinity(0, std::mem::size_of::<usize>(), m); }
+        setpriority(0, 0, -5); // needs CAP_SYS_NICE; without it nothing changes
+    }
+}
+#[cfg(windows)]
 pub fn pin(core: usize) { unsafe { if let Some(&m) = cores().get(core) { SetThreadAffinityMask(GetCurrentThread(), m); } SetThreadPriority(GetCurrentThread(), 2); } }
 
 impl Pool {
@@ -180,6 +217,9 @@ pub mod tests {
         let c = cores();
         assert!(!c.is_empty());
         for (i, a) in c.iter().enumerate() { assert!(*a != 0); for b in &c[..i] { assert!(a & b == 0, "two cores share a hardware thread"); } }
+    }
+    #[test] fn lists_of_threads() {
+        for (s, m) in [("0,16\n", 1 | 1 << 16), ("0-1\n", 3), ("3", 8), ("0-1,8-9", 0x303), ("", 0), ("64,65", 0), ("62-65", 3 << 62)] { assert_eq!(mask_of(s), m, "{s:?}"); }
     }
     #[test] fn halves_and_sums() {
         if !has_512() { return; }

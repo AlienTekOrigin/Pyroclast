@@ -42,7 +42,8 @@ pub struct Shared {
 struct Job { begun: Vec<u32>, schemas: Vec<(String, J)>, ids: Vec<u32>, base: usize, start: prompt::Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, max: usize, sp: Sampling, rules: Option<Rules>, pictures: Vec<(usize, Arc<Picture>)>, to: Sender<Event>, cancel: Arc<AtomicBool> }
 enum Event { Piece(Piece), Done(Report), Failed(String) }
 #[derive(Clone)]
-struct Report { finish: &'static str, prompt: usize, cached: usize, written: usize, read_ms: f64, write_ms: f64 }
+/// drafted/accepted: tokens guessed ahead and kept (MTP head and repeated text together), llama.cpp's draft_n / draft_n_accepted.
+struct Report { finish: &'static str, prompt: usize, cached: usize, written: usize, drafted: usize, accepted: usize, read_ms: f64, write_ms: f64 }
 impl Report {
     fn usage(&self) -> String {
         format!("{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}", self.prompt, self.written, self.prompt + self.written, self.cached)
@@ -50,8 +51,8 @@ impl Report {
     fn timings(&self) -> String {
         let rate = |n: usize, ms: f64| if ms > 0.0 { n as f64 / ms * 1000.0 } else { 0.0 };
         let read = self.prompt - self.cached;
-        format!("{{\"cache_n\":{},\"prompt_n\":{read},\"prompt_ms\":{:.1},\"prompt_per_second\":{:.1},\"predicted_n\":{},\"predicted_ms\":{:.1},\"predicted_per_second\":{:.1}}}",
-            self.cached, self.read_ms, rate(read, self.read_ms), self.written, self.write_ms, rate(self.written.saturating_sub(1), self.write_ms))
+        format!("{{\"cache_n\":{},\"prompt_n\":{read},\"prompt_ms\":{:.1},\"prompt_per_second\":{:.1},\"predicted_n\":{},\"predicted_ms\":{:.1},\"predicted_per_second\":{:.1},\"draft_n\":{},\"draft_n_accepted\":{}}}",
+            self.cached, self.read_ms, rate(read, self.read_ms), self.written, self.write_ms, rate(self.written.saturating_sub(1), self.write_ms), self.drafted, self.accepted)
     }
 }
 
@@ -122,10 +123,10 @@ impl Server {
             if !over { a.finish(&mut out); for p in out.drain(..) { let _ = job.to.send(Event::Piece(p)); } }
             if a.ended && job.start == prompt::Start::Text { self.shared.memory.lock().unwrap().add(prompt::meaning(&said.0, &said.1, said.2.iter().map(|c| (c.0.as_str(), c.1.clone()))), wrote); }
             let finish = if !over { "length" } else if a.calls > 0 { "tool_calls" } else { "stop" };
-            let r = Report { finish, prompt: job.ids.len(), cached, written: n, read_ms, write_ms: first.elapsed().as_secs_f64() * 1000.0 };
+            let s = e.stats();
+            let r = Report { finish, prompt: job.ids.len(), cached, written: n, drafted: s.guesses.saturating_sub(before.guesses) as usize, accepted: s.right.saturating_sub(before.right) as usize, read_ms, write_ms: first.elapsed().as_secs_f64() * 1000.0 };
             *self.shared.last.lock().unwrap() = r.timings();
             self.shared.vram_experts.store(e.vram_experts(), SeqCst);
-            let s = e.stats();
             println!("{} read {} of {} tokens in {:.2} s{} | wrote {n} at {:.1} tok/s, {:.2} per pass, {:.0}% of experts in VRAM{}{} | {}", clock(), r.prompt - cached, r.prompt, read_ms / 1000.0,
                 if swapped { " (conversation restored)" } else { "" }, n.saturating_sub(1) as f64 / (r.write_ms / 1000.0).max(1e-9), n as f64 / (s.passes - before.passes).max(1) as f64,
                 100.0 * (1.0 - (s.cold - before.cold) as f64 / (s.lookups - before.lookups).max(1) as f64),
@@ -383,5 +384,19 @@ fn whole(s: &mut TcpStream, rq: &Request, ev: &Receiver<Event>, id: &str, made: 
                 return Ok(Some(rq.keep));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Report;
+
+    #[test]
+    fn timings_carries_draft_tokens() {
+        let r = Report { finish: "stop", prompt: 100, cached: 40, written: 30, drafted: 12, accepted: 7, read_ms: 50.0, write_ms: 200.0 };
+        let t = r.timings();
+        assert!(t.contains("\"draft_n\":12"), "{t}");
+        assert!(t.contains("\"draft_n_accepted\":7"), "{t}");
+        assert!(t.contains("\"predicted_per_second\""), "{t}");
     }
 }

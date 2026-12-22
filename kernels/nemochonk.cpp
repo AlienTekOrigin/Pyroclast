@@ -432,16 +432,20 @@ KERNEL WG(128) void p_gemm_act(GemmArgs a) { dense_gemm<Q8, true, 2, 2, 4, 4, 32
 struct GateArgs { const f16* gate; const f16* x; f32* y; i32 T; };
 KERNEL WG(128) void p_gate(GateArgs a) {
     LDS Tile<128, 128, 32> m;
-    const int t0 = gid() * 128, r0 = gidy() * 128;
+    const int t0 = gidy() * 128, r0 = gid() * 128;
     auto xr = [&](int t) { return a.x + (i64)(t0 + t) * H; };
-    Acc<4, 4> hi, lo;
-    gemm<F16P, 2, 2, 4, 4, 32>(m, (const u8*)a.gate, 0, H, r0, EXPERTS, a.T - t0, xr, hi);
+    f32* y = a.y + (i64)t0 * EXPERTS + r0;
+    // One half after the other, and the first half's results wait in `y`: both together do not fit into the registers, and what
+    // the compiler then keeps in memory made this take four times as long.
+    {
+        Acc<4, 4> hi;
+        gemm<F16P, 2, 2, 4, 4, 32>(m, (const u8*)a.gate, 0, H, r0, EXPERTS, a.T - t0, xr, hi);
+        gemm_out<2>(hi, [&](int t, int r, f32 v) { if (t0 + t < a.T) y[(i64)t * EXPERTS + r] = v; });
+    }
+    __asm__ volatile("" ::: "memory");
+    Acc<4, 4> lo;
     gemm<F16P, 2, 2, 4, 4, 32>(m, (const u8*)(a.gate + EXPERTS * H), 0, H, r0, EXPERTS, a.T - t0, xr, lo);
-#pragma unroll
-    for (int j = 0; j < 4; ++j)
-#pragma unroll
-        for (int i = 0; i < 4; ++i) hi.c[j][i] += lo.c[j][i] * (1.0f / 4096.0f);
-    gemm_out<2>(hi, [&](int t, int r, f32 v) { if (t0 + t < a.T) a.y[(i64)(t0 + t) * EXPERTS + r0 + r] = v; });
+    gemm_out<2>(lo, [&](int t, int r, f32 v) { if (t0 + t < a.T) y[(i64)t * EXPERTS + r] += v * (1.0f / 4096.0f); });
 }
 
 struct PRouteArgs { const f32* logits; const f32* bias; u32* ids; f32* wts; };
@@ -459,16 +463,16 @@ struct Group { const u8* expert; u32 off; u32 cnt; };
 struct ExpertArgs { const Group* groups; const u32* tasks; const f16* lat; f16* inter; f32* part; };
 KERNEL WG(128) void p_expert1(ExpertArgs a) {
     LDS Tile<64, 256, 32> m;
-    const Group g = a.groups[gid()];
-    const int r0 = gidy() * 256;
+    const Group g = a.groups[gidy()];
+    const int r0 = gid() * 256;
     Acc<4, 4> c;
     gemm<MX4, 1, 4, 4, 4, 32>(m, g.expert, g.expert + W_NIB, L, r0, I, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
     gemm_out<1>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * I + r0 + r] = (f16)act(v); });
 }
 KERNEL WG(128) void p_expert2(ExpertArgs a) {
     LDS Tile<64, 256, 64> m;
-    const Group g = a.groups[gid()];
-    const int r0 = gidy() * 256;
+    const Group g = a.groups[gidy()];
+    const int r0 = gid() * 256;
     const u8* w = g.expert + W_NIB + W_SCL;
     Acc<4, 4> c;
     gemm<MX4C, 1, 4, 4, 4, 64>(m, w, w + W_NIB, I, r0, L, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
@@ -478,16 +482,16 @@ KERNEL WG(128) void p_expert2(ExpertArgs a) {
 // The same for up to 128 tokens: twice as many share each read and unpacking of the weights. The numbers come out the same.
 KERNEL WG(256) void p_expert1_wide(ExpertArgs a) {
     LDS Tile<128, 256, 32> m;
-    const Group g = a.groups[gid()];
-    const int r0 = gidy() * 256;
+    const Group g = a.groups[gidy()];
+    const int r0 = gid() * 256;
     Acc<4, 4> c;
     gemm<MX4, 2, 4, 4, 4, 32>(m, g.expert, g.expert + W_NIB, L, r0, I, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
     gemm_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * I + r0 + r] = (f16)act(v); });
 }
 KERNEL WG(256) void p_expert2_wide(ExpertArgs a) {
     LDS Tile<128, 256, 64> m;
-    const Group g = a.groups[gid()];
-    const int r0 = gidy() * 256;
+    const Group g = a.groups[gidy()];
+    const int r0 = gid() * 256;
     const u8* w = g.expert + W_NIB + W_SCL;
     Acc<4, 4> c;
     gemm<MX4C, 2, 4, 4, 4, 64>(m, w, w + W_NIB, I, r0, L, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);

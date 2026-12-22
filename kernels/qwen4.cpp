@@ -1305,10 +1305,10 @@ template <int T, class Args> DEV void ffn2(const Args& a) {
 PER_T(FFN)
 
 // ================================================================ prompts: matrix times matrix
-struct PMulArgs { const u8* w; const u8* s; const f16* x; f16* y; i32 T, K, N, stride; f32 scale; };
+struct PMulArgs { const u8* w; const u8* s; const f16* x; f16* y; i32 T, K, N, stride; f32 scale; i32 rows; }; // rows: see GemmArgs
 template <int FMT> DEV void pmul(const PMulArgs& a) {
     LDS Tile<128, 128, 32> m;
-    const int t0 = gid() * 128, r0 = gidy() * 128;
+    const int t0 = (a.rows ? gidy() : gid()) * 128, r0 = (a.rows ? gid() : gidy()) * 128;
     Acc<4, 4> c;
     gemm<FMT, 2, 2, 4, 4, 32>(m, a.w, a.s, a.K, r0, a.N, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * a.K; }, c);
     gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) {
@@ -1381,7 +1381,7 @@ KERNEL WG(128) void p_mix_q8(PMixArgs a) { pmix<Q8>(a); }
 struct PRouterArgs { const u8* w; const f16* x; f32* y; i32 T; f32 scale; };
 KERNEL WG(128) void p_router(PRouterArgs a) {
     LDS Tile<128, 128, 32> m;
-    const int t0 = gid() * 128, r0 = gidy() * 128;
+    const int t0 = gidy() * 128, r0 = gid() * 128;
     Acc<4, 4> c;
     gemm<F16P, 2, 2, 4, 4, 32>(m, a.w, 0, H, r0, EXPERTS, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * H; }, c);
     gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t0 + t < a.T) a.y[(i64)(t0 + t) * EXPERTS + r0 + r] = v * a.scale; });
@@ -1419,7 +1419,7 @@ template <int TW, class Store> DEV void pair_out2(const Acc<4, 4>& c, f32 fg, f3
 struct PSharedArgs { const u8* w; const f16* x; f16* y; i32 T; f32 scale; };
 KERNEL WG(128) void p_shared1(PSharedArgs a) {
     LDS Tile<128, 128, 32> m;
-    const int t0 = gid() * 128, g = gidy();
+    const int t0 = gidy() * 128, g = gid();
     Acc<4, 4> c;
     gemm<SHARED, 2, 2, 4, 4, 32>(m, a.w, shared_scales(a.w, 2 * XM, H), H, g * 128, 2 * XM, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * H; }, c);
     pair_out<2>(c, a.scale, [&](int t, int r, f32 v) { if (t0 + t < a.T) a.y[(i64)(t0 + t) * XM + g * 64 + r] = (f16)v; });
@@ -1429,8 +1429,8 @@ struct Group { const u8* expert; u32 off; u32 cnt; };
 struct ExpertArgs { const Group* groups; const u32* tasks; const f16* x; f16* inter; f32* part; i32 kind; };
 KERNEL WG(256) void p_expert1(ExpertArgs a) {
     LDS Tile<128, 256, 64> m;
-    const Group g = a.groups[gid()];
-    const int y = gidy();
+    const Group g = a.groups[gidy()];
+    const int y = gid();
     Acc<4, 4> c;
     LDS u32 token[128];                                     // looked up once, not again for every piece of the rows
     if (tid() < g.cnt) token[tid()] = a.tasks[g.off + tid()] / KX;
@@ -1452,8 +1452,8 @@ KERNEL WG(256) void p_expert1(ExpertArgs a) {
 }
 KERNEL WG(256) void p_expert2(ExpertArgs a) {
     LDS Tile<128, 256, 64> m;
-    const Group g = a.groups[gid()];
-    const int r0 = gidy() * 256;
+    const Group g = a.groups[gidy()];
+    const int r0 = gid() * 256;
     Acc<4, 4> c;
     const auto x = [&](int t) { return a.inter + (i64)(g.off + t) * XM; };
 #ifdef NV4
@@ -2984,8 +2984,6 @@ KERNEL WG(256) void m_prep(AttnArgs a) { draft_prep<f32>(a, gid()); }
 KERNEL WG(256) void m_prep_many(AttnArgs a) { draft_prep<f16>(a, gid() + 16); }  // keys and values only
 
 // Measuring only (PYROCLAST_STAMPS): the GPU's constant 100 MHz clock into page-locked RAM.
-struct StampArgs { u64* out; };
-KERNEL WG(1) void d_stamp(StampArgs a) { *(volatile u64*)a.out = __builtin_readsteadycounter(); }
 
 // ================================================================ picture reader
 // 27 layers of width 1152; patches are tokens here and all of them see each other. As in NemoChonk's reader everything stays in f32.

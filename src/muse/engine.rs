@@ -198,7 +198,10 @@ impl Engine {
         self.launch_mul(k, m, Mul { w: m.w, s: m.s, x, sx, y, sy: 0, t: n as i32, k: m.k as i32, n: m.n as i32, stride: m.rows as i32, scale, parts: if m.k == MIDDLE && !prompt { DOWN_PARTS as i32 } else { 1 } }, prompt);
     }
     fn launch_mul(&self, k: Kernel, m: &Mat, a: Mul, prompt: bool) {
-        if prompt { return self.main.launch(k, (groups(a.t as usize, 128), groups(m.n, 128)), 128, &a); }
+        if prompt { // `parts`, of use to the other kernels, is 2 if the groups go along the rows first
+            let (g, rows) = hip::tiles(a.t as usize, m.n);
+            return self.main.launch(k, g, 128, &Mul { parts: 1 + rows as i32, ..a });
+        }
         // rows per group, waves that share the columns, lanes: the shapes in kernels/muse.cpp
         let (rows, shares, lanes) = if m.k == MIDDLE { (32, 16, 512) } else if m.ty != crate::gguf::Q8_0 { (64, 16, 512) } else if m.rows == VOCAB { (128, 4, 256) } else { (32, 4, 128) };
         assert_eq!(m.k / 32 % (shares * a.parts as usize), 0, "columns would be left out");

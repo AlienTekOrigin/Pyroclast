@@ -213,10 +213,12 @@ template <int TW, int P, int Q, class Store> DEV void gemm_out(const Acc<P, Q>& 
             for (int q = 0; q < 8; ++q) store(mm_token(t0 + j * 16, n, q), n0 + i * 16 + (n & 15), acc.c[j][i][q]);
 }
 
-struct GemmArgs { const u8* w; const u8* s; const f16* x; f16* y; i32 T, K, N; };
+// The groups that run side by side should share what they read: neighbours go along the tokens, or with `rows` along the weight rows
+// (`rows_first` in hip.rs). The numbers are the same either way.
+struct GemmArgs { const u8* w; const u8* s; const f16* x; f16* y; i32 T, K, N, rows; };
 template <int FMT, bool ACT, int TW, int NW, int P, int Q, int KS> DEV void dense_gemm(const GemmArgs& a) {
     LDS Tile<TW * P * 16, NW * Q * 16, KS> m;
-    const int t0 = gid() * TW * P * 16, r0 = gidy() * NW * Q * 16;
+    const int t0 = (a.rows ? gidy() : gid()) * TW * P * 16, r0 = (a.rows ? gid() : gidy()) * NW * Q * 16;
     Acc<P, Q> c;
     gemm<FMT, TW, NW, P, Q, KS>(m, a.w, a.s, a.K, r0, a.N, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * a.K; }, c);
     gemm_out<TW, P, Q>(c, [&](int t, int r, f32 v) {

@@ -258,6 +258,36 @@ fn spin(f: impl Fn() -> bool) {
     }
 }
 
+/// Measuring only: with PYROCLAST_STAMPS set, the GPU writes its clock after every step of a prompt chunk.
+static STAMPS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+static STAMPED: Mutex<Vec<&'static str>> = Mutex::new(vec![]);
+fn stamps() -> Option<usize> { *STAMPS.get_or_init(|| std::env::var("PYROCLAST_STAMPS").ok().map(|_| hip::host_alloc(1 << 20, true) as usize)) }
+impl Engine {
+    /// `what`: the step that ends here.
+    fn stamp(&self, what: &'static str) {
+        let Some(h) = stamps() else { return };
+        #[repr(C)] #[derive(Clone, Copy)] struct A { out: Ptr }
+        let mut l = STAMPED.lock().unwrap();
+        if l.len() >= 1 << 17 { return; }
+        self.main.launch(self.k.d_stamp, (1, 1), 1, &A { out: p((h + l.len() * 8) as *mut u8) });
+        l.push(what);
+    }
+    /// After a chunk, with the queue empty: how long the GPU spent in each kind of step.
+    fn report_stamps(&self, t: usize, host: f64) {
+        let Some(h) = stamps() else { return };
+        let l = std::mem::take(&mut *STAMPED.lock().unwrap());
+        let v = unsafe { std::slice::from_raw_parts(h as *const u64, l.len()) };
+        let mut sum: Vec<(&str, f64)> = vec![];
+        for i in 1..l.len() {
+            let us = (v[i] as f64 - v[i - 1] as f64) / 100.0;
+            match sum.iter_mut().find(|x| x.0 == l[i]) { Some(x) => x.1 += us, None => sum.push((l[i], us)) }
+        }
+        let all: f64 = sum.iter().map(|x| x.1).sum();
+        println!("chunk of {t} tokens: GPU {:.1} ms from first to last stamp, host {:.1} ms", all / 1000.0, host * 1000.0);
+        sum.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (n, us) in sum { println!("  {n:44} {:8.1} ms {:5.1} %", us / 1000.0, us / all * 100.0); }
+    }
+}
 /// Bytes of RAM besides the model and parked chats, for chunks of `c` tokens and so many checkpoints.
 pub fn besides(c: usize, marks: usize) -> usize { c * (KX * 17 + XI * 6 + XO * 4) + CPU_TASKS * XO * 4 + marks * STATE + (512 << 20) }
 
@@ -1494,21 +1524,21 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
         #[repr(C)] #[derive(Clone, Copy)] struct Cp { dst: Ptr, src: Ptr }
         main.launch(k.d_copy, (groups(w.ng * 16, 4096), 1), 256, &Cp { dst: self.sc.groups, src: p(self.h_groups) });
         main.launch(k.d_copy, (groups(w.nt * 4, 4096), 1), 256, &Cp { dst: self.sc.tasks, src: p(self.h_tasks) });
-        self.stamp();
+        self.stamp("lists to the GPU");
         let go = |b: &Batch| {
             let x = self.expert_args(mi, b);
-            main.launch(shape.2, ((b.g1 - b.g0) as u32, XG.0), shape.1, &x);
-            main.launch(shape.3, ((b.g1 - b.g0) as u32, XG.1), shape.1, &x);
+            main.launch(shape.2, (XG.0, (b.g1 - b.g0) as u32), shape.1, &x);
+            main.launch(shape.3, (XG.1, (b.g1 - b.g0) as u32), shape.1, &x);
         };
         for b in w.batches.iter().filter(|b| b.part.is_none()) { go(b); }
-        self.stamp();
+        self.stamp("experts in VRAM");
         self.flush();
         if !coming.is_empty() {
             main.wait_event(self.ahead_ready.last());
             for b in w.batches.iter().filter(|b| b.part == Some(usize::MAX)) { go(b); }
             self.flush();
         }
-        self.stamp();
+        self.stamp("experts fetched ahead");
         for (i, part) in parts.iter().enumerate() {
             let h = i % ring;
             copy.wait_event(self.part_done[h].last());
@@ -1518,6 +1548,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
             for b in w.batches.iter().filter(|b| b.part == Some(i)) { go(b); }
             self.part_done[h].record(&main);
         }
+        self.stamp("experts streamed, with waiting for PCIe");
         // Streamed experts are in VRAM now. A busy one stays: it takes over its stage slot, and the slot of the idlest
         // resident expert becomes the new stage slot. Only the last round of the ring is still there.
         let mut idle: Vec<(f32, usize)> = c.resident().map(|(s, v)| (v, s)).collect();

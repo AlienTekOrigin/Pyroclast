@@ -2,6 +2,13 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## Unreleased
+
+**New**
+- Qwen4 in 3 bits (`UD-Q3_K_XL`, 28.8 GiB), with `--model qwen4-3bit`. It is meant for smaller cards: with 12 and 16 GB it writes 31 and 14% faster than the 4-bit file and
+  has room for two to three times longer chats, tried by limiting a bigger PC. With 24 GB it is hardly faster. It is a little less exact than the 4-bit file.
+  [Speed and quality](docs/bench-results/2026-12-22-qwen4-3bit/README.md).
+
 ## 0.3.0 - 2026-12-22
 
 **Faster**

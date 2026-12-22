@@ -29,6 +29,7 @@ model it supports. Chat apps and coding tools connect to it as they would to Ope
 | Model | File size | Needs | Longest chat | Option |
 | --- | ---: | --- | ---: | --- |
 | **[NemoChonk Nano 95B](docs/MODELS.md#nemochonk-nano-95b)** | 50 GiB | 47 GiB of RAM | 524,288 tokens | `--model nemochonk` |
+| **[Qwen4 35B-A3B, 3-bit](docs/MODELS.md#qwen4-35b-a3b)** 🆕 | 29 GiB | 29 GiB of RAM, or 32 GB and an SSD | 524,288 tokens | `--model qwen4-3bit` |
 | **[Qwen4 35B-A3B, 4-bit](docs/MODELS.md#qwen4-35b-a3b)** | 34 GiB | 34 GiB of RAM, or 32 GB and an SSD | 524,288 tokens | `--model qwen4-4bit` |
 | **[Qwen4 35B-A3B, 8-bit](docs/MODELS.md#qwen4-35b-a3b)** | 58 GiB | 53 GiB of RAM | 524,288 tokens | `--model qwen4` |
 | **[Muse Glimmer 1.5 30B](docs/MODELS.md#muse-glimmer-15-30b)** 🆕 | 19 GiB | a 24 GB card | 80,000 tokens or more | `--model muse` |

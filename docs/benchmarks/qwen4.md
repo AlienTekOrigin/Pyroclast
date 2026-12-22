@@ -84,6 +84,11 @@ Against [Avalon](https://github.com/freriadoc/Avalon), set up for daily use on t
 
 <!-- end of qwen4-8bit -->
 
+## 3-bit (UD-Q3_K_XL)
+
+Pyroclast only, on the same PC: writes 294.0 tokens per second and reads 5,628 to 7,232, little more than with the 4-bit file. It is meant for smaller cards.
+[All numbers, also for 12 and 16 GB](../bench-results/2026-12-22-qwen4-3bit/README.md).
+
 ## Settings and saved runs
 
 The two engines were not set up identically: Avalon keeps its memory of the chat in 8 and 4 bits, Pyroclast in 16.

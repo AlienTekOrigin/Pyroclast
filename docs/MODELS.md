@@ -11,12 +11,14 @@ One model runs at a time. Every model needs its own GPU code, so models and file
 | | Longest chat | Tested with | Memory it needs | Option |
 | --- | --- | ---: | --- | --- |
 | **NemoChonk Nano 95B** | 524,288 tokens | 249,554 | 47 GiB of RAM | `--model nemochonk` |
+| **Qwen4 35B-A3B, 3-bit** | 524,288 tokens | 32,000 | 29 GiB of RAM | `--model qwen4-3bit` |
 | **Qwen4 35B-A3B, 4-bit** | 524,288 tokens | 32,000 | 34 GiB of RAM | `--model qwen4-4bit` |
 | **Qwen4 35B-A3B, 8-bit** | 524,288 tokens | 32,000 | 53 GiB of RAM | `--model qwen4` |
 | **Muse Glimmer 1.5 30B** | 80,000 to 100,000 tokens on a 24 GB card | 32,000 | a 24 GB graphics card | `--model muse` |
 
 How fast each one is: [benchmarks](BENCHMARKS.md). Quantization (4-bit, 8-bit) stores a model's numbers in fewer bits so that it fits into memory.
-**Which Qwen4?** The 4-bit file is faster and needs less RAM, the 8-bit file is closer to the original model.
+**Which Qwen4?** The 4-bit file is faster and needs less RAM, the 8-bit file is closer to the original model. The 3-bit file is for cards with 12 or 16 GB:
+it is [clearly faster there](bench-results/2026-12-22-qwen4-3bit/README.md), but less exact, and on a 24 GB card it gains almost nothing.
 
 ## Folders
 
@@ -82,6 +84,8 @@ hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_XL/*" --local-dir mode
 hf download unsloth/Qwen4-35B-A3B-GGUF mmproj-BF16.gguf --local-dir models\Qwen4-35B-A3B-GGUF
 ```
 
+For Qwen4 in 3 bits, take the same two commands with `UD-Q3_K_XL` in place of `UD-Q4_K_XL`.
+
 Qwen4 in 8 bits, with its picture reader (the draft head has to lie next to the model, hence the last line):
 
 ```powershell
@@ -93,8 +97,8 @@ move models\Qwen4-35B-A3B-GGUF\MTP\mtp-Qwen4-35B-A3B-Q8_0.gguf models\Qwen4-35B-
 
 | | |
 | --- | --- |
-| **Name** | Qwen4 35B-A3B, UD-Q4_K_XL or UD-Q8_K_XL |
-| **On disk** | 4-bit: 33.7 GiB (36 GB); 8-bit: 58.0 GiB (62 GB); GGUF in two files each |
+| **Name** | Qwen4 35B-A3B, UD-Q3_K_XL, UD-Q4_K_XL or UD-Q8_K_XL |
+| **On disk** | 3-bit: 28.8 GiB (31 GB); 4-bit: 33.7 GiB (36 GB); 8-bit: 58.0 GiB (62 GB); GGUF in two files each |
 | **Type** | Mixture of experts: 40 layers with 256 experts each, 10,240 in total. Each token uses 8 per layer and a shared one, about 3 billion parameters. 30 layers use linear attention; the other 10 look back at the most relevant parts of the chat. |
 | **Context** | 1,048,576 tokens by design; Pyroclast supports 524,288, or what fits on the card |
 | **License** | Apache 2.0 |
@@ -123,7 +127,7 @@ target\release\pyroclast.exe serve --model qwen4-4bit --ple path\to\table.gguf
 
 | Format of the table | Size | Works with |
 | --- | ---: | --- |
-| IQ4_NL | 10.7 GiB | 4-bit files |
+| IQ4_NL | 10.7 GiB | 3- and 4-bit files |
 | FP8 | 19.1 GiB | NVFP4 files |
 | Q8_0 | 20.3 GiB | all |
 | BF16 | 38.1 GiB | all |

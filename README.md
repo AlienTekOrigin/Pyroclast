@@ -18,8 +18,8 @@
 </p>
 
 > [!NOTE]
-> **This is the branch `rdna2`: experimental support for the RX 6000 series.** It passes all checks on an RX 7900 XTX that runs the RDNA 2 code,
-> but nobody has run it on a real RX 6000 yet. For any other card, use the [`main` branch](https://github.com/AlienTekOrigin/Pyroclast).
+> **This is the branch `rdna2`: experimental support for the RX 6000 series.** It [runs on an RX 6800 XT](docs/bench-results/2026-12-22-rx-6800-xt/README.md)
+> with NemoChonk and 4-bit Qwen4; other RX 6000 cards are untested. For any other card, use the [`main` branch](https://github.com/AlienTekOrigin/Pyroclast).
 > [Have an RX 6000? Please try it.](docs/HARDWARE.md#testing-on-an-rx-6000)
 
 Pyroclast runs large AI models on your own PC with one AMD Radeon card. It is written from scratch in Rust, with its own GPU code for every
@@ -53,9 +53,9 @@ One quick run each, so small differences mean nothing.
 
 | | Graphics card | Processor | System |
 | --- | --- | --- | --- |
-| ✅ **Tested** | RX 7900 XTX | Ryzen 9 9950X3D and 5950X, Ryzen 7 5700X | Windows 11, Linux (not Muse Glimmer yet) |
+| ✅ **Tested** | RX 7900 XTX, RX 6800 XT (NemoChonk and 4-bit Qwen4) | Ryzen 9 9950X3D and 5950X, Ryzen 7 5700X and 5800X3D | Windows 11, Windows 10 (one report), Linux (not Muse Glimmer yet) |
 | 🟡 **Should work** | other RX 7000 and Radeon PRO W7000 | any other with AVX2 | |
-| 🧪 **Experimental** | RX 6000 from the RX 6600 up, RX 9000, graphics inside Ryzen processors | | |
+| 🧪 **Experimental** | other RX 6000 from the RX 6600 up, RX 9000, graphics inside Ryzen processors | | |
 | ❌ **No** | RX 6500 XT, RX 6400, RX 5000 and older, NVIDIA, Intel | without AVX2, ARM | macOS |
 
 You also need ROCm 10.2. [Every card, processor and memory size in detail](docs/HARDWARE.md)

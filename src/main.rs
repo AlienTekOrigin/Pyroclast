@@ -133,6 +133,8 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let t0 = Instant::now();
     cpu::choose(a.str("simd"))?;
     let (prefill_cpu_cost, prefill_cpu_cost_1k) = prefill_cost(a)?;
+    // whoever sets the cost by hand means it relative to the estimate itself
+    let cpu_pace = ["prefill-cpu-cost", "prefill-cpu-cost-1k"].iter().any(|k| a.str(k).is_some()).then_some((1.0, 1.0));
     let g = gguf::Gguf::open(&model_dir(a)?)?;
     let tk = tok::Tokenizer::load(&g)?;
     // Windows moves VRAM to system RAM when programs together ask for too much, and everything crawls from then on.
@@ -181,7 +183,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     // 5% shorter in the first chats. NemoChonk and 4-bit Qwen4 gained nothing from 32.
     let busy = match &m { Loaded::Q(m) if !m.four => 32, _ => 16 };
     // Text that repeats is copied 7 tokens at a time; Muse has no experts to fetch, so 15 cost it hardly more: 543 instead of 306 tok/s.
-    let opt = Options { ram, prefill_cpu_cost, prefill_cpu_cost_1k,
+    let opt = Options { ram, cpu_pace, prefill_cpu_cost, prefill_cpu_cost_1k,
         chunk: a.num("chunk", 16384usize)?.clamp(256, 16384).next_multiple_of(128), reserve, card: (card * (1u64 << 30) as f64) as usize, threads: a.num("threads", if cpu::cores().is_empty() { 16 } else { cpu::cores().len() })?.clamp(1, 16), ctx: a.num("ctx", 524288)?,
         swaps: a.num("swaps", busy)?, guess: a.num("guess", 3)?, copy: a.num("copy", if tk.family == tok::Family::Muse { 15 } else { 7 })?, bar: a.num("bar", 0.35)?, memory: a.num("memory", 160.0)?, checkpoints: a.num("checkpoints", 16)?, park: (a.num("park", 8.0f64)? * (1u64 << 30) as f64) as usize, kv: a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?, profile: Some(g.dir.join(if qwen { "qwen4.eprof" } else { "nemochonk.eprof" })),
     };
@@ -192,6 +194,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     if e.all_experts() == 0 { let chunk = e.opt().chunk; eprintln!("  ready after {:.1} s: context up to {}, prompts in chunks of {chunk}, {:.2} GiB of VRAM in all", t0.elapsed().as_secs_f32(), e.max_ctx(), e.vram_bytes() as f64 / (1u64 << 30) as f64); return Ok((e, tk)); }
     if e.opt().kv != run::Kv::F16 { eprintln!("  --kv {}: keys and values of the context in {} bits, which is not exact: answers can differ from those with f16", e.opt().kv.name(), e.opt().kv.bits()); }
     eprintln!("  ready after {:.1} s: {} of {} experts in VRAM, context up to {}, prompts in chunks of {}, {:.0} us per expert over PCIe", t0.elapsed().as_secs_f32(), e.vram_experts(), e.all_experts(), e.max_ctx(), e.opt().chunk.min(chunk), e.pcie());
+    if let Some((read, count)) = e.opt().cpu_pace.filter(|&p| p != (1.0, 1.0)) { eprintln!("  reading prompts: this processor takes {read:.1} times as long as a Ryzen 9 9950X3D to fetch an expert from RAM, {count:.1} times to calculate, and gets less to do"); }
     Ok((e, tk))
 }
 

@@ -345,6 +345,7 @@ impl Engine {
         e.fill();
         e.main.sync();
         e.pcie = e.time_pcie();
+        if e.opt.cpu_pace.is_none() { e.opt.cpu_pace = Some(e.time_cpu()); }
         e.start_service();
         Ok(e)
     }
@@ -356,6 +357,39 @@ impl Engine {
         let us = (0..4).map(|_| run()).fold(f64::MAX, f64::min); // the staging slots: nothing is kept there
         let usual = PCIE * self.m.slot() as f64;
         if (usual * 0.7..usual * 1.4).contains(&us) { usual } else { us * 1.1 }
+    }
+    /// The same for the processor: how much longer than on the PC where `COST` was found it takes to read an expert from RAM (one token
+    /// is little to calculate), and to calculate with it (32 tokens). Compared are times of this very function, because made-up inputs
+    /// leave more to calculate than real ones.
+    fn time_cpu(&self) -> (f64, f64) {
+        const N: usize = 96; // experts per run
+        let any: Vec<usize> = (0..MOE * EXPERTS).filter(|&e| self.m.store.has(e)).collect();
+        let Some(usual) = self.m.timed().filter(|_| any.len() >= N) else { return (1.0, 1.0) };
+        let x: Vec<Vec<f32>> = (0..32).map(|t| (0..XI).map(|i| ((i * 7919 + t * 104729) % 2001) as f32 / 1000.0 - 1.0).collect()).collect();
+        let (m, mut next) = (&self.m, 0);
+        self.pool.hot(true);
+        let mut run = |tokens: usize| {
+            let first = next;
+            next += N;
+            let t = Instant::now();
+            self.pool.run(N, &|j| unsafe {
+                thread_local! { static TMP: std::cell::RefCell<(Vec<f32>, Vec<f32>)> = const { std::cell::RefCell::new((vec![], vec![])) }; }
+                TMP.with(|v| {
+                    let (tmp, out) = &mut *v.borrow_mut();
+                    out.resize(32 * XO, 0.0);
+                    let (from, to): (Vec<_>, Vec<_>) = (0..tokens).map(|t| (x[t].as_ptr(), out.as_mut_ptr().add(t * XO))).unzip();
+                    // far apart, so that no cache has them yet
+                    maths::expert(m.weights(any[(first + j) * 97 % any.len()]), &from, &to, tmp);
+                });
+            });
+            t.elapsed().as_secs_f64() * 1e6 / N as f64
+        };
+        let mut best = |tokens: usize| (0..8).map(|_| run(tokens)).fold(f64::MAX, f64::min);
+        let (one, many) = (best(1), best(32));
+        self.pool.hot(false);
+        if std::env::var_os("PYROCLAST_PACE").is_some() { eprintln!("  timed: {one:.2} us per expert with 1 token, {many:.2} with 32"); }
+        let pace = |us: f64, usual: f64| if (usual * 0.7..usual * 1.4).contains(&us) { 1.0 } else { us / usual };
+        (pace(one, usual.0), pace(many, usual.1))
     }
     /// Tokens over which expert use is averaged.
     pub fn set_memory(&mut self, tokens: f32) { self.opt.memory = tokens; self.svc.memory.store(tokens.to_bits(), Relaxed); }
@@ -1374,6 +1408,8 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         // Missing experts: the CPU takes the least used ones, PCIe the rest, so that both finish together.
         cold.sort_by_key(|&e| count(e));
         let (pcie, (read, per)) = (self.pcie, self.m.cost()); // microseconds: one transfer; one expert from RAM; one token of one expert
+        let pace = self.opt.cpu_pace.unwrap_or((1.0, 1.0));
+        let (read, per) = (read * pace.0, per * pace.1);
         let cpu_cost = crate::run::prefill_cost(self.opt.prefill_cpu_cost, self.opt.prefill_cpu_cost_1k, t);
         let mut n_cpu = 0;
         let (mut us, mut taken) = (0.0, 0);

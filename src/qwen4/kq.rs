@@ -22,6 +22,8 @@ pub const fn size(ty: u32, n: usize) -> usize { ext_at(n) + match ty { Q5_K => n
 pub const KINDS: [(u32, u32); 4] = [(Q4_K, Q5_K), (Q5_K, Q5_K), (Q4_K, Q6_K), (Q5_K, Q6_K)];
 /// Microseconds a thread pool needs for one expert from RAM, and for one token of one expert.
 pub const COST: (f64, f64) = (45.0, 2.8);
+/// What `time_cpu` finds on the same PC: microseconds per expert with 1 token and with 32. PYROCLAST_PACE=1 prints them.
+pub const TIMED: (f64, f64) = (29.7, 94.6);
 pub const N1: usize = 2 * M * H;
 pub const N2: usize = H * M;
 /// Where gate and up begin.

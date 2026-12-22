@@ -77,6 +77,8 @@ impl Model {
     pub fn slot(&self) -> usize { slot(self.four, self.nv) }
     /// Microseconds a thread pool needs for one expert from RAM, and for one token of one expert.
     pub fn cost(&self) -> (f64, f64) { if self.nv { nv::COST } else if self.four { kq::COST } else { experts::COST } }
+    /// Nobody has timed NVFP4 experts on that PC yet.
+    pub fn timed(&self) -> Option<(f64, f64)> { if self.nv { None } else if self.four { Some(kq::TIMED) } else { Some(experts::TIMED) } }
     /// Bytes of expert `id`, at most a slot.
     pub fn size(&self, id: usize) -> usize { if self.four { kq::used(self.kinds[id / EXPERTS] as usize) } else { self.slot() } }
     pub fn expert(&self, id: usize) -> *const u8 { self.store.at(id) }

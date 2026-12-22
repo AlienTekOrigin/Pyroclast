@@ -2,7 +2,7 @@
 
 Pyroclast: a from-scratch inference engine in Rust (no crates) with HIP C++ kernels, written for three
 models, NemoChonk Nano 95B A7B (MXFP4_MOE), Qwen4 35B-A3B (UD-Q8_K_XL and UD-Q4_K_XL) and Muse Glimmer 1.5 30B (Q4_K_M), on one Radeon with RDNA 2, 3 or 4. Developed and tested on one PC with Windows;
-the Linux version (docs/LINUX-PORT.md) was tested by its author only, on one PC. Every other number comes from this PC:
+the Linux version (docs/LINUX-PORT.md) and RDNA 2 (docs/bench-results/2026-12-22-rx-6800-xt) were tested by others. Every other number comes from this PC:
 Radeon RX 7900 XTX, Ryzen 9 9950X3D, 96 GB RAM.
 See [README.md](README.md) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
@@ -41,13 +41,16 @@ Rules of the road:
 - `--kv int8|nvfp4|q4_0` is the one place where precision is given up, for 1.7 times the context (8 bits) or 2.6 times (4 bits): only when
   asked for, never the default, and said at the start. The kernels must write exactly what `kvq.rs` writes (`kv-test`) and read it as it is
   (`attn-test --kv`, also with `PYROCLAST_ATTN_OUTLIERS=1`).
+- `COST` in the `experts.rs` files (how long the processor takes for an expert of a prompt) holds for the Ryzen 9 9950X3D. `time_cpu` in `engine.rs` times
+  the processor at the start and scales it, by `TIMED`, what the same function finds on that PC. After a change to the CPU kernels measure `TIMED` again:
+  `PYROCLAST_PACE=1` prints it.
 - New kinds of files or of KV must leave the code of the others alone: compare the disassembly of all their kernels before and after
   (the f16 `a_val` and `p_attn_exact` are kept apart from their 4-bit twins for this reason, and int8 has kernels of its own:
   `p_int8`, `p_int8_sum` beside `p_flash`, `p_flash_sum`).
 - NVFP4 files and the 8- and 4-bit KV were tested on one Linux PC only (RX 7900 XTX, Ryzen 9 7950X3D, 32 GB RAM, ROCm 10.1), with one model
   (a Qwen4 35B-A3B finetune), not on Windows: see `docs/bench-results/2026-12-22-nvfp4-kv-on-main`, and `2026-12-21-nvfp4-kv4` for what 8 and
   4 bits cost. There the longest chat depends on `--chunk`: smaller chunks leave more VRAM for the context.
-- Only the RX 7900 XTX is tested. Never claim that another card works, or how fast it is, without a run on that card.
+- Only the RX 7900 XTX is tested here, and an RX 6800 XT by its owner. Never claim that another card works, or how fast it is, without a run on that card.
 - RDNA 2 and RDNA 4 changes must not touch RDNA 3: compare the disassembly of the gfx1100 code object before and after.
   Test RDNA 4 code with `--features as-rdna4`: logits must be bit-identical to the normal build's.
   Test RDNA 2 code with `--features as-rdna2`: `check`, `same` and the server test must pass (its sums round differently).

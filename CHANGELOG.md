@@ -10,6 +10,10 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
   tokens. `tiles-test` finds it. Builds with ROCm 10.2 were not affected. By tuukka-miettinen (#15).
 - Linux: HIP events are no longer recorded again while they are pending (#19), and `PYROCLAST_HUGEPAGES=1` asks for large memory pages, which shortens the
   start (#18). Runs with NemoChonk and Qwen4 on a Ryzen 7 5700X (#16). By tuukka-miettinen.
+- Pyroclast times the processor at the start and gives a slower one less to do while a prompt is read. On an RX 7900 XTX that runs the RDNA 2 code with 16 GB,
+  limited to 8 cores with AVX2, NemoChonk reads 2,000 to 4,000 tokens in about a fifth less time, with 4 cores in half the time. Nothing changes with a Ryzen 9
+  9950X3D, or if `--prefill-cpu-cost` is set. [Measurements](docs/bench-results/2026-12-22-processor-timing/README.md).
+- First report from a real RX 6000 card: an RX 6800 XT runs NemoChonk and 4-bit Qwen4. By maxrightgame (#26).
 - `--prefill-cpu-cost` and `--prefill-cpu-cost-1k` shift work from the processor to the graphics card while prompts are read, for PCs with a slower processor.
   By tuukka-miettinen (#20).
 - `--bind` opens the server to the network, if you want that. `/status` and `/metrics` for dashboards. By kpolo528491 (#21).

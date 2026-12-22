@@ -2,6 +2,7 @@
 
 Opened by pyroclast.ps1 when Pyroclast starts (PYROCLAST_MONITOR=0 switches that off). It only reads: the server's /health, /stats and /metrics (port 8083),
 the logs, and the sensors of Windows and the graphics driver. Closing it (or Q) does not stop Pyroclast; when Pyroclast stops, it closes by itself.
+Only the settings page (S) changes something: it writes settings.json, which pyroclast.ps1 reads, and restarts the model when told to.
 Needs Python with psutil.
 """
 import ctypes as C, json, math, msvcrt, os, random, re, subprocess, sys, textwrap, threading, time, urllib.error, urllib.request
@@ -362,7 +363,7 @@ class Screen:
         st, g = S.state, S.gpu; live = st in ("reading", "writing"); now = time.time()
         speed = S.speed() if st == "writing" else 0.0; load = s.ease("load", g.get("load", 0))
         if now - s.sampled >= .6: s.hist.append((st, speed)); s.sampled = now
-        out = banner(t, load / 100, live) + [""]
+        keys = c(FLAME, "S", True) + c(DIM, " settings    ") + c(FLAME, "Q", True) + c(DIM, " close "); out = banner(t, load / 100, live) + [" " * (W - width(keys)) + keys]
         # ---- speed as big numbers, and what it is doing
         spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(t * 10) % 10] if st in ("reading", "writing", "loading") else "●"
         colour = {"writing": FLAME, "reading": EMBER, "idle": TITLE, "loading": WARN}.get(st, DIM); pulse = mix(colour, NAME, .3 + .3 * math.sin(t * 5)) if live else colour
@@ -423,6 +424,153 @@ class Screen:
         if o: sys.stdout.buffer.write(("\x1b[?2026h" + "".join(o) + "\x1b[?2026l").encode("utf8")); sys.stdout.buffer.flush()
 
 
+# ---------------------------------------------------------------- the settings
+SCRIPT, SAVED, EXE = (os.path.normpath(os.path.join(HERE, "..", *p)) for p in (("pyroclast.ps1",), ("settings.json",), ("target", "release", "pyroclast.exe")))
+NAMES = {"nemochonk": "NemoChonk Nano 95B", "qwen4": "Qwen4 35B-A3B, 8-bit", "qwen4-4bit": "Qwen4 35B-A3B, 4-bit", "qwen4-3bit": "Qwen4 35B-A3B, 3-bit", "muse": "Muse Glimmer 1.5 30B", "muse-int4": "Muse Glimmer 1.5 30B, INT4"}
+def gib(*n): return [(str(x), f"{x} GiB") for x in n]
+def plain(*n): return [(str(x), str(x)) for x in n]
+# option, name, models it is for (n, q, m), values (the first one is Pyroclast's own choice and is not passed on), what it does
+OPTIONS = [
+    ("ctx", "Longest chat", "nqm", [(None, "automatic")] + [(str(k * 1024), f"{k}K tokens") for k in (16, 32, 64, 96, 128, 192, 256, 384, 512)],
+     "How long one chat can get. Shorter leaves more room on the card for experts. Your chat program has a limit of its own: it must not be higher than this one."),
+    ("kv-spill", "Old chat parts in RAM", "nq", [(None, "off")] + gib(1, 2, 4, 6, 8, 12, 16),
+     "Moves the older part of a long chat from the card to RAM, with the same answers. Worth it for very long chats on small cards: they get longer and are written faster. Short chats gain nothing, and with 24 GB writing gets a little slower."),
+    ("kv-window", "Chat part on the card", "nq", [(None, "automatic")] + [(str(n), f"newest {n * 4}K tokens") for n in (2, 4, 8, 16, 32)],
+     "Only with old chat parts in RAM: how much of the chat stays on the card. Automatic keeps at most the newest 32K tokens there. More takes room from the experts, which was slower in every test."),
+    ("kv", "Chat memory", "q", [(None, "16-bit, exact"), ("int8", "8-bit, not exact"), ("nvfp4", "4-bit NVFP4, not exact"), ("q4_0", "4-bit Q4_0, not exact")],
+     "Fewer bits make room for 1.7 (8-bit) or 2.6 times (4-bit) as long chats, but they round: answers can differ from the exact ones. All other settings here keep the answers as good as they are."),
+    ("reserve", "Left for other programs", "nqm", [(None, "automatic")] + gib(2, 3, 4, 5, 6, 8, 10),
+     "Graphics memory that Pyroclast leaves alone. More helps if you play or watch videos meanwhile. Too little, and Windows moves Pyroclast's memory to RAM, which makes everything very slow."),
+    ("card", "Graphics memory at most", "nqm", [(None, "the whole card")] + gib(8, 10, 12, 16, 20),
+     "Uses no more than a card of this size has. For trying out how Pyroclast runs on a smaller card, or for keeping a lot free."),
+    ("ram", "RAM at most", "nq", [(None, "what is free")] + gib(16, 24, 32, 48, 64),
+     "How much RAM Pyroclast may use. If that is too little for all experts, some are kept on the card only, or it does not start."),
+    ("table", "Word table", "q", [(None, "automatic"), ("ram", "in RAM"), ("disk", "on the SSD")],
+     "Qwen4 has a large word table, 11 to 20 GiB. On the SSD it takes no RAM, and the answers are the same. Automatic uses the SSD only if RAM is short."),
+    ("park", "Other chats kept ready", "nqm", [(None, "automatic (8 GiB)"), ("0", "none")] + gib(2, 4, 16, 32),
+     "RAM for chats you left for another one, so that they need not be read again when you come back."),
+    ("eyes", "Pictures", "nqm", [(None, "on"), ("off", "off")],
+     "Whether the model can look at pictures. Its picture reader is only loaded when the first one comes, so switching it off gains little."),
+    ("guess", "Words guessed ahead", "nqm", [(None, "automatic (3)"), ("0", "off")] + plain(1, 2),
+     "Pyroclast guesses the next words and checks them together. The text stays the same, only the speed changes. Automatic is nearly always fastest."),
+    ("swaps", "Experts swapped at once", "nq", [(None, "automatic"), ("0", "none")] + plain(4, 8, 16, 24, 32),
+     "How many experts change places between RAM and the card at a time while Pyroclast writes. More follows a new topic sooner, but keeps the card busier."),
+    ("belt", "Batches of swaps", "nq", [(None, "automatic")] + plain(1, 2, 4),
+     "How many batches of experts are on their way to the card at once. Automatic takes 4 where few experts fit on the card, otherwise 1."),
+    ("chunk", "Prompt read in pieces of", "nqm", [(None, "automatic")] + [(str(n), f"{n:,} tokens") for n in (256, 512, 1024, 2048, 4096, 8192, 16384)],
+     "Large pieces read long prompts fastest. Small ones need less graphics memory while a prompt is read. Muse never takes more than 1,024."),
+    ("prefill-cpu-cost", "Processor when reading", "nq", [(None, "automatic")] + [(str(n), t) for n, t in ((1, "1, helps most"), (2, "2"), (3, "3"), (5, "5"), (8, "8"), (16, "16, helps least"))],
+     "How much the processor helps to read prompts. Pyroclast times it at the start, which is usually best. A higher number leaves more to the graphics card."),
+    ("threads", "Processor threads", "nq", [(None, "automatic")] + plain(4, 6, 8, 12, 16),
+     "How many threads calculate the experts that are not on the card. Fewer leave more of the processor to other programs."),
+]
+
+
+def load_settings():
+    try:
+        with open(SAVED, encoding="utf-8-sig") as f: d = json.load(f)
+        return {k: {o: str(v) for o, v in x.items()} for k, x in d.items() if isinstance(x, dict)}
+    except (OSError, ValueError, AttributeError): return {}
+
+
+def save_settings(key, chosen):
+    d = load_settings(); d[key] = chosen
+    if not chosen: del d[key]
+    with open(SAVED + ".new", "w", encoding="utf8") as f: json.dump(d, f, indent=2)
+    os.replace(SAVED + ".new", SAVED)
+
+
+def what_runs():
+    """The name with which pyroclast.ps1 started the model that runs, or None."""
+    try:
+        line = S.proc.cmdline(); key = line[line.index("--model") + 1]
+        return key if key in NAMES and os.path.normcase(S.proc.exe()) == os.path.normcase(EXE) else None
+    except (AttributeError, ValueError, IndexError, psutil.Error): return None
+
+
+def restart(key):
+    """Restarts the model through pyroclast.ps1, which reads settings.json. Returns why it did not start, or None."""
+    p = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", SCRIPT, "-Do", "restart", "-Model", key], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, creationflags=0x08000000, env={**os.environ, "PYROCLAST_MONITOR": "0"})
+    if p.returncode == 0: return None
+    try:
+        with open(os.path.join(LOGS, "engine.log"), encoding="utf8", errors="replace") as f: said = [l.strip() for l in f if l.strip()]
+        return next((l for l in reversed(said) if "error" in l.lower()), said[-1])
+    except (OSError, IndexError): return "it did not start"
+
+
+class Settings:
+    """The page behind the key S. Nothing changes before Enter; then the model is started again, and if that fails, once more with what worked before."""
+    def __init__(s): s.key = None; s.rows = []; s.at = 0; s.old = {}; s.new = {}; s.sure = s.working = False; s.began = 0; s.said = (DIM, "")
+
+    def open(s):
+        if s.working: return
+        key = what_runs(); s.sure = False; s.said = (DIM, "")
+        if key != s.key: s.at = 0
+        s.key = key; s.old = load_settings().get(key, {}); s.new = dict(s.old)
+        cores = psutil.cpu_count(logical=False) or 16; low = {"threads": cores, "card": S.card - 1, "ram": S.ram.total / GIB if S.ram else 999}
+        s.rows = [(o, n, [v for v in vals if v[0] is None or o not in low or float(v[0]) <= low[o]], why) for o, n, who, vals, why in OPTIONS if key and key[0] in who]
+
+    def value(s, o, vals, d):
+        v = d.get(o); return next((t for x, t in vals if x == v), str(v))
+
+    def press(s, k):
+        if s.working or not s.rows: return
+        o, _, vals, _ = s.rows[s.at]
+        if k != "enter": s.sure = False; s.said = (DIM, "")
+        if k in ("up", "down"): s.at = (s.at + (1 if k == "down" else -1)) % len(s.rows)
+        elif k in ("left", "right"):
+            have = [x for x, _ in vals]; now = s.new.get(o); i = have.index(now) if now in have else 0
+            v = have[(i + (1 if k == "right" else -1)) % len(have)]
+            if v is None: s.new.pop(o, None)
+            else: s.new[o] = v
+        elif k == "r": s.new = {}; s.said = (TITLE, "All settings are back to Pyroclast's own choice. Enter applies that.")
+        elif k == "enter":
+            if s.new == s.old: s.said = (DIM, "Nothing has changed yet."); return
+            if what_runs() != s.key: s.open(); s.said = (WARN, "Another model runs now. These are its settings."); return
+            if S.state in ("reading", "writing") and not s.sure: s.sure = True; s.said = (WARN, "Pyroclast is answering, and a restart cuts that off. Enter again: restart anyway."); return
+            s.working, s.began = True, time.time(); threading.Thread(target=s.apply, daemon=True).start()
+
+    def apply(s):
+        key, old, new = s.key, dict(s.old), dict(s.new)
+        try:
+            s.said = (TITLE, "Restarting with the new settings"); save_settings(key, new); why = restart(key)
+            if why is None: s.old = new; s.said = (GOOD, "Done. They are kept for this model, also when opencode starts it.")
+            else:
+                s.said = (WARN, "That did not start. Going back to the settings before"); save_settings(key, old); again = restart(key)
+                s.said = (BAD, ("The settings before are back. " if again is None else "The settings before are back, but Pyroclast does not start with them either. ") + "Reason: " + re.sub(r"\x1b\[[0-9;]*m", "", why))
+        except OSError as e: s.said = (BAD, f"That did not work: {e}")
+        finally: s.working = False; S.gone = None if S.proc else time.time()
+
+    def frame(s, t):
+        out = banner(t, S.gpu.get("load", 0) / 100, s.working) + [""]
+        if not s.rows:
+            out += panel("Settings", [c(TEXT, "Settings can be changed here when pyroclast.ps1 or opencode has started the model."), c(DIM, "Now nothing runs, or Pyroclast was started in another way.")], W)
+        else:
+            lines = []
+            for i, (o, name, vals, _) in enumerate(s.rows):
+                here, was, now = i == s.at, s.value(o, vals, s.old), s.value(o, vals, s.new); idle = o == "kv-window" and "kv-spill" not in s.new
+                col = DIM if idle else WARN if "not exact" in now else FLAME if o in s.new else TEXT
+                mark = c(WARN, f"was: {was}") if now != was else c(DIM, "needs old chat parts in RAM") if idle and o in s.new else c(TITLE, "chosen by you") if o in s.new else ""
+                lines.append(c(FLAME, "► " if here else "  ") + c(NAME if here else DIM if idle else TEXT, f"{name:<26}", here) + (c(FLAME, "◄ ") if here else "  ") + c(col, now, here) + (c(FLAME, " ►") if here else "") + " " * max(1, 28 - len(now) - (2 if here else 0)) + mark)
+            out += panel(f"Settings for {NAMES[s.key]}", lines, W, right=c(DIM, "kept for each model"))
+            out += panel(s.rows[s.at][1], [c(TEXT, x) for x in (textwrap.wrap(s.rows[s.at][3], W - 6) + ["", "", ""])[:3]], W)
+        col, said = s.said; wait = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(t * 10) % 10] + " " if s.working else ""
+        if s.working: said += f", {time.time() - s.began:.0f} s"
+        text = textwrap.wrap(said, W - 4)[:3]; out += [" " + c(col, wait + x) for x in text]
+        out = [fit(x, W) for x in out[:H - 1]]; out += [" " * W] * (H - 1 - len(out))
+        def hint(k, what): return c(FLAME, k, True) + c(DIM, " " + what + "    ")
+        return out + [fit(" " + (hint("Up Down", "choose") + hint("Left Right", "change") + hint("Enter", "apply and restart the model") + hint("R", "all automatic") if s.rows and not s.working else "") + hint("Esc", "back"), W)]
+
+
+def pressed():
+    """The key that was pressed, by name, or None."""
+    if not msvcrt.kbhit(): return None
+    k = msvcrt.getwch()
+    if k in ("\x00", "\xe0"): return {"H": "up", "P": "down", "K": "left", "M": "right"}.get(msvcrt.getwch(), "")
+    return {"\r": "enter", "\x1b": "esc"}.get(k, k.lower())
+
+
 # ---------------------------------------------------------------- the window
 def set_up_window():
     k = C.WinDLL("kernel32"); k.GetStdHandle.restype = C.c_void_p; k.SetConsoleTitleW("Pyroclast")
@@ -463,16 +611,23 @@ def main():
     if C.get_last_error() == 183: return  # one is open already, it picks up the new Pyroclast
     set_up_window(); place_window(int(sys.argv[1]) if len(sys.argv) > 1 else 0); psutil.Process().nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
     for f in (watch_server, watch_engine, watch_logs, watch_pc): threading.Thread(target=f, daemon=True).start()
-    s, t0, bad = Screen(), time.time(), 0
+    s, page, shown, t0, bad = Screen(), Settings(), False, time.time(), 0
     while True:
         a = time.time()
-        try: s.paint(s.frame(a - t0)); bad = 0
+        try: s.paint(page.frame(a - t0) if shown else s.frame(a - t0)); bad = 0
         except (TypeError, ValueError, ZeroDivisionError, AttributeError):  # the engine changed while the picture was made: the next one is right
             bad += 1
             if bad > 20: raise
-        if msvcrt.kbhit() and msvcrt.getwch().lower() == "q": return
-        if S.gone and a - S.gone > 30: return
-        time.sleep(max(.02, (.125 if S.state in ("reading", "writing", "loading") else .2) - (time.time() - a)))
+        if S.gone and a - S.gone > 30 and not page.working: return
+        end = max(time.time() + .02, a + (.125 if S.state in ("reading", "writing", "loading") or page.working else .2))
+        while time.time() < end:
+            if k := pressed():
+                if k == "q" and not page.working: return  # not while a restart may still have to be undone
+                if k == "s" and not shown: page.open(); shown = True
+                elif k in ("esc", "s"): shown = False
+                elif shown: page.press(k)
+                break
+            time.sleep(.02 if shown else .05)
 
 
 if __name__ == "__main__":

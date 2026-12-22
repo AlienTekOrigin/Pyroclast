@@ -2,9 +2,21 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
-## Unreleased
+## 0.5.0 - 2026-12-23
 
+**New**
+- Old parts of a long chat can move from the graphics card to RAM, with the same answers: `--kv-spill GIB`. It is meant for small cards. With a card limited to 12 GB, 4-bit Qwen4 has
+  room for 311,296 tokens instead of 192,512, and with 128K tokens in the chat it writes 22% faster. Reading is as fast as before. It is off by default: with 24 GB, Qwen4 writes
+  about 10% slower with it, and short chats gain nothing. For NemoChonk and Qwen4, not for Muse Glimmer. By [noctrex](https://github.com/noctrex) (#25, asked for in #23).
+  [Options](docs/USAGE.md#start-options) · [measurements](docs/bench-results/2026-12-23-kv-spill/README.md).
+- The live display has a settings page (key S): 16 start options with a sentence on each, kept for every model in `settings.json`. Enter restarts the model with them; if it does not start,
+  the settings before come back. [More](docs/USAGE.md#settings).
 - `--model muse-int4` starts the INT4 files of Muse Glimmer from `models\Muse-Glimmer-1.5-30B-INT4`, also in `pyroclast.ps1`.
+
+**Fixed**
+- `pyroclast.ps1` can stop Pyroclast on PCs that do not have the scripts of the author's other engines.
+
+Nothing changes without the new options: the graphics card runs the same instructions as in 0.4.2. The benchmarks were therefore not repeated.
 
 ## 0.4.2 - 2026-12-22
 

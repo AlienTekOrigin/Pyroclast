@@ -4,3 +4,4 @@
 logs/
 *.gguf
 *.eprof
+settings.json

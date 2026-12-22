@@ -71,6 +71,17 @@ On Windows, `pyroclast.ps1` opens a window that shows what Pyroclast is doing: t
 
 If you start `pyroclast.exe` yourself, `python tools\monitor.py` opens it. The last speeds and the share of experts on the card are missing then: they come from the logs that the script writes.
 
+### Settings
+
+<img src="img/live-settings.png" width="720" alt="The settings page of the live display: 16 settings for Qwen4, the chosen one explained below">
+
+Press **S** in the live display to change how a model starts: longest chat, graphics memory left for other programs, old chat parts in RAM and 13 more (7 in all for Muse Glimmer). Every one has a sentence that says
+what it does. **Enter** saves them for this model and restarts it, which takes 10 to 30 seconds; if it does not start, the settings before come back. They also count when opencode starts the model.
+**R** sets everything back to automatic.
+
+They are kept in `settings.json` beside `pyroclast.ps1`, which passes them on as the options below. Pyroclast must have been started by that script. Options that open Pyroclast to a network
+are left out on purpose: they are only for the command line.
+
 ## Start options
 
 | Option | Default | Meaning |
@@ -93,6 +104,8 @@ If you start `pyroclast.exe` yourself, `python tools\monitor.py` opens it. The l
 | `--hosts` | none | names under which a proxy on this PC, such as llama-swap, is reached, separated by commas. Not needed for `localhost` and plain addresses, except if a web page served by the proxy is to use Pyroclast |
 | `--kv` | f16 | Qwen4 only. `int8` keeps the context's keys and values in 8 bits instead of 16, `nvfp4` or `q4_0` in 4, so that 1.7 or 2.6 times as many tokens fit on the card. **Not exact:** [answers can differ](MODELS.md#qwen4-files-with-nvfp4-experts) from those without it |
 | `--model` | nemochonk | `nemochonk`, `qwen4` (8-bit), `qwen4-4bit`, `qwen4-3bit`, `muse`, `muse-int4`, or a model folder or file |
+| `--kv-spill` | 0 (off) | GiB of page-locked RAM for streaming old KV blocks out of VRAM. Rounded down to whole blocks of the selected `--kv` format: 32 MiB for NemoChonk, and 90, 51.25 or 32.5 MiB for Qwen4 `f16`, `int8` or 4-bit. Prompt reading stages spilled rows ahead in VRAM; writing reads them directly over PCIe; not for Muse |
+| `--kv-window` | automatic, at most 8 | blocks of 4,096 positions kept in VRAM for streamed KV; a power of two. Requires `--kv-spill`; must hold the prompt chunk and at least one open block |
 | `--ple` | off | Qwen4 only: the word table for the layers from a file of its own, instead of the one in the model file. [More](MODELS.md#a-word-table-from-another-file) |
 | `--draft` | found by itself | draft head: a folder for NemoChonk, a file for Qwen4 and Muse, or `off` |
 | `--eyes` | found by itself | picture reader file, or `off` |

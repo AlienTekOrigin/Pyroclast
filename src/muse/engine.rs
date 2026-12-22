@@ -133,6 +133,7 @@ fn wait(o: &Out, seq: u32) { let t = Instant::now(); while o.seq.load(Acquire) !
 
 impl Engine {
     pub fn new(m: Model, draft: Option<Draft>, opt: Options) -> Result<Engine, String> {
+        if opt.kv != crate::run::Kv::F16 { return Err(format!("--kv {}: Muse keeps its keys and values as f16 only", opt.kv.name())); }
         hip::bind_thread();
         let module = Module::load(hip::gpu().muse())?;
         let k = Kernels::new(&module);

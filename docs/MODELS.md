@@ -112,6 +112,25 @@ The 8-bit file:
 In the 4-bit file the experts have 4 to 6 bits, the word table for the layers 4 and the output layer 6; its draft head is inside. On 1,000 positions
 of ordinary text the two files agree on the most likely next token 956 times.
 
+### Qwen4 files with NVFP4 experts
+
+Files packed for the Ember engine also load: the experts in NVFP4 (4.5 bits), the word table for the layers in FP8, everything else in Q8_0.
+Added and tested by [D4rkTT](https://github.com/D4rkTT) with one finetune (39.1 GiB in one file) on Linux with an RX 7900 XTX and 32 GB of RAM. Not tried on Windows.
+
+```
+pyroclast serve --model path/to/model.gguf
+```
+
+A draft head (`mtp-*.gguf`) and a picture reader (`mmproj-*.gguf`) beside the file are found by themselves.
+
+- **32 GB of RAM are enough.** RAM holds the word table (19.6 GiB) and about 3 GiB of experts; the other 8,300 to 8,800 experts live in graphics memory alone.
+- **Longer chats with `--chunk`.** With so little RAM, smaller pieces of a prompt leave more graphics memory for the chat. `--chunk 8192` makes room for about
+  164,000 tokens instead of 123,000 and reads a prompt of 65,536 tokens 2% slower, `--chunk 4096` for about 188,000 and reads it 7% slower.
+- **Longer chats with `--kv`, which is not exact.** About 205,000 tokens fit with `int8` and 315,000 with `nvfp4` or `q4_0`. On 100 positions after 6,000
+  tokens the most likely next token was the same as with 16 bits 97 to 99 times with `int8` and 94 to 98 times in 4 bits. Leave it off if the chat fits without it.
+
+[Numbers and checks](bench-results/2026-12-22-nvfp4-kv-on-main/README.md) · [what 8 and 4 bits cost](bench-results/2026-12-21-nvfp4-kv4/README.md#what-8-and-4-bits-cost)
+
 ## Muse Glimmer 1.5 30B
 
 Made by Meta; this is the "Unbound" version from [nokeep labs](https://huggingface.co/nokeepai/Muse-Glimmer-1.5-30B-Unbound-GGUF). With its draft model and picture reader:

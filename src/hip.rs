@@ -108,8 +108,9 @@ fn hip_library_in(dir: &Path) -> Option<PathBuf> {
         .or_else(|| std::fs::read_dir(dir.join("lib")).ok()?.flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("libamdhip64.so"))))
 }
 
-/// (chip, NemoChonk's kernels, Qwen4's, probe kernels, Qwen4's for 4-bit files, Muse's), one entry per chip build.rs compiled for.
-type Code = (&'static str, &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8]);
+/// (chip, NemoChonk's kernels, Qwen4's, probe kernels, Qwen4's for 4-bit files, Muse's, Qwen4's for files with NVFP4 experts), one entry per
+/// chip build.rs compiled for.
+type Code = (&'static str, &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8]);
 static CODES: &[Code] = include!(concat!(env!("OUT_DIR"), "/codes.rs"));
 
 pub struct Gpu { index: i32, pub name: String, pub chip: String, pub total: usize, pub integrated: bool, pub luid: u64 }
@@ -138,6 +139,7 @@ impl Gpu {
     pub fn qwen4(&self) -> &'static [u8] { self.codes().unwrap().2 }
     pub fn qwen4k(&self) -> &'static [u8] { self.codes().unwrap().4 }
     pub fn muse(&self) -> &'static [u8] { self.codes().unwrap().5 }
+    pub fn qwen4n(&self) -> &'static [u8] { self.codes().unwrap().6 }
     pub fn probe(&self) -> &'static [u8] { self.codes().unwrap().3 }
 }
 /// The card to use: the wanted one, else the largest supported one, graphics inside a processor last.

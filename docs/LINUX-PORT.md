@@ -76,6 +76,38 @@ With the port as first submitted (`5db4411`, ROCm 7.10), which had AVX2 kernels 
 | prompt-4k | 2,200.6 | 111.4 | 1.88 |
 | prompt-16k | 3,112.5 | 108.7 | 5.28 |
 
+## Optional transparent huge pages
+
+For large models, try requesting transparent huge pages before HIP pins
+the expert weights. Set the variable only for the process that loads the model.
+
+```sh
+PYROCLAST_HUGEPAGES=1 ./run.sh serve
+```
+
+This is off by default. It calls `madvise(MADV_HUGEPAGE)` for anonymous host
+allocations of at least 2 GiB. Availability depends on kernel policy and
+fragmentation. A failed request prints a warning and loading continues.
+No system-wide settings or reserved huge page pool are needed.
+
+For an existing systemd user service, run `systemctl --user edit pyroclast.service`
+and add the following lines, adjusting the unit name if needed.
+
+```ini
+[Service]
+Environment=PYROCLAST_HUGEPAGES=1
+```
+
+Restart the service when idle. To check how much of the process uses
+transparent huge pages, run the following after the model is ready.
+
+```sh
+pid=$(systemctl --user show pyroclast.service -p MainPID --value)
+grep AnonHugePages /proc/"$pid"/smaps_rollup
+```
+
+Remove the environment line and restart the service to restore the default.
+
 ## Notes
 
 - On this host the GPU is power-capped at its stock 303 W; prefill and decode rates vary with card clock state.

@@ -89,8 +89,8 @@ $body = @{ messages = @(@{ role = "user"; content = "Hello! Who are you?" }) } |
 
 ## Good to know
 
-- **Speed never costs quality.** Pyroclast skips nothing and rounds nothing extra to be faster. It guesses ahead, but keeps only what the model would
-  have written anyway.
+- **Speed never costs quality.** Pyroclast skips nothing, and with Qwen4 it stays closer to a full-precision calculation than Avalon and Strata:
+  [the numbers](docs/QUALITY.md). It guesses ahead, but keeps only what the model would have written anyway.
 - **Long chats continue at once.** Only what is new gets read, and several chats stay ready in RAM.
 - **Private.** Only programs on your own PC can connect, unless you [open it to your network](docs/USAGE.md#start-options).
 - **One at a time.** One model, one graphics card and one answer; further requests wait their turn.
@@ -104,6 +104,7 @@ $body = @{ messages = @(@{ role = "user"; content = "Hello! Who are you?" }) } |
 | [Hardware](docs/HARDWARE.md) | graphics cards, processors, memory |
 | [Using it](docs/USAGE.md) | opencode, start options, API |
 | [Benchmarks](docs/BENCHMARKS.md) | every number and how it was measured |
+| [Quality](docs/QUALITY.md) | how exactly it calculates, against Avalon and Strata |
 | [How it works](docs/HOW-IT-WORKS.md) | why it is fast |
 | [Linux](docs/LINUX-PORT.md) | setup and test results |
 | [For developers](docs/DEVELOPMENT.md) | source code, tests, tools |

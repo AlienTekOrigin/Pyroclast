@@ -260,6 +260,61 @@ def flow():
         (OUT / f"flow-{mode}.svg").write_text("\n".join(o + ["</svg>\n"]), encoding="utf8", newline="\n")
 
 
+QUALITY = RESULTS / "2026-12-22-quality/raw"
+# name, what the row measures, saved scores, colour
+SETUPS = [("Pyroclast", "writing", "pyro-write", 0), ("Pyroclast", "reading", "pyro-read", 0), ("Strata", "8-bit chat memory", "strata", 2), ("Strata", "16-bit chat memory", "strata16", 2),
+          ("Avalon", "writing, 8/4-bit chat memory", "avalon-write", 1), ("Avalon", "reading, 8/4-bit chat memory", "avalon-read", 1),
+          ("Avalon", "writing, 16-bit chat memory", "avalon16-write", 1), ("Avalon", "reading, 16-bit chat memory", "avalon16-read", 1)]
+
+
+def quality():
+    """docs/QUALITY.md: distance of every engine from a float32 calculation, from the saved scores of single tokens."""
+    load = lambda q, n: json.load(open(QUALITY / f"score-{q}-{n}.json", encoding="utf8"))
+    err = lambda v: statistics.stdev(v) / len(v) ** .5
+
+    def score(q, name):
+        a, b = load(q, name), load(q, "exact")
+        kl, same, nll = ([x for t in a for x in a[t][k]] for k in ("kl", "same", "nll"))
+        e = [x - y for x, y in zip(nll, (x for t in a for x in b[t]["nll"]))]
+        return dict(kl=statistics.mean(kl), klerr=err(kl), same=sum(same), n=len(same), worse=statistics.mean(e), worseerr=err(e))
+    floor, got = score("4bit", "exact-again"), {q: [(n, w, c, score(q, f)) for n, w, f, c in SETUPS] for q in ("4bit", "8bit")}
+    top = max(s["kl"] for rows in got.values() for *_, s in rows)
+    label = "Distance from a full-precision calculation, smaller is better. " + " ".join(f"{q[0]}-bit file: " + ", ".join(f"{n} {w} {s['kl']:.4f}" for n, w, _, s in rows) + "." for q, rows in got.items())
+    part = 52 + len(SETUPS) * 26
+    H = 116 + 2 * part + 34
+    for mode in BOARD:
+        b = Board(880, mode)
+        b.box(0, 0, 880, H)
+        b.text(24, 40, "Distance from a full-precision calculation", 21, weight=600)
+        b.text(24, 62, "Mean KL divergence of the next-token probabilities \u00b7 1,500 positions \u00b7 smaller is better", 13, True)
+        lx = 24
+        for n, c in (("Pyroclast", 0), ("Strata", 2), ("Avalon", 1)):
+            b.o.append(f'<rect x="{lx}" y="80" width="12" height="12" rx="3" fill="{b.m["c"][c]}"/>')
+            b.text(lx + 18, 90.5, n, 13, True)
+            lx += 46 + len(n) * 6.6
+        x0, scale = 322, 460 / top
+        for g, (q, rows) in enumerate(got.items()):
+            y = 134 + g * part
+            b.text(24, y, f"Qwen4 35B-A3B, {q[0]}-bit file", 15, weight=600)
+            for r, (n, w, c, s) in enumerate(rows):
+                yb, l = y + 16 + r * 26, s["kl"] * scale
+                b.text(24, yb + 12, n, 13.5, weight=600 if n == "Pyroclast" else 400)
+                b.text(100, yb + 12, w, 12.5, True)
+                b.o.append(f'<path d="M{x0} {yb}h{l - 4:.1f}a4 4 0 0 1 4 4v7a4 4 0 0 1 -4 4h-{l - 4:.1f}z" fill="{b.m["c"][c]}"/>')
+                b.text(x0 + l + 8, yb + 12, f"{s['kl']:.4f}", 13, weight=600 if n == "Pyroclast" else 400)
+            if q == "4bit": b.o.append(f'<path d="M{x0 + floor["kl"] * scale:.1f} {y + 8}V{y + 16 + len(rows) * 26}" stroke="{b.m["ink"]}" stroke-dasharray="4 3"/>')
+        b.text(24, H - 16, "Dashed line: the full-precision calculation against itself, with another block size.", 12.5, True)
+        b.save(f"quality-{mode}", H, label)
+    o, sign = [], lambda v: f"{v:+.4f}".replace("-", "\u2212")
+    for q, rows in got.items():
+        o += [f"**{q[0]}-bit file ({'UD-Q4_K_XL' if q == '4bit' else 'UD-Q8_K_XL'})**", "", "| Engine | | Distance | Same most likely token | Prediction of the real next token |", "| --- | --- | ---: | ---: | ---: |"]
+        o += [f"| {n} | {w} | {s['kl']:.4f} \u00b1 {s['klerr']:.4f} | {s['same']:,} of {s['n']:,} ({s['same'] / s['n']:.1%}) | {sign(s['worse'])} \u00b1 {s['worseerr']:.4f} |" for n, w, _, s in rows]
+        if q == "4bit": o.append(f"| *Full precision* | *another block size* | *{floor['kl']:.4f} \u00b1 {floor['klerr']:.4f}* | *{floor['same']:,} of {floor['n']:,} ({floor['same'] / floor['n']:.1%})* | *{sign(floor['worse'])} \u00b1 {floor['worseerr']:.4f}* |")
+        o.append("")
+    fill("docs/QUALITY.md", "quality", "\n".join(o))
+    print("\n".join(o))
+
+
 OUT.mkdir(exist_ok=True)
 flow()
 median = statistics.median
@@ -330,6 +385,7 @@ for key, m in MODELS.items():
     mine = cells[NEW].get(key) or (writing([f"{m['first']}-writing.json"]), reading([f"{m['first']}-reading.json"]))
     done[key] = compare(key, [mine[0], *(writing([f]) for _, f in m["writing"])], [mine[1], *(reading([f]) for _, f in m["reading"])])
 overview(done)
+quality()
 hero([(m["banner"], f"{done[k]['write'][0]:.0f}", f"{done[k]['peak']:,.0f}", f"{done[k]['first'][0]:.0f}") for k, m in MODELS.items() if m["banner"]])
 fill("docs/BENCHMARKS.md", "summary", "\n".join(["| Model | Against | Writes | Speedup | Reads up to | Speedup, 2K to 32K prompts | First token |", "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
      + [f"| [{m['title']}](benchmarks/{m['page']}.md) | {m['rival']} | {d['write'][0]:.0f} tok/s | {d['write'][0] / d['write'][1]:.2f}x | {d['peak']:,.0f} tok/s | {d['span']} | {d['first'][0]:.0f} ms, instead of {d['first'][1]:.0f} |" for (k, m), d in zip(MODELS.items(), done.values())]))

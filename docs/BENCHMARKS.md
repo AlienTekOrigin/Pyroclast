@@ -22,6 +22,7 @@ a run behind it does not go in this file or in the README.
 <!-- end of summary -->
 
 **Every task and prompt length:** [NemoChonk](benchmarks/nemochonk.md) · [Qwen4](benchmarks/qwen4.md) · [Muse Glimmer](benchmarks/muse.md)<br>
+**Quality:** [against Avalon and Strata](QUALITY.md)<br>
 **Over time:** [from version to version](benchmarks/versions.md) · [older runs](benchmarks/older-runs.md)
 
 ## How the comparison was made

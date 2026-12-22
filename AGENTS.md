@@ -9,7 +9,7 @@ See [README.md](README.md) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 Layout:
 
 - `src/main.rs` commands: `serve`, `chat`, `bench`, `logits`, `check`, `same`, `tune`, `profile`,
-  `tokens`, `see`, `probe`, `prompt`, `gdn-test`, `attn-test`, `tiles-test`, `nv-test`, `kv-test`
+  `tokens`, `see`, `probe`, `prompt`, `gdn-test`, `attn-test`, `tiles-test`, `nv-test`, `kv-test`, `iq-test`
 - `src/engine.rs` the engine (prefill/decode, expert cache, draft guessing), shared by NemoChonk and Qwen4: it is included by
   `src/nemochonk/mod.rs` and `src/qwen4/mod.rs`. Each of these folders holds what is the model's own: `model.rs` shapes and weight
   loading, `graph.rs` what a pass launches on the GPU, `experts.rs` the experts on the CPU, their maths
@@ -19,6 +19,10 @@ Layout:
 - `src/qwen4/nv.rs` Qwen4 files with NVFP4 experts (made for the Ember engine: experts NVFP4, word table FP8, the rest Q8_0). Their word
   table takes 19.6 GiB of RAM, so with 32 GB most of their experts live in VRAM alone (`src/store.rs`): they are loaded like any others.
   `src/qwen4/kvq.rs` keys and values of the context in 8 or 4 bits (`--kv int8|nvfp4|q4_0`), the same rounding as the kernels, and its tests
+- `src/qwen4/iq.rs` Qwen4 files with experts in i-quants (GSQ-RCO: IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS or IQ3_S, another in every block; the large
+  projections in Q4_K, Q5_K, Q6_K or IQ4_XS, the words bf16, the draft head inside, the word table for the layers 4 bits or bf16). Every expert takes
+  the same 3.625 bits per weight, whatever its type was, and nothing is rounded but the draft head's experts. `src/qwen4/grids.rs` their codebooks
+  (ggml's, MIT), which `build.rs` also writes into `grids.h` for the kernels
 - `src/rows.rs` rows of a table that stays on the SSD: Qwen4's n-gram table when RAM is short (`table_on_disk` in `main.rs`, `Near` in `src/qwen4/graph.rs`,
   kernels `d_ple_here` and `p_ple_here`). The CPU finds the rows (`rows_of` must do what `ple_row` does: `table-test` compares them)
 - Experts outside VRAM, where few fit (`Options::belt`, chosen in `Engine::new`): `swap_in` keeps several batches of swaps on their way, and `d_route_share` gives the
@@ -28,8 +32,8 @@ Layout:
 - `src/server.rs` OpenAI-compatible HTTP server (`/v1/chat/completions`, `/health`, `/stats`, `/props`);
   `src/prompt.rs` chat layout and tool calls; `src/tok.rs` tokenizer; `src/json.rs` JSON
 - `src/grammar.rs` answers that must be JSON (schema to byte rules); `src/picture.rs` pictures: opening, cutting up, the picture reader
-- `kernels/nemochonk.cpp`, `kernels/qwen4.cpp` (sharing `gemv.h`, `gemm.h`, `tiles.h`, `sample.h`; compiled three times: 8-bit files, `-DK4`
-  4-bit files, `-DNV4` NVFP4 files), `kernels/probe.cpp` HIP kernels, compiled by `build.rs` with the ROCm 10.2 in `..\rocm-10.2`
+- `kernels/nemochonk.cpp`, `kernels/qwen4.cpp` (sharing `gemv.h`, `gemm.h`, `tiles.h`, `sample.h`; compiled four times: 8-bit files, `-DK4`
+  4-bit files, `-DNV4` NVFP4 files, `-DIQ` files with i-quants), `kernels/probe.cpp` HIP kernels, compiled by `build.rs` with the ROCm 10.2 in `..\rocm-10.2`
   (override with `PYROCLAST_ROCM`) once per chip: RDNA 2 (gfx1030 to 1032), 3 (gfx1100 to 1103), 3.5 (gfx1150 to 1153), 4 (gfx1200, 1201).
   `src/hip.rs` picks the card and its code. What differs on RDNA 4 is behind `RDNA4` in `kernels/prelude.h`,
   what replaces the matrix units on RDNA 2 behind `RDNA2` (`mmuls`)
@@ -55,6 +59,9 @@ Rules of the road:
 - NVFP4 files and the 8- and 4-bit KV were tested on one Linux PC only (RX 7900 XTX, Ryzen 9 7950X3D, 32 GB RAM, ROCm 10.1), with one model
   (a Qwen4 35B-A3B finetune), not on Windows: see `docs/bench-results/2026-12-22-nvfp4-kv-on-main`, and `2026-12-21-nvfp4-kv4` for what 8 and
   4 bits cost. There the longest chat depends on `--chunk`: smaller chunks leave more VRAM for the context.
+- Files with i-quants (GSQ-RCO) were tested on that Linux PC only, with two models, not on Windows: see `docs/bench-results/2026-12-22-iquants-on-main`.
+  Their readers must give the weights gguf-py gives (`iq::tests::real_files` with `tools/gguf_weights.py`), their kernels what `iq.rs` computes
+  (`iq-test`). A kernel must never spread the bits of a codebook entry with a product: its copies overlap and carry (`iq_two`, `iq_three`).
 - Only the RX 7900 XTX is tested here, and an RX 6800 XT by its owner. Never claim that another card works, or how fast it is, without a run on that card.
 - RDNA 2 and RDNA 4 changes must not touch RDNA 3: compare the disassembly of the gfx1100 code object before and after.
   Test RDNA 4 code with `--features as-rdna4`: logits must be bit-identical to the normal build's.
@@ -69,6 +76,11 @@ Rules of the road:
   imitates a lower page-lock limit. The draft head's experts can fill every slot that may give way, so `idlest` takes them last.
 - With the table on the SSD the CPU waits for the rows before it launches the kernel that needs them. Never let a kernel wait for a drive: Windows kills one that
   takes too long, and the driver with it. That is also why single tokens are not queued ahead there (`step_by_step`).
+- How the rows of a table are read outside Windows was measured on that Linux PC, with one drive (Crucial T500), not guessed: rows asked for in sorted
+  order come at 29 to 88% of the speed (hence strides, `far`), one read of two pages slows the drive's other answers down (hence two reads), 128
+  threads read 30% more than 64, and a drive that has rested for seconds reads its next 65,536 rows at 44 to 66% of the speed (hence a row a second, and
+  many at the start; while an answer is written a row every 0.5 ms, `awake`). `rows::tests::drive` says what a drive does: run it before and after
+  changing any of this. The Windows reader is as it was: nobody has measured these things there.
 - Never open a model file without `open_raw`: as long as Windows has pages of it in its cache, unbuffered reads of it are done one after another (10,000 instead
   of 700,000 per second).
 - `same` prints a fingerprint of every text. To compare two builds give both `--text FILE`: the built-in sample is made of source files, so every

@@ -33,7 +33,7 @@ model it supports. Chat apps and coding tools connect to it as they would to Ope
 | **[Qwen4 35B-A3B, 4-bit](docs/MODELS.md#qwen4-35b-a3b)** | 34 GiB | 34 GiB of RAM, or 32 GB and an SSD | 524,288 tokens | `--model qwen4-4bit` |
 | **[Qwen4 35B-A3B, 8-bit](docs/MODELS.md#qwen4-35b-a3b)** | 58 GiB | 53 GiB of RAM | 524,288 tokens | `--model qwen4` |
 | **[Muse Glimmer 1.5 30B](docs/MODELS.md#muse-glimmer-15-30b)** 🆕 | 19 GiB | a 24 GB card | 80,000 tokens or more | `--model muse` |
-| **[Muse Glimmer 1.5 30B, INT4](docs/MODELS.md#the-int4-files)** 🆕 | 15 GiB | a 24 GB card, or 20 GB (simulated) | 378,880 tokens, about 56,000 with 20 GB | `--model FOLDER` |
+| **[Muse Glimmer 1.5 30B, INT4](docs/MODELS.md#the-int4-files)** 🆕 | 15 GiB | a 24 GB card, or 20 GB (simulated) | 378,880 tokens, about 56,000 with 20 GB | `--model muse-int4` |
 
 All of them read pictures, call tools, answer in JSON and think before they answer, if you want. Only these files work;
 [the models page](docs/MODELS.md) has the download commands.

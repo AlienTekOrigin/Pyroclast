@@ -2,6 +2,10 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## Unreleased
+
+- `--model muse-int4` starts the INT4 files of Muse Glimmer from `models\Muse-Glimmer-1.5-30B-INT4`, also in `pyroclast.ps1`.
+
 ## 0.4.2 - 2026-12-22
 
 By [noctrex](https://github.com/noctrex) (#36, asked for in #35).

@@ -24,6 +24,7 @@ const KV_BLOCK: usize = 8 * KV_POS * 1280;
 /// Bytes of a block of 4096 positions of context. Keys and values at 4 bits are Qwen4's alone.
 fn kv_block(kv: Kv) -> Result<usize, String> { if kv == Kv::F16 { Ok(KV_BLOCK) } else { Err(format!("--kv {}: NemoChonk keeps its keys and values as f16 only", kv.name())) } }
 const TOPN: usize = 2048;
+const SHARES: bool = false; // no kernels for it
 const VT: usize = 8; // most tokens in one decode pass: one real token and the guesses
 const DRAFTS: usize = 3; // guesses in a row from the draft head; text that was seen before may fill the whole pass
 const RING: usize = 9; // recurrent states: one before and one after every token of a pass; kernels know this number too
@@ -330,6 +331,7 @@ impl Scratch {
 struct Near;
 impl Near { fn new(_: &Model, _: usize) -> Near { Near } }
 impl Engine {
+    fn share_test(&self) -> Result<String, String> { Err("this model has no kernels that read experts from RAM".into()) }
     fn step_by_step(&self) -> bool { false }
     fn soon(&mut self, _: &[u32]) {}
     fn now(&mut self, _: &[u32]) {}

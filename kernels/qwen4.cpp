@@ -1175,8 +1175,62 @@ KERNEL WG(32) void d_route(RouteArgs a) {
     barrier();
     if (lane == 0) host_store(&mail->seq, a.seq);
 }
+// The same where the GPU takes some of a token's experts outside VRAM itself and reads them from page-locked RAM while the CPU works on the
+// others. The table has -2 - place for an expert at that place there, -1 for one the GPU cannot read. It takes the likeliest first,
+// as long as it is done with one more before the CPU would be done without it. Every token for itself: GPU and CPU round differently,
+// and a token's result must not depend on which others are in the pass.
+#define FROM_RAM (1 << 30)
+struct RouteShareArgs : RouteArgs { f32 cpu, gpu, begin; };
+KERNEL WG(32) void d_route_share(RouteShareArgs a) {
+    const int lane = tid(), t = gid();
+    const f32* x = a.x + t * H;
+    Mail* mail = (Mail*)(a.mail + t * 16384);
+    Route* route = a.route + t;
+    u32 ids[KX]; f32 wts[KX];
+    topk8(a.logits + t * EXPERTS, ids, wts);
+    u32 cold = 0;
+    i32 slots[KX];
+#pragma unroll
+    for (int k = 0; k < KX; ++k) { slots[k] = a.table[ids[k]]; cold += slots[k] < 0; }
+    u32 can = 0, take = 0;
+#pragma unroll
+    for (int k = 0; k < KX; ++k) can += slots[k] < -1;
+#pragma unroll
+    for (int k = 0; k < KX; ++k) if (take < can && a.begin + a.gpu * (f32)(take + 1) <= a.cpu * (f32)(cold - take)) ++take;
+    cold -= take;
+#pragma unroll
+    for (int k = 0; k < KX; ++k) if (take && slots[k] < -1) { slots[k] = FROM_RAM | (-2 - slots[k]); --take; }
+    if (cold)
+#pragma unroll 1
+        for (int b = 0; b < 4; ++b) {
+            f32x4 v[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] = ((const f32x4*)(x + b * 512 + lane * 16))[i];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) mail->x[b * 512 + lane * 16 + i * 4 + j] = v[i][j];
+        }
+    if (lane < KX) {
+        u32 id = 0; f32 wt = 0; i32 sl = 0;
+#pragma unroll
+        for (int k = 0; k < KX; ++k) if (k == lane) { id = ids[k]; wt = wts[k]; sl = slots[k]; }
+        route->ids[lane] = mail->ids[lane] = id;
+        route->wts[lane] = mail->wts[lane] = wt;
+        route->slots[lane] = mail->slots[lane] = sl;
+    }
+    if (lane == 0) { route->n_cold = cold; mail->n_cold = cold; mail->batch = a.batch; }
+    __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "");
+    barrier();
+    if (lane == 0) host_store(&mail->seq, a.seq);
+}
 // The resident experts' first halves: expert e = token * 8 + rank, input x[token], output ey[e].
 struct FfnArgs { const u8* arena; const Route* route; const f32* x; f32* ey; const u8* sh; const f32* sy; const f32* sg; f32* us; f32* part; f32 scale; i32 kind; };
+// The same with the RAM that has the experts the GPU takes over from the CPU.
+struct FfnBothArgs : FfnArgs { const u8* ram; };
+// Where an expert's weights are: in its slot in VRAM, or at its place in RAM.
+DEV const u8* weights(const FfnBothArgs& a, i32 slot) { return slot & FROM_RAM ? a.ram + (u64)(slot & ~FROM_RAM) * SLOT_BYTES : a.arena + (u64)slot * SLOT_BYTES; }
+#define WEIGHTS(p, more) const u8* p; if constexpr (sizeof(a) == sizeof(FfnArgs)) p = a.arena + (u64)slot * SLOT_BYTES more; else p = weights(a, slot) more
 KERNEL WG(256) void d_ffn1(FfnArgs a) {
     const int g = gid(), l = tid(), e = g >> 4, q = g & 15, t = e / KX;
     const i32 slot = a.route[t].slots[e % KX];
@@ -1196,8 +1250,27 @@ KERNEL WG(256) void d_ffn1(FfnArgs a) {
 #endif
 #endif
 }
+KERNEL WG(256) void d_ffn1_both(FfnBothArgs a) {
+    const int g = gid(), l = tid(), e = g >> 4, q = g & 15, t = e / KX;
+    const i32 slot = a.route[t].slots[e % KX];
+    if (slot < 0) return;
+    const u8* p = weights(a, slot);
+#ifdef NV4
+    const f32* f = (const f32*)(p + NV_FACTORS);
+    const f32 fg = f[0], fu = f[1];
+    tilen<H, 8, X1>(p, a.x + t * H, q * 64, [&](auto sum) { if (l < 32) a.ey[e * XM + q * 32 + l] = silu(sum(l) * fg) * (sum(32 + l) * fu); });
+#else
+    const auto out = [&](auto sum) { if (l < 32) a.ey[e * XM + q * 32 + l] = silu(sum(l)) * sum(32 + l); };
+#ifdef K4
+    if (a.kind & 1) tilek<5, H, 8, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
+    else tilek<4, H, 8, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
+#else
+    tilev<H, 8>(p, p + X1, a.x + t * H, q * 64, out);
+#endif
+#endif
+}
 // The second halves, the shared expert's included.
-template <int T> DEV void ffn2(const FfnArgs& a) {
+template <int T, class Args> DEV void ffn2(const Args& a) {
     const int g = gid(), l = tid();
     if (g < 32) {
         mulv<SHARED, T, 4, 4, 8>(a.sy, XM, [&](int q) { return shared_row(a.sh, H, XM, g * 64 + q); }, [&](auto sum) {
@@ -1210,24 +1283,25 @@ template <int T> DEV void ffn2(const FfnArgs& a) {
     const i32 slot = a.route[e / KX].slots[e % KX];
     if (slot < 0) return;
 #ifdef NV4
-    const u8* nv = a.arena + (u64)slot * SLOT_BYTES;
+    WEIGHTS(nv, );
     const f32 fd = ((const f32*)(nv + NV_FACTORS))[2];
     tilen<XM, 4, X2>(nv + NV_DOWN, a.ey + e * XM, q * 64, [&](auto sum) { if (l < 64) a.part[(i64)e * H + q * 64 + l] = sum(l) * fd; });
 #else
     const auto out = [&](auto sum) { if (l < 64) a.part[(i64)e * H + q * 64 + l] = sum(l); };
 #ifdef K4
-    const u8* p = a.arena + (u64)slot * SLOT_BYTES;
+    WEIGHTS(p, );
     if (a.kind & 2) tilek<6, XM, 4, X2>(p, a.ey + e * XM, q * 64, out);
     else tilek<5, XM, 4, X2>(p, a.ey + e * XM, q * 64, out);
 #else
-    const u8* p = a.arena + (u64)slot * SLOT_BYTES + X1 + X1S;
+    WEIGHTS(p, + X1 + X1S);
     tilev<XM, 4>(p, p + X2, a.ey + e * XM, q * 64, out);
 #endif
 #endif
 }
 #define FFN(T)                                                     \
     KERNEL WG(64) void d_ffn_a_t##T(FfnAArgs a) { ffn_a<T>(a); }   \
-    KERNEL WG(128) void d_ffn2_t##T(FfnArgs a) { ffn2<T>(a); }
+    KERNEL WG(128) void d_ffn2_t##T(FfnArgs a) { ffn2<T>(a); } \
+    KERNEL WG(128) void d_ffn2_both_t##T(FfnBothArgs a) { ffn2<T>(a); }
 PER_T(FFN)
 
 // ================================================================ prompts: matrix times matrix

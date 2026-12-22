@@ -226,6 +226,12 @@ pub fn host_register(p: *mut u8, n: usize) -> Result<Ptr, String> {
     try_ck(unsafe { (api().hipHostGetDevicePointer)(&mut d, p as H, 0) }, "hipHostGetDevicePointer")?;
     Ok(d as Ptr)
 }
+/// The address under which the GPU sees page-locked RAM.
+pub fn device_ptr(p: *const u8) -> Result<Ptr, String> {
+    let mut d: H = std::ptr::null_mut();
+    try_ck(unsafe { (api().hipHostGetDevicePointer)(&mut d, p as H, 0) }, "hipHostGetDevicePointer")?;
+    Ok(d as Ptr)
+}
 pub fn host_unregister(p: *mut u8) { ck(unsafe { (api().hipHostUnregister)(p as H) }, "hipHostUnregister"); }
 
 /// The way into VRAM for RAM that Windows did not let us page-lock: piece by piece through a small page-locked ring.

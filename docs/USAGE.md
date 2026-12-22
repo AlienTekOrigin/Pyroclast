@@ -69,12 +69,15 @@ The `context` of Muse Glimmer depends on what else uses the graphics card. Pyroc
 | `--ctx` | 524288 | longest chat, in tokens. Muse: at most what fits on the card |
 | `--reserve` | 4 or more; Muse 3 or more; less on cards under 20 GB | GiB of graphics memory left for Windows and other programs |
 | `--gpu` | the largest supported card | which graphics card to use, by number |
+| `--prefill-cpu-cost` | 1 | how expensive the processor's part of reading a prompt is taken to be. Higher: the graphics card fetches more of the missing experts instead. On a Ryzen 9 9950X3D the default is the fastest; limited to 8 cores with AVX2, higher values help from about 4K tokens on and slow shorter prompts down. Not for Muse |
+| `--prefill-cpu-cost-1k` | off | the same per 1,024 new tokens, at most `--prefill-cpu-cost`: with 64 and 4 it is 4 up to 1K tokens, 16 at 4K and 64 from 16K on |
 | `--threads` | the processor's cores, at most 16 | processor threads for the experts |
 | `--simd` | the best there is | `avx2` or `avx512`: instructions for the experts on the processor |
 | `--card` | all there is | use no more graphics memory than a card with this many GiB has |
 | `--park` | 8 | GiB of RAM for keeping other chats ready (0 = off) |
 | `--ram` | what is free | GiB of RAM Pyroclast may use. If the experts do not fit, some are kept in graphics memory only |
 | `--port` | 8083,8082 | ports to listen on |
+| `--bind` | 127.0.0.1 | address to listen on. `0.0.0.0` opens Pyroclast to your network: **every device there can use it, without password or encryption** |
 | `--tailscale` | off | `on`: learn this PC's name from Tailscale at the start, so that `tailscale serve --bg 8083`, which you run yourself, can pass requests on. Everyone your tailnet lets in can then use the model |
 | `--hosts` | none | names under which a proxy on this PC, such as llama-swap, is reached, separated by commas. Not needed for `localhost` and plain addresses, except if a web page served by the proxy is to use Pyroclast |
 | `--model` | nemochonk | `nemochonk`, `qwen4` (8-bit), `qwen4-4bit`, `muse`, or a model folder |
@@ -85,7 +88,8 @@ The `context` of Muse Glimmer depends on what else uses the graphics card. Pyroc
 
 ## API
 
-`POST /v1/chat/completions`, streaming or not. Also `/v1/models`, `/health`, `/stats` and `/props`. While the model loads, `/health` answers with
+`POST /v1/chat/completions`, streaming or not. Also `/v1/models`, `/health`, `/stats`, `/status` (busy or not, sizes of the last request), `/metrics` (counters
+for Prometheus, named as in llama.cpp) and `/props`. While the model loads, `/health` answers with
 code 503 and `"status":"loading"`; chat requests wait until it is ready.
 
 | Setting | Notes |

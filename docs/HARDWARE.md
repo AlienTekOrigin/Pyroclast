@@ -4,7 +4,7 @@
 
 [Graphics cards](#graphics-cards) · [Graphics memory](#how-much-graphics-memory) · [RAM and system](#ram-and-system) · [Processors](#processors)
 
-Pyroclast was built on one PC with Windows, and [tanc](https://github.com/tanc) has tested it on a second one with Linux. The further yours is from these, the less certain it is to work.
+Pyroclast was built on one PC with Windows and has been tested on [two with Linux](LINUX-PORT.md). The further yours is from these, the less certain it is to work.
 
 ## Graphics cards
 
@@ -55,8 +55,8 @@ These are three short rounds each, not the BetterBench runs. With 8 GB it only s
 | | Tested | Others |
 | --- | --- | --- |
 | **RAM** | 96 GB | NemoChonk takes 47 GiB, Qwen4 34 GiB in 4 bits and 53 GiB in 8 bits, parked chats up to 8 GiB more (`--park`). Muse Glimmer needs RAM only for parked chats and its picture reader (3.6 GiB). Qwen4 with 64 GB is untested; the 8-bit file will be very tight there. With 64 GB Windows lets a program lock less RAM; Pyroclast then locks what it may. With NemoChonk that is [tested with the limit lowered](bench-results/2026-12-20-page-lock-limit/README.md), not on a PC with 64 GB. If RAM is short, some experts are kept in graphics memory only: Qwen4 in 4 bits then runs with 32 GB of RAM and a 20 GB card (tried by blocking the rest of the test PC's RAM), with up to 32K tokens of context and slower writing. |
-| **System** | Windows 11 | **Linux works too:** ported and tested by [tanc](https://github.com/tanc) on Fedora, with NemoChonk. See [Pyroclast on Linux](LINUX-PORT.md). Qwen4 and Muse Glimmer have not been tried there yet. macOS: no. |
-| **GPU software** | ROCm 10.2 for Windows | On Linux ROCm 10.2, an earlier version of the port also with 7.10. Other versions are untested. |
+| **System** | Windows 11 | **Linux works too:** ported and tested by [tanc](https://github.com/tanc) on Fedora with NemoChonk, and by [tuukka-miettinen](https://github.com/tuukka-miettinen) on Ubuntu with NemoChonk and both Qwen4 files. See [Pyroclast on Linux](LINUX-PORT.md). Muse Glimmer has not been tried there yet. macOS: no. |
+| **GPU software** | ROCm 10.2 for Windows | On Linux ROCm 10.2 and HIP 7.1, an earlier version of the port also with ROCm 7.10. Other versions are untested. |
 
 ## Processors
 
@@ -64,6 +64,7 @@ These are three short rounds each, not the BetterBench runs. With 8 GB it only s
 | --- | --- | --- |
 | ✅ | **Ryzen 9 9950X3D** | AVX-512, and AVX2 with AVX-512 switched off |
 | ✅ | **Ryzen 9 5950X**, on Linux, tested by [tanc](https://github.com/tanc) | AVX2 |
+| ✅ | **Ryzen 7 5700X**, on [Linux](LINUX-PORT.md#ryzen-7-5700x-on-ubuntu), tested by [tuukka-miettinen](https://github.com/tuukka-miettinen) | AVX2 |
 | 🟡 | Ryzen 7000, 8000G and 9000, Ryzen AI 300, Threadripper 7000 and 9000 | AVX-512 |
 | 🟡 | Intel Core of the 11th generation, Core X from the 7000 series on, Xeon Scalable | AVX-512 |
 | 🟡 | Other Ryzen 1000 to 5000, Threadripper 1000 to 5000 | AVX2 |

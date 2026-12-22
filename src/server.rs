@@ -31,8 +31,9 @@ pub struct Shared {
     decoding: AtomicUsize,
     tokens: AtomicU64,
     pp_tokens: AtomicU64,
-    pp_ms: AtomicU64,
-    tg_ms: AtomicU64,
+    pp_us: AtomicU64,
+    tg_tokens: AtomicU64,
+    tg_us: AtomicU64,
     cached: AtomicU64,
     last_prompt: AtomicU64,
     last_gen: AtomicU64,
@@ -76,10 +77,11 @@ pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job> }
 impl Server {
     /// Takes the ports. Requests that come in while the model is loading wait for it.
     pub fn open(ports: &[u16], family: Family, name: String, hosts: Vec<String>, https_host: Option<String>, bind: &str) -> Result<Server, String> {
-        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_ms: AtomicU64::new(0), tg_ms: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind(family)), name, album: Album::default(), words: OnceLock::new(), hosts, https_host });
+        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind(family)), name, album: Album::default(), words: OnceLock::new(), hosts, https_host });
         let (tx, jobs) = channel();
-        // By default this PC only: nothing is reachable from the network. --bind lifts that.
+        // By default this PC only: nothing is reachable from the network. --bind lifts that, and there is no password.
         let ip: std::net::IpAddr = bind.parse().map_err(|e| format!("bind {bind}: {e}"))?;
+        if !ip.is_loopback() { eprintln!("  warning: --bind {ip}: every device that reaches this address can use the model and read its answers; there is no password and no encryption"); }
         let open = ports.iter().map(|&p| TcpListener::bind((ip, p)).map_err(|e| format!("port {p}: {e}"))).collect::<Result<Vec<_>, _>>()?;
         for l in open {
             let (shared, tx) = (shared.clone(), tx.clone());
@@ -142,8 +144,9 @@ impl Server {
             let r = Report { finish, prompt: job.ids.len(), cached, written: n, drafted: s.guesses.saturating_sub(before.guesses) as usize, accepted: s.right.saturating_sub(before.right) as usize, read_ms, write_ms: first.elapsed().as_secs_f64() * 1000.0 };
             *self.shared.last.lock().unwrap() = r.timings();
             self.shared.pp_tokens.fetch_add((r.prompt - r.cached) as u64, Relaxed);
-            self.shared.pp_ms.fetch_add(r.read_ms as u64, Relaxed);
-            self.shared.tg_ms.fetch_add(r.write_ms as u64, Relaxed);
+            self.shared.pp_us.fetch_add((r.read_ms * 1000.0) as u64, Relaxed);
+            self.shared.tg_tokens.fetch_add(r.written as u64, Relaxed); // together with their time, or a rate made of both would jump
+            self.shared.tg_us.fetch_add((r.write_ms * 1000.0) as u64, Relaxed);
             self.shared.cached.fetch_add(r.cached as u64, Relaxed);
             self.shared.last_prompt.store((r.prompt - r.cached) as u64, Relaxed);
             self.shared.last_gen.store(r.written as u64, Relaxed);
@@ -271,17 +274,16 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
                 // Strata-shaped liveness+activity for watchers like the hub tracker: busy/phase plus the last request sizes.
                 let (act, dec) = (sh.active.load(SeqCst), sh.decoding.load(SeqCst));
                 let phase = if dec > 0 { "decode" } else if act > 0 { "prefill" } else { "idle" };
-                let b = format!("{{\"busy\":{},\"queued\":{},\"phase\":\"{phase}\",\"prompt_tokens\":{},\"generated\":{},\"model\":\"{}\"",
+                let b = format!("{{\"busy\":{},\"queued\":{},\"phase\":\"{phase}\",\"prompt_tokens\":{},\"generated\":{},\"model\":\"{}\"}}",
                     act > 0, act.saturating_sub(1), sh.last_prompt.load(SeqCst), sh.last_gen.load(SeqCst), model(sh).0);
-                let b = format!("{b}}}");
                 reply(&mut s, Some(&rq), 200, &b)?
             }
             ("GET", "/metrics") => {
                 // Prometheus text under the llama.cpp counter names: the hub tracker turns deltas into pp/tg rates.
-                let (pp_t, pp_ms, tg_ms, ca, tk, act) = (sh.pp_tokens.load(SeqCst), sh.pp_ms.load(SeqCst), sh.tg_ms.load(SeqCst), sh.cached.load(SeqCst), sh.tokens.load(SeqCst), sh.active.load(SeqCst));
-                let b = format!("# HELP llamacpp:prompt_tokens_total Prompt tokens processed.\n# TYPE llamacpp:prompt_tokens_total counter\nllamacpp:prompt_tokens_total {pp_t}\n# HELP llamacpp:prompt_seconds_total Seconds spent processing prompts.\n# TYPE llamacpp:prompt_seconds_total counter\nllamacpp:prompt_seconds_total {:.3}\n# HELP llamacpp:tokens_predicted_total Tokens generated.\n# TYPE llamacpp:tokens_predicted_total counter\nllamacpp:tokens_predicted_total {tk}\n# HELP llamacpp:tokens_predicted_seconds_total Seconds spent generating.\n# TYPE llamacpp:tokens_predicted_seconds_total counter\nllamacpp:tokens_predicted_seconds_total {:.3}\n# HELP llamacpp:prompt_tokens_cached_total Prompt tokens served from cache.\n# TYPE llamacpp:prompt_tokens_cached_total counter\nllamacpp:prompt_tokens_cached_total {ca}\n# HELP llamacpp:requests_processing Requests in flight.\n# TYPE llamacpp:requests_processing gauge\nllamacpp:requests_processing {act}\n", pp_ms as f64 / 1000.0, tg_ms as f64 / 1000.0);
+                let (pp_t, pp_us, tg_us, ca, tk, act) = (sh.pp_tokens.load(SeqCst), sh.pp_us.load(SeqCst), sh.tg_us.load(SeqCst), sh.cached.load(SeqCst), sh.tg_tokens.load(SeqCst), sh.active.load(SeqCst));
+                let b = format!("# HELP llamacpp:prompt_tokens_total Prompt tokens processed.\n# TYPE llamacpp:prompt_tokens_total counter\nllamacpp:prompt_tokens_total {pp_t}\n# HELP llamacpp:prompt_seconds_total Seconds spent processing prompts.\n# TYPE llamacpp:prompt_seconds_total counter\nllamacpp:prompt_seconds_total {:.3}\n# HELP llamacpp:tokens_predicted_total Tokens generated.\n# TYPE llamacpp:tokens_predicted_total counter\nllamacpp:tokens_predicted_total {tk}\n# HELP llamacpp:tokens_predicted_seconds_total Seconds spent generating.\n# TYPE llamacpp:tokens_predicted_seconds_total counter\nllamacpp:tokens_predicted_seconds_total {:.3}\n# HELP llamacpp:prompt_tokens_cached_total Prompt tokens served from cache.\n# TYPE llamacpp:prompt_tokens_cached_total counter\nllamacpp:prompt_tokens_cached_total {ca}\n# HELP llamacpp:requests_processing Requests in flight.\n# TYPE llamacpp:requests_processing gauge\nllamacpp:requests_processing {act}\n", pp_us as f64 / 1e6, tg_us as f64 / 1e6);
                 let keep = rq.keep;
-                s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.5\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{b}", b.len(), if keep { "keep-alive" } else { "close" }).as_bytes())?
+                s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{b}", b.len(), if keep { "keep-alive" } else { "close" }).as_bytes())?
             }
             ("GET", "/models") => {
                 let ctx = sh.ready.get().map_or(0, |x| x.1);

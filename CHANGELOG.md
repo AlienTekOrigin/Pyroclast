@@ -6,12 +6,14 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
 
 - New model: Muse Glimmer 1.5 30B (Q4_K_M), with its DFlash2 draft model, tools, JSON, thinking and pictures. It needs a card with 24 GB. Start it with
   `--model muse`. [Benchmarks](docs/benchmarks/muse.md).
-- The start page is much shorter. The details have pages of their own in `docs`.
-- New model: Muse Glimmer 1.5 30B (Q4_K_M), with its DFlash2 draft model, tools, JSON, thinking and pictures. It needs a card with 24 GB. Start it with
-  `--model muse`. [Benchmarks](docs/benchmarks/muse.md).
-- The start page is much shorter. The details have pages of their own in `docs`.
-- New model: Muse Glimmer 1.5 30B (Q4_K_M), with its DFlash2 draft model, tools, JSON, thinking and pictures. It needs a card with 24 GB. Start it with
-  `--model muse`. [Benchmarks](docs/benchmarks/muse.md).
+- NemoChonk could read prompts wrongly when built with another compiler than ROCm 10.2's, such as LLVM 21: in the last, incomplete group of 16 earlier
+  tokens. `tiles-test` finds it. Builds with ROCm 10.2 were not affected. By tuukka-miettinen (#15).
+- Linux: HIP events are no longer recorded again while they are pending (#19), and `PYROCLAST_HUGEPAGES=1` asks for large memory pages, which shortens the
+  start (#18). Runs with NemoChonk and Qwen4 on a Ryzen 7 5700X (#16). By tuukka-miettinen.
+- `--prefill-cpu-cost` and `--prefill-cpu-cost-1k` shift work from the processor to the graphics card while prompts are read, for PCs with a slower processor.
+  By tuukka-miettinen (#20).
+- `--bind` opens the server to the network, if you want that. `/status` and `/metrics` for dashboards. By kpolo528491 (#21).
+- `--tailscale on` finds the name under which `tailscale serve` passes requests on. By tuukka-miettinen (#17).
 - The start page is much shorter. The details have pages of their own in `docs`.
 - Qwen4 writes 3 to 5% faster, in 4 and in 8 bits: the gates of its mixers read their weights first and are split into smaller pieces. The text stays
   the same.

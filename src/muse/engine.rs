@@ -213,7 +213,7 @@ impl Engine {
         turn(0, 0, m.blocks[0].norm, false, 1, 0);
         for (i, b) in m.blocks.iter().enumerate() {
             // Queued work reaches the GPU only when it is handed over: the first blocks go at once.
-            if !prompt && matches!(i, 1 | 6 | 20) { s.record(self.ev[3]); }
+            if !prompt && matches!(i, 1 | 6 | 20) { s.hand_over(self.ev[3]); }
             self.mul(&b.qkgv, sc.x, 0, sc.y, n, 1.0, prompt);
             let (window, ring) = if full(i) { (1 << 30, self.ctx) } else { (WINDOW, self.ring) };
             let a = Attn { y: sc.y, wq: b.q_norm, wk: b.k_norm, turns: if full(i) { 0 } else { sc.turns }, k: self.kv[i].0, v: self.kv[i].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, sx: if prompt { 0 } else { sc.sx }, pos: pos as i32, window: window as i32, ring: ring as i32, t: n as i32, tree: self.tree };
@@ -315,7 +315,7 @@ impl Engine {
             s.launch(k.f_ffn, (groups(l.pair.n, 64), 1), 512, &Mul { w: l.pair.w, s: l.pair.s, x: x2, sx: 0, y: sc.mid, sy: 0, t: BLOCK as i32, k: H as i32, n: l.pair.n as i32, stride: MIDDLE as i32, scale: 1.0, parts: 1 });
             let parts = self.draft_mul(&l.down, sc.mid, sc.y, BLOCK, MIDDLE_SCALE);
             s.launch(k.f_turn, (n, 1), 256, &Mix { y: sc.y, dyns, base: l.ffn_base, h: sc.h, wx: f.d.layers.get(i + 1).map_or(f.d.norm, |l| l.norm), x: sc.x, parts });
-            if i == 0 { s.record(self.ev[2]); } // the GPU may begin
+            if i == 0 { s.hand_over(self.ev[2]); } // the GPU may begin
         }
         // without the model's scale and bend: with them, half as many guesses came true
         let h = &self.m.head;
@@ -326,7 +326,7 @@ impl Engine {
         s.launch(k.f_pick, (n - 1, 1), 256, &a);
         s.launch(k.f_score, (n - 1, 1), 256, &a);
         s.launch(k.d_flag, (1, 1), 1, &Flag { flag: p(f.flag), v: f.seq });
-        s.record(self.ev[2]);
+        s.hand_over(self.ev[2]);
     }
     /// The guesses most likely to come true, at most `deep` tokens ahead: each with the row of the pass it follows. A straight line
     /// where the draft model is sure, branches where it is not.
@@ -500,9 +500,9 @@ impl Engine {
         if logits || sample.is_some() { self.head(self.sc.x, n); }
         self.step = self.step.wrapping_add(1).max(1);
         if let Some((sp, us, adjust)) = sample { self.draw(n, sp, us, adjust); }
-        self.main.record(self.ev[3]);
+        self.main.hand_over(self.ev[3]);
         self.wrote(pos, n);
-        if self.flash.is_some() && self.opt.guess > 0 { self.remember(0, pos, n); self.main.record(self.ev[3]); }
+        if self.flash.is_some() && self.opt.guess > 0 { self.remember(0, pos, n); self.main.hand_over(self.ev[3]); }
     }
     /// Queues the draw of a token from each of the first `n` rows of logits.
     fn draw(&self, n: usize, sp: &Sampling, us: &[f32], adjust: &[usize]) {

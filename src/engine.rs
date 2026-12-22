@@ -12,7 +12,7 @@ use super::maths;
 use super::model::*;
 use crate::cpu::{self, Pool};
 use crate::grammar::Rules;
-use crate::hip::{self, Event, Ferry, Kernel, Module, Ptr, Stream};
+use crate::hip::{self, Event, Ferry, Kernel, Module, Ptr, Relay, Stream};
 use super::eyes::Eyes;
 use crate::picture::{Picture, Reader};
 use crate::run::{Options, Penalty, Sampling, Stats};
@@ -189,9 +189,7 @@ pub struct Engine {
     outs: *mut Out,
     step: u64, // decode steps ever launched
     ev: Vec<Event>,
-    #[cfg(target_os = "linux")]
-    markers: ([Event; 32], std::cell::Cell<usize>),
-    part_done: Vec<Event>,
+    part_done: Vec<Relay>,
     swap: Swap,
     swap_ev: Event,
     moving: Vec<(usize, usize)>, // expert, slot
@@ -201,10 +199,10 @@ pub struct Engine {
     refill: VecDeque<(Event, Vec<(usize, usize)>)>, // the same for batches on their way since the end of a prompt
     refill_ev: Vec<Event>,
     eager: bool, // the GPU has nothing to do: hand it the next pass in pieces
-    part_ready: Vec<Event>,
+    part_ready: Vec<Relay>,
     coming: Vec<usize>,  // the experts that are in, or on their way to, the cache's `ahead` slots
-    ahead_ready: Event,
-    ahead_done: Event,
+    ahead_ready: Relay,
+    ahead_done: Relay,
     // the inputs of a prompt's experts go to RAM (for the CPU's share) on a queue of their own: the main one goes on meanwhile
     back: Stream,
     lat_ready: Event,
@@ -330,9 +328,7 @@ impl Engine {
         let mut e = Engine {
             own, k, kt, small: sc, look: Lookup::default(), pace: [(1.0, 8.5), (1.6, 10.5)], rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)),
             svc, pool: Pool::new(opt.threads), mails: co((MOE + 1) * VT * MAIL) as _, replies: co(MOE * VT * XO * 4) as _, reply_flags: co(MOE * 64) as _, outs: co(8192) as _,
-            #[cfg(target_os = "linux")]
-            markers: (std::array::from_fn(|_| Event::new()), std::cell::Cell::new(0)),
-            step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS).map(|_| Event::new()).collect(), swap: Swap::Idle, swap_ev: Event::new(), moving: vec![], saving: vec![], leaving: VecDeque::new(), bounce: std::ptr::null_mut(), refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS).map(|_| Event::new()).collect(), coming: vec![], ahead_ready: Event::new(), ahead_done: Event::new(), back: Stream::new(), lat_ready: Event::new(), lat_copied: Event::new(),
+            step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS).map(|_| Relay::new()).collect(), swap: Swap::Idle, swap_ev: Event::new(), moving: vec![], saving: vec![], leaving: VecDeque::new(), bounce: std::ptr::null_mut(), refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS).map(|_| Relay::new()).collect(), coming: vec![], ahead_ready: Relay::new(), ahead_done: Relay::new(), back: Stream::new(), lat_ready: Event::new(), lat_copied: Event::new(),
             h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
             h_groups: co(1 << 20) as _, h_tasks: co(c * KX * 4 + 4096) as _, h_table: co(ALL * 4) as _, flag: co(4096) as _, flag_seq: 0,
             h_adjust: std::ptr::null_mut(), adjust: [0; VT], usual: 0..VOCAB as u32, pictures: vec![], eyes: None, placed: (0, 0, 0),
@@ -1204,17 +1200,7 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         self.main.launch(self.k.d_flag, (1, 1), 1, &A { flag: p(self.flag), v: self.flag_seq });
         self.flag_seq
     }
-    #[cfg(not(target_os = "linux"))]
-    fn flush(&self) { self.main.record(self.ev[7]); }
-    #[cfg(target_os = "linux")]
-    fn flush(&self) {
-        // These submission markers have no consumers. Keep them separate from the decode
-        // events so we only have to wait for a previous marker when the ring wraps.
-        let (markers, next) = &self.markers;
-        let i = next.get();
-        self.main.record(markers[i]);
-        next.set((i + 1) % markers.len());
-    }
+    fn flush(&self) { self.main.hand_over(self.ev[7]); }
     /// Before block `b` of a pass. Queued work reaches the GPU only when it is handed over: if the GPU has nothing else to do, it
     /// gets the first blocks at once instead of waiting until the last one is queued.
     fn hand_over(&self, b: usize) { if self.eager && matches!(b, 1 | 4 | 12) { self.flush(); } }
@@ -1310,9 +1296,9 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         let mut want: Vec<usize> = (lay..lay + EXPERTS).filter(|&e| c.table[e] == -1).collect();
         want.sort_by(|&a, &b| c.score(b).total_cmp(&c.score(a)));
         want.truncate(c.ahead.len());
-        self.copy.wait_event(self.ahead_done);
+        self.copy.wait_event(self.ahead_done.last());
         for (&e, &s) in want.iter().zip(&c.ahead) { self.bring(e, self.slot(s as usize)); }
-        self.copy.record(self.ahead_ready);
+        self.ahead_ready.record(&self.copy);
         self.coming = want;
     }
     /// Routed experts of one layer pass. Returns whether the CPU computed any.
@@ -1394,24 +1380,19 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         self.stamp();
         self.flush();
         if !coming.is_empty() {
-            main.wait_event(self.ahead_ready);
+            main.wait_event(self.ahead_ready.last());
             for b in w.batches.iter().filter(|b| b.part == Some(usize::MAX)) { go(b); }
             self.flush();
         }
         self.stamp();
         for (i, part) in parts.iter().enumerate() {
             let h = i % ring;
-            // On Linux finish the previous use of this staging slot before the host
-            // queues another transfer and records the same pair of events.
-            #[cfg(target_os = "linux")]
-            self.part_done[h].wait();
-            #[cfg(not(target_os = "linux"))]
-            copy.wait_event(self.part_done[h]);
+            copy.wait_event(self.part_done[h].last());
             for (j, &e) in part.iter().enumerate() { self.bring(lay + e, self.slot(c.stage[h][j] as usize)); c.staged[h][j] = (lay + e) as i32; }
-            copy.record(self.part_ready[h]);
-            main.wait_event(self.part_ready[h]);
+            self.part_ready[h].record(&copy);
+            main.wait_event(self.part_ready[h].last());
             for b in w.batches.iter().filter(|b| b.part == Some(i)) { go(b); }
-            main.record(self.part_done[h]);
+            self.part_done[h].record(&main);
         }
         // Streamed experts are in VRAM now. A busy one stays: it takes over its stage slot, and the slot of the idlest
         // resident expert becomes the new stage slot. Only the last round of the ring is still there.
@@ -1437,7 +1418,7 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
                 st.swaps += 1;
             }
         }
-        main.record(self.ahead_done);
+        self.ahead_done.record(&main);
         if mi + 1 < MOE { self.fetch_ahead(c, mi + 1); }
 
         let t2 = Instant::now();

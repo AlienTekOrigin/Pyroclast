@@ -48,7 +48,7 @@ One quick run each, so small differences mean nothing.
 
 | | Graphics card | Processor | System |
 | --- | --- | --- | --- |
-| ✅ **Tested** | RX 7900 XTX | Ryzen 9 9950X3D, Ryzen 9 5950X | Windows 11, Linux (NemoChonk only) |
+| ✅ **Tested** | RX 7900 XTX | Ryzen 9 9950X3D and 5950X, Ryzen 7 5700X | Windows 11, Linux (not Muse Glimmer yet) |
 | 🟡 **Should work** | other RX 7000 and Radeon PRO W7000 | any other with AVX2 | |
 | 🧪 **Experimental** | RX 9000, graphics inside Ryzen processors | | |
 | ❌ **No** | RX 6000 and older, NVIDIA, Intel | without AVX2, ARM | macOS |
@@ -92,9 +92,9 @@ $body = @{ messages = @(@{ role = "user"; content = "Hello! Who are you?" }) } |
 - **Speed never costs quality.** Pyroclast skips nothing and rounds nothing extra to be faster. It guesses ahead, but keeps only what the model would
   have written anyway.
 - **Long chats continue at once.** Only what is new gets read, and several chats stay ready in RAM.
-- **Private.** Only programs on your own PC can connect.
+- **Private.** Only programs on your own PC can connect, unless you [open it to your network](docs/USAGE.md#start-options).
 - **One at a time.** One model, one graphics card and one answer; further requests wait their turn.
-- **Not offered:** video, sound, embeddings, links to pictures, access from other PCs.
+- **Not offered:** video, sound, embeddings, links to pictures, passwords.
 
 ## Documentation
 
@@ -116,4 +116,4 @@ The model files have their own licenses.
 
 Thanks to Mistral AI, Qwen and Meta for the models; AtomicChat, Unsloth and nokeep labs for the GGUF files; GGZ14 for BetterBench; chaples55 for Avalon-TP
 and its published numbers; and freriadoc for Avalon. The Linux version is the work of [tanc](https://github.com/tanc);
-[noctrex](https://github.com/noctrex) and [kpolo528491](https://github.com/kpolo528491) contributed code.
+[tuukka-miettinen](https://github.com/tuukka-miettinen), [noctrex](https://github.com/noctrex) and [kpolo528491](https://github.com/kpolo528491) contributed code.

@@ -269,6 +269,20 @@ impl Event {
     pub fn wait(&self) { ck(unsafe { (api().hipEventSynchronize)(self.0) }, "hipEventSynchronize"); }
 }
 
+/// An event that is recorded again and again while others still wait for it. On Linux several take turns, so that none is recorded again
+/// while it is pending and `record` does not have to wait; on Windows it is a single one.
+pub struct Relay { events: Vec<Event>, now: Cell<usize> }
+impl Relay {
+    const TURNS: usize = if cfg!(any(target_os = "linux", feature = "as-linux")) { 16 } else { 1 };
+    pub fn new() -> Relay { Relay { events: (0..Self::TURNS).map(|_| Event::new()).collect(), now: Cell::new(0) } }
+    pub fn record(&self, s: &Stream) {
+        self.now.set((self.now.get() + 1) % Self::TURNS);
+        s.record(self.events[self.now.get()]);
+    }
+    /// The one recorded last.
+    pub fn last(&self) -> Event { self.events[self.now.get()] }
+}
+
 impl Stream {
     pub fn new() -> Stream {
         let mut s = null_mut();
@@ -280,9 +294,22 @@ impl Stream {
     pub fn record(&self, e: Event) {
         // HIP 7.1 leaves re-recording a pending event undefined. Synchronizing a
         // newly created event returns immediately.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", feature = "as-linux"))]
         e.wait();
         ck(unsafe { (api().hipEventRecord)(e.0, self.0) }, "hipEventRecord");
+    }
+    /// Hands the queued work to the GPU, by recording an event nobody waits for: `e` on Windows. On Linux one of 32 markers, so that the
+    /// wait in `record` is for the marker of 32 calls ago and not for the one just queued.
+    pub fn hand_over(&self, e: Event) {
+        #[cfg(not(any(target_os = "linux", feature = "as-linux")))]
+        self.record(e);
+        #[cfg(any(target_os = "linux", feature = "as-linux"))]
+        {
+            static MARKS: OnceLock<[Event; 32]> = OnceLock::new();
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let _ = e;
+            self.record(MARKS.get_or_init(|| std::array::from_fn(|_| Event::new()))[NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 32]);
+        }
     }
     pub fn wait_event(&self, e: Event) { ck(unsafe { (api().hipStreamWaitEvent)(self.0, e.0, 0) }, "hipStreamWaitEvent"); }
     pub fn copy_h2d(&self, dst: Ptr, src: *const u8, n: usize) { ck(unsafe { (api().hipMemcpyAsync)(dst as H, src as H, n, 1, self.0) }, "copy to GPU"); }

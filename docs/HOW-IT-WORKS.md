@@ -21,6 +21,10 @@ graphics memory that is about a third of NemoChonk's 14,336 experts, about half 
 
 5. **Pictures.** A separate network (30 layers for NemoChonk, 27 for Qwen4, 50 for Muse Glimmer) turns a picture into tokens. It borrows graphics memory only while it works.
 
+## Streamed KV for very long chats
+
+With `--kv-spill GIB`, old KV blocks move to page-locked RAM and the newest blocks stay in a VRAM window set by `--kv-window N`. The model reads the same KV bytes bit for bit, using separate streamed kernels so the normal kernels stay unchanged. Reads from spilled blocks cross PCIe directly, which makes attention over spilled history slower; fetching spilled blocks ahead is not implemented.
+
 ## Muse Glimmer: all on the graphics card
 
 Muse Glimmer is a *dense* model: every token uses all 30 billion parameters, so there are no experts to spread out. It lies in graphics memory as a whole, and

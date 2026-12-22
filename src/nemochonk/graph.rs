@@ -23,6 +23,13 @@ const SHORT: usize = 32768; // the draft head only proposes the most common toke
 const KV_BLOCK: usize = 8 * KV_POS * 1280;
 /// Bytes of a block of 4096 positions of context. Keys and values at 4 bits are Qwen4's alone.
 fn kv_block(kv: Kv) -> Result<usize, String> { if kv == Kv::F16 { Ok(KV_BLOCK) } else { Err(format!("--kv {}: NemoChonk keeps its keys and values as f16 only", kv.name())) } }
+fn kv_kv_block(kv: Kv) -> usize { if kv == Kv::F16 { KV_KV_BLOCK } else { 0 } }
+/// Streamed KV layout: the indexer keys stay in VRAM; K and V of each block live in the window ring or host spill.
+const KV_LAYERS: usize = 8;
+const KV_IDX_LAYER: usize = KV_POS * 128 * 2;
+const KV_IDX_BLOCK: usize = KV_LAYERS * KV_IDX_LAYER;
+const KV_KV_LAYER: usize = KV_POS * (2 * 256) * 2;
+const KV_KV_BLOCK: usize = KV_LAYERS * KV_KV_LAYER;
 const TOPN: usize = 2048;
 const SHARES: bool = false; // no kernels for it
 const VT: usize = 8; // most tokens in one decode pass: one real token and the guesses
@@ -49,6 +56,19 @@ const STATE: usize = 32 * (CONV + SSM);
 #[repr(C)] #[derive(Clone, Copy)] struct PMerge { wts: Ptr, on_gpu: Ptr, part: Ptr, cpu: Ptr, norm: Ptr, out: Ptr, eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PGdp { x: Ptr, c: Ptr, conv: Ptr, a: Ptr, dt: Ptr, norm: Ptr, conv_in: Ptr, conv_out: Ptr, ssm_in: Ptr, ssm_out: Ptr, o: Ptr, t: i32, eps: f32, prep: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct AttnA { x: Ptr, kv: Ptr, q: Ptr, iw: Ptr, nw: Ptr, nb: Ptr, y: Ptr, score: Ptr, list: Ptr, dots: Ptr, part: Ptr, layer: i32, pos: i32, t: i32, chunk: i32, stride: i32, eps: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct AttnAS { x: Ptr, kv: Ptr, q: Ptr, iw: Ptr, nw: Ptr, nb: Ptr, y: Ptr, score: Ptr, list: Ptr, dots: Ptr, part: Ptr, layer: i32, pos: i32, t: i32, chunk: i32, stride: i32, eps: f32, win_base: Ptr, spill: Ptr, win_mask: u32, first: u32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PrepBesideS { a: AttnAS, f: FfnA }
+#[derive(Clone, Copy)] struct SpillKernels { d_prep_s: Kernel, p_prep_s: Kernel, p_idx_score_s: Kernel, p_idx_tiles_s: Kernel, a_dot_s: Kernel, p_dot_tiles_s: Kernel, a_val_s: Kernel, p_attn_exact_s: Kernel, d_idx_score_s: [Kernel; VT], d_prep_beside_s: [Kernel; VT] }
+impl SpillKernels {
+    fn new(m: &Module) -> SpillKernels {
+        SpillKernels {
+            d_prep_s: m.get("d_attn_prep_s"), p_prep_s: m.get("p_attn_prep_s"), p_idx_score_s: m.get("p_idx_score_s"), p_idx_tiles_s: m.get("p_idx_tiles_s"),
+            a_dot_s: m.get("a_dot_s"), p_dot_tiles_s: m.get("p_dot_tiles_s"), a_val_s: m.get("a_val_s"), p_attn_exact_s: m.get("p_attn_exact_s"),
+            d_idx_score_s: std::array::from_fn(|i| m.get(&format!("d_idx_score_s_t{}", i + 1))),
+            d_prep_beside_s: std::array::from_fn(|i| m.get(&format!("d_prep_beside_s_t{}", i + 1))),
+        }
+    }
+}
 #[repr(C)] #[derive(Clone, Copy)] struct Norm { x: Ptr, u1: Ptr, u2: Ptr, n1: Ptr, o1: Ptr, n2: Ptr, o2: Ptr, xs: i32, os: i32, eps: f32 }
 
 kernels! {
@@ -291,6 +311,206 @@ pub fn tiles_test() -> Result<(), String> {
     Ok(())
 }
 
+/// `pyroclast spill-test`: streamed kernels against the normal kernels on made-up data in a window ring and host spill.
+pub fn spill_test() -> Result<(), String> {
+    use crate::gguf::f32_to_f16;
+    const AD: usize = 256;
+    const AH: usize = 16;
+    const ID: usize = 128;
+    const IH: usize = 4;
+    const ADIM: usize = 4740;
+    let module = Module::load(hip::gpu().nemochonk())?;
+    let k = |n: &str| module.get(n);
+    let s = Stream::new();
+    let (total_blocks, win, first, mask) = (3usize, 2usize, 1usize, 1u32);
+    let layer_bytes = KV_BLOCK / KV_LAYERS;
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; ((seed >> 40) as f32 / 8388608.0) - 1.0 };
+    let up = |v: *const u8, n: usize| { let p = hip::malloc(n); s.copy_h2d(p, v, n); s.sync(); p };
+    let read = |p: Ptr, n: usize| { let mut v = vec![0u8; n]; s.copy_d2h(v.as_mut_ptr(), p, n); v };
+    let check = |name: &str, p0: Ptr, p1: Ptr, n: usize| -> Result<(), String> {
+        let (a, b) = (read(p0, n), read(p1, n));
+        if a == b { return Ok(()); }
+        let at = a.iter().zip(&b).position(|(x, y)| x != y).unwrap_or(0);
+        Err(format!("{name}: differs at byte {at} ({} vs {})", a[at], b[at]))
+    };
+
+    // Normal full-block layout and the same bytes split into the streamed indexer stack, window ring and spill.
+    let nbytes = total_blocks * KV_BLOCK;
+    let mut host = vec![0u16; nbytes / 2];
+    for (i, v) in host.iter_mut().enumerate() {
+        let z = (i as u32).wrapping_mul(0x9E37_79B9) ^ ((i as u32) >> 7);
+        *v = 0x3000 | ((z >> 15) & 0x07FF) as u16;
+    }
+    let raw = unsafe { std::slice::from_raw_parts(host.as_ptr() as *const u8, nbytes) };
+    let mut idx_host = vec![0u8; total_blocks * KV_IDX_BLOCK];
+    let mut win_host = vec![0u8; win * KV_KV_BLOCK];
+    let mut spill_host = vec![0u8; (total_blocks - first) * KV_KV_BLOCK];
+    for b in 0..total_blocks {
+        for l in 0..KV_LAYERS {
+            let src = (total_blocks - 1 - b) * KV_BLOCK + l * layer_bytes;
+            let kv = if b >= first { &mut win_host[(b & mask as usize) * KV_KV_BLOCK + l * KV_KV_LAYER..][..KV_KV_LAYER] } else { &mut spill_host[b * KV_KV_BLOCK + l * KV_KV_LAYER..][..KV_KV_LAYER] };
+            kv.copy_from_slice(&raw[src..src + KV_KV_LAYER]);
+            let idst = (total_blocks - 1 - b) * KV_IDX_BLOCK + l * KV_IDX_LAYER;
+            idx_host[idst..idst + KV_IDX_LAYER].copy_from_slice(&raw[src + KV_KV_LAYER..src + KV_KV_LAYER + KV_IDX_LAYER]);
+        }
+    }
+    let mut stream_host = Vec::with_capacity(idx_host.len() + win_host.len());
+    stream_host.extend_from_slice(&idx_host);
+    stream_host.extend_from_slice(&win_host);
+    let norm = up(host.as_ptr() as _, nbytes);
+    let stream = up(stream_host.as_ptr(), stream_host.len());
+    let spill = up(spill_host.as_ptr(), spill_host.len());
+    let norm_end = norm + nbytes as Ptr;
+    let win_base = stream + idx_host.len() as Ptr;
+    let norm_at = |l: usize, pos: usize, kind: usize| -> Ptr {
+        let b = pos / KV_POS;
+        let base = norm + ((total_blocks - 1 - b) * KV_BLOCK + l * layer_bytes) as Ptr;
+        match kind { 0 => base + ((pos % KV_POS) * AD * 2) as Ptr, 1 => base + (KV_POS * AD * 2 + (pos % KV_POS) * AD * 2) as Ptr, _ => base + (KV_POS * 2 * AD * 2 + (pos % KV_POS) * ID * 2) as Ptr }
+    };
+    let stream_at = |l: usize, pos: usize, kind: usize| -> Ptr {
+        let b = pos / KV_POS;
+        if kind == 2 { return win_base - ((b + 1) * KV_IDX_BLOCK) as Ptr + (l * KV_IDX_LAYER + (pos % KV_POS) * ID * 2) as Ptr; }
+        let base = if b >= first { win_base + ((b & mask as usize) * KV_KV_BLOCK + l * KV_KV_LAYER) as Ptr } else { spill + (b * KV_KV_BLOCK + l * KV_KV_LAYER) as Ptr };
+        match kind { 0 => base + ((pos % KV_POS) * AD * 2) as Ptr, _ => base + (KV_POS * AD * 2 + (pos % KV_POS) * AD * 2) as Ptr }
+    };
+    let same_pos = |l: usize, pos: usize| -> Result<(), String> {
+        for (kind, n) in [(0, AD * 2), (1, AD * 2), (2, ID * 2)] {
+            check(&format!("prep layer {l} pos {pos} kind {kind}"), norm_at(l, pos, kind), stream_at(l, pos, kind), n)?;
+        }
+        Ok(())
+    };
+
+    // Preparation kernels write K, V and the indexer key into spill block 0 and window slots 0 and 1.
+    let xf_host: Vec<f32> = (0..ADIM).map(|_| rnd()).collect();
+    let x16_host: Vec<u16> = xf_host.iter().map(|&v| f32_to_f16(v)).collect();
+    let nw_host: Vec<f32> = (0..ID).map(|i| 0.7 + 0.3 * ((i % 7) as f32)).collect();
+    let nb_host: Vec<f32> = (0..ID).map(|i| -0.1 + 0.02 * ((i % 5) as f32)).collect();
+    let (dxf, dx16, dnw, dnb) = (up(xf_host.as_ptr() as _, ADIM * 4), up(x16_host.as_ptr() as _, ADIM * 2), up(nw_host.as_ptr() as _, ID * 4), up(nb_host.as_ptr() as _, ID * 4));
+    let (dq, diw) = (hip::malloc(AH * AD * 4), hip::malloc(IH * 4));
+    let mut route_host = vec![0u8; 8 * 124];
+    for t in 0..8 { for k in 0..10 { let o = t * 124 + 84 + k * 4; route_host[o..o + 4].copy_from_slice(&(-1i32).to_le_bytes()); } }
+    let droute = up(route_host.as_ptr(), route_host.len());
+    let ffn = FfnA { sw: 0, ss: 0, sx: 0, sy: 0, arena: 0, route: droute, ex: 0, ey: 0 };
+    for pos in [7usize, KV_POS + 7, 2 * KV_POS + 7] {
+        let na = AttnA { x: dxf, kv: norm_end, q: dq, iw: diw, nw: dnw, nb: dnb, y: 0, score: 0, list: 0, dots: 0, part: 0, layer: 3, pos: pos as i32, t: 1, chunk: 32, stride: (pos + 1) as i32, eps: 1e-6 };
+        let sa = AttnAS { x: dxf, kv: norm_end, q: dq, iw: diw, nw: dnw, nb: dnb, y: 0, score: 0, list: 0, dots: 0, part: 0, layer: 3, pos: pos as i32, t: 1, chunk: 32, stride: (pos + 1) as i32, eps: 1e-6, win_base, spill, win_mask: mask, first: first as u32 };
+        s.launch(k("d_attn_prep"), (1, 1), 256, &na);
+        s.launch(k("d_attn_prep_s"), (1, 1), 256, &sa);
+        s.sync();
+        same_pos(3, pos)?;
+        let pa = AttnA { x: dx16, ..na };
+        let psa = AttnAS { x: dx16, ..sa };
+        s.launch(k("p_attn_prep"), (1, 1), 256, &pa);
+        s.launch(k("p_attn_prep_s"), (1, 1), 256, &psa);
+        s.sync();
+        same_pos(3, pos)?;
+        s.launch(k("d_prep_beside_t1"), (1 + 80, 1), 256, &PrepBeside { a: na, f: ffn });
+        s.launch(k("d_prep_beside_s_t1"), (1 + 80, 1), 256, &PrepBesideS { a: sa, f: ffn });
+        s.sync();
+        same_pos(3, pos)?;
+    }
+
+    // Indexer kernels read keys across spill block 0, window slot 1 and window slot 0.
+    let t = 2usize;
+    let iq16_host: Vec<u16> = (0..t * IH * ID).map(|_| f32_to_f16(rnd())).collect();
+    let iw_host: Vec<f32> = (0..t * IH).map(|_| 0.05 + 0.01 * rnd()).collect();
+    let (diq16, diw_i) = (up(iq16_host.as_ptr() as _, iq16_host.len() * 2), up(iw_host.as_ptr() as _, iw_host.len() * 4));
+    let n = total_blocks * KV_POS;
+    let pos = n - t - 1;
+    let (score0, score1) = (hip::malloc(t * n * 4), hip::malloc(t * n * 4));
+    let base_n = AttnA { x: diq16, kv: norm_end, q: 0, iw: diw_i, nw: 0, nb: 0, y: 0, score: score0, list: 0, dots: 0, part: 0, layer: 2, pos: pos as i32, t: t as i32, chunk: 64, stride: n as i32, eps: 1e-6 };
+    let base_s = AttnAS { x: diq16, kv: norm_end, q: 0, iw: diw_i, nw: 0, nb: 0, y: 0, score: score1, list: 0, dots: 0, part: 0, layer: 2, pos: pos as i32, t: t as i32, chunk: 64, stride: n as i32, eps: 1e-6, win_base, spill, win_mask: mask, first: first as u32 };
+    s.zero(score0, t * n * 4);
+    s.zero(score1, t * n * 4);
+    s.launch(k("p_idx_score"), (groups(n, 128), t as u32), 32, &base_n);
+    s.launch(k("p_idx_score_s"), (groups(n, 128), t as u32), 32, &base_s);
+    s.sync();
+    check("p_idx_score", score0, score1, t * n * 4)?;
+    let tt = 4usize;
+    let iq_tiles: Vec<u16> = (0..tt * IH * ID).map(|_| f32_to_f16(rnd())).collect();
+    let diq_tiles = up(iq_tiles.as_ptr() as _, iq_tiles.len() * 2);
+    let iw_tiles: Vec<f32> = (0..tt * IH).map(|_| 0.05 + 0.01 * rnd()).collect();
+    let diw_tiles = up(iw_tiles.as_ptr() as _, iw_tiles.len() * 4);
+    let (tpos, tn) = (n - 8, n);
+    let (tscore0, tscore1) = (hip::malloc(tt * tn * 4), hip::malloc(tt * tn * 4));
+    let tn_ = AttnA { x: diq_tiles, kv: norm_end, q: 0, iw: diw_tiles, nw: 0, nb: 0, y: 0, score: tscore0, list: 0, dots: 0, part: 0, layer: 2, pos: tpos as i32, t: tt as i32, chunk: 64, stride: tn as i32, eps: 1e-6 };
+    let ts_ = AttnAS { x: diq_tiles, kv: norm_end, q: 0, iw: diw_tiles, nw: 0, nb: 0, y: 0, score: tscore1, list: 0, dots: 0, part: 0, layer: 2, pos: tpos as i32, t: tt as i32, chunk: 64, stride: tn as i32, eps: 1e-6, win_base, spill, win_mask: mask, first: first as u32 };
+    s.zero(tscore0, tt * tn * 4);
+    s.zero(tscore1, tt * tn * 4);
+    s.launch(k("p_idx_tiles"), (groups(n, 16), 1), 32, &tn_);
+    s.launch(k("p_idx_tiles_s"), (groups(n, 16), 1), 32, &ts_);
+    s.sync();
+    check("p_idx_tiles", tscore0, tscore1, tt * tn * 4)?;
+    for batch in 1..=VT {
+        let (p, stride) = (n - batch, n);
+        let xh: Vec<f32> = (0..batch * IH * ID).map(|_| rnd()).collect();
+        let wh: Vec<f32> = (0..batch * IH).map(|_| 0.05 + 0.01 * rnd()).collect();
+        let (dx, dw) = (up(xh.as_ptr() as _, xh.len() * 4), up(wh.as_ptr() as _, wh.len() * 4));
+        let (sc0, sc1) = (hip::malloc(batch * stride * 4), hip::malloc(batch * stride * 4));
+        let bn = AttnA { x: dx, kv: norm_end, q: 0, iw: dw, nw: 0, nb: 0, y: 0, score: sc0, list: 0, dots: 0, part: 0, layer: 2, pos: p as i32, t: batch as i32, chunk: 32, stride: stride as i32, eps: 1e-6 };
+        let bs = AttnAS { x: dx, kv: norm_end, q: 0, iw: dw, nw: 0, nb: 0, y: 0, score: sc1, list: 0, dots: 0, part: 0, layer: 2, pos: p as i32, t: batch as i32, chunk: 32, stride: stride as i32, eps: 1e-6, win_base, spill, win_mask: mask, first: first as u32 };
+        s.zero(sc0, batch * stride * 4);
+        s.zero(sc1, batch * stride * 4);
+        s.launch(k(&format!("d_idx_score_t{batch}")), (groups(n, 128), 1), 32, &bn);
+        s.launch(k(&format!("d_idx_score_s_t{batch}")), (groups(n, 128), 1), 32, &bs);
+        s.sync();
+        check(&format!("d_idx_score_t{batch}"), sc0, sc1, batch * stride * 4)?;
+        for p in [dx, dw, sc0, sc1] { hip::free(p); }
+    }
+
+    // Attention kernels read values from every block and layer 1.
+    let at = 2usize;
+    let chunk = 64usize;
+    let q_host: Vec<f32> = (0..at * AH * AD).map(|_| rnd() * 0.3).collect();
+    let dq_a = up(q_host.as_ptr() as _, q_host.len() * 4);
+    let pos = n - at - 1;
+    let picks = [0usize, 7, KV_POS - 1, KV_POS, KV_POS + 1, KV_POS + 7, 2 * KV_POS - 1, 2 * KV_POS, 2 * KV_POS + 3, n - 1];
+    let list_host: Vec<i32> = (0..at * TOPN).map(|i| picks[(i % picks.len() + i / picks.len()) % picks.len()] as i32).collect();
+    let dl = up(list_host.as_ptr() as _, list_host.len() * 4);
+    let weights_host: Vec<f32> = (0..at * AH * TOPN).map(|_| rnd().abs() * 0.1 + 0.001).collect();
+    let dw_a = up(weights_host.as_ptr() as _, weights_host.len() * 4);
+    let dots_n = hip::malloc(at * AH * TOPN * 4);
+    let dots_s = hip::malloc(at * AH * TOPN * 4);
+    let chunks = (TOPN + chunk - 1) / chunk;
+    let part_n = hip::malloc(at * chunks * AH * AD * 4);
+    let part_s = hip::malloc(at * chunks * AH * AD * 4);
+    let y_n = hip::malloc(at * AH * AD * 2);
+    let y_s = hip::malloc(at * AH * AD * 2);
+    let a_n = AttnA { x: 0, kv: norm_end, q: dq_a, iw: diw_i, nw: 0, nb: 0, y: y_n, score: score0, list: dl, dots: dots_n, part: part_n, layer: 1, pos: pos as i32, t: at as i32, chunk: chunk as i32, stride: n as i32, eps: 1e-6 };
+    let a_s = AttnAS { x: 0, kv: norm_end, q: dq_a, iw: diw_i, nw: 0, nb: 0, y: y_s, score: score1, list: dl, dots: dots_s, part: part_s, layer: 1, pos: pos as i32, t: at as i32, chunk: chunk as i32, stride: n as i32, eps: 1e-6, win_base, spill, win_mask: mask, first: first as u32 };
+    let g = (groups(TOPN, chunk), at as u32);
+    s.zero(dots_n, at * AH * TOPN * 4);
+    s.zero(dots_s, at * AH * TOPN * 4);
+    s.launch(k("a_dot"), g, 32, &a_n);
+    s.launch(k("a_dot_s"), g, 32, &a_s);
+    s.sync();
+    check("a_dot", dots_n, dots_s, at * AH * TOPN * 4)?;
+    let a_nw = AttnA { dots: dw_a, ..a_n };
+    let a_sw = AttnAS { dots: dw_a, ..a_s };
+    s.zero(part_n, at * chunks * AH * AD * 4);
+    s.zero(part_s, at * chunks * AH * AD * 4);
+    s.launch(k("a_val"), g, 32, &a_nw);
+    s.launch(k("a_val_s"), g, 32, &a_sw);
+    s.sync();
+    check("a_val", part_n, part_s, at * chunks * AH * AD * 4)?;
+    s.zero(dots_n, at * AH * TOPN * 4);
+    s.zero(dots_s, at * AH * TOPN * 4);
+    s.launch(k("p_dot_tiles"), g, 32, &a_n);
+    s.launch(k("p_dot_tiles_s"), g, 32, &a_s);
+    s.sync();
+    check("p_dot_tiles", dots_n, dots_s, at * AH * TOPN * 4)?;
+    s.zero(y_n, at * AH * AD * 2);
+    s.zero(y_s, at * AH * AD * 2);
+    s.launch(k("p_attn_exact"), (16, at as u32), 256, &a_n);
+    s.launch(k("p_attn_exact_s"), (16, at as u32), 256, &a_s);
+    s.sync();
+    check("p_attn_exact", y_n, y_s, at * AH * AD * 2)?;
+
+    println!("spill-test (NemoChonk): PASS");
+    Ok(())
+}
+
 /// VRAM scratch. The fixed one is just large enough for decode; while a prompt is read, a large one takes the place of
 /// some experts (see `room`).
 #[derive(Clone, Copy)]
@@ -339,6 +559,7 @@ impl Engine {
     fn near_next(&mut self, _: &[u32]) {}
 }
 impl Engine {
+    fn spill_args(&self, a: AttnA) -> AttnAS { AttnAS { x: a.x, kv: a.kv, q: a.q, iw: a.iw, nw: a.nw, nb: a.nb, y: a.y, score: a.score, list: a.list, dots: a.dots, part: a.part, layer: a.layer, pos: a.pos, t: a.t, chunk: a.chunk, stride: a.stride, eps: a.eps, win_base: self.win_base, spill: self.spill_dev, win_mask: self.win_mask, first: self.first as u32 } }
     fn expert_args(&self, _layer: usize, b: &Batch) -> ExpertA { let sc = &self.sc; ExpertA { groups: sc.groups + (b.g0 * 16) as Ptr, tasks: sc.tasks + (b.t0 * 4) as Ptr, lat: sc.lat, inter: sc.inter, part: sc.part } }
     /// How the experts of a prompt chunk of `t` tokens run: tokens per group, threads per group, the two kernels.
     fn expert_shape(&self, t: usize) -> (usize, u32, Kernel, Kernel) {
@@ -420,19 +641,33 @@ impl Engine {
                     self.gemv(&a.proj, sc.xa, sc.proj, n);
                     let end = pos + n;
                     let mut t = AttnA { x: sc.proj, kv: self.kv_end, q: sc.aq, iw: sc.aiw, nw: a.kw, nb: a.kb, y: sc.o, score: sc.score, list: 0, dots: sc.dots, part: sc.apart, layer: a.layer as i32, pos: pos as i32, t: n as i32, chunk: 32, stride: end as i32, eps: 1e-6 };
-                    if moe { s.launch(kt.d_prep_beside[i], (tn + tn * 80, 1), 256, &PrepBeside { a: t, f: beside }); } else { s.launch(k.d_attn_prep, (tn, 1), 256, &t); }
+                    if moe {
+                        if let Some(sk) = self.sk { s.launch(sk.d_prep_beside_s[i], (tn + tn * 80, 1), 256, &PrepBesideS { a: self.spill_args(t), f: beside }); }
+                        else { s.launch(kt.d_prep_beside[i], (tn + tn * 80, 1), 256, &PrepBeside { a: t, f: beside }); }
+                    } else if let Some(sk) = self.sk { s.launch(sk.d_prep_s, (tn, 1), 256, &self.spill_args(t)); }
+                    else { s.launch(k.d_attn_prep, (tn, 1), 256, &t); }
                     if end > TOPN {
                         s.launch(k.d_idx_norm, (tn, 1), 256, &AttnA { x: sc.xa, nw: a.qw, nb: a.qb_b, y: sc.us, ..t });
-                        self.gemv(&a.qb, sc.us, sc.iq, n);
-                        s.launch(kt.d_idx_score[i], (groups(end, 128), 1), 32, &AttnA { x: sc.iq, ..t });
+                        self.gemv(&a.qb, sc.us, self.sc.iq, n);
+                        let it = AttnA { x: sc.iq, ..t };
+                        if let Some(sk) = self.sk { s.launch(sk.d_idx_score_s[i], (groups(end, 128), 1), 32, &self.spill_args(it)); }
+                        else { s.launch(kt.d_idx_score[i], (groups(end, 128), 1), 32, &it); }
                         self.best(sc.score, sc.list, end, pos + 1, n);
                         t.list = sc.list;
                     }
                     let g = groups(end.min(TOPN), 32);
-                    s.launch(k.a_dot, (g, tn), 32, &t);
-                    s.launch(k.a_soft, (16, tn), 256, &t);
-                    s.launch(k.a_val, (g, tn), 32, &t);
-                    s.launch(k.d_attn_sum, (16, tn), 256, &t);
+                    if let Some(sk) = self.sk {
+                        let ts = self.spill_args(t);
+                        s.launch(sk.a_dot_s, (g, tn), 32, &ts);
+                        s.launch(k.a_soft, (16, tn), 256, &t);
+                        s.launch(sk.a_val_s, (g, tn), 32, &ts);
+                        s.launch(k.d_attn_sum, (16, tn), 256, &t);
+                    } else {
+                        s.launch(k.a_dot, (g, tn), 32, &t);
+                        s.launch(k.a_soft, (16, tn), 256, &t);
+                        s.launch(k.a_val, (g, tn), 32, &t);
+                        s.launch(k.d_attn_sum, (16, tn), 256, &t);
+                    }
                     self.gemv(&a.out, sc.o, sc.um, n);
                 }
             }
@@ -688,7 +923,9 @@ impl Engine {
         let sc = &self.sc;
         let a = self.m.blocks.iter().rev().find_map(|b| if let Mixer::Attn(a) = &b.mixer { Some(a) } else { None }).unwrap();
         self.main.sync();
-        self.main.launch(self.kt.d_idx_score[0], (groups(n, 128), 1), 32, &AttnA { x: sc.iq, kv: self.kv_end, q: 0, iw: sc.aiw, nw: 0, nb: 0, y: 0, score: sc.score, list: 0, dots: 0, part: 0, layer: a.layer as i32, pos: n as i32 - 1, t: 1, chunk: 32, stride: n as i32, eps: 1e-6 });
+        let it = AttnA { x: sc.iq, kv: self.kv_end, q: 0, iw: sc.aiw, nw: 0, nb: 0, y: 0, score: sc.score, list: 0, dots: 0, part: 0, layer: a.layer as i32, pos: n as i32 - 1, t: 1, chunk: 32, stride: n as i32, eps: 1e-6 };
+        if let Some(sk) = self.sk { self.main.launch(sk.d_idx_score_s[0], (groups(n, 128), 1), 32, &self.spill_args(it)); }
+        else { self.main.launch(self.kt.d_idx_score[0], (groups(n, 128), 1), 32, &it); }
         self.best(sc.score, sc.list, n, n, 1);
         self.main.sync();
         let get = |p: Ptr, bytes: usize| { let mut v = vec![0u32; bytes / 4]; self.main.copy_d2h(v.as_mut_ptr() as *mut u8, p, bytes); self.main.sync(); v };
@@ -704,7 +941,11 @@ impl Engine {
         let mut worst = 0f32;
         let step = (n / 400).max(1);
         for j in (0..n).step_by(step) {
-            let at = self.kv_end - ((j / KV_POS + 1) * KV_BLOCK) as Ptr + (a.layer * KV_POS * 1280 + KV_POS * 1024 + j % KV_POS * 256) as Ptr;
+            let at = if self.win > 0 {
+                self.win_base - ((j / KV_POS + 1) * self.kv_idxb) as Ptr + (a.layer * KV_IDX_LAYER + j % KV_POS * 256) as Ptr
+            } else {
+                self.kv_end - ((j / KV_POS + 1) * KV_BLOCK) as Ptr + (a.layer * KV_POS * 1280 + KV_POS * 1024 + j % KV_POS * 256) as Ptr
+            };
             let k: Vec<f32> = get(at, 256).iter().flat_map(|&x| [x as u16, (x >> 16) as u16]).map(crate::gguf::f16_to_f32).collect();
             let s: f32 = (0..4).map(|h| w[h] * (0..128).map(|i| q[h * 128 + i] * k[i]).sum::<f32>().max(0.0)).sum();
             worst = worst.max((s - score[j]).abs());
@@ -847,7 +1088,8 @@ impl Engine {
         self.gemm(&a.proj, x, sc.proj, n, false);
         let end = pos + n;
         let base = AttnA { x: sc.proj, kv: self.kv_end, q: sc.aq, iw: sc.aiw, nw: a.kw, nb: a.kb, y: sc.o, score: sc.score, list: 0, dots: sc.dots, part: sc.apart, layer: a.layer as i32, pos: pos as i32, t: n as i32, chunk: 64, stride: end as i32, eps: 1e-6 };
-        s.launch(k.p_attn_prep, (n as u32, 1), 256, &base);
+        if let Some(sk) = self.sk { s.launch(sk.p_prep_s, (n as u32, 1), 256, &self.spill_args(base)); }
+        else { s.launch(k.p_attn_prep, (n as u32, 1), 256, &base); }
         if end > TOPN {
             s.launch(k.p_idx_norm, (n as u32, 1), 256, &AttnA { x, nw: a.qw, nb: a.qb_b, y: um, ..base }); // um is free until the output
             self.gemm(&a.qb, um, sc.iq, n, false);
@@ -863,23 +1105,39 @@ impl Engine {
             if last > TOPN {
                 let x = AttnA { x: off(sc.iq, 1024), ..t };
                 if tiles {
-                    s.launch(k.p_idx_tiles, (groups(last, 16), 1), 32, &x);
+                    if let Some(sk) = self.sk { s.launch(sk.p_idx_tiles_s, (groups(last, 16), 1), 32, &self.spill_args(x)); }
+                    else { s.launch(k.p_idx_tiles, (groups(last, 16), 1), 32, &x); }
                     s.launch(k.t_row, (c as u32, 1), 256, &Top { v: sc.score, hist: 0, meta: 0, cnt: 0, out: sc.list, stride: end as i32, n0: (pos + o + 1) as i32, inc: 1, level: 0 });
                 } else {
-                    s.launch(k.p_idx_score, (groups(last, 128), c as u32), 32, &x);
+                    if let Some(sk) = self.sk { s.launch(sk.p_idx_score_s, (groups(last, 128), c as u32), 32, &self.spill_args(x)); }
+                    else { s.launch(k.p_idx_score, (groups(last, 128), c as u32), 32, &x); }
                     self.top(sc.score, sc.list, end, pos + o + 1, 1, c);
                 }
                 t.list = sc.list;
                 self.stamp("attention, search");
             }
             let g = (groups(last.min(TOPN), 64), c as u32);
-            if prompt_kind() == Prompt::Exact { s.launch(k.p_attn_exact, (16, c as u32), 256, &t); continue; }
-            s.launch(if tiles { k.p_dot_tiles } else { k.a_dot }, g, 32, &t);
-            self.stamp("attention, keys");
-            s.launch(k.a_soft, (16, c as u32), 256, &t);
-            s.launch(k.a_val, g, 32, &t);
-            s.launch(k.p_attn_sum, (16, c as u32), 256, &t);
-            self.stamp("attention, softmax and values");
+            if prompt_kind() == Prompt::Exact {
+                if let Some(sk) = self.sk { s.launch(sk.p_attn_exact_s, (16, c as u32), 256, &self.spill_args(t)); }
+                else { s.launch(k.p_attn_exact, (16, c as u32), 256, &t); }
+                continue;
+            }
+            if let Some(sk) = self.sk {
+                let ts = self.spill_args(t);
+                s.launch(if tiles { sk.p_dot_tiles_s } else { sk.a_dot_s }, g, 32, &ts);
+                self.stamp("attention, keys");
+                s.launch(k.a_soft, (16, c as u32), 256, &t);
+                s.launch(sk.a_val_s, g, 32, &ts);
+                s.launch(k.p_attn_sum, (16, c as u32), 256, &t);
+                self.stamp("attention, softmax and values");
+            } else {
+                s.launch(if tiles { k.p_dot_tiles } else { k.a_dot }, g, 32, &t);
+                self.stamp("attention, keys");
+                s.launch(k.a_soft, (16, c as u32), 256, &t);
+                s.launch(k.a_val, g, 32, &t);
+                s.launch(k.p_attn_sum, (16, c as u32), 256, &t);
+                self.stamp("attention, softmax and values");
+            }
         }
         self.gemm(&a.out, sc.o, um, n, false);
     }
@@ -922,5 +1180,16 @@ impl Engine {
             }
             self.main.sync();
         }
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    #[test] fn streamed_layout_sums_to_full_block() {
+        assert_eq!(KV_KV_BLOCK + KV_IDX_BLOCK, KV_BLOCK);
+        assert_eq!((KV_KV_BLOCK, KV_IDX_BLOCK), (32 << 20, 8 << 20));
+        assert_eq!((KV_IDX_LAYER, KV_IDX_BLOCK), (1 << 20, 8 << 20));
+        assert_eq!((KV_KV_LAYER, KV_KV_BLOCK), (4 << 20, 32 << 20));
     }
 }

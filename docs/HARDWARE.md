@@ -58,7 +58,7 @@ cargo build --release
 
 On Windows, follow [Getting started](../README.md#getting-started) and run `target\release\pyroclast.exe probe`.
 
-If that works and you have [a model](MODELS.md) and enough RAM (NemoChonk takes 47 GiB, Qwen4 in 4 bits 34 GiB), these two show whether the answers
+If that works and you have [a model](MODELS.md) and enough RAM (NemoChonk takes 47 GiB, Qwen4 in 4 bits 34 GiB, or 32 GB in the PC and an SSD), these two show whether the answers
 are right and how fast it is:
 
 ```sh
@@ -99,9 +99,30 @@ These are three short rounds each, not the BetterBench runs. With 8 GB it only s
 
 | | Tested | Others |
 | --- | --- | --- |
-| **RAM** | 96 GB | NemoChonk takes 47 GiB, Qwen4 34 GiB in 4 bits and 53 GiB in 8 bits, parked chats up to 8 GiB more (`--park`). Muse Glimmer needs RAM only for parked chats and its picture reader (3.6 GiB). Qwen4 with 64 GB is untested; the 8-bit file will be very tight there. With 64 GB Windows lets a program lock less RAM; Pyroclast then locks what it may. With NemoChonk that is [tested with the limit lowered](bench-results/2026-12-20-page-lock-limit/README.md), not on a PC with 64 GB. If RAM is short, some experts are kept in graphics memory only: Qwen4 in 4 bits then runs with 32 GB of RAM and a 20 GB card (tried by blocking the rest of the test PC's RAM), with up to 32K tokens of context and slower writing. |
+| **RAM** | 96 GB | NemoChonk takes 47 GiB, Qwen4 34 GiB in 4 bits and 53 GiB in 8 bits, parked chats up to 8 GiB more (`--park`). Muse Glimmer needs RAM only for parked chats and its picture reader (3.6 GiB). Qwen4 with 64 GB is untested; the 8-bit file will be very tight there. With 64 GB Windows lets a program lock less RAM; Pyroclast then locks what it may. With NemoChonk that is [tested with the limit lowered](bench-results/2026-12-20-page-lock-limit/README.md), not on a PC with 64 GB. If RAM is short, some experts are kept in graphics memory only, and Qwen4's biggest table stays on the SSD: [see below](#qwen4-with-32-gb-of-ram). |
 | **System** | Windows 11 | Windows 10 worked in [one report](bench-results/2026-12-22-rx-6800-xt/README.md). **Linux works too:** ported and tested by [tanc](https://github.com/tanc) on Fedora with NemoChonk, and by [tuukka-miettinen](https://github.com/tuukka-miettinen) on Ubuntu with NemoChonk and both Qwen4 files. See [Pyroclast on Linux](LINUX-PORT.md). Muse Glimmer has not been tried there yet. macOS: no. |
 | **GPU software** | ROCm 10.2 for Windows | On Linux ROCm 10.2 and HIP 7.1, an earlier version of the port also with ROCm 7.10. Other versions are untested. |
+
+### Qwen4 with 32 GB of RAM
+
+10.7 GiB of the 4-bit file (20.3 GiB of the 8-bit one) are a table of which every token needs only 16 short rows. If RAM is short, Pyroclast leaves it on the
+drive and reads just these rows. The answers are the same. A PC with 32 GB, where Windows and other programs take 7 GB, was imitated with `--ram 25`, and
+smaller cards with `--card`, on an RX 7900 XTX with 8 threads and AVX2:
+
+| Card | File | Longest chat | Reads 8,000 tokens | Writes |
+| --- | --- | ---: | ---: | ---: |
+| 20 GB | 4-bit | 421,888 | 6,443 to 6,834 tok/s | 218 to 284 tok/s |
+| 16 GB | 4-bit | 241,664 | 6,548 to 6,899 tok/s | 150 to 219 tok/s |
+| 12 GB | 4-bit | 143,360 | 6,517 to 6,792 tok/s | 107 to 173 tok/s |
+| 8 GB, with `--reserve 2` | 4-bit | 45,056 | 5,007 to 5,399 tok/s | 83 to 132 tok/s |
+| 24 GB | 8-bit | 106,496 | 6,360 to 6,591 tok/s | 122 to 168 tok/s |
+
+- **A real smaller card is slower in itself**, and nobody has reported a real PC with 32 GB yet. Two short rounds each.
+- **It needs an SSD**, best an NVMe one: a prompt of 8,000 tokens takes about 80,000 small reads. The test PC's WD SN850X does about 700,000 per second. On a hard disk
+  Pyroclast does not try.
+- NemoChonk does not fit into 32 GB: its experts alone take 46 GiB.
+
+[All runs, and how it works](bench-results/2026-12-22-table-on-ssd/README.md).
 
 ## Processors
 

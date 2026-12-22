@@ -235,6 +235,7 @@ pub struct Engine {
     opt: Options,
     pcie: f64, // microseconds to bring one expert into VRAM
     times: [f64; 6], // prefill: wait for routing, plan, launch, cpu, sync, total
+    #[allow(dead_code)] near: Near, // only Qwen4 has something in it
 }
 unsafe impl Send for Engine {}
 
@@ -251,6 +252,9 @@ fn spin(f: impl Fn() -> bool) {
         if n > 200_000 { std::thread::sleep(std::time::Duration::from_micros(200)); } else { std::hint::spin_loop(); }
     }
 }
+
+/// Bytes of RAM besides the model and parked chats, for chunks of `c` tokens and so many checkpoints.
+pub fn besides(c: usize, marks: usize) -> usize { c * (KX * 17 + XI * 6 + XO * 4) + CPU_TASKS * XO * 4 + marks * STATE + (512 << 20) }
 
 impl Engine {
     /// `load` loads the experts, see `Model::load_experts`.
@@ -286,7 +290,7 @@ impl Engine {
         let size = m.slot();
         let mut alone = 0;
         if let Some(ram) = opt.ram {
-            let rest = |c: usize, marks: usize, park: usize| c * (KX * 17 + XI * 6 + XO * 4) + CPU_TASKS * XO * 4 + marks * STATE + park + (512 << 20);
+            let rest = |c: usize, marks: usize, park: usize| besides(c, marks) + park;
             if ram < rest(opt.chunk, opt.checkpoints, 0) + m.all() * size {
                 (opt.checkpoints, opt.park) = (opt.checkpoints.min(8), opt.park.min(1 << 30));
                 let slots = |c: usize, ctx: usize| (arena_len.saturating_sub(sc.size(c) + ctx.min(opt.ctx).div_ceil(KV_POS) * kvb) / size).saturating_sub(LOOSE).min(MOE * EXPERTS);
@@ -297,7 +301,7 @@ impl Engine {
                     return Err(format!("not enough RAM: {:.1} GiB is free, and with the VRAM this graphics card has left {:.1} more is needed.\nClose other programs, or use a smaller model file.", ram as f64 / g, more as f64 / g + 0.1));
                 };
                 (opt.chunk, alone) = (c, alone_at(c));
-            }
+            } else { opt.park = opt.park.min(ram - rest(opt.chunk, opt.checkpoints, 0) - m.all() * size); } // chats set aside take only what is left
         }
         let c = opt.chunk;
         let (least, g) = (sc.size(c) + FEWEST * m.slot() + 2 * kvb, g);
@@ -337,7 +341,7 @@ impl Engine {
             h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
             h_groups: co(1 << 20) as _, h_tasks: co(c * KX * 4 + 4096) as _, h_table: co(ALL * 4) as _, flag: co(4096) as _, flag_seq: 0,
             h_adjust: std::ptr::null_mut(), adjust: [0; VT], usual: 0..VOCAB as u32, pictures: vec![], eyes: None, placed: (0, 0, 0),
-            cpu_part: vec![0.0; CPU_TASKS * XO], cpu_lat: vec![0.0; c * XI], opt, pcie: 0.0, times: [0.0; 6], m: Arc::new(m),
+            cpu_part: vec![0.0; CPU_TASKS * XO], cpu_lat: vec![0.0; c * XI], opt, pcie: 0.0, times: [0.0; 6], near: Near::new(&m, c), m: Arc::new(m),
         };
         if e.m.store.places > e.m.store.locked && alone > 0 { e.bounce = hip::host_alloc(SAVES * size, false); }
         // only ever copied: ordinary RAM will do if Windows allows no more page-locked RAM
@@ -698,6 +702,7 @@ impl Engine {
         (self.last_h, self.last_n) = (self.for_draft(), n);
         self.step += 1;
         s.record(self.ev[(step % 8) as usize]); // hands the pass to the GPU
+        self.near_over();
     }
     /// Queues the draw of a token from each of the `n` rows of logits at `lg`, one after another in memory.
     fn draw(&self, lg: Ptr, step: u64, n: usize, sp: &Sampling, us: &[f32]) {
@@ -809,6 +814,7 @@ impl Engine {
             self.fit_kv(pos + 2);
             let us = [uniform(pos), uniform(pos + 1)];
             if let Some(r) = &mut repeats { self.adjust[1] = r.list(unsafe { std::slice::from_raw_parts_mut(self.h_adjust.add(PENALIZED), PENALIZED) }); }
+            self.now(&[lead, first]);
             self.eager = true;
             self.pass(p(self.h_ids) + 32, pos, 2, Some((sp, &us)), false);
             self.eager = false;
@@ -836,6 +842,7 @@ impl Engine {
                 // A long match in the text beats the draft head; otherwise the draft head guesses, unless it did not pay lately.
                 let copy = !text.is_empty() && room > 0 && self.look.rate[self.look.class] > if m_draft { 0.8 } else { 0.4 };
                 if copy || (m_draft && self.last_n > 0 && room > 0 && self.rest == 0) {
+                    self.soon(&[input]);
                     let (ids, guess, sure) = if copy {
                         unsafe { *self.h_ids.add(8) = input; std::ptr::copy_nonoverlapping(text.as_ptr(), self.h_ids.add(9), text.len()); }
                         if m_draft { self.draft_catch_up(input); }
@@ -849,6 +856,7 @@ impl Engine {
                     self.fit_kv(pos + n);
                     let us: Vec<f32> = (0..n).map(|t| uniform(pos + t)).collect();
                     if let Some(r) = &mut repeats { self.penalize(r, &guess); }
+                    if self.step_by_step() { let all = [&[input], &guess[..]].concat(); self.now(&all); }
                     self.eager = true;
                     self.pass(ids, pos, n, Some((sp, &us)), false);
                     self.eager = false;
@@ -891,13 +899,15 @@ let ms = (t0.elapsed().as_secs_f32() * 1000.0).min(40.0);
                 hold = false;
             }
             if !on_gpu { self.set_token(input); on_gpu = true; }
-            while ahead < 1 + if repeats.is_some() { 0 } else { AHEAD as usize } && got + ahead < max && !(hold && ahead > 0) {
+            if self.step_by_step() { last = Instant::now(); }
+            while ahead < 1 + if repeats.is_some() || self.step_by_step() { 0 } else { AHEAD as usize } && got + ahead < max && !(hold && ahead > 0) {
                 let pos = self.tokens.len() + ahead;
                 self.fit_kv(pos + 1);
                 self.swap_in(sent, seen);
                 let u = uniform(pos);
                 if let Some(r) = &mut repeats { self.penalize(r, &[]); }
                 let t = Instant::now();
+                self.now(&[input]);
                 self.pass(self.sc.token, pos, 1, Some((sp, &[u])), false);
                 { let mut l = self.svc.line.lock().unwrap(); l.launch += t.elapsed().as_secs_f64(); l.launches += 1; }
                 sent += 1;
@@ -928,7 +938,7 @@ let ms = (t0.elapsed().as_secs_f32() * 1000.0).min(40.0);
             if most > 0 { self.look.push(input); 
                 let now = last.elapsed().as_secs_f32() * 1000.0;
                 last = Instant::now();
-if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
+if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
                 self.rest = self.rest.saturating_sub(1);
                 hold = max > got + 1 && (self.look.promising() || (m_draft && self.rest == 0));
             }
@@ -983,6 +993,7 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
             for (i, g) in c.chunks(n).enumerate() {
                 self.fit_kv(self.tokens.len() + g.len());
                 let step = self.step;
+                self.now(g);
                 self.pass(p(self.h_ids) + (i * n * 4) as Ptr, self.tokens.len(), g.len(), None, logits.is_some());
                 self.tokens.extend_from_slice(g);
                 if let Some(f) = &mut logits { for t in 0..g.len() { let l = self.read_logits(self.logits_at(step, g.len(), t)); f(&l); } }
@@ -1303,6 +1314,7 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
             if self.svc.cache.lock().unwrap().0.slots.contains(&-1) { self.fill(); }
             self.last_chunk = at + t == ids.len();
             { let svc = self.svc.clone(); let g = svc.cache.lock().unwrap(); self.fetch_ahead(&g.0, 0); }
+            self.near_next(&ids[at + t..]);
             self.chunk(&ids[at..at + t]);
             if let Some((from, f)) = logits.as_mut().filter(|l| l.0 < at + t) {
                 // FP32 head reads of all tokens, then the decode head one token at a time

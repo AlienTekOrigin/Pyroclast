@@ -5,6 +5,7 @@ use super::{kq, maths, nv};
 use crate::gguf::{self, f16_to_f32, Aligned, Gguf, Tensor};
 use crate::hip::{self, Ptr, Stream};
 use crate::mem::{self, gpu_host};
+use crate::rows::{Place, Rows};
 use crate::store::Store;
 pub use crate::mem::Vram;
 use std::sync::atomic::{AtomicUsize, Ordering::*};
@@ -20,6 +21,18 @@ pub const ATTN: usize = 10; // attention layers: blocks 3, 7, .. 39; the others 
 pub const GDIM: usize = 12352;
 pub const ADIM: usize = 9856;
 const PLE_ROWS: usize = 160003584;
+/// The 16 rows of the n-gram table for a token, `t[0]`, and the two before it, as `ple_row` in kernels/qwen4.cpp finds them.
+pub fn rows_of(t: [u32; 3]) -> [u32; 16] {
+    const EOT: u32 = 248044;
+    const SIZE: [u32; 16] = [10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189, 10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339];
+    const FROM: [u32; 16] = [0, 10000019, 20000098, 30000201, 40000322, 50000461, 60000602, 70000771, 80000960, 90001183, 100001412, 110001659, 120001912, 130002173, 140002444, 150002747];
+    let t2 = if t[1] != EOT { t[2] } else { EOT };
+    let two = (t[0] as u64).wrapping_mul(23703573157769) ^ (t[1] as u64).wrapping_mul(20109073645365);
+    let three = two ^ (t2 as u64).wrapping_mul(8052911324071);
+    std::array::from_fn(|g| (if g < 8 { two } else { three } % SIZE[g] as u64) as u32 + FROM[g])
+}
+/// What stands before the first token.
+pub const NOTHING: u32 = 248044;
 
 /// A matrix in VRAM. Q8: int8 [n][k], then one f16 scale per 32 columns. Else f16 [n][k], to be multiplied by `scale`.
 /// k6: the output head of a 4-bit file, see kq.rs.
@@ -45,7 +58,7 @@ pub struct Moe { pub router: Mat, pub gate: Ptr, pub s1: Mat, pub s2: Mat, /// i
     pub kind: i32 }
 pub struct Block { pub amix: Mix, pub mixer: Mixer, pub fmix: Mix, pub moe: Moe }
 #[derive(Clone, Copy, Default)]
-pub struct Ple { pub kv: Mat, pub nk: Ptr, pub nq: Ptr, pub nc: Ptr, pub conv: Ptr, /// the n-gram table, as the GPU addresses it
+pub struct Ple { pub kv: Mat, pub nk: Ptr, pub nq: Ptr, pub nc: Ptr, pub conv: Ptr, /// the n-gram table, as the GPU addresses it; 0 if it stays on the SSD
     pub table: Ptr, /// what an FP8 table's values are multiplied by
     pub scale: f32 }
 
@@ -66,6 +79,7 @@ pub struct Model {
     pub ctx: usize,
     pub vram: usize,
     pub draft: Option<Draft>,
+    pub rows: Option<Rows>,   // the n-gram table, if it stays on the SSD
 }
 /// The draft head ("MTP"): one more attention + MoE block that guesses the next token from the model's four residual streams.
 pub struct Draft { pub ne: Ptr, pub nh: Ptr, pub join: Mat, pub amix: Mix, pub attn: Attn, pub fmix: Mix, pub moe: Moe, pub head_mix: Mix }
@@ -406,7 +420,21 @@ fn halves(v: &[f32], exact: bool) -> Result<(Vec<u16>, f32), String> {
 }
 
 impl Model {
-    pub fn load(g: &Gguf, draft: Option<&Gguf>, threads: usize) -> Result<Model, String> {
+    /// Bytes: of the n-gram table, of an expert and of all of them, the draft head's included if there is one, and of what always lies in VRAM.
+    pub fn sizes(g: &Gguf, draft: bool) -> Result<(usize, usize, usize, usize), String> {
+        let ty = g.tensor("blk.0.ffn_gate_exps.weight")?.ty;
+        let t = g.tensor("per_layer_token_embd.weight")?;
+        let one = slot(!matches!(ty, gguf::NVFP4 | gguf::Q8_0), ty == gguf::NVFP4);
+        let other = g.tensors.values().filter(|t| !t.name.contains("_exps") && !t.name.ends_with("token_embd.weight")).map(|t| t.bytes_of(t.count())).sum();
+        Ok((t.bytes_of(t.count()), one, (MOE + draft as usize) * EXPERTS * one, other))
+    }
+    /// The n-gram table where it lies in the file.
+    pub fn table(g: &Gguf) -> Result<Rows, String> {
+        let t = g.tensor("per_layer_token_embd.weight")?;
+        Rows::open(Place { path: g.paths[t.file].clone(), off: t.off, row: t.bytes_of(128), rows: PLE_ROWS })
+    }
+    /// `rows`: the n-gram table, if it is to stay on the SSD.
+    pub fn load(g: &Gguf, draft: Option<&Gguf>, threads: usize, rows: Option<Rows>) -> Result<Model, String> {
         match g.meta.get("general.architecture") {
             Some(gguf::Value::Str(s)) if s == b"qwen4exp" => {}
             a => return Err(format!("not a Qwen4 file: {a:?}")),
@@ -463,13 +491,15 @@ impl Model {
             let t = g.tensor(name)?;
             let ty = if nv && to == 2 { gguf::F8 } else if four { gguf::IQ4_NL } else { gguf::Q8_0 };
             if t.ty != ty || t.dims != [k, n] { return Err(format!("{name}: expected type {ty}, {k} x {n}, found type {} {:?}", t.ty, t.dims)); }
+            if to == 2 && rows.is_some() { continue; }
             for from in (0..n).step_by(step) { l.jobs.push(Job::Table { name, from, rows: step.min(n - from), to }); }
         }
         let t = std::time::Instant::now();
         let (n, table) = ((VOCAB * H / 32 * block).next_multiple_of(4096), (if nv { PLE_ROWS * 128 } else { PLE_ROWS * 128 / 32 * block }).next_multiple_of(4096));
         let (embed, embed_dev) = gpu_host(n)?;
-        let (grams, grams_dev) = gpu_host(table)?;
-        mem::told(n + table, 0, t);
+        let (grams, grams_dev) = if rows.is_some() { (std::ptr::null_mut(), 0) } else { gpu_host(table)? };
+        let table = if rows.is_some() { crate::rows::CACHE } else { table };
+        mem::told(if rows.is_some() { n } else { n + table }, 0, t);
         let (scales, main) = l.run(threads, embed, grams)?;
         let mut later = [main, vec![]];
         let fix = |m: &mut Mat| if m.w != 0 && !m.q8() { m.scale = scales[m.scale as usize]; };
@@ -485,7 +515,7 @@ impl Model {
         fix(&mut head_mix.up);
         ple.table = grams_dev;
         let eps = match g.meta.get("qwen4exp.attention.layer_norm_rms_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-6 };
-        Ok(Model { blocks, ple, head_mix, head, rot, store: Store::none(), later, host: n + table, four, nv, kinds, embed_dev, eps, ctx: (g.int("qwen4exp.context_length").unwrap_or(1 << 20) as usize).min(1 << 20), vram, draft })
+        Ok(Model { blocks, ple, head_mix, head, rot, store: Store::none(), later, host: n + table, four, nv, kinds, embed_dev, eps, ctx: (g.int("qwen4exp.context_length").unwrap_or(1 << 20) as usize).min(1 << 20), vram, draft, rows })
     }
     /// Loads the experts into `places` places in RAM; the ones with an address in `direct` end up there, in VRAM, and only there.
     pub fn load_experts(&mut self, g: &Gguf, draft: Option<&Gguf>, threads: usize, places: usize, direct: Vec<Ptr>) -> Result<(), String> {

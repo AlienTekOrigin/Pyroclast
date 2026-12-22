@@ -607,14 +607,19 @@ KERNEL WG(64) void d_embed(EmbedArgs a) {
 // fetches just these rows. An end-of-text token cuts off what came before it.
 #define EOT 248044u
 struct PleRowArgs { const u8* table; const u32* past; void* y; i32 pos; f32 scale; };   // past = the token at position 0; scale: of an FP8 table
-template <class F> DEV void ple_row(const PleRowArgs& a) {
+// HERE: the CPU has looked the rows up already, and `table` has just them: 16 for each token, one after another (src/rows.rs).
+template <class F, bool HERE = false> DEV void ple_row(const PleRowArgs& a) {
     static const __attribute__((device)) u32 size[16] = {10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189, 10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339};
     static const __attribute__((device)) u32 from[16] = {0, 10000019, 20000098, 30000201, 40000322, 50000461, 60000602, 70000771, 80000960, 90001183, 100001412, 110001659, 120001912, 130002173, 140002444, 150002747};
     const int g = gid(), t = gidy(), lane = tid(), p = a.pos + t;
-    const u32 t0 = a.past[p], t1 = p >= 1 ? a.past[p - 1] : EOT, t2 = t1 != EOT && p >= 2 ? a.past[p - 2] : EOT;
-    u64 m = (u64)t0 * 23703573157769ull ^ (u64)t1 * 20109073645365ull;
-    if (g >= 8) m ^= (u64)t2 * 8052911324071ull;
-    const u64 row = m % size[g] + from[g];
+    u64 row;
+    if constexpr (HERE) row = (u64)t * 16 + g;
+    else {
+        const u32 t0 = a.past[p], t1 = p >= 1 ? a.past[p - 1] : EOT, t2 = t1 != EOT && p >= 2 ? a.past[p - 2] : EOT;
+        u64 m = (u64)t0 * 23703573157769ull ^ (u64)t1 * 20109073645365ull;
+        if (g >= 8) m ^= (u64)t2 * 8052911324071ull;
+        row = m % size[g] + from[g];
+    }
 #ifdef NV4
     F* y = (F*)a.y + (i64)t * H + g * 128 + lane * 4;
     const u32 q = *(const u32*)(a.table + row * 128 + lane * 4);
@@ -640,6 +645,8 @@ template <class F> DEV void ple_row(const PleRowArgs& a) {
 }
 KERNEL WG(32) void d_ple_rows(PleRowArgs a) { ple_row<f32>(a); }
 KERNEL WG(32) void p_ple_rows(PleRowArgs a) { ple_row<f16>(a); }
+KERNEL WG(32) void d_ple_here(PleRowArgs a) { ple_row<f32, true>(a); }
+KERNEL WG(32) void p_ple_here(PleRowArgs a) { ple_row<f16, true>(a); }
 
 struct PleArgs { f32* st; const void* kv; const f32* nk; const f32* nq; const f32* nc; const f32* conv; f32* n; const f32* from; f32* to; i32 T, off; f32 eps; };
 DEV f32 group_sum(f32 v, f32* sums) {                      // over a group of 256

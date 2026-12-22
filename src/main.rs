@@ -11,6 +11,7 @@ mod picture;
 mod probe;
 mod prompt;
 mod qwen4;
+mod rows;
 mod run;
 mod server;
 mod store;
@@ -46,6 +47,7 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B or Muse Glimm
 
 Common: --model nemochonk|qwen4|muse|DIR  --ctx 524288  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16 (8-bit Qwen4: 32)  --guess 3 (tokens guessed per pass, 0 = off)  --draft DIR|off (draft head or draft model)
         --gpu N (which graphics card, if there are several)  --card GIB (use no more VRAM than a card of this size has)  --ram GIB (use no more RAM than this)
+        --table auto|ram|disk (Qwen4: whether its word table for the layers lies in RAM or stays on the SSD)
         --threads N (default: the processor's cores, at most 16)  --simd avx2|avx512 (default: the best the processor has)
 Prefill: --prefill-cpu-cost 1  [--prefill-cpu-cost-1k N]            CPU cost relative to the model estimate
         --kv f16|int8|nvfp4|q4_0 (Qwen4: keys and values of the context in 16 bits, or in 8 or 4: not exact, 1.7 or 2.6 times as many tokens fit)
@@ -129,6 +131,34 @@ fn validate_prefill_cost() {
     }
 }
 
+const DECENT: usize = 65536; // tokens of context
+/// Bytes of RAM Pyroclast leaves alone: for Windows and the picture reader.
+fn ram_left(a: &Args) -> usize { ((if eyes_file(a).is_some() { 1.9 } else { 1.0 }) * (1u64 << 30) as f64) as usize }
+
+/// Qwen4's n-gram table stays on the SSD if RAM cannot hold it beside the experts (--table ram|disk decides otherwise). Prompts are
+/// read a little faster with the table in RAM. So it goes there, and experts live in VRAM alone, as long as that leaves a decent context.
+/// `vram`: bytes the card has for Pyroclast.
+fn table_on_disk(a: &Args, g: &gguf::Gguf, draft: bool, vram: usize) -> Result<Option<rows::Rows>, String> {
+    let want = a.str("table").unwrap_or("auto");
+    if !matches!(want, "auto" | "ram" | "disk") { return Err(format!("--table {want}: it is auto, ram or disk")); }
+    let gib = (1u64 << 30) as f64;
+    let (table, one, experts, weights) = qwen4::model::Model::sizes(g, draft)?;
+    let free = match a.str("ram") { Some(_) => Some((a.num("ram", 0.0)? * gib) as usize), None => win::free_ram().map(|n| n.saturating_sub(ram_left(a))) };
+    let needs = table + experts + qwen4::engine::besides(a.num("chunk", 16384usize)?.clamp(256, 16384), a.num("checkpoints", 16)?);
+    if want == "ram" || want == "auto" && free.is_none_or(|n| n >= needs) { return Ok(None); }
+    // about what is left on the card for the context if the experts that RAM cannot hold live there: 2 GiB are buffers
+    let left = vram.saturating_sub(weights + (2 << 30) + (needs - free.unwrap_or(needs).min(needs)).next_multiple_of(one));
+    if want == "auto" && qwen4::engine::context_in(left, a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?)? >= DECENT.min(a.num("ctx", 524288)?) {
+        eprintln!("  RAM is short: with --table disk the word table for the layers ({:.1} GiB) would stay on the SSD, for a longer context", table as f64 / gib);
+        return Ok(None);
+    }
+    let r = qwen4::model::Model::table(g)?;
+    let told = format!("{:.0} thousand reads per second", r.speed / 1000.0);
+    if want == "auto" && !r.fast() { eprintln!("  RAM is short, but the drive with the model is too slow to help ({told}): an SSD would"); return Ok(None); }
+    eprintln!("  {}the word table for the layers ({:.1} GiB) stays on the drive: {told}", if want == "auto" { "RAM is short: " } else { "" }, table as f64 / gib);
+    Ok(Some(r))
+}
+
 fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let t0 = Instant::now();
     cpu::choose(a.str("simd"))?;
@@ -164,7 +194,8 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         let dg = file.map(|f| gguf::Gguf::open(&f)).transpose()?;
         // or it is part of the file
         let own = dg.is_none() && a.str("draft") != Some("off") && g.tensors.contains_key("blk.40.nextn.eh_proj.weight");
-        let m = qwen4::model::Model::load(&g, dg.as_ref().or(own.then_some(&g)), 16)?; let v = m.vram; let dg = if own { Some(gguf::Gguf::open(&model_dir(a)?)?) } else { dg }; (Loaded::Q(m), v, dg) } else {
+        let rows = table_on_disk(a, &g, dg.is_some() || own, ((card - reserve).max(0.0) * (1u64 << 30) as f64) as usize)?;
+        let m = qwen4::model::Model::load(&g, dg.as_ref().or(own.then_some(&g)), 16, rows)?; let v = m.vram; let dg = if own { Some(gguf::Gguf::open(&model_dir(a)?)?) } else { dg }; (Loaded::Q(m), v, dg) } else {
         // the draft head lies next to the model: models\NemoChonk-MTP
         let dir = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => g.dir.parent().map(|p| p.join("NemoChonk-MTP")).filter(|d| d.is_dir()) };
         let dg = dir.map(|d| gguf::Gguf::open(&d)).transpose()?;
@@ -178,7 +209,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     // What the experts may take: without --ram all that is free now, less what Windows and the picture reader need.
     let host = match &m { Loaded::N(m) => m.host, Loaded::Q(m) => m.host, Loaded::M(m, d) => m.table_bytes + d.as_ref().map_or(0, |d| d.host) };
     let gib = |x: f64| (x * (1u64 << 30) as f64) as usize;
-    let ram = match a.str("ram") { Some(_) => Some(gib(a.num("ram", 0.0)?).saturating_sub(host)), None => win::free_ram().map(|n| n.saturating_sub(gib(if eyes_file(a).is_some() { 1.9 } else { 1.0 }))) };
+    let ram = match a.str("ram") { Some(_) => Some(gib(a.num("ram", 0.0)?).saturating_sub(host)), None => win::free_ram().map(|n| n.saturating_sub(ram_left(a))) };
     // Swaps per batch. Where half of the experts are missing and cheap to fetch, more of them fill the card sooner: 8-bit Qwen4 passes are
     // 5% shorter in the first chats. NemoChonk and 4-bit Qwen4 gained nothing from 32.
     let busy = match &m { Loaded::Q(m) if !m.four => 32, _ => 16 };
@@ -589,6 +620,7 @@ fn main() {
         Some("beside-test") => { hip::init(gpu_wanted(&a)?)?; nemochonk::engine::beside_test() }
         Some("choose-test") => { hip::init(gpu_wanted(&a)?)?; qwen4::engine::choose_test() }
         Some("kq-test") => { hip::init(gpu_wanted(&a)?)?; qwen4::engine::kq_test() }
+        Some("table-test") => { hip::init(gpu_wanted(&a)?)?; qwen4::engine::table_test(&gguf::Gguf::open(&model_dir(&a)?)?) }
         Some("nv-test") => { hip::init(gpu_wanted(&a)?)?; qwen4::engine::nv_test() }
         Some("gdn-test") => { hip::init(gpu_wanted(&a)?)?; qwen4::engine::gdn_test(a.pos.get(1).and_then(|n| n.parse().ok()).unwrap_or(37)) }
         Some("tokens") => {

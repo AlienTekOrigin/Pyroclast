@@ -5,6 +5,8 @@
 // experts, add. Adding back and the next mixer's normalization are one kernel ("enter").
 
 use super::kvq;
+use super::model::{rows_of, NOTHING};
+use crate::rows::Batch as Fetch;
 use crate::picture::Places;
 const KX: usize = 8;
 const LOW: usize = 256; // a mixer's narrow middle
@@ -32,6 +34,8 @@ const KV_LAYER: usize = KV_POS * 2 * (4 * 256 + 128 + 32); // keys and values as
 const KV_BLOCK: usize = ATTN * KV_LAYER;
 /// Bytes of a block of 4096 positions of the model's context.
 fn kv_block(kv: Kv) -> Result<usize, String> { Ok(ATTN * KV_POS * kvq::per_position(kv)) }
+/// Tokens of context that fit into so many bytes of VRAM.
+pub fn context_in(n: usize, kv: Kv) -> Result<usize, String> { Ok(n / kv_block(kv)? * KV_POS) }
 const VT: usize = 4; // most tokens in one decode pass: one real token and the guesses
 const DRAFTS: usize = 3; // guesses in a row from the draft head
 const SEEN: usize = 2048; // pairs the draft head attends to; kernels know this number too
@@ -70,13 +74,151 @@ const STATE: usize = PAST + 9 * WIDE * 4;
 
 kernels! {
     d_table d_token d_copy d_flag s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit b_hist b_pick b_count b_emit
-    d_enter p_enter d_enter_moe p_enter_moe d_embed d_ple_rows p_ple_rows d_ple p_ple p_ple_conv d_gdn p_conv p_gdn_prep p_gdn p_gdn_blocks p_gdn_scan p_gdn_norm
+    d_enter p_enter d_enter_moe p_enter_moe d_embed d_ple_rows p_ple_rows d_ple_here p_ple_here d_ple p_ple p_ple_conv d_gdn p_conv p_gdn_prep p_gdn p_gdn_blocks p_gdn_scan p_gdn_norm
     d_route d_ffn1 p_mul_q8 p_low1 p_lowh1 p_low2 p_mul p_mix p_router p_route p_shared1 p_expert1 p_expert2
     d_attn_prep p_attn_prep p_idx_score a_list d_choose a_dot a_soft a_val d_attn_sum p_attn_sum p_flash p_flash_list p_flash_sum p_attn_exact
     p_mix_q8 m_join m_join_many m_cast m_prep m_prep_many m_sum m_pick d_stamp v_put
     d_attn_prep_n p_attn_prep_n a_dot_n a_val_n p_flash_n p_flash_list_n p_attn_exact_n
     d_attn_prep_q p_attn_prep_q a_dot_q a_val_q p_flash_q p_flash_list_q p_attn_exact_q p_idx_score4
     d_attn_prep_i p_attn_prep_i a_dot_i a_val_i p_int8 p_int8_list p_int8_sum p_attn_exact_i p_idx_score8
+}
+/// The rows of the n-gram table for the next pass or chunk, if the table stays on the SSD. They are asked for as early as possible: a
+/// token's as soon as it is known, a chunk's while the one before is read.
+const NEAR: usize = 32; // passes that may be queued at once: `feed` queues 16
+#[derive(Default)]
+struct Near {
+    on: bool,
+    ring: usize,                             // page-locked: rows of the last NEAR passes
+    big: [usize; 2],                         // page-locked: rows of two chunks, in turns
+    asked: [Option<Asked>; 2],               // what is on its way into them
+    turn: usize,
+    soon: Vec<([u32; 3], Arc<Fetch>)>,       // tokens that may come
+    now: Vec<u32>,                           // the tokens of the next pass
+    next: Vec<u32>,                          // the tokens after the chunk that comes
+    was: Vec<u32>,                           // the tokens the rows on their way are for
+}
+struct Asked { pos: usize, n: usize, job: std::thread::JoinHandle<Arc<Fetch>> }
+impl Near {
+    fn new(m: &Model, chunk: usize) -> Near {
+        let Some(r) = &m.rows else { return Near::default() };
+        let get = |n: usize| hip::host_alloc(n * 16 * r.row(), true) as usize;
+        Near { on: true, ring: get(NEAR * VT), big: [get(chunk), get(chunk)], ..Near::default() }
+    }
+}
+impl Engine {
+    /// The token at position `i` of the sequence, or of `more` behind it.
+    fn token_at(&self, more: &[u32], i: isize) -> u32 { if i < 0 { NOTHING } else { let (i, n) = (i as usize, self.tokens.len()); word(if i < n { self.tokens[i] } else { more[i - n] }) } }
+    fn three(&self, more: &[u32], i: usize) -> [u32; 3] { std::array::from_fn(|k| self.token_at(more, i as isize - k as isize)) }
+    /// Whether every token must be known before its pass is queued.
+    fn step_by_step(&self) -> bool { self.near.on }
+    /// These tokens probably follow: their rows are fetched already.
+    fn soon(&mut self, more: &[u32]) {
+        if !self.near.on || more.is_empty() { return; }
+        let t = self.three(more, self.tokens.len() + more.len() - 1);
+        self.ask(t);
+    }
+    fn ask(&mut self, t: [u32; 3]) -> Arc<Fetch> {
+        if let Some(x) = self.near.soon.iter().find(|x| x.0 == t) { return x.1.clone(); }
+        let b = self.m.rows.as_ref().unwrap().fetch(&rows_of(t), None);
+        self.near.soon.push((t, b.clone()));
+        b
+    }
+    /// The tokens of the next pass.
+    fn now(&mut self, ids: &[u32]) {
+        if !self.near.on { return; }
+        self.near.now = ids.to_vec();
+        for i in 0..ids.len() { let t = self.three(ids, self.tokens.len() + i); self.ask(t); }
+    }
+    /// Waits for the rows of a pass; where the GPU finds them.
+    fn near_pass(&self, n: usize) -> Ptr {
+        let bytes = 16 * self.m.rows.as_ref().unwrap().row();
+        let to = self.near.ring + self.step as usize % NEAR * VT * bytes;
+        assert!(self.near.now.len() == n);
+        for i in 0..n {
+            let t = self.three(&self.near.now, self.tokens.len() + i);
+            let b = &self.near.soon.iter().find(|x| x.0 == t).expect("asked for in `now`").1;
+            unsafe { std::ptr::copy_nonoverlapping(b.own().as_ptr(), (to + i * bytes) as *mut u8, bytes) };
+        }
+        to as Ptr
+    }
+    /// After a pass: what was asked for and did not come true is forgotten (the cache keeps the rows).
+    fn near_over(&mut self) { let n = self.near.soon.len(); if n > 24 { self.near.soon.drain(..n - 12); } }
+    /// The tokens after the chunk that is read next.
+    fn near_next(&mut self, ids: &[u32]) { if self.near.on { self.near.next = ids[..ids.len().min(self.opt.chunk)].to_vec(); } }
+    /// Begins to fetch the rows of the tokens `more`, `skip` of them left out. The other buffer keeps what the GPU reads now.
+    fn near_ask(&mut self, more: &[u32], skip: usize) {
+        self.near.turn ^= 1;
+        let i = self.near.turn;
+        if let Some(a) = self.near.asked[i].take() { a.job.join().unwrap().wait(); } // never written by two at once
+        let pos = self.tokens.len() + skip;
+        let all: Vec<u32> = (0..more.len() - skip + 2).map(|k| self.token_at(more, (pos + k) as isize - 2)).collect();
+        let (m, to, n) = (self.m.clone(), self.near.big[i], more.len() - skip);
+        let job = std::thread::spawn(move || {
+            let rows: Vec<u32> = all.windows(3).flat_map(|w| rows_of([w[2], w[1], w[0]])).collect();
+            m.rows.as_ref().unwrap().fetch(&rows, Some(to as *mut u8))
+        });
+        self.near.asked[i] = Some(Asked { pos, n, job });
+    }
+    /// Before a chunk: its rows are on their way, unless they are already.
+    fn near_chunk(&mut self, ids: &[u32]) {
+        if !self.near.on { return; }
+        let i = self.near.turn;
+        if self.near.asked[i].as_ref().is_some_and(|a| a.pos == self.tokens.len() && a.n >= ids.len()) && self.near.was.starts_with(ids) { return; }
+        self.near_ask(ids, 0);
+    }
+    /// Waits for the rows of the chunk `ids`, and asks for those of the next one.
+    fn near_ready(&mut self, ids: &[u32], next: Vec<u32>) -> Ptr {
+        let i = self.near.turn;
+        if let Some(a) = self.near.asked[i].take() { a.job.join().unwrap().wait(); }
+        let at = self.near.big[i] as Ptr;
+        if !next.is_empty() { let all = [ids, &next[..]].concat(); self.near_ask(&all, ids.len()); }
+        self.near.was = next;
+        at
+    }
+}
+/// `pyroclast table-test`: the rows of the n-gram table from RAM, looked up by the GPU, and from the SSD, looked up by the CPU, for
+/// made-up tokens: the same bits, or it says where not. The table alone, without the model.
+pub fn table_test(g: &crate::gguf::Gguf) -> Result<(), String> {
+    use super::model::Model;
+    const T: usize = 4096;
+    let (t, rows) = (g.tensor("per_layer_token_embd.weight")?, Model::table(g)?);
+    let code = match t.ty { crate::gguf::Q8_0 => hip::gpu().qwen4(), _ if rows.row() == 128 => hip::gpu().qwen4n(), _ => hip::gpu().qwen4k() };
+    let (module, s) = (Module::load(code)?, Stream::new());
+    let (host, table) = crate::mem::gpu_host(t.bytes_of(t.count()))?;
+    let (step, next, at) = (128 * 65536, std::sync::atomic::AtomicUsize::new(0), host as usize);
+    std::thread::scope(|sc| for _ in 0..8 { sc.spawn(|| { let mut b = crate::gguf::Aligned::new(); loop {
+        let from = next.fetch_add(step, Relaxed);
+        if from >= t.count() { break; }
+        let x = g.read(t, from, step.min(t.count() - from), &mut b).unwrap();
+        unsafe { std::ptr::copy_nonoverlapping(x.as_ptr(), (at + t.bytes_of(from)) as *mut u8, x.len()) };
+    } }); });
+    let mut x = 88172645463325252u64;
+    let ids: Vec<u32> = (0..T).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; if x % 7 == 0 { NOTHING } else { (x >> 20) as u32 % VOCAB as u32 } }).collect();
+    let of = |i: usize| rows_of(std::array::from_fn(|k| if i >= k { ids[i - k] } else { NOTHING }));
+    let near = hip::host_alloc(T * 16 * rows.row(), true);
+    let t0 = Instant::now();
+    let all: Vec<u32> = (0..T).flat_map(of).collect();
+    let hashed = t0.elapsed();
+    rows.fetch(&all, Some(near)).wait();
+    println!("{} rows of {} bytes: looked up in {:.2} ms, read in {:.1} ms; the drive gave {:.0} random rows per second at the start", all.len(), rows.row(), hashed.as_secs_f64() * 1e3, (t0.elapsed() - hashed).as_secs_f64() * 1e3, rows.speed);
+    let past = hip::malloc(T * 4);
+    s.copy_h2d(past, ids.as_ptr() as _, T * 4);
+    for (a, b, n, wide) in [("d_ple_rows", "d_ple_here", VT, 4), ("p_ple_rows", "p_ple_here", SUB, 2)] {
+        let bytes = T * H * wide;
+        let y = [hip::malloc(bytes), hip::malloc(bytes)];
+        for pos in (0..T).step_by(n) {
+            let o = pos * H * wide;
+            s.launch(module.get(a), (16, n as u32), 32, &PleRow { table, past, y: y[0] + o as Ptr, pos: pos as i32, scale: 0.37 });
+            s.launch(module.get(b), (16, n as u32), 32, &PleRow { table: near as Ptr + (pos * 16 * rows.row()) as Ptr, past, y: y[1] + o as Ptr, pos: pos as i32, scale: 0.37 });
+        }
+        s.sync();
+        let got = y.map(|y| { let mut v = vec![0u8; bytes]; s.copy_d2h(v.as_mut_ptr(), y, bytes); s.sync(); v });
+        let kinds = got[0].chunks(wide).collect::<std::collections::HashSet<_>>().len();
+        if let Some(i) = (0..bytes).find(|&i| got[0][i] != got[1][i]) { return Err(format!("{b}: token {} differs", i / (H * wide))); }
+        println!("{b}: {T} tokens, the same bits as {a} ({kinds} different values)");
+        for y in y { hip::free(y); }
+    }
+    Ok(())
 }
 /// The attention kernels that read or write keys and values: one set for each way of keeping them (--kv). The draft head's own
 /// are always f16.
@@ -970,7 +1112,9 @@ impl Engine {
             let next = m.blocks.get(b + 1).map_or(&m.head_mix, |x| &x.amix);
             if b == 0 {
                 self.enter(k.d_enter_moe, 0, n, None, e);
-                s.launch(k.d_ple_rows, (16, tn), 32, &PleRow { table: m.ple.table, past: sc.past, y: sc.emb, pos: pos as i32, scale: m.ple.scale });
+                // from the SSD: the GPU has begun with the pass, and goes on when the rows are there
+                let (rows, table) = if self.near.on { self.flush(); (k.d_ple_here, self.near_pass(n)) } else { (k.d_ple_rows, m.ple.table) };
+                s.launch(rows, (16, tn), 32, &PleRow { table, past: sc.past, y: sc.emb, pos: pos as i32, scale: m.ple.scale });
                 self.gemv(&m.ple.kv, sc.emb, sc.proj, n);
                 s.launch(k.d_ple, (4, 1), 256, &PleStep { p: self.ple_args(n), st: self.state, off: PAST as u64, ring: self.ring as i32 });
                 self.enter(k.d_enter, 0, n, Some(next), EnterA::default());
@@ -1054,6 +1198,7 @@ impl Engine {
             all *= self.trust[i][bin(prob)];
             if all < self.opt.bar && i > 0 { break; }
             out.push((tok, prob));
+            if self.near.on { let more: Vec<u32> = std::iter::once(input).chain(out.iter().map(|x: &(u32, f32)| x.0)).collect(); self.soon(&more); }
             if all < self.opt.bar * 1.6 { break; } // the next one would hardly pass
         }
         self.pairs += c;
@@ -1161,6 +1306,8 @@ impl Engine {
         let (t, pos, k, s, eps) = (ids.len(), self.tokens.len(), self.k, self.main, m.eps);
         for (i, &id) in ids.iter().enumerate() { unsafe { *self.h_ids.add(i) = word(id) }; }
         s.launch(k.d_embed, (t as u32, 1), 64, &Embed { table: m.embed_dev, ids: p(self.h_ids), st: self.sc.st, past: self.sc.past + (pos * 4) as Ptr });
+        self.near_chunk(ids);
+        let (mut table, mut next) = (m.ple.table, Some(std::mem::take(&mut self.near.next)));
         self.place_pictures(pos, t);
         self.place_tokens(ids);
         let ring0 = self.ring;
@@ -1169,12 +1316,14 @@ impl Engine {
         let mut gi = 0;
         let host0 = Instant::now();
         for (b, blk) in m.blocks.iter().enumerate() {
+            if b == 1 && self.near.on { table = self.near_ready(ids, next.take().unwrap()); }
             let sc = &self.sc;
             self.stamp();
             for (j, &(o, n)) in subs.iter().enumerate() {
                 let (from, to) = (self.state[(ring0 + j) % RING], self.state[(ring0 + j + 1) % RING]);
                 if b == 1 {
-                    s.launch(k.p_ple_rows, (16, n as u32), 32, &PleRow { table: m.ple.table, past: sc.past, y: sc.emb, pos: (pos + o) as i32, scale: m.ple.scale });
+                    let (rows, table) = if self.near.on { (k.p_ple_here, table + (o * 16 * m.rows.as_ref().unwrap().row()) as Ptr) } else { (k.p_ple_rows, table) };
+                    s.launch(rows, (16, n as u32), 32, &PleRow { table, past: sc.past, y: sc.emb, pos: (pos + o) as i32, scale: m.ple.scale });
                     self.gemm(&m.ple.kv, sc.emb, sc.proj, n, WIDE + H);
                     let a = PleA { st: sc.st + (o * WIDE * 4) as Ptr, from: from + PAST as Ptr, to: to + PAST as Ptr, ..self.ple_args(n) };
                     s.launch(k.p_ple, (4, n as u32), 256, &a);
@@ -1302,7 +1451,7 @@ impl Engine {
         t("experts 1", 40, m.experts_bytes(0).0, &|| s.launch(k.d_ffn1, (128, 1), 256, &f));
         t("experts 2, shared expert 2", 40, m.experts_bytes(0).1 + q.s2.bytes(), &|| s.launch(kt.d_ffn2[0], (32 + 256, 1), 128, &f));
         t("enter after experts", 40, 0, &|| self.enter(k.d_enter_moe, 0, 1, Some(&b0.fmix), EnterA { u: sc.us, route: sc.route, part: sc.part, ..e0 }));
-        t("n-grams, rows from RAM", 1, 0, &|| s.launch(k.d_ple_rows, (16, 1), 32, &PleRow { table: m.ple.table, past: sc.past, y: sc.emb, pos: 2, scale: m.ple.scale }));
+        if m.ple.table != 0 { t("n-grams, rows from RAM", 1, 0, &|| s.launch(k.d_ple_rows, (16, 1), 32, &PleRow { table: m.ple.table, past: sc.past, y: sc.emb, pos: 2, scale: m.ple.scale })); }
         t("n-grams, key and value", 1, m.ple.kv.bytes(), &|| self.gemv(&m.ple.kv, sc.emb, sc.proj, 1));
         t("n-grams, gate, convolution", 1, 0, &|| s.launch(k.d_ple, (4, 1), 256, &PleStep { p: self.ple_args(1), st: self.state, off: PAST as u64, ring: 0 }));
         t("attention, projection", 10, a.proj.bytes() + a.idx.bytes(), &|| self.heads(a, 1));

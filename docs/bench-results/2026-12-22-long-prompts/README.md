@@ -77,3 +77,7 @@ and fetched once: 35 instead of 103 ms per 16,384 tokens for NemoChonk.
 
 - `pyroclast same`: the same texts before and after, at three temperatures, for NemoChonk, Qwen4 (4-bit) and Muse.
 - `pyroclast see --out`: the same bytes from all three picture readers.
+- The code for RDNA 4, tried on an RX 7900 XTX (`--features as-rdna4`): the same texts as version 0.2.2 with that code, for NemoChonk and 4-bit Qwen4, and the same bytes from the
+  picture readers as the RDNA 3 code. Its texts differ from those of the RDNA 3 code, though, and did so in 0.2.2: over 40 tokens of 4-bit Qwen4 the mean KL divergence was 0.009, about
+  as much as between reading and writing the same tokens (0.008). Why is not known yet.
+- The code for RDNA 2, tried the same way: guessed and unguessed texts identical in `pyroclast same`.

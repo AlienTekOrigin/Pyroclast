@@ -19,30 +19,30 @@ Against [Avalon](https://github.com/freriadoc/Avalon), unmodified, on the same P
 
 | Task | Pyroclast | Avalon | Speedup |
 | --- | ---: | ---: | ---: |
-| File edit | 216.2 | 92.5 | 2.34x |
-| Summary | 208.2 | 103.3 | 2.02x |
-| Math | 171.9 | 84.6 | 2.03x |
-| JSON | 168.7 | 93.2 | 1.81x |
-| Code | 164.1 | 78.8 | 2.08x |
-| Reasoning | 144.8 | 80.1 | 1.81x |
-| Chat | 135.6 | 76.0 | 1.78x |
-| Prose | 119.9 | 72.5 | 1.65x |
-| **Weighted average** | **163.9** | **84.1** | **1.95x** |
+| Summary | 215.8 | 103.3 | 2.09x |
+| JSON | 203.7 | 93.2 | 2.18x |
+| File edit | 200.9 | 92.5 | 2.17x |
+| Math | 186.6 | 84.6 | 2.21x |
+| Reasoning | 181.0 | 80.1 | 2.26x |
+| Chat | 164.0 | 76.0 | 2.16x |
+| Code | 131.7 | 78.8 | 1.67x |
+| Prose | 128.4 | 72.5 | 1.77x |
+| **Weighted average** | **167.2** | **84.1** | **1.99x** |
 
 **Reading** (prompt tokens per second, median of 8, nothing reused from earlier chats)
 
 | Prompt | Pyroclast | Avalon | Speedup |
 | --- | ---: | ---: | ---: |
-| 2K tokens | 1,479 | 996 | 1.48x |
-| 8K tokens | 1,493 | 1,142 | 1.31x |
-| 16K tokens | 1,493 | 1,122 | 1.33x |
-| 32K tokens | 1,383 | 1,100 | 1.26x |
+| 2K tokens | 1,496 | 996 | 1.50x |
+| 8K tokens | 1,536 | 1,142 | 1.35x |
+| 16K tokens | 1,504 | 1,122 | 1.34x |
+| 32K tokens | 1,423 | 1,100 | 1.29x |
 
-**Time to the first token:** 163 ms against 349 ms (weighted median).
+**Time to the first token:** 161 ms against 349 ms (weighted median).
 
 <!-- end of muse -->
 
 ## Settings and saved runs
 
 Writing speed varies with the text: two earlier builds of the same day reached 158.8 and 172.9 tokens per second in the same test.
-[Exact settings, caveats and raw results](../bench-results/2026-12-22-betterbench-muse/README.md) · [Pyroclast 0.2.2](../bench-results/v0.2.2/README.md)
+[Exact settings, caveats and raw results](../bench-results/2026-12-22-betterbench-muse/README.md) · [Pyroclast 0.3.0](../bench-results/v0.3.0/README.md) · [0.2.2](../bench-results/v0.2.2/README.md)

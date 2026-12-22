@@ -2,15 +2,22 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
-## Unreleased
+## 0.3.0 - 2026-12-22
 
 **Faster**
-- NemoChonk reads prompts about 12% faster (32,768 tokens: 5,253 instead of 4,697 tokens per second; 130,000 tokens: 4,940 instead of 4,412). The answers stay the same.
-- Pictures are read faster, with the same result to the last bit: a 1400 x 1000 picture takes NemoChonk 2.0 instead of 4.0 seconds, Qwen4 0.75 instead of 1.2
-  and Muse 1.8 instead of 2.2. [What was slow](docs/bench-results/2026-12-22-long-prompts/README.md).
-- Qwen4 no longer slows down with long prompts on RDNA 3 and 4: the 8-bit file reads 130,000 tokens at 6,967 instead of 5,954 tokens per second, as fast as
-  32,768 tokens, which are 5% faster than before (4-bit file: 6%). The answers stay the same.
-  [Why, and how it was checked](docs/bench-results/2026-12-22-long-prompts/README.md).
+- Qwen4 no longer slows down with long prompts on RDNA 3 and 4: the 8-bit file reads 130,000 tokens at 6,967 instead of 5,954 tokens per second (+17%), as fast as
+  32,768 tokens. Those are read 5% faster than before, 6% with the 4-bit file. [Why it slowed down](docs/bench-results/2026-12-22-long-prompts/README.md).
+- NemoChonk reads long prompts 12% faster: 32,768 tokens at 5,253 instead of 4,697 tokens per second, 130,000 tokens at 4,940 instead of 4,412.
+- Pictures are read faster: one of 1400 x 1000 pixels takes NemoChonk 2.0 instead of 4.0 seconds, Qwen4 0.75 instead of 1.2 and Muse Glimmer 1.8 instead of 2.2.
+
+The answers stay the same: identical test texts with all three models on an RX 7900 XTX, and identical results of the picture readers. Writing speed has not changed.
+
+**New**
+- `search-test` checks the faster search of Qwen4, and `PYROCLAST_STAMPS=1` with `bench` shows how long the graphics card spends in each step.
+
+**Known**
+- The RDNA 4 code, tried on an RX 7900 XTX, writes other texts than the RDNA 3 code. That was already so in 0.2.2. The difference is as small as rounding makes it, but
+  its cause has not been found.
 
 ## 0.2.2 - 2026-12-22
 

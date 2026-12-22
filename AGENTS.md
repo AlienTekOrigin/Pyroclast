@@ -59,7 +59,8 @@ Rules of the road:
 - After changing a kernel, check that it still fits into the registers: `llvm-readelf --notes FILE.co` must show `.vgpr_spill_count: 0`. Values the compiler
   keeps in memory made one prompt kernel take four times as long, without any warning. `PYROCLAST_STAMPS=1` with `bench` shows the GPU's time per step.
 - RDNA 2 and RDNA 4 changes must not touch RDNA 3: compare the disassembly of the gfx1100 code object before and after.
-  Test RDNA 4 code with `--features as-rdna4`: logits must be bit-identical to the normal build's.
+  Test RDNA 4 code with `--features as-rdna4`: logits should be bit-identical to the normal build's. Since 0.2.2 or earlier they are not (Qwen4 4-bit: mean KL
+  0.009, cause unknown), so compare with the as-rdna4 build of the version before until that is found.
   Test RDNA 2 code with `--features as-rdna2`: `check`, `same` and the server test must pass (its sums round differently).
 - Windows limits page-locked RAM per program (76 GiB with 96 GB of RAM, about 46.5 with 64). Anything big that is only copied
   must also work unlocked (`Ferry`). To test: `docs/bench-results/2026-12-20-page-lock-limit/less-page-locking.patch`.

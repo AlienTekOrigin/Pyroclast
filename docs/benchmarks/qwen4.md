@@ -21,24 +21,24 @@ Against [Avalon](https://github.com/freriadoc/Avalon), set up for daily use on t
 
 | Task | Pyroclast | Avalon | Speedup |
 | --- | ---: | ---: | ---: |
-| Math | 320.4 | 177.4 | 1.81x |
-| File edit | 309.6 | 162.1 | 1.91x |
-| JSON | 302.9 | 173.8 | 1.74x |
-| Summary | 293.3 | 165.9 | 1.77x |
-| Code | 289.7 | 164.7 | 1.76x |
-| Reasoning | 282.2 | 139.6 | 2.02x |
-| Chat | 258.0 | 133.4 | 1.93x |
-| Prose | 221.9 | 137.5 | 1.61x |
-| **Weighted average** | **282.4** | **156.8** | **1.80x** |
+| Math | 322.5 | 177.4 | 1.82x |
+| JSON | 307.3 | 173.8 | 1.77x |
+| Summary | 299.0 | 165.9 | 1.80x |
+| Code | 292.7 | 164.7 | 1.78x |
+| File edit | 289.9 | 162.1 | 1.79x |
+| Reasoning | 280.0 | 139.6 | 2.01x |
+| Chat | 252.4 | 133.4 | 1.89x |
+| Prose | 235.2 | 137.5 | 1.71x |
+| **Weighted average** | **284.0** | **156.8** | **1.81x** |
 
 **Reading** (prompt tokens per second, median of 8, nothing reused from earlier chats)
 
 | Prompt | Pyroclast | Avalon | Speedup |
 | --- | ---: | ---: | ---: |
-| 2K tokens | 5,316 | 1,598 | 3.33x |
-| 8K tokens | 6,650 | 4,693 | 1.42x |
-| 16K tokens | 6,895 | 4,388 | 1.57x |
-| 32K tokens | 6,740 | 5,271 | 1.28x |
+| 2K tokens | 5,481 | 1,598 | 3.43x |
+| 8K tokens | 6,841 | 4,693 | 1.46x |
+| 16K tokens | 7,159 | 4,388 | 1.63x |
+| 32K tokens | 7,024 | 5,271 | 1.33x |
 
 **Time to the first token:** 130 ms against 171 ms (weighted median).
 
@@ -61,35 +61,35 @@ Against [Avalon](https://github.com/freriadoc/Avalon), set up for daily use on t
 
 | Task | Pyroclast | Avalon | Speedup |
 | --- | ---: | ---: | ---: |
-| JSON | 210.9 | 129.2 | 1.63x |
-| Summary | 210.3 | 119.9 | 1.75x |
-| Math | 207.4 | 136.6 | 1.52x |
-| File edit | 202.4 | 126.6 | 1.60x |
-| Code | 196.8 | 126.3 | 1.56x |
-| Prose | 169.2 | 106.6 | 1.59x |
-| Reasoning | 165.5 | 122.8 | 1.35x |
-| Chat | 161.3 | 106.2 | 1.52x |
-| **Weighted average** | **190.4** | **122.5** | **1.55x** |
+| Math | 213.0 | 136.6 | 1.56x |
+| File edit | 209.7 | 126.6 | 1.66x |
+| JSON | 202.7 | 129.2 | 1.57x |
+| Code | 198.9 | 126.3 | 1.57x |
+| Summary | 198.2 | 119.9 | 1.65x |
+| Prose | 173.7 | 106.6 | 1.63x |
+| Reasoning | 172.6 | 122.8 | 1.41x |
+| Chat | 170.7 | 106.2 | 1.61x |
+| **Weighted average** | **191.4** | **122.5** | **1.56x** |
 
 **Reading** (prompt tokens per second, median of 8, nothing reused from earlier chats)
 
 | Prompt | Pyroclast | Avalon | Speedup |
 | --- | ---: | ---: | ---: |
-| 2K tokens | 4,724 | 956 | 4.94x |
-| 8K tokens | 6,094 | 3,174 | 1.92x |
-| 16K tokens | 6,555 | 5,787 | 1.13x |
-| 32K tokens | 6,398 | 6,354 | 1.01x |
+| 2K tokens | 4,742 | 956 | 4.96x |
+| 8K tokens | 6,274 | 3,174 | 1.98x |
+| 16K tokens | 6,819 | 5,787 | 1.18x |
+| 32K tokens | 6,720 | 6,354 | 1.06x |
 
-**Time to the first token:** 184 ms against 468 ms (weighted median).
+**Time to the first token:** 178 ms against 468 ms (weighted median).
 
 <!-- end of qwen4-8bit -->
 
 ## Settings and saved runs
 
 The two engines were not set up identically: Avalon keeps its memory of the chat in 8 and 4 bits, Pyroclast in 16.
-Pyroclast 0.2.2 ran on 22 December, Avalon on the 21st, possibly with a lower power limit of the graphics card. Pyroclast's own speeds of those two days
-differ [by 4% at most](versions.md).
+Pyroclast 0.3.0 ran on 22 December, Avalon on the 21st, possibly with a lower power limit of the graphics card. How much of the lead is due to that is not known; Pyroclast's versions of those
+two days are [here](versions.md).
 [Exact settings, caveats and raw results](../bench-results/2026-12-21-betterbench-qwen4-4bit-8bit/README.md) ·
-[Pyroclast 0.2.2](../bench-results/v0.2.2/README.md) · [0.2.0](../bench-results/v0.2.0/README.md)
+[Pyroclast 0.3.0](../bench-results/v0.3.0/README.md) · [0.2.2](../bench-results/v0.2.2/README.md) · [0.2.0](../bench-results/v0.2.0/README.md)
 
 [The run before that](../bench-results/2026-12-21-betterbench-qwen4/README.md), 8-bit only, with an older version: writing 172.0 tok/s, reading 4,435 to 5,680 tok/s.

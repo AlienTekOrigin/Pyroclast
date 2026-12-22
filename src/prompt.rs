@@ -105,7 +105,7 @@ pub fn role(m: &J) -> &str {
 }
 
 pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, look: Option<Look>) -> Result<Prompt, String> {
-    match tk.family { tok::Family::Qwen => return crate::qwen4::chat::build(body, tk, memory, look), tok::Family::Muse => return crate::muse::chat::build(body, tk, memory, &crate::muse::chat::today()), _ => {} }
+    match tk.family { tok::Family::Qwen => return crate::qwen4::chat::build(body, tk, memory, look), tok::Family::Muse => return crate::muse::chat::build(body, tk, memory, &crate::muse::chat::today(), look), _ => {} }
     let mut base = 0;
     let msgs = body.get("messages").ok_or("'messages' is missing")?.arr();
     if msgs.is_empty() { return Err("'messages' is empty".into()); }

@@ -5,7 +5,7 @@
 // An answer is a row of messages, each with a recipient: "to=self" are thoughts, "to=commentary" is said between tool calls, "to=user"
 // is the answer, and any other name is the tool that is called.
 use crate::json::J;
-use crate::prompt::{meaning_of, role, Memory, Out, Prompt, Start, PICTURE};
+use crate::prompt::{meaning_of, role, url, Look, Memory, Out, Prompt, Start, PICTURE};
 use crate::qwen4::chat::{kinds, value};
 use crate::tok::{muse::*, Tokenizer};
 
@@ -64,14 +64,16 @@ fn line(s: &str) -> String { s.replace(['\r', '\n'], " ") }
 fn attr(s: &str) -> String { line(s).replace('&', "&amp;").replace('"', "&quot;").replace('\'', "&#39;").replace('<', "&lt;").replace('>', "&gt;") }
 fn plain(s: &str) -> String { s.replace("&gt;", ">").replace("&lt;", "<").replace("&#39;", "'").replace("&quot;", "\"").replace("&amp;", "&") }
 
-fn text(m: &J) -> Result<String, String> {
-    let part = |p: &J| match p.get("type").and_then(|t| t.str()).unwrap_or("text") {
-        _ if p.str().is_some() => Ok(p.str().unwrap().to_string()),
-        "text" | "input_text" | "output_text" => Ok(p.get("text").and_then(|t| t.str()).unwrap_or("").to_string()),
-        "image" | "image_url" | "input_image" => Ok(PICTURE.into()),
-        "thinking" | "reasoning" => Ok(String::new()),
+fn part(p: &J) -> Result<&str, String> {
+    match p.get("type").and_then(|t| t.str()).unwrap_or("text") {
+        _ if p.str().is_some() => Ok(p.str().unwrap()),
+        "text" | "input_text" | "output_text" => Ok(p.get("text").and_then(|t| t.str()).unwrap_or("")),
+        "image" | "image_url" | "input_image" => Ok(PICTURE),
+        "thinking" | "reasoning" => Ok(""),
         kind => Err(format!("content of type '{kind}' is not supported")),
-    };
+    }
+}
+fn text(m: &J) -> Result<String, String> {
     match m.get("content") {
         None | Some(J::Null) => Ok(String::new()),
         Some(J::Str(s)) => Ok(s.clone()),
@@ -98,6 +100,22 @@ fn schema(f: &J) -> String {
 pub fn today() -> String { let (y, m, d) = crate::win::today(); format!("{y:04}-{m:02}-{d:02}") }
 
 impl Out<'_> {
+    /// A message's content with its pictures in their places.
+    fn message(&mut self, m: &J) -> Result<(), String> {
+        let is_picture = |p: &J| p.str().is_none() && matches!(p.get("type").and_then(|t| t.str()), Some("image" | "image_url" | "input_image"));
+        let (Some(look), Some(J::Arr(parts))) = (self.look, m.get("content")) else { let s = text(m)?; self.text(&s); return Ok(()) };
+        for p in parts {
+            if !is_picture(p) { let s = part(p)?; self.text(s); continue; }
+            if !matches!(role(m), "user" | "tool") { return Err(format!("a picture cannot stand in a message with the role '{}'", role(m))); }
+            let pic = look(url(p).ok_or("a picture part has no picture")?)?;
+            self.special(IMG_START);
+            let at = self.ids.len();
+            self.ids.extend(pic.ids());
+            self.ids.push(IMG_END);
+            self.pictures.push((at, pic));
+        }
+        Ok(())
+    }
     fn head(&mut self, who: &str) { self.special(START); self.text(who); self.special(MESSAGE); }
     fn call(&mut self, f: &J) -> Result<(), String> {
         let name = f.get("name").and_then(|n| n.str()).ok_or("a tool call has no name")?;
@@ -117,10 +135,10 @@ impl Out<'_> {
 /// How a call begins.
 pub fn begin(name: &str) -> String { format!("<atem:function_calls>\n<atem:invoke name=\"{}\">\n", attr(name)) }
 
-pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, date: &str) -> Result<Prompt, String> {
+pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, date: &str, look: Option<Look>) -> Result<Prompt, String> {
     let msgs = body.get("messages").ok_or("'messages' is missing")?.arr();
     if msgs.is_empty() { return Err("'messages' is empty".into()); }
-    let mut o = Out { tk, ids: vec![], buf: String::new(), look: None, pictures: vec![] };
+    let mut o = Out { tk, ids: vec![], buf: String::new(), look, pictures: vec![] };
     let strength = strength(body)?;
     let choice = body.get("tool_choice");
     let no_tools = choice.and_then(|c| c.str()) == Some("none");
@@ -161,7 +179,7 @@ pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, date: &str) -> Result<Pr
             r @ ("system" | "user") => {
                 if r == "user" && base == 0 { o.flush(); base = o.ids.len(); }
                 o.head(if r == "user" { r } else { m.get("role").and_then(|r| r.str()).unwrap_or(r) });
-                o.text(&text(m)?);
+                o.message(m)?;
                 o.special(END_OF_TURN);
             }
             "assistant" => {
@@ -206,7 +224,9 @@ pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, date: &str) -> Result<Pr
                     let name = m.get("name").and_then(|n| n.str()).filter(|n| !n.is_empty()).or_else(|| names.iter().rev().find(|x| x.0 == id).map(|x| x.1)).unwrap_or(&id);
                     if name.is_empty() { return Err("a tool's result has neither a name nor the id of a call".into()); }
                     o.head(&format!("tool {}", line(name)));
-                    o.text(&format!("<tool_output name=\"{}\">\n{}\n</tool_output>", attr(name), text(m)?));
+                    o.text(&format!("<tool_output name=\"{}\">\n", attr(name)));
+                    o.message(m)?;
+                    o.text("\n</tool_output>");
                     o.special(END_OF_TURN);
                 }
                 i += n - 1;
@@ -238,7 +258,7 @@ pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, date: &str) -> Result<Pr
     }
     o.flush();
     let schemas = tools.iter().map(|t| (t.0.clone(), t.1.get("parameters").cloned().unwrap_or(J::Null))).collect();
-    Ok(Prompt { ids: o.ids, start, tools: tools.into_iter().map(|t| t.0).collect(), base, pictures: vec![], begun, schemas })
+    Ok(Prompt { ids: o.ids, start, tools: tools.into_iter().map(|t| t.0).collect(), base, pictures: o.pictures, begun, schemas })
 }
 /// Whether a prompt ends within a message, not where the next one gets its recipient.
 pub fn within(ids: &[u32]) -> bool { ids.iter().rev().find(|&&i| i == START || i == MESSAGE) == Some(&MESSAGE) }

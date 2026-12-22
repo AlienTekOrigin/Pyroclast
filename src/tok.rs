@@ -50,6 +50,9 @@ pub mod muse {
     pub const PAD: u32 = 200018;
     pub const START: u32 = 200022;
     pub const MESSAGE: u32 = 200023;
+    pub const IMG_START: u32 = 200080;
+    pub const IMG_END: u32 = 200081;
+    pub const IMG: u32 = 200092;
 }
 
 pub struct Tokenizer { pub family: Family, pub c: Control, bytes: Vec<Vec<u8>>, rank: HashMap<Vec<u8>, u32>, base: u32, usual: std::ops::Range<u32>, ascii: [u8; 128] }
@@ -70,7 +73,7 @@ impl Tokenizer {
                 (0..qwen::END_OF_TEXT, Control { eos: qwen::END, think: qwen::THINK, think_end: qwen::THINK_END, calls: qwen::CALL })
             }
             Family::Muse => {
-                for (id, want) in [(muse::BEGIN, "<|begin_of_text|>"), (muse::END_OF_TEXT, "<|end_of_text|>"), (muse::END_OF_MESSAGE, "<|eom|>"), (muse::END_OF_TURN, "<|eot|>"), (muse::START, "<|start|>"), (muse::MESSAGE, "<|message|>")] {
+                for (id, want) in [(muse::BEGIN, "<|begin_of_text|>"), (muse::END_OF_TEXT, "<|end_of_text|>"), (muse::END_OF_MESSAGE, "<|eom|>"), (muse::END_OF_TURN, "<|eot|>"), (muse::START, "<|start|>"), (muse::MESSAGE, "<|message|>"), (muse::IMG_START, "<|image_start|>"), (muse::IMG_END, "<|image_end|>"), (muse::IMG, "<|patch|>")] {
                     if toks.get(id as usize).map(|t| &t[..]) != Some(want.as_bytes()) { return Err(format!("token {id} is not {want}: this tokenizer is not supported")); }
                 }
                 (0..muse::BEGIN, Control { eos: muse::END_OF_TURN, think: muse::PAD, think_end: muse::PAD, calls: muse::PAD })

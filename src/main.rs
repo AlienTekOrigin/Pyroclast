@@ -93,15 +93,15 @@ fn family_guess(a: &Args) -> tok::Family {
     if m.contains("qwen") { tok::Family::Qwen } else if m.contains("muse") { tok::Family::Muse } else { tok::Family::Tekken }
 }
 
-/// The picture reader's file: models\NemoChonk-llama\mmproj-*.gguf, for Qwen4 mmproj-*.gguf beside the model or one folder up, or --eyes FILE.
+/// The picture reader's file: models\NemoChonk-llama\mmproj-*.gguf, for Qwen4 and Muse mmproj-*.gguf beside the model or one folder up, or --eyes FILE.
 fn eyes_file(a: &Args) -> Option<PathBuf> {
-    if family_guess(a) == tok::Family::Muse { return None; } // pictures for Muse are not supported yet
     match a.str("eyes") { Some("off") => return None, Some(f) => return Some(f.into()), None => {} }
     let model = model_dir(a).ok()?;
     let dir = if model.is_dir() { model } else { model.parent()?.to_path_buf() };
     let find = |dir: PathBuf, kind: picture::Kind| std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()).map(|e| e.path())
         .find(|p| p.file_name().is_some_and(|n| { let n = n.to_string_lossy(); n.starts_with("mmproj-") && n.ends_with(".gguf") }) && gguf::Gguf::open(p).is_ok_and(|g| picture::Kind::of(&g) == Some(kind)));
     let up = dir.parent()?.to_path_buf();
+    if family_guess(a) == tok::Family::Muse { return find(dir, picture::Kind::Muse).or_else(|| find(up, picture::Kind::Muse)); }
     find(up.join("NemoChonk-llama"), picture::Kind::Nemo).or_else(|| find(dir, picture::Kind::Qwen)).or_else(|| find(up, picture::Kind::Qwen))
 }
 
@@ -180,10 +180,11 @@ fn report(e: &dyn Engine, before: Stats, n: usize, secs: f64) -> String {
 }
 
 /// One question to Muse.
-fn muse_chat(tk: &tok::Tokenizer, system: Option<&str>, effort: &str, text: &str) -> Result<Vec<u32>, String> {
+fn muse_chat(tk: &tok::Tokenizer, system: Option<&str>, effort: &str, text: &str, picture: Option<std::sync::Arc<picture::Picture>>) -> Result<prompt::Prompt, String> {
     let m = |r: &str, t: &str| format!("{{\"role\":\"{r}\",\"content\":{}}}", json::q(t));
-    let b = format!("{{\"reasoning_effort\":{},\"messages\":[{}{}]}}", json::q(effort), system.map_or(String::new(), |s| m("system", s) + ","), m("user", text));
-    Ok(prompt::build(&json::J::parse(&b)?, tk, &prompt::Memory::default(), None)?.ids)
+    let user = if picture.is_some() { format!("{{\"role\":\"user\",\"content\":[{{\"type\":\"image\",\"image\":\"\"}},{}]}}", json::q(text)) } else { m("user", text) };
+    let b = format!("{{\"reasoning_effort\":{},\"messages\":[{}{user}]}}", json::q(effort), system.map_or(String::new(), |s| m("system", s) + ","));
+    prompt::build(&json::J::parse(&b)?, tk, &prompt::Memory::default(), Some(&|_: &str| picture.clone().ok_or("no picture".to_string())))
 }
 
 fn chat(a: &Args) -> Result<(), String> {
@@ -192,11 +193,13 @@ fn chat(a: &Args) -> Result<(), String> {
     let mut sp = a.sampling()?;
     let (mut e, tk) = load(a)?;
     let ids = if tk.family == tok::Family::Muse {
-        if a.str("picture").is_some() { return Err("pictures are not supported with this model yet".into()); }
         if a.str("temp").is_none() { sp.temp = 1.0; }
         if a.str("min-p").is_none() { sp.min_p = 0.0; }
         if a.str("top-k").is_none() { sp.top_k = 64; }
-        muse_chat(&tk, a.str("system"), a.str("effort").unwrap_or("xhigh"), &text)?
+        let pic = match a.str("picture") { None => None, Some(f) => Some(std::sync::Arc::new(picture::Picture::new(picture::Kind::Muse, 1, &picture::open(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?)?)?)) };
+        let q = muse_chat(&tk, a.str("system"), a.str("effort").unwrap_or("xhigh"), &text, pic)?;
+        if !q.pictures.is_empty() { e.open_eyes(eyes_file(a).as_deref(), &q.pictures)?; e.set_pictures(q.pictures); }
+        q.ids
     } else if tk.family == tok::Family::Qwen {
         let pic = match a.str("picture") { None => None, Some(f) => Some(std::sync::Arc::new(picture::Picture::new(picture::Kind::Qwen, 1, &picture::open(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?)?)?)) };
         let (ids, at) = prompt::qwen_chat(&tk, a.str("system"), a.str("effort").unwrap_or("high"), &text, pic.as_deref())?;
@@ -298,8 +301,7 @@ fn experts_whole(e: &mut dyn run::Engine) -> Result<(), String> {
 /// For checks: --picture FILE stands where `ids` have stand-ins for it already, or else after the 30th token.
 fn with_picture(a: &Args, e: &mut dyn run::Engine, tk: &tok::Tokenizer, ids: &mut Vec<u32>) -> Result<(), String> {
     let Some(f) = a.str("picture") else { return Ok(()) };
-    if tk.family == tok::Family::Muse { return Err("pictures are not supported with this model yet".into()); }
-    let kind = if tk.family == tok::Family::Qwen { picture::Kind::Qwen } else { picture::Kind::Nemo };
+    let kind = picture::Kind::for_model(tk.family);
     let p = std::sync::Arc::new(picture::Picture::new(kind, 1, &picture::open(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?)?)?);
     let at = ids.iter().position(|i| i >> 31 == 1).unwrap_or_else(|| { let at = ids.len().min(30); ids.splice(at..at, p.ids()); at });
     let all = vec![(at, p.clone())];
@@ -440,7 +442,7 @@ fn tune(a: &Args) -> Result<(), String> {
         match what { "bar" => e.opt().bar = x, "memory" => e.set_memory(x), "swaps" => e.opt().swaps = x as usize, "guess" => e.opt().guess = x as usize, "copy" => e.opt().copy = x as usize, _ => return Err(format!("--set {what}: unknown setting")) }
         let (mut line, mut all, start) = (String::new(), 0.0, e.stats());
         for (i, c) in CHATS.iter().enumerate() {
-            let ids = if tk.family == tok::Family::Muse { muse_chat(&tk, None, "low", c)? } else if tk.family == tok::Family::Qwen { prompt::qwen_chat(&tk, None, "low", c, None)?.0 } else {
+            let ids = if tk.family == tok::Family::Muse { muse_chat(&tk, None, "low", c, None)?.ids } else if tk.family == tok::Family::Qwen { prompt::qwen_chat(&tk, None, "low", c, None)?.0 } else {
                 let mut ids = vec![tok::BOS, tok::SETTINGS];
                 ids.extend(tk.encode("{\"reasoning_effort\": \"low\"}"));
                 ids.extend([tok::SETTINGS_END, tok::INST]);
@@ -484,7 +486,7 @@ fn serve(a: &Args) -> Result<(), String> {
     std::panic::set_hook(Box::new(move |i| { old(i); if !std::thread::current().name().is_some_and(|n| n.starts_with("http")) { std::process::exit(3); } }));
     let (e, tk) = load(a)?;
     println!("listening on http://127.0.0.1:{}/v1", ports[0]);
-    let eyes = eyes_file(a).filter(|f| match picture::usable(f, if tk.family == tok::Family::Qwen { picture::Kind::Qwen } else { picture::Kind::Nemo }) { Ok(()) => true, Err(x) => { eprintln!("  no pictures: {x}"); false } });
+    let eyes = eyes_file(a).filter(|f| match picture::usable(f, picture::Kind::for_model(tk.family)) { Ok(()) => true, Err(x) => { eprintln!("  no pictures: {x}"); false } });
     s.run(e, tk, eyes);
     Ok(())
 }
@@ -498,7 +500,7 @@ fn main() {
         Some("prompt") => {
             let tk = tok::Tokenizer::load(&gguf::Gguf::open(&model_dir(&a)?)?)?;
             for f in &a.pos[1..] {
-                let r = std::fs::read_to_string(f).map_err(|e| e.to_string()).and_then(|t| json::J::parse(&t)).and_then(|b| prompt::build(&b, &tk, &prompt::Memory::default(), Some(&|u: &str| picture::from_url(if tk.family == tok::Family::Qwen { picture::Kind::Qwen } else { picture::Kind::Nemo }, u)))).map_err(|e| format!("{f}: {e}"))?;
+                let r = std::fs::read_to_string(f).map_err(|e| e.to_string()).and_then(|t| json::J::parse(&t)).and_then(|b| prompt::build(&b, &tk, &prompt::Memory::default(), Some(&|u: &str| picture::from_url(picture::Kind::for_model(tk.family), u)))).map_err(|e| format!("{f}: {e}"))?;
                 let text: Vec<u8> = r.ids.iter().flat_map(|&i| tk.bytes(i).to_vec()).collect();
                 println!("{}", json::q(&String::from_utf8_lossy(&text)));
             }

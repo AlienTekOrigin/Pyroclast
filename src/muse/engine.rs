@@ -8,7 +8,9 @@ use super::draft::{Draft, BLOCK, DKEYS, QKV, RANK, TAPS};
 use super::model::*;
 use crate::grammar::Rules;
 use crate::hip::{self, Event, Kernel, Module, Ptr, Stream};
-use crate::picture::Picture;
+use crate::muse::eyes::Eyes;
+use crate::picture::{Picture, Reader};
+use crate::tok::muse::IMG;
 use crate::qwen4::engine::{pick, Lookup, Repeats};
 use crate::run::{Options, Sampling, Stats};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
@@ -54,7 +56,7 @@ const SPLIT: usize = 8; // DSPLIT in kernels/dflash.h
 #[repr(C, align(64))] struct Out { seq: AtomicU32, token: u32, overflow: u32, max_logit: f32 }
 
 macro_rules! kernels { ($($n:ident)*) => { struct Kernels { $($n: Kernel,)* } impl Kernels { fn new(m: &Module) -> Kernels { Kernels { $($n: m.get(stringify!($n)),)* } } } } }
-kernels! { d_mul_q8 d_mul_k4 d_mul_k6 d_head d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_ffn1 p_turn p_attn p_sum m_embed m_turn a_prep a_flash a_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_head f_conv f_turn f_prep f_attn f_join f_top f_pick f_score d_flag }
+kernels! { d_mul_q8 d_mul_k4 d_mul_k6 d_head d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_ffn1 p_turn p_attn p_sum m_embed m_turn a_prep a_flash a_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_head f_conv f_turn f_prep f_attn f_join f_top f_pick f_score d_flag v_put }
 
 /// No branches: every token follows the one before it.
 const LINE: Tree = Tree { way: [0; WIDEST], depth: [0; WIDEST], on: 0, pad: 0 };
@@ -100,6 +102,10 @@ pub struct Engine {
     tokens: Vec<u32>,    // everything the caches have seen
     marks: Vec<Checkpoint>,
     spare: Vec<*mut u8>,
+    pictures: Vec<(usize, Arc<Picture>)>, // of the next prompt, with the positions they start at
+    eyes: Option<(Eyes, Stream, hip::Ferry)>,
+    spared: usize,       // VRAM within the limits that the context does not take
+    desk: (Ptr, usize),  // the keys and values of the blocks without a window, in one piece: a picture is read there
     parked: Vec<Parked>,
     clock: u64,
     splits: Vec<usize>,  // positions of the next prompt to keep a checkpoint at
@@ -119,6 +125,8 @@ pub struct Engine {
 unsafe impl Send for Engine {}
 
 fn p<T>(x: *mut T) -> Ptr { x as Ptr }
+/// The token itself, or <|patch|> for a stand-in that only marks a part of a picture.
+fn word(t: u32) -> u32 { if (t as usize) < VOCAB { t } else { IMG } }
 fn groups(n: usize, per: usize) -> u32 { n.div_ceil(per) as u32 }
 /// Waits for the GPU's answer without giving the core away; a pass takes about 20 ms, so it rests while there is time.
 fn wait(o: &Out, seq: u32) { let t = Instant::now(); while o.seq.load(Acquire) != seq { if t.elapsed().as_millis() > 2000 { std::thread::yield_now(); } else { std::hint::spin_loop(); } } }
@@ -151,7 +159,10 @@ impl Engine {
         let room = opt.card.saturating_sub((opt.reserve * (1u64 << 30) as f64) as usize).saturating_sub(own.get()).min(hip::mem_info().0.saturating_sub(256 << 20));
         let ctx = (room / ((LAYERS - SLIDING) * 2 * SLOT)).min(opt.ctx).min(m.ctx) / 1024 * 1024;
         if ctx < 8192 { return Err(format!("not enough VRAM: the model takes {:.1} GiB, and with {:.1} GiB left for other programs there is room for {ctx} tokens only (8192 are needed). Close other programs or use a smaller --reserve", gib(own.get()), opt.reserve)); }
-        for (i, x) in kv.iter_mut().enumerate() { if full(i) { *x = (get(ctx * SLOT)?, get(ctx * SLOT)?); } }
+        let desk = (LAYERS - SLIDING) * 2 * ctx * SLOT;
+        let spared = room.saturating_sub(desk);
+        let desk = (get(desk)?, desk);
+        for (j, x) in kv.iter_mut().enumerate().filter(|x| full(x.0)).map(|x| x.1).enumerate() { *x = (desk.0 + (2 * j * ctx * SLOT) as Ptr, desk.0 + ((2 * j + 1) * ctx * SLOT) as Ptr); }
         let main = Stream::new();
         let mut kept = vec![];
         let own_keys = kv.iter().enumerate().map(|(i, &x)| (x, if full(i) { ctx } else { ring }, KEYS));
@@ -169,7 +180,7 @@ impl Engine {
         let spare = (0..opt.checkpoints.clamp(2, 8)).map(|_| hip::try_host_alloc(HELD + if flash.is_some() { DHELD } else { 0 }, false)).collect::<Result<_, _>>()?;
         Ok(Engine {
             flash,
-            k, _module: module, main, sc, kv, ctx, ring, tree: LINE, kept: (kept_at, kept.len() as u32), held: (0, 0), tokens: vec![], marks: vec![], spare, parked: vec![], clock: 0, splits: vec![],
+            k, _module: module, main, sc, kv, ctx, ring, tree: LINE, kept: (kept_at, kept.len() as u32), held: (0, 0), tokens: vec![], marks: vec![], spare, parked: vec![], clock: 0, pictures: vec![], eyes: None, spared, desk, splits: vec![],
             h_ids: hip::try_host_alloc((ctx + WIDEST) * 4, true)? as _, outs: hip::try_host_alloc(WIDEST * 64, true)? as _, h_adjust: std::ptr::null_mut(),
             step: 0, ev: std::array::from_fn(|_| Event::new()), look: Lookup::default(), usual: 0..VOCAB as u32, cancel: Arc::default(),
             opt: Options { chunk, park: opt.park.min(opt.ram.map_or(usize::MAX, |r| r / 2)), ..opt }, own: own.get(), m, stats: Stats::default(), times: [0.0; 6],
@@ -198,6 +209,7 @@ impl Engine {
         let t = n as u32;
         let turn = |y: Ptr, wy: Ptr, wx: Ptr, sums: bool, parts: usize, tap: Ptr| s.launch(if prompt { k.p_turn } else { k.m_turn }, (t, 1), if prompt { 224 } else { 256 }, &Turn { y, wy, h: sc.h, wx, x: sc.x, sx: if sums && !prompt { sc.sx } else { 0 }, tap, parts: if prompt { 1 } else { parts as i32 } });
         s.launch(k.m_embed, (t, 1), 256, &Embed { table: m.table, ids, h: sc.h, plain: 0 });
+        self.place_pictures(pos, n);
         turn(0, 0, m.blocks[0].norm, false, 1, 0);
         for (i, b) in m.blocks.iter().enumerate() {
             // Queued work reaches the GPU only when it is handed over: the first blocks go at once.
@@ -214,6 +226,19 @@ impl Engine {
             self.mul(&b.down, sc.mid, sc.sums, sc.y, n, MIDDLE_SCALE, prompt);
             let tap = match (&self.flash, TAPS.iter().position(|&l| l == i + 1)) { (Some(f), Some(at)) => f.taps + (at * H * 2) as Ptr, _ => 0 };
             turn(sc.y, b.ffn_post, if i + 1 < LAYERS { m.blocks[i + 1].norm } else { m.norm }, false, DOWN_PARTS, tap);
+        }
+    }
+    /// Puts what the picture reader saw where the embeddings of the pictures' tokens would be, in a pass from `pos` on.
+    fn place_pictures(&self, pos: usize, n: usize) {
+        for (at, p) in &self.pictures {
+            let (from, end) = (pos.max(*at), (pos + n).min(at + p.tokens()));
+            if from >= end { continue; }
+            let seen = &p.seen().expect("read before the prompt")[(from - at) * H..(end - at) * H];
+            self.main.sync(); // what came before has left sc.y
+            self.main.copy_h2d(self.sc.y, seen.as_ptr() as _, seen.len() * 4);
+            self.main.sync();
+            #[repr(C)] #[derive(Clone, Copy)] struct Put { x: Ptr, h: Ptr }
+            self.main.launch(self.k.v_put, ((end - from) as u32, 1), 256, &Put { x: self.sc.y, h: self.sc.h + ((from - pos) * H * 4) as Ptr });
         }
     }
     /// Attention of `n` tokens whose queries, keys and values are ready.
@@ -470,7 +495,7 @@ impl Engine {
     fn pass(&mut self, ids: &[u32], sample: Option<(&Sampling, &[f32], &[usize])>, logits: bool) {
         let (pos, n) = (self.tokens.len(), ids.len());
         let at = unsafe { self.h_ids.add(self.ctx) };
-        unsafe { std::ptr::copy_nonoverlapping(ids.as_ptr(), at, n) };
+        for (i, &id) in ids.iter().enumerate() { unsafe { *at.add(i) = word(id) }; }
         self.graph(p(at), pos, n, false, false);
         if logits || sample.is_some() { self.head(self.sc.x, n); }
         self.step = self.step.wrapping_add(1).max(1);
@@ -535,7 +560,7 @@ impl Engine {
         let (mut input, mut got) = (first, 0);
         while got < max {
             let pos = self.tokens.len();
-            let text = if most > 0 { self.look.guess(most.min(max - got - 1)) } else { vec![] }; // also judged when not used
+            let text: Vec<u32> = if most > 0 { self.look.guess(most.min(max - got - 1)).into_iter().take_while(|&t| word(t) == t).collect() } else { vec![] }; // also judged when not used
             let sure = if drafts { 0.8 } else { 0.3 }; // what repeats is better than the draft model's guess only if it nearly always comes true
             let guess: Vec<(u32, usize)> = if !text.is_empty() && self.look.rate[self.look.class] > sure { text.iter().copied().zip(0..).collect() } else if drafts && got + 1 < max { self.sketch(input); self.grow(max - got - 1) } else { vec![] };
             let tree = Tree::of(&guess);
@@ -598,10 +623,38 @@ impl Engine {
         let same = self.tokens.iter().zip(ids).take_while(|(a, b)| a == b).count().min(want);
         if self.tokens.len() > same { self.back_to(same); }
         let reused = self.tokens.len();
+        for (at, p) in self.pictures.clone() { if at < want && at + p.tokens() > reused && p.seen().is_none() && !self.cancel.load(Relaxed) { self.read_picture(&p); } }
         self.prefill(&ids[reused..want], None);
         self.splits.clear();
         self.mark(false);
         (reused, want - reused)
+    }
+    /// Loads the picture reader into RAM if it is not there yet. Needed before a prompt with these pictures.
+    fn open_eyes(&mut self, file: Option<&std::path::Path>, pictures: &[(usize, Arc<Picture>)]) -> Result<(), String> {
+        if pictures.iter().any(|(_, p)| Eyes::room(p) > self.desk.1.max(self.spared) && p.seen().is_none() && !crate::picture::fits_now(Eyes::room(p))) { return Err("this picture needs more VRAM than there is at this context length: send a smaller one".into()); }
+        if self.eyes.is_none() { self.eyes = Some((Eyes::load(file.ok_or("there is no picture reader")?)?, Stream::new(), hip::Ferry::new())); }
+        Ok(())
+    }
+    /// The picture is read where the context lies; what stands there already waits in RAM meanwhile. If the context is too small for that
+    /// and there is VRAM left, it gets a place of its own.
+    fn read_picture(&mut self, p: &Picture) {
+        let (n, room) = (self.tokens.len().next_multiple_of(16), Eyes::room(p));
+        let (eyes, copy, ferry) = self.eyes.as_ref().expect("open_eyes comes first");
+        self.main.sync();
+        if room > self.desk.1 {
+            let at = hip::try_malloc(room).unwrap_or_else(|e| panic!("no VRAM for a picture: {e}"));
+            eyes.read(p, at, self.main, *copy, ferry);
+            return hip::free(at);
+        }
+        let size = n * SLOT * 2 * (LAYERS - SLIDING);
+        let locked = if n > 0 { hip::try_host_alloc(size, false).ok() } else { None };
+        let mut plain = vec![0u8; if locked.is_none() { size } else { 0 }];
+        let kept = locked.unwrap_or(plain.as_mut_ptr());
+        if n > 0 { self.whole(n, n, kept, false); self.main.sync(); }
+        eyes.read(p, self.desk.0, self.main, *copy, ferry);
+        if n > 0 { self.whole(n, n, kept, true); }
+        self.main.sync();
+        if let Some(b) = locked { hip::host_free(b); }
     }
     /// Drops everything after the first `same` tokens, and as much more as it must: to the newest checkpoint before them if the
     /// rings no longer reach back far enough.
@@ -763,7 +816,7 @@ impl Engine {
             let t = (ids.len() - at).min(self.opt.chunk).min(split.unwrap_or(usize::MAX));
             if sent >= 2 { self.ev[sent % 2].wait(); } // at most two chunks ahead of the GPU, so that a cancelled prompt ends soon
             let place = unsafe { self.h_ids.add(now) };
-            unsafe { std::ptr::copy_nonoverlapping(ids[at..].as_ptr(), place, t) };
+            for (i, &id) in ids[at..at + t].iter().enumerate() { unsafe { *place.add(i) = word(id) }; }
             self.graph(p(place), now, t, true, logits.is_none());
             // the draft model needs the last WINDOW tokens before the end, or before a checkpoint
             if logits.is_none() { let from = split.map_or(end, |s| now + s).saturating_sub(WINDOW).clamp(now, now + t); self.remember(from - now, from, now + t - from); }
@@ -798,8 +851,8 @@ impl crate::run::Engine for Engine {
     fn reset(&mut self) { self.main.sync(); if let Some(f) = &mut self.flash { f.seen = (0, 0); f.top = 0; } self.tokens.clear(); self.held = (0, 0); while let Some(m) = self.marks.pop() { self.spare.push(m.buf); } }
     fn switch_to(&mut self, ids: &[u32]) -> bool { Engine::switch_to(self, ids) }
     fn split_at(&mut self, pos: usize) { if pos >= 1024 { self.splits.push(pos); } }
-    fn open_eyes(&mut self, _file: Option<&std::path::Path>, _pictures: &[(usize, Arc<Picture>)]) -> Result<(), String> { Err("Pyroclast cannot read pictures with Muse Glimmer yet".into()) }
-    fn set_pictures(&mut self, _p: Vec<(usize, Arc<Picture>)>) {}
+    fn open_eyes(&mut self, file: Option<&std::path::Path>, pictures: &[(usize, Arc<Picture>)]) -> Result<(), String> { Engine::open_eyes(self, file, pictures) }
+    fn set_pictures(&mut self, p: Vec<(usize, Arc<Picture>)>) { self.pictures = p; }
     fn set_cancel(&mut self, c: Arc<AtomicBool>) { self.cancel = c; }
     fn set_usual(&mut self, usual: std::ops::Range<u32>) { self.usual = usual; }
     fn set_memory(&mut self, _tokens: f32) {}

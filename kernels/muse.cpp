@@ -808,3 +808,4 @@ KERNEL WG(32 * PA) void p_attn(AttnArgs a) {
 KERNEL WG(128) void p_sum(AttnArgs a) { join<PA_SPLIT>(a); }
 
 #include "dflash.h"
+#include "museeyes.h"

@@ -615,13 +615,13 @@ impl Engine {
         };
         let mac = |m: &Mat| (m.k * m.n * n) as f64;
         t("wide", 69 * 2, 0.0, &|| self.wide(k.p_wide, n, Some((sc.um, 0, &gb.awrite)), Some((sc.xa, &gb.aread)), Some((sc.xr, &gb.aread))));
-        t("gate", 56, (n * 512 * H * 2) as f64, &|| s.launch(k.p_gate, (4, groups(n, 128)), 128, &Gate { gate: q.gate, x: sc.xr, y: sc.logits, t: n as i32 }));
+        t("gate", 56, (n * 512 * H * 2) as f64, &|| s.launch(k.p_gate, (4, groups(n, 128)), 256, &Gate { gate: q.gate, x: sc.xr, y: sc.logits, t: n as i32 }));
         t("latent down", 56, mac(&q.down), &|| self.gemm(&q.down, sc.xr, sc.lat, n, false));
         t("route", 56, 0.0, &|| s.launch(k.p_route, (n as u32, 1), 32, &PRoute { logits: sc.logits, bias: q.bias, ids: p(self.h_route), wts: p(self.h_wts) }));
         t("GDP projection", 64, mac(&g.proj), &|| self.gemm(&g.proj, sc.xa, sc.proj, n, false));
         let z = (32 * CONV) as Ptr;
         let x = PGdp { x: sc.proj, c: sc.conv, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, conv_in: self.state[1], conv_out: self.state[2], ssm_in: self.state[1] + z, ssm_out: self.state[2] + z, o: sc.o, t: n as i32, eps, prep: sc.inter };
-        t("GDP convolution", 64, 0.0, &|| s.launch(k.p_conv, (66, n as u32), 256, &x));
+        t("GDP convolution", 64, 0.0, &|| s.launch(k.p_conv, (66, groups(n, CONV_T)), 256, &x));
         t("GDP recurrence", 64, 0.0, &|| { s.launch(k.p_gdp_blocks, (24, groups(n, 16)), 64, &x); s.launch(k.p_gdp_scan, (24, 4), 128, &x); });
         t("GDP norm", 64, 0.0, &|| s.launch(k.p_gdp_norm, (24, n as u32), 32, &x));
         t("GDP output", 64, mac(&g.out), &|| self.gemm(&g.out, sc.o, sc.um, n, false));
@@ -754,7 +754,7 @@ impl Engine {
             let mut seq = 0;
             if let Ffn::Moe(q) = &blk.ffn {
                 let sc = &self.sc;
-                s.launch(k.p_gate, (4, groups(t, 128)), 128, &Gate { gate: q.gate, x: sc.xr, y: sc.logits, t: t as i32 });
+                s.launch(k.p_gate, (4, groups(t, 128)), 256, &Gate { gate: q.gate, x: sc.xr, y: sc.logits, t: t as i32 });
                 self.stamp("gate");
                 self.gemm(&q.down, sc.xr, sc.lat, t, false);
                 self.stamp("squeeze for the experts");
@@ -777,7 +777,7 @@ impl Engine {
                         let (from, to) = (self.state[(ring0 + j) % RING], self.state[(ring0 + j + 1) % RING]);
                         let (c, z) = ((gi * CONV) as Ptr, (32 * CONV + gi * SSM) as Ptr);
                         let a = PGdp { x: sc.proj, c: sc.conv, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, conv_in: from + c, conv_out: to + c, ssm_in: from + z, ssm_out: to + z, o: sc.o, t: n as i32, eps, prep: sc.inter };
-                        s.launch(k.p_conv, (66, n as u32), 256, &a);
+                        s.launch(k.p_conv, (66, groups(n, CONV_T)), 256, &a);
                         self.stamp("linear attention, convolution");
                         match prompt_kind() {
                             Prompt::Tiles => { s.launch(k.p_gdp_blocks, (24, groups(n, 16)), 64, &a); s.launch(k.p_gdp_scan, (24, 4), 128, &a); }

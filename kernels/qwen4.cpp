@@ -833,14 +833,25 @@ KERNEL WG(32) void p_gdn_prep(PGdnArgs a) {
     v *= rsqrt(lane_sum<32>(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w) + 1e-6f) * (g < HK ? 0.08838834764831845f : 1.0f);
     *(f32x4*)(p + g * D + lane * 4) = v;
 }
-// Causal 4-tap convolution + SiLU, all tokens in parallel; the last token's group writes the new conv state.
+// Causal 4-tap convolution + SiLU, all tokens in parallel, CONV_T in a group: a token needs the three before it, which are then
+// fetched once and not four times. The last token's group writes the new conv state.
+#define CONV_T 8
 KERNEL WG(256) void p_conv(PGdnArgs a) {
-    const int ch = gid() * 256 + tid(), t = gidy();
-    const f32* w = a.conv + ch * 4;
-    auto at = [&](int i) { return i >= 0 ? (f32)a.x[(i64)i * GDIM + ch] : a.conv_in[ch * 3 + 3 + i]; };
-    const f32 x3 = at(t), x2 = at(t - 1), x1 = at(t - 2), x0 = at(t - 3);
-    a.c[(i64)t * GCONV + ch] = (f16)silu(x0 * w[0] + x1 * w[1] + x2 * w[2] + x3 * w[3]);
-    if (t == a.T - 1) { f32* d = a.conv_out + ch * 3; d[0] = x1; d[1] = x2; d[2] = x3; }
+    const int ch = gid() * 256 + tid(), t0 = gidy() * CONV_T;
+    f32 w[4], x[CONV_T + 3];                               // x[i]: token t0 - 3 + i
+#pragma unroll
+    for (int i = 0; i < 4; ++i) w[i] = a.conv[ch * 4 + i];
+#pragma unroll
+    for (int i = 0; i < 3; ++i) x[i] = t0 > 0 ? (f32)a.x[(i64)(t0 - 3 + i) * GDIM + ch] : a.conv_in[ch * 3 + i];
+#pragma unroll
+    for (int i = 0; i < CONV_T; ++i) x[3 + i] = (f32)a.x[(i64)(t0 + i < a.T ? t0 + i : a.T - 1) * GDIM + ch];
+#pragma unroll
+    for (int i = 0; i < CONV_T; ++i) {
+        const int t = t0 + i;
+        const f32 x0 = x[i], x1 = x[i + 1], x2 = x[i + 2], x3 = x[i + 3];
+        if (t < a.T) a.c[(i64)t * GCONV + ch] = (f16)silu(x0 * w[0] + x1 * w[1] + x2 * w[2] + x3 * w[3]);
+        if (t == a.T - 1) { f32* d = a.conv_out + ch * 3; d[0] = x1; d[1] = x2; d[2] = x3; }
+    }
 }
 // The recurrence itself: one wave owns 4 of a head's 128 state rows and walks the tokens in order. q, k, decay and beta
 // come ready from p_gdn_prep (the same numbers this kernel used to work out itself, in every one of its 32 waves per head).

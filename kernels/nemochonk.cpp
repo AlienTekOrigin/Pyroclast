@@ -430,22 +430,20 @@ KERNEL WG(128) void p_gemm(GemmArgs a) { dense_gemm<Q8, false, 2, 2, 4, 4, 32>(a
 KERNEL WG(128) void p_gemm_act(GemmArgs a) { dense_gemm<Q8, true, 2, 2, 4, 4, 32>(a); }
 
 struct GateArgs { const f16* gate; const f16* x; f32* y; i32 T; };
-KERNEL WG(128) void p_gate(GateArgs a) {
+// Eight waves with 4 x 2 blocks each: two sums of 4 x 4 would not fit into a wave's registers, and what the compiler then keeps in memory
+// made this take four times as long.
+KERNEL WG(256) void p_gate(GateArgs a) {
     LDS Tile<128, 128, 32> m;
     const int t0 = gidy() * 128, r0 = gid() * 128;
     auto xr = [&](int t) { return a.x + (i64)(t0 + t) * H; };
-    f32* y = a.y + (i64)t0 * EXPERTS + r0;
-    // One half after the other, and the first half's results wait in `y`: both together do not fit into the registers, and what
-    // the compiler then keeps in memory made this take four times as long.
-    {
-        Acc<4, 4> hi;
-        gemm<F16P, 2, 2, 4, 4, 32>(m, (const u8*)a.gate, 0, H, r0, EXPERTS, a.T - t0, xr, hi);
-        gemm_out<2>(hi, [&](int t, int r, f32 v) { if (t0 + t < a.T) y[(i64)t * EXPERTS + r] = v; });
-    }
-    __asm__ volatile("" ::: "memory");
-    Acc<4, 4> lo;
-    gemm<F16P, 2, 2, 4, 4, 32>(m, (const u8*)(a.gate + EXPERTS * H), 0, H, r0, EXPERTS, a.T - t0, xr, lo);
-    gemm_out<2>(lo, [&](int t, int r, f32 v) { if (t0 + t < a.T) y[(i64)t * EXPERTS + r] += v * (1.0f / 4096.0f); });
+    Acc<4, 2> hi, lo;
+    gemm<F16P, 2, 4, 4, 2, 32>(m, (const u8*)a.gate, 0, H, r0, EXPERTS, a.T - t0, xr, hi);
+    gemm<F16P, 2, 4, 4, 2, 32>(m, (const u8*)(a.gate + EXPERTS * H), 0, H, r0, EXPERTS, a.T - t0, xr, lo);
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) hi.c[j][i] += lo.c[j][i] * (1.0f / 4096.0f);
+    gemm_out<2>(hi, [&](int t, int r, f32 v) { if (t0 + t < a.T) a.y[(i64)(t0 + t) * EXPERTS + r0 + r] = v; });
 }
 
 struct PRouteArgs { const f32* logits; const f32* bias; u32* ids; f32* wts; };
@@ -538,14 +536,25 @@ struct PGdpArgs {
     const f16* x; f16* c; const f32* conv; const f32* a_neg; const f32* dt_bias; const f32* norm;
     const f32* conv_in; f32* conv_out; const f32* ssm_in; f32* ssm_out; f16* o; i32 T; f32 eps; f16* prep;
 };
-// Causal 4-tap convolution + SiLU, all tokens in parallel; the last token's group writes the new conv state.
+// Causal 4-tap convolution + SiLU, all tokens in parallel, CONV_T in a group: a token needs the three before it, which are then
+// fetched once and not four times. The last token's group writes the new conv state.
+#define CONV_T 8
 KERNEL WG(256) void p_conv(PGdpArgs a) {
-    const int ch = gid() * 256 + tid(), t = gidy();
-    const f32* w = a.conv + ch * 4;
-    auto at = [&](int i) { return i >= 0 ? (f32)a.x[(i64)i * GDIM + ch] : a.conv_in[ch * 3 + 3 + i]; };
-    const f32 x3 = at(t), x2 = at(t - 1), x1 = at(t - 2), x0 = at(t - 3);
-    a.c[(i64)t * GCONV + ch] = (f16)silu(x0 * w[0] + x1 * w[1] + x2 * w[2] + x3 * w[3]);
-    if (t == a.T - 1) { f32* d = a.conv_out + ch * 3; d[0] = x1; d[1] = x2; d[2] = x3; }
+    const int ch = gid() * 256 + tid(), t0 = gidy() * CONV_T;
+    f32 w[4], x[CONV_T + 3];                               // x[i]: token t0 - 3 + i
+#pragma unroll
+    for (int i = 0; i < 4; ++i) w[i] = a.conv[ch * 4 + i];
+#pragma unroll
+    for (int i = 0; i < 3; ++i) x[i] = t0 > 0 ? (f32)a.x[(i64)(t0 - 3 + i) * GDIM + ch] : a.conv_in[ch * 3 + i];
+#pragma unroll
+    for (int i = 0; i < CONV_T; ++i) x[3 + i] = (f32)a.x[(i64)(t0 + i < a.T ? t0 + i : a.T - 1) * GDIM + ch];
+#pragma unroll
+    for (int i = 0; i < CONV_T; ++i) {
+        const int t = t0 + i;
+        const f32 x0 = x[i], x1 = x[i + 1], x2 = x[i + 2], x3 = x[i + 3];
+        if (t < a.T) a.c[(i64)t * GCONV + ch] = (f16)silu(x0 * w[0] + x1 * w[1] + x2 * w[2] + x3 * w[3]);
+        if (t == a.T - 1) { f32* d = a.conv_out + ch * 3; d[0] = x1; d[1] = x2; d[2] = x3; }
+    }
 }
 // The recurrence itself: one wave owns 4 of a head's 64 state rows and walks the tokens in order.
 KERNEL WG(32) void p_gdp(PGdpArgs a) {

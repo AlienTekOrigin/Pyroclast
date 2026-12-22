@@ -1688,7 +1688,7 @@ impl Engine {
                         self.stamp("linear attention, projection");
                         let (c, z) = ((gi * CONV) as Ptr, (GDNS * CONV + gi * SSM) as Ptr);
                         let a = PGdn { x: sc.proj, c: sc.conv, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, conv_in: from + c, conv_out: to + c, ssm_in: from + z, ssm_out: to + z, o: sc.o, prep: sc.inter, t: n as i32, eps };
-                        s.launch(k.p_conv, (32, n as u32), 256, &a);
+                        s.launch(k.p_conv, (32, groups(n, CONV_T)), 256, &a);
                         self.stamp("linear attention, convolution");
                         self.recurrence(n, &a);
                         self.stamp("linear attention, recurrence");
@@ -1863,7 +1863,7 @@ impl Engine {
         t("linear attention, projection", 60, mac(&g.proj), &|| self.lin_many(g, n));
         let z = (GDNS * CONV) as Ptr;
         let x = PGdn { x: sc.proj, c: sc.conv, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, conv_in: self.state[1], conv_out: self.state[2], ssm_in: self.state[1] + z, ssm_out: self.state[2] + z, o: sc.o, prep: sc.inter, t: n as i32, eps };
-        t("linear attention, convolution", 60, 0, &|| s.launch(k.p_conv, (32, n as u32), 256, &x));
+        t("linear attention, convolution", 60, 0, &|| s.launch(k.p_conv, (32, groups(n, CONV_T)), 256, &x));
         if old_gdn() {
             t("linear attention, q k decay beta", 60, 0, &|| s.launch(k.p_gdn_prep, (33, n as u32), 32, &x));
             t("linear attention, recurrence", 60, 0, &|| s.launch(k.p_gdn, (32, 32), 32, &x));

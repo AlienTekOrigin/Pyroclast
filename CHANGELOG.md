@@ -5,6 +5,9 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
 ## Unreleased
 
 **Faster**
+- NemoChonk reads prompts about 11% faster (32,768 tokens: 5,196 instead of 4,696 tokens per second), Qwen4 and Muse about 2%. The answers stay the same.
+- Pictures are read faster, with the same result to the last bit: a 1400 x 1000 picture takes NemoChonk 2.0 instead of 4.0 seconds, Qwen4 0.75 instead of 1.2
+  and Muse 1.8 instead of 2.2. [What was slow](docs/bench-results/2026-12-22-long-prompts/README.md).
 - Qwen4 slows down less with long prompts on RDNA 3 and 4: at 131,072 tokens the 8-bit file reads 12% faster (6,682 instead of 5,951 tokens per second), and the longer
   the prompt, the more it helps. The answers stay the same. [Why, and how it was checked](docs/bench-results/2026-12-22-long-prompts/README.md).
 

@@ -25,8 +25,13 @@ The distance says how closely a file follows the 8-bit file, not how good its an
 
 - The reader gives the same weights as gguf-py: 20 tensors of all ten formats, none differs.
 - `check` passes ([output](check.txt)), and `same --at 5000` gives 200 of 200 identical tokens at all three temperatures. The RDNA 2 and RDNA 4 code passes `same` too, on this RX 7900 XTX.
-- Against a float32 calculation of the same file, Pyroclast picks the same word 1,465 times of 1,500 when writing (mean KL 0.0102) and 1,460 times when reading (0.0105).
-- **The server test passes 39 of 40 checks.** The other one asks to repeat "token-3-111", and this file refuses. The float32 calculation prefers the refusal as well, so it comes from the file.
+- Against a full-precision calculation of the same file, Pyroclast picks the same word 1,473 times of 1,500 when writing (mean KL 0.0054) and 1,471 times when reading (0.0057).
+- **The server test passes 39 of 40 checks.** The other one asks to repeat "token-3-111", and the answer is a refusal. It is a close call: with this
+  file, full precision gives the refusal 35%, Pyroclast 54%. Pyroclast reads prompts with 16-bit numbers, which is enough to tip it. When it writes, its numbers are those of full precision here.
+  With `UD-Q3_K_XL` full precision gives the refusal 26%, with the 4-bit file 3% and with the 8-bit file 0.5%.
 - The other models write the same texts as with 0.4.0, at the same speed.
+
+*Corrected on 22 December:* the reference had rounded the inputs of the i-quant formats to 8 bits, so this page first named larger distances (0.0102 and 0.0105) and said that
+full precision prefers the refusal too.
 
 The quality, the simulated cards and the runs of the RDNA 2 and RDNA 4 code with this file were measured just before the last update of the pull request, with a build that writes the same test texts.

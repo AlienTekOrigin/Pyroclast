@@ -60,7 +60,8 @@ Rules of the road:
   (a Qwen4 35B-A3B finetune), not on Windows: see `docs/bench-results/2026-12-22-nvfp4-kv-on-main`, and `2026-12-21-nvfp4-kv4` for what 8 and
   4 bits cost. There the longest chat depends on `--chunk`: smaller chunks leave more VRAM for the context.
 - Files with i-quants (GSQ-RCO) were tested on that Linux PC with two models (`docs/bench-results/2026-12-22-iquants-on-main`) and on Windows with one
-  (`2026-12-22-iquants-windows`; one check of the server test fails there because that file refuses to repeat "token-3-111").
+  (`2026-12-22-iquants-windows`; one check of the server test fails there: whether to repeat "token-3-111" is a close call with that file, and the 16-bit prompt tips it).
+  A full-precision reference must cover every format of the file: see `llama-exact.patch` in `2026-12-22-qwen4-3bit`.
   Their readers must give the weights gguf-py gives (`iq::tests::real_files` with `tools/gguf_weights.py`), their kernels what `iq.rs` computes
   (`iq-test`). A kernel must never spread the bits of a codebook entry with a product: its copies overlap and carry (`iq_two`, `iq_three`).
 - Only the RX 7900 XTX is tested here, and an RX 6800 XT by its owner. Never claim that another card works, or how fast it is, without a run on that card.

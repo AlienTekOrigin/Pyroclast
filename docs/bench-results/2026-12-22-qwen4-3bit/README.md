@@ -50,8 +50,11 @@ Next-token probabilities at 1,500 positions, measured as on [the quality page](.
 | --- | ---: | ---: |
 | **What the file costs:** 3-bit against a full-precision calculation of the 8-bit file | 0.0346 ± 0.0032 | 1,433 of 1,500 (95.5%) |
 | 4-bit against the same | 0.0220 ± 0.0018 | 1,442 of 1,500 (96.1%) |
-| **What Pyroclast adds:** 3-bit, writing, against a full-precision calculation of the 3-bit file | 0.0066 | 1,477 of 1,500 (98.5%) |
-| 3-bit, reading, against the same | 0.0065 | 1,472 of 1,500 (98.1%) |
+| **What Pyroclast adds:** 3-bit, writing, against a full-precision calculation of the 3-bit file | 0.0038 | 1,479 of 1,500 (98.6%) |
+| 3-bit, reading, against the same | 0.0041 | 1,480 of 1,500 (98.7%) |
+
+*Corrected on 22 December:* the last two rows were 0.0066 and 0.0065 before. The reference had rounded the inputs of the 3-bit formats to 8 bits instead of using full precision
+([its change to llama.cpp now](llama-exact.patch)). The first two rows never used that part.
 
 ## How it works
 

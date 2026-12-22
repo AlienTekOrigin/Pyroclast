@@ -140,7 +140,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let before = win::vram_in_use();
     hip::init(gpu_wanted(a)?)?;
     let gpu = hip::gpu();
-    let others = win::of_card(&before, gpu.luid).unwrap_or(2.0);
+    let others = win::of_card(&before, gpu.luid, &gpu.pci).unwrap_or(2.0);
     let card = a.num("card", 1024.0f64)?.min(hip::mem_info().1 as f64 / (1u64 << 30) as f64);
     // (least reserve, what stays free besides the other programs' share): cards with little VRAM cannot spare as much
     // Muse takes all its VRAM at the start and fetches nothing later: the driver's share and a little are enough
@@ -170,7 +170,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         let v = m.vram;
         (Loaded::N(m), v, dg)
     };
-    let show = |what: &str, ours: usize| if a.str("vram").is_some() { hip::bind_thread(); let g = (1u64 << 30) as f64; let now = win::of_card(&win::vram_in_use(), gpu.luid).unwrap_or(0.0); eprintln!("  VRAM {what}: Windows counts {now:.2} GiB; others {others:.2} + ours {:.2}; unexplained {:.2}", ours as f64 / g, now - others - ours as f64 / g); };
+    let show = |what: &str, ours: usize| if a.str("vram").is_some() { hip::bind_thread(); let g = (1u64 << 30) as f64; let now = win::of_card(&win::vram_in_use(), gpu.luid, &gpu.pci).unwrap_or(0.0); eprintln!("  VRAM {what}: Windows counts {now:.2} GiB; others {others:.2} + ours {:.2}; unexplained {:.2}", ours as f64 / g, now - others - ours as f64 / g); };
     show("with the weights", vram);
     eprintln!("  weights loaded after {:.1} s ({:.2} GiB in VRAM)", t0.elapsed().as_secs_f32(), vram as f64 / (1u64 << 30) as f64);
     // What the experts may take: without --ram all that is free now, less what Windows and the picture reader need.

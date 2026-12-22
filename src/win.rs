@@ -70,9 +70,11 @@ mod imp {
             let name = e.file_name();
             let name = name.to_string_lossy();
             if !name.starts_with("card") || name.contains('-') { continue; }
+            // the card's PCI address, so that of_card finds the one in use among several
+            let name = std::fs::canonicalize(e.path().join("device")).ok().and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| name.into_owned());
             let p = e.path().join("device").join("mem_info_vram_used");
             if let Ok(v) = std::fs::read_to_string(&p).and_then(|s| s.trim().parse::<u64>().map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))) {
-                all.push((name.into_owned(), v as f64 / (1u64 << 30) as f64));
+                all.push((name, v as f64 / (1u64 << 30) as f64));
             }
         }
         all
@@ -82,8 +84,9 @@ mod imp {
 pub use imp::{free_ram, vram_in_use, today};
 
 /// The entry of one card. Windows names adapters like "luid_0x00000000_0x0000d2b1_phys_0". If none fits, the busiest one.
-/// Linux has no adapter LUIDs in sysfs, so the busiest one (the card in use, on a one-GPU machine) answers.
-pub fn of_card(all: &[(String, f64)], luid: u64) -> Option<f64> {
+/// Linux has no adapter LUIDs in sysfs; there the entries are named by PCI address.
+pub fn of_card(all: &[(String, f64)], luid: u64, pci: &str) -> Option<f64> {
+    if let Some(x) = all.iter().find(|x| x.0 == pci) { return Some(x.1); }
     let name = format!("luid_0x{:08x}_0x{:08x}", luid >> 32, luid as u32);
     let max = |v: &mut dyn Iterator<Item = f64>| v.fold(None, |a: Option<f64>, b| Some(a.map_or(b, |a| a.max(b))));
     max(&mut all.iter().filter(|x| x.0.starts_with(&name)).map(|x| x.1)).or_else(|| max(&mut all.iter().map(|x| x.1)))
@@ -93,9 +96,11 @@ pub fn of_card(all: &[(String, f64)], luid: u64) -> Option<f64> {
 mod tests {
     #[test] fn finds_the_card() {
         let all = vec![("luid_0x00000000_0x0000d2b1_phys_0".to_string(), 1.5), ("luid_0x00000001_0x0000d2b1_phys_0".to_string(), 3.0)];
-        assert_eq!(super::of_card(&all, 0xd2b1), Some(1.5));
-        assert_eq!(super::of_card(&all, 0x1_0000_d2b1), Some(3.0));
-        assert_eq!(super::of_card(&all, 7), Some(3.0));
-        assert_eq!(super::of_card(&[], 7), None);
+        assert_eq!(super::of_card(&all, 0xd2b1, ""), Some(1.5));
+        assert_eq!(super::of_card(&all, 0x1_0000_d2b1, ""), Some(3.0));
+        assert_eq!(super::of_card(&all, 7, ""), Some(3.0));
+        let two = vec![("0000:03:00.0".to_string(), 23.0), ("0000:07:00.0".to_string(), 0.5)];
+        assert_eq!(super::of_card(&two, 0, "0000:07:00.0"), Some(0.5));
+        assert_eq!(super::of_card(&[], 7, ""), None);
     }
 }

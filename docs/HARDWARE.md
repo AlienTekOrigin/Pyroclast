@@ -76,8 +76,8 @@ it does not work.
 | NemoChonk | 903 tok/s | 77 tok/s |
 | Qwen4, 4-bit | 2,324 tok/s | 110 tok/s |
 
-NemoChonk's reading was held back by the processor, which got too much of the work.
-[Pyroclast now measures the processor at the start](bench-results/2026-12-22-processor-timing/README.md); how much that brings on this PC is not known yet.
+NemoChonk's reading was held back by the processor, which got too much of the work: with `--prefill-cpu-cost 8` it is 1,569 tok/s, and writing 75.
+[Pyroclast now measures the processor at the start](bench-results/2026-12-22-processor-timing/README.md); what it picks on this PC is not known yet.
 
 ## How much graphics memory?
 

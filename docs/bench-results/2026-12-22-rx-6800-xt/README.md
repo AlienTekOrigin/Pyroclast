@@ -29,7 +29,15 @@ same kind of text:
 | **NemoChonk, reading 8K** | **903** | **1,859** | **49%** |
 
 All but the last fit the card. While NemoChonk read, the graphics card waited for the processor: 7.4 of 8.9 seconds. Pyroclast shared out the work as if the
-processor were a Ryzen 9 9950X3D. [It now measures the processor at the start.](../2026-12-22-processor-timing/README.md) That version has not been tried on this PC yet.
+processor were a Ryzen 9 9950X3D. The owner then tried higher values by hand, 8,000 tokens in and 256 out, three rounds each:
+
+| `--prefill-cpu-cost` | Reading | Median | Writing | Median |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 (default of 0.2.0) | 711 / 903 / 982 | 903 | 76.6 / 73.4 / 85.7 | 76.6 |
+| 3 | 1,245 / 1,375 / 1,409 | 1,375 | 76.6 / 73.4 / 84.5 | 76.6 |
+| 8 | 1,582 / 1,569 / 1,566 | **1,569** | 75.1 / 70.0 / 80.2 | 75.1 |
+
+Pyroclast [now measures the processor at the start](../2026-12-22-processor-timing/README.md) instead. That version has not been tried on this PC yet.
 
 ## Checks
 

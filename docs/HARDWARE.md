@@ -69,15 +69,15 @@ are right and how fast it is:
 Please [open an issue](https://github.com/AlienTekOrigin/Pyroclast/issues) with what they print, your card, processor, RAM, system and ROCm version, also if
 it does not work.
 
-**How fast is it?** An RX 6800 XT with a Ryzen 7 5800X3D, at 8,000 tokens, [measured by its owner](https://github.com/AlienTekOrigin/Pyroclast/issues/26) with version 0.2.0:
+**How fast is it?** An RX 6800 XT with a Ryzen 7 5800X3D, at 8,000 tokens, [measured by its owner](https://github.com/AlienTekOrigin/Pyroclast/issues/26) in December 2026:
 
 | | Reads | Writes |
 | --- | ---: | ---: |
-| NemoChonk | 903 tok/s | 77 tok/s |
+| NemoChonk | 1,574 tok/s | 73 tok/s |
 | Qwen4, 4-bit | 2,324 tok/s | 110 tok/s |
 
-NemoChonk's reading was held back by the processor, which got too much of the work: with `--prefill-cpu-cost 8` it is 1,569 tok/s, and writing 75.
-[Pyroclast now measures the processor at the start](bench-results/2026-12-22-processor-timing/README.md); what it picks on this PC is not known yet.
+Version 0.2.0 read NemoChonk prompts at 903 tok/s there, because the processor got too much of the work.
+[Pyroclast now measures the processor at the start](bench-results/2026-12-22-processor-timing/README.md) and gives it less to do.
 
 ## How much graphics memory?
 

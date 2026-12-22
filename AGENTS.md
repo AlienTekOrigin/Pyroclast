@@ -93,7 +93,7 @@ Rules of the road:
 
 ## Versions
 
-`version` in `Cargo.toml` is the only place the program takes it from (`--version`, the first line at the start, `/health`). Before 1.0 the second
+`version` in `Cargo.toml` is the only place the program takes it from (`--version`, the first line at the start, `/health`). The second
 number rises when something gets faster, new or different, the third for corrections. For a new version, in this order:
 
 1. Raise `version` in `Cargo.toml`, build, run the checks (unit tests, `check`, `same`, `tools/server_test.py` with both models).

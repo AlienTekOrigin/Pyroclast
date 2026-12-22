@@ -77,6 +77,10 @@ impl Tree {
 struct Scratch { h: Ptr, x: Ptr, y: Ptr, mid: Ptr, q: Ptr, att: Ptr, part: Ptr, dots: Ptr, sx: Ptr, sums: Ptr, logits: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr, list: Ptr, red: Ptr, token: Ptr, turns: Ptr }
 struct Checkpoint { pos: usize, buf: *mut u8, base: bool, seen: usize } // base: where other conversations are likely to branch off
 
+/// A conversation set aside in RAM: the keys and values of the blocks that see everything, and its newest checkpoints, the last one
+/// at its end. All of it page-locked, so that it comes back at the speed of the bus.
+struct Parked { tokens: Vec<u32>, kv: *mut u8, size: usize, marks: Vec<Checkpoint>, used: u64 }
+
 /// The draft model at work. `seen`: positions whose keys its rings hold; `top`: the end of all it has written.
 struct Flash { d: Draft, kv: Vec<(Ptr, Ptr)>, taps: Ptr, pad: Ptr, seen: (usize, usize), top: usize, ids: *mut u32, best: *mut u32, scores: *mut f32, flag: *mut u32, seq: u32 }
 
@@ -96,6 +100,8 @@ pub struct Engine {
     tokens: Vec<u32>,    // everything the caches have seen
     marks: Vec<Checkpoint>,
     spare: Vec<*mut u8>,
+    parked: Vec<Parked>,
+    clock: u64,
     splits: Vec<usize>,  // positions of the next prompt to keep a checkpoint at
     h_ids: *mut u32,     // by position; the ids of a decode pass come after the last one
     outs: *mut Out,
@@ -163,10 +169,10 @@ impl Engine {
         let spare = (0..opt.checkpoints.clamp(2, 8)).map(|_| hip::try_host_alloc(HELD + if flash.is_some() { DHELD } else { 0 }, false)).collect::<Result<_, _>>()?;
         Ok(Engine {
             flash,
-            k, _module: module, main, sc, kv, ctx, ring, tree: LINE, kept: (kept_at, kept.len() as u32), held: (0, 0), tokens: vec![], marks: vec![], spare, splits: vec![],
+            k, _module: module, main, sc, kv, ctx, ring, tree: LINE, kept: (kept_at, kept.len() as u32), held: (0, 0), tokens: vec![], marks: vec![], spare, parked: vec![], clock: 0, splits: vec![],
             h_ids: hip::try_host_alloc((ctx + WIDEST) * 4, true)? as _, outs: hip::try_host_alloc(WIDEST * 64, true)? as _, h_adjust: std::ptr::null_mut(),
             step: 0, ev: std::array::from_fn(|_| Event::new()), look: Lookup::default(), usual: 0..VOCAB as u32, cancel: Arc::default(),
-            opt: Options { chunk, ..opt }, own: own.get(), m, stats: Stats::default(), times: [0.0; 6],
+            opt: Options { chunk, park: opt.park.min(opt.ram.map_or(usize::MAX, |r| r / 2)), ..opt }, own: own.get(), m, stats: Stats::default(), times: [0.0; 6],
         })
     }
 
@@ -614,6 +620,99 @@ impl Engine {
         if let Some(f) = &mut self.flash { f.seen = (f.seen.0.min(pos), f.seen.1.min(pos)); }
         self.tokens.truncate(pos);
     }
+    /// Before `prepare`: if `ids` goes on from a conversation set aside in RAM, brings that one back; if it would overwrite much of
+    /// the present one, sets that one aside first. Returns whether one was brought back.
+    fn switch_to(&mut self, ids: &[u32]) -> bool {
+        if self.opt.park == 0 || ids.is_empty() { return false; }
+        let common = |t: &[u32]| t.iter().zip(ids).take_while(|(a, b)| a == b).count();
+        let newest = |marks: &[Checkpoint], same: usize| marks.iter().map(|m| m.pos).filter(|&p| p <= same).max().unwrap_or(0);
+        let same = common(&self.tokens).min(ids.len() - 1);
+        let here = if same.saturating_sub(WINDOW) >= self.held.0 { same } else { newest(&self.marks, same) };
+        // Where this prompt leaves a conversation we know, the next one may well leave too: a checkpoint there will serve it.
+        let fork = self.parked.iter().map(|p| common(&p.tokens)).fold(common(&self.tokens), usize::max);
+        if fork >= 1024 && fork + 1024 < ids.len() && self.splits.iter().all(|s| s.abs_diff(fork) > 512) { self.splits.push(fork); }
+        let best = self.parked.iter().enumerate().map(|(i, p)| (newest(&p.marks, common(&p.tokens).min(ids.len() - 1)), i)).max(); // (kept, which)
+        let next = best.filter(|b| b.0 > here + 1024).map(|(keep, i)| (keep, self.parked.remove(i)));
+        // A new answer to the same question loses little; another conversation loses nearly everything.
+        if self.tokens.len() >= 2048 && self.tokens.len() - here > self.tokens.len() / 4 { self.set_aside(next.as_ref().map_or(0, |n| self.weight(&n.1))); }
+        let Some((keep, p)) = next else { return false };
+        self.bring_back(p, keep);
+        true
+    }
+    fn held_bytes(&self) -> usize { HELD + if self.flash.is_some() { DHELD } else { 0 } }
+    fn weight(&self, p: &Parked) -> usize { p.size + p.marks.len() * self.held_bytes() }
+    /// Buffers for checkpoints go back to the pile, or to the system if there are enough.
+    fn recycle(&mut self, marks: Vec<Checkpoint>) {
+        for m in marks { if self.spare.len() + self.marks.len() < self.opt.checkpoints.clamp(2, 8) { self.spare.push(m.buf); } else { hip::host_free(m.buf); } }
+    }
+    fn forget(&mut self, p: Parked) { hip::host_free(p.kv); self.recycle(p.marks); }
+    /// Copies the first `n` positions of the blocks without a window to `buf`, or `back` from there; `room`: positions `buf` is laid out for.
+    fn whole(&self, n: usize, room: usize, buf: *mut u8, back: bool) {
+        for (i, part) in self.kv.iter().enumerate().filter(|x| full(x.0)).flat_map(|x| [x.1.0, x.1.1]).enumerate() {
+            let at = unsafe { buf.add(i * room * SLOT) };
+            if back { self.main.copy_h2d(part, at, n * SLOT); } else { self.main.copy_d2h(at, part, n * SLOT); }
+        }
+    }
+    /// `other`: bytes of a conversation that is about to come back and may stay in RAM as well.
+    fn set_aside(&mut self, other: usize) {
+        self.mark(false); // its end
+        let len = self.tokens.len();
+        if self.marks.last().is_none_or(|m| m.pos != len) { return; }
+        let last = self.marks.len().saturating_sub(3);
+        let keeps = self.marks.iter().enumerate().filter(|(i, m)| m.base || *i >= last).count();
+        let (room, each) = (len.next_multiple_of(16), self.held_bytes());
+        let size = room * SLOT * 2 * (LAYERS - SLIDING);
+        let need = size + keeps * each;
+        if need + other > self.opt.park { return; }
+        // an earlier copy of the same conversation is of no more use
+        while let Some(i) = self.parked.iter().position(|p| self.tokens.starts_with(&p.tokens)) { let p = self.parked.remove(i); self.forget(p); }
+        while self.parked.iter().map(|p| self.weight(p)).sum::<usize>() + need + other > self.opt.park {
+            let i = (0..self.parked.len()).min_by_key(|&i| self.parked[i].used).unwrap();
+            let p = self.parked.remove(i);
+            self.forget(p);
+        }
+        let Ok(kv) = hip::try_host_alloc(size, false) else { return };
+        self.main.sync();
+        self.whole(room, room, kv, false);
+        self.main.sync();
+        let (mut marks, mut rest) = (vec![], vec![]);
+        for (i, m) in std::mem::take(&mut self.marks).into_iter().enumerate() { if m.base || i >= last { marks.push(m) } else { rest.push(m) } }
+        self.recycle(rest);
+        while self.spare.len() < 3 { match hip::try_host_alloc(each, false) { Ok(b) => self.spare.push(b), Err(_) => break } }
+        self.clock += 1;
+        self.parked.push(Parked { tokens: std::mem::take(&mut self.tokens), kv, size, marks, used: self.clock });
+        // nothing of it is left here
+        self.held = (0, 0);
+        if let Some(f) = &mut self.flash { f.seen = (0, 0); f.top = 0; }
+    }
+    /// Goes on from the first `keep` tokens of `p`, where it has a checkpoint. A copy stays in RAM if most of it lies beyond.
+    fn bring_back(&mut self, mut p: Parked, keep: usize) {
+        self.main.sync();
+        let old = std::mem::take(&mut self.marks);
+        self.recycle(old);
+        self.whole(keep.next_multiple_of(16), p.tokens.len().next_multiple_of(16), p.kv, true);
+        let i = p.marks.iter().position(|m| m.pos == keep).unwrap();
+        self.window(keep, p.marks[i].buf, true);
+        self.main.sync();
+        self.tokens = p.tokens[..keep].to_vec();
+        self.held = (keep.saturating_sub(WINDOW), keep);
+        if let Some(f) = &mut self.flash { f.seen = (p.marks[i].seen, keep); f.top = keep; }
+        if keep > p.tokens.len() / 4 * 3 {
+            let after = p.marks.split_off(i + 1);
+            self.marks = std::mem::take(&mut p.marks);
+            self.recycle(after);
+            hip::host_free(p.kv);
+        } else {
+            if let Some(buf) = self.spare.pop() {
+                let m = &p.marks[i];
+                unsafe { std::ptr::copy_nonoverlapping(m.buf, buf, self.held_bytes()) };
+                self.marks.push(Checkpoint { buf, ..*m });
+            }
+            self.clock += 1;
+            p.used = self.clock;
+            self.parked.push(p);
+        }
+    }
     /// Copies what the blocks with a window need to go on from `pos`: to `buf`, or `back` from there.
     fn window(&self, pos: usize, buf: *mut u8, back: bool) {
         let (from, to) = (pos.saturating_sub(WINDOW) / 16 * 16, pos.next_multiple_of(16));
@@ -650,7 +749,7 @@ impl Engine {
         self.main.sync(); // a copy queued right after an event record can overtake the kernels before it
         self.window(pos, buf, false);
         self.main.sync();
-        let seen = self.flash.as_ref().map_or(0, |f| f.seen.0);
+        let seen = self.flash.as_ref().map_or(0, |f| if f.seen.1 == pos { f.seen.0 } else { pos }); // the draft model may not have read this far
         self.marks.push(Checkpoint { pos, buf, base, seen });
     }
     /// Reads tokens in chunks; `logits` also gets the logits of every position from the given one on (for checks; slow).
@@ -680,7 +779,10 @@ impl Engine {
             }
             self.tokens.extend_from_slice(&ids[at..at + t]);
             at += t;
+            // One more shortly before the end, for another question about the same text, and one now and then in long prompts.
+            let rest = ids.len() - at;
             if split == Some(t) { self.mark(true); }
+            else if logits.is_none() && rest >= 64 && (rest < self.opt.chunk + 64 || (now + t) / 8192 > now / 8192) { self.mark(rest < self.opt.chunk + 64 && ids.len() >= 4096); } // the end of a long document is worth keeping
         }
         self.main.sync();
         self.times[5] += t0.elapsed().as_secs_f64();
@@ -694,7 +796,7 @@ impl crate::run::Engine for Engine {
     fn prefill(&mut self, ids: &[u32]) { Engine::prefill(self, ids, None) }
     fn prefill_logits(&mut self, ids: &[u32], from: usize, f: &mut dyn FnMut(&[f32])) { Engine::prefill(self, ids, Some((from, f))) }
     fn reset(&mut self) { self.main.sync(); if let Some(f) = &mut self.flash { f.seen = (0, 0); f.top = 0; } self.tokens.clear(); self.held = (0, 0); while let Some(m) = self.marks.pop() { self.spare.push(m.buf); } }
-    fn switch_to(&mut self, _ids: &[u32]) -> bool { false }
+    fn switch_to(&mut self, ids: &[u32]) -> bool { Engine::switch_to(self, ids) }
     fn split_at(&mut self, pos: usize) { if pos >= 1024 { self.splits.push(pos); } }
     fn open_eyes(&mut self, _file: Option<&std::path::Path>, _pictures: &[(usize, Arc<Picture>)]) -> Result<(), String> { Err("Pyroclast cannot read pictures with Muse Glimmer yet".into()) }
     fn set_pictures(&mut self, _p: Vec<(usize, Arc<Picture>)>) {}

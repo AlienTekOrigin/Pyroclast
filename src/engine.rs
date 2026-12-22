@@ -102,13 +102,24 @@ struct Service { line: Mutex<Timeline>, target: AtomicU32, reset: Mutex<Option<u
 enum Swap { Idle, Saving, Retired(u64), Copying }
 struct Checkpoint { pos: usize, buf: *mut u8, base: bool } // base: where other conversations are likely to branch off
 /// A conversation set aside in RAM: its context, its recurrent state and the newest checkpoints, bit for bit.
-struct Parked { tokens: Vec<u32>, kv: Vec<u8>, state: Vec<u8>, marks: Vec<(usize, bool, Vec<u8>)>, used: u64 }
+struct Parked { tokens: Vec<u32>, kv: Vec<u8>, state: Vec<u8>, marks: Vec<(usize, bool, Vec<u8>)>, used: u64, streaming: bool }
 impl Parked {
     /// Its first `keep` tokens as a conversation of their own; `keep` is the position of one of its checkpoints.
     fn branch(&self, keep: usize) -> Parked {
-        let kv = keep.div_ceil(KV_POS) * KV_BLOCK; // the context grows downwards: the first positions are at the end
         let marks: Vec<_> = self.marks.iter().filter(|m| m.0 <= keep).cloned().collect();
-        Parked { tokens: self.tokens[..keep].to_vec(), kv: self.kv[self.kv.len() - kv..].to_vec(), state: marks.last().unwrap().2.clone(), marks, used: 0 }
+        let kv = if self.streaming {
+            let old = self.tokens.len().div_ceil(KV_POS);
+            let held = keep.div_ceil(KV_POS);
+            let mut v = Vec::with_capacity(held * (KV_IDX_BLOCK + KV_KV_BLOCK));
+            v.extend_from_slice(&self.kv[(old - held) * KV_IDX_BLOCK..old * KV_IDX_BLOCK]);
+            let kv0 = old * KV_IDX_BLOCK;
+            v.extend_from_slice(&self.kv[kv0..kv0 + held * KV_KV_BLOCK]);
+            v
+        } else {
+            let n = keep.div_ceil(KV_POS) * KV_BLOCK; // the context grows downwards: the first positions are at the end
+            self.kv[self.kv.len() - n..].to_vec()
+        };
+        Parked { tokens: self.tokens[..keep].to_vec(), kv, state: marks.last().unwrap().2.clone(), marks, used: 0, streaming: self.streaming }
     }
     fn bytes(&self) -> usize { self.kv.len() + self.state.len() * (1 + self.marks.len()) }
 }
@@ -170,6 +181,15 @@ pub struct Engine {
     arena_len: usize,
     own: usize,          // bytes of VRAM asked for in all
     kv_end: Ptr,
+    win_base: Ptr,       // streaming: bottom of the window ring (top of the indexer stack)
+    win: usize,          // streaming: blocks in the window ring; 0 = off
+    win_mask: u32,
+    first: usize,        // streaming: oldest resident block
+    spill_host: *mut u8, // streaming: page-locked host spill, one window-sized block per spilled block
+    spill_dev: Ptr,      // its device address; 0 = off
+    spill_blocks: usize,
+    spill_src_ev: Event,
+    spill_ev: Event,
     table: Ptr,
     n_slots: usize,
     state: [Ptr; RING],
@@ -238,6 +258,48 @@ fn p<T>(x: *mut T) -> Ptr { x as Ptr }
 fn groups(n: usize, per: usize) -> u32 { n.div_ceil(per) as u32 }
 /// The token itself, or [IMG] for a stand-in that only marks a part of a picture.
 fn word(t: u32) -> u32 { if (t as usize) < VOCAB { t } else { IMG } }
+
+/// Streamed KV: a power-of-two window ring of blocks in VRAM, older blocks in a page-locked host spill.
+#[derive(Clone, Copy)]
+struct KvPlan { win: usize, win_mask: u32, spill_blocks: usize, spill_bytes: usize }
+
+fn pow2_le(n: usize) -> usize { if n == 0 { 0 } else { 1 << (usize::BITS - 1 - n.leading_zeros()) } }
+
+/// Sizes the streaming layout from `--kv-spill` and `--kv-window`; shrinks `opt.chunk` when a smaller prompt chunk lets the
+/// window fit a power of two. Returns an all-zero plan when streaming is off (`--kv-spill 0`).
+fn kv_plan(opt: &mut Options, scratch: impl Fn(usize) -> usize, arena_len: usize, size: usize) -> Result<KvPlan, String> {
+    if opt.kv_spill == 0 { return Ok(KvPlan { win: 0, win_mask: 0, spill_blocks: 0, spill_bytes: 0 }); }
+    let spill_blocks = opt.kv_spill / KV_SPILL_BLOCK;
+    if spill_blocks == 0 { return Err(format!("--kv-spill is smaller than one spill block ({:.1} MiB)", KV_SPILL_BLOCK as f64 / (1u64 << 20) as f64)); }
+    let mib = (KV_KV_BLOCK as f64) / (1u64 << 20) as f64;
+    let want = if opt.kv_window > 0 { pow2_le(opt.kv_window).max(1) } else { 0 };
+    let ctx_blocks = opt.ctx.div_ceil(KV_POS).max(1);
+    let mut c = opt.chunk;
+    loop {
+        let min_win = 1 + c.div_ceil(KV_POS);
+        let afford = arena_len.saturating_sub(scratch(c) + FEWEST * size + KV_IDX_BLOCK) / KV_KV_BLOCK;
+        let need = ctx_blocks.max(min_win).checked_next_power_of_two().unwrap_or(usize::MAX);
+        let auto = pow2_le(afford.min(need));
+        let win = if want > 0 { want } else { auto };
+        if want > 0 && win >= min_win && want > afford {
+            return Err(format!("--kv-window {}: at most {afford} blocks of {mib:.1} MiB fit in VRAM for the window with the rest of the model", opt.kv_window));
+        }
+        if win >= min_win {
+            opt.chunk = c;
+            return Ok(KvPlan { win, win_mask: (win - 1) as u32, spill_blocks, spill_bytes: spill_blocks * KV_SPILL_BLOCK });
+        }
+        if want > 0 { return Err(format!("--kv-window {}: {want} blocks (a power of two) is fewer than --chunk {c} needs in the window ({min_win} blocks)", opt.kv_window)); }
+        if c <= 256 { return Err(format!("not enough VRAM for a streamed KV window: {afford} blocks of {mib:.1} MiB fit, at least {min_win} are needed with --chunk 256")); }
+        c = (c / 2).next_multiple_of(128).max(256);
+    }
+}
+
+fn grab(main: Stream, from: Ptr, n: usize) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::with_capacity(n);
+    unsafe { v.set_len(n); }
+    if n > 0 { main.copy_d2h(v.as_mut_ptr(), from, n); main.sync(); }
+    v
+}
 fn bin(p: f32) -> usize { ((p * 10.0) as usize).min(9) }
 /// Spins until `f` turns true; gives the core away if it takes long.
 fn spin(f: impl Fn() -> bool) {
@@ -279,12 +341,15 @@ impl Engine {
         // Experts take most of the RAM. If it is short, some live in VRAM alone; the smaller the buffers of a prompt, the more can.
         let g = (1u64 << 30) as f64;
         let size = m.slot();
+        let plan = kv_plan(&mut opt, |c| sc.size(c), arena_len, size)?;
+        let kv_ram = opt.kv_spill;
+        let kv_vram = move |blocks: usize| if plan.win > 0 { plan.win * KV_KV_BLOCK + blocks * KV_IDX_BLOCK } else { blocks * KV_BLOCK };
         let mut alone = 0;
         if let Some(ram) = opt.ram {
-            let rest = |c: usize, marks: usize, park: usize| c * (KX * 17 + XI * 6 + XO * 4) + CPU_TASKS * XO * 4 + marks * STATE + park + (512 << 20);
+            let rest = move |c: usize, marks: usize, park: usize| c * (KX * 17 + XI * 6 + XO * 4) + CPU_TASKS * XO * 4 + marks * STATE + park + kv_ram + (512 << 20);
             if ram < rest(opt.chunk, opt.checkpoints, 0) + m.all() * size {
                 (opt.checkpoints, opt.park) = (opt.checkpoints.min(8), opt.park.min(1 << 30));
-                let slots = |c: usize, ctx: usize| (arena_len.saturating_sub(sc.size(c) + ctx.min(opt.ctx).div_ceil(KV_POS) * KV_BLOCK) / size).saturating_sub(LOOSE).min(MOE * EXPERTS);
+                let slots = |c: usize, ctx: usize| (arena_len.saturating_sub(sc.size(c) + kv_vram(ctx.min(opt.ctx).div_ceil(KV_POS))) / size).saturating_sub(LOOSE).min(MOE * EXPERTS);
                 let alone_at = |c: usize| crate::store::alone(m.all(), size, ram.saturating_sub(rest(c, opt.checkpoints, opt.park)));
                 let sizes = |least: usize| std::iter::successors(Some(opt.chunk), |c| Some(c / 2)).take_while(move |&c| c >= least);
                 let Some(c) = WISHES.iter().find_map(|&(ctx, least)| sizes(least).find(|&c| alone_at(c) <= slots(c, ctx))) else {
@@ -295,18 +360,23 @@ impl Engine {
             }
         }
         let c = opt.chunk;
-        let (least, g) = (sc.size(c) + FEWEST * m.slot() + 2 * KV_BLOCK, g);
+        let least = sc.size(c) + FEWEST * m.slot() + if plan.win > 0 { plan.win * KV_KV_BLOCK + KV_IDX_BLOCK } else { 2 * KV_BLOCK };
         if arena_len < least {
             return Err(format!("{:.2} GiB of VRAM is left for experts and context, at least {:.2} is needed: the card has {:.1}, the model's other weights take {:.2}, working memory {:.2}, and {:.2} stay free for Windows and other programs.\nClose programs that use the graphics card, or lower --reserve at your own risk.",
                 room as f64 / g, least as f64 / g, total as f64 / g, m.vram as f64 / g, v.total as f64 / g, opt.reserve));
         }
         let own = m.vram + v.total + arena_len;
         let arena = hip::try_malloc(arena_len).map_err(|e| format!("{e}: expert arena of {:.1} GiB", arena_len as f64 / (1u64 << 30) as f64))?;
+        let (spill_host, spill_dev) = if plan.win > 0 {
+            let (h, d) = crate::mem::gpu_host(plan.spill_bytes).map_err(|e| format!("--kv-spill {:.2} GiB: {e}", plan.spill_bytes as f64 / g))?;
+            (h, d)
+        } else { (std::ptr::null_mut(), 0) };
+        if plan.win > 0 { eprintln!("  KV streaming: window of {} blocks ({} MiB of VRAM), spill of {} blocks ({:.2} GiB of page-locked RAM)", plan.win, plan.win * KV_KV_BLOCK >> 20, plan.spill_blocks, plan.spill_bytes as f64 / g); }
 
         let co = |n: usize| hip::host_alloc(n, true);
         let mut prior = opt.profile.as_deref().and_then(read_profile).unwrap_or(vec![0.0; MOE * EXPERTS]);
         prior.resize(ALL, if m.draft.is_some() { 0.1 } else { -1.0 });
-        let n_slots = (arena_len - KV_BLOCK) / m.slot();
+        let n_slots = (arena_len - if plan.win > 0 { plan.win * KV_KV_BLOCK + KV_IDX_BLOCK } else { KV_BLOCK }) / m.slot();
         // the busiest live in VRAM alone, in the order `fill` has
         let lone = PARTS * STAGE..PARTS * STAGE + alone;
         let mut direct = vec![0 as Ptr; m.all()];
@@ -325,8 +395,10 @@ impl Engine {
             target: AtomicU32::new(0), reset: Mutex::new(None), done: AtomicU32::new(0), memory: AtomicU32::new(opt.memory.to_bits()), on: AtomicBool::new(false),
             cache: Mutex::new((cache, Stats::default())),
         });
+        let kv_end = arena + arena_len as Ptr;
+        let win_base = if plan.win > 0 { kv_end - (plan.win * KV_KV_BLOCK) as Ptr } else { 0 };
         let mut e = Engine {
-            own, k, kt, small: sc, look: Lookup::default(), pace: [(1.0, 8.5), (1.6, 10.5)], rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)),
+            own, k, kt, small: sc, look: Lookup::default(), pace: [(1.0, 8.5), (1.6, 10.5)], rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end, win_base, win: plan.win, win_mask: plan.win_mask, first: 0, spill_host, spill_dev, spill_blocks: plan.spill_blocks, spill_src_ev: Event::new(), spill_ev: Event::new(), table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)),
             svc, pool: Pool::new(opt.threads), mails: co((MOE + 1) * VT * MAIL) as _, replies: co(MOE * VT * XO * 4) as _, reply_flags: co(MOE * 64) as _, outs: co(8192) as _,
             step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS).map(|_| Event::new()).collect(), swap: Swap::Idle, swap_ev: Event::new(), moving: vec![], saving: vec![], leaving: VecDeque::new(), bounce: std::ptr::null_mut(), refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS).map(|_| Event::new()).collect(), coming: vec![], ahead_ready: Event::new(), ahead_done: Event::new(), back: Stream::new(), lat_ready: Event::new(), lat_copied: Event::new(),
             h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
@@ -453,12 +525,18 @@ impl Engine {
         if self.m.store.is_locked(e) { self.copy.copy_h2d(to, self.m.expert(e), self.m.size(e)); } else { self.ferry.copy_h2d(&self.copy, to, self.m.expert(e), self.m.size(e)); }
     }
 
+    /// VRAM the KV region takes for `blocks` blocks: the fixed window ring plus the indexer stack when streaming.
+    fn kv_bytes(&self, blocks: usize) -> usize { if self.win > 0 { self.win * KV_KV_BLOCK + blocks * KV_IDX_BLOCK } else { blocks * KV_BLOCK } }
     /// Makes room for KV up to `pos` positions (experts at that end of the arena give way), or hands it back.
-    fn fit_kv(&mut self, pos: usize) { self.room(pos, 0) }
+    /// When streaming, the blocks that leave the window are copied to the host spill before anything touches them.
+    fn fit_kv(&mut self, pos: usize) {
+        self.room(pos, 0);
+        self.advance_kv(pos);
+    }
     /// The same with `extra` bytes between the experts and the KV for the buffers of a prompt.
     fn room(&mut self, pos: usize, extra: usize) {
         let blocks = pos.div_ceil(KV_POS).max(1);
-        let n = (self.arena_len - (blocks * KV_BLOCK + extra).min(self.arena_len)) / self.m.slot();
+        let n = (self.arena_len - (self.kv_bytes(blocks) + extra).min(self.arena_len)) / self.m.slot();
         if n == self.n_slots { return; }
         self.n_slots = n;
         self.finish_swap();
@@ -488,12 +566,48 @@ impl Engine {
         c.slots.resize(n, -1);
         self.push_table(c);
     }
+    /// Streaming: copies the blocks that leave the window to the host spill (one window-sized block each, same layout).
+    /// The copy stream waits for the main stream's writes first; main waits for the copies before their slots are read or overwritten.
+    fn advance_kv(&mut self, end: usize) {
+        if self.win == 0 { return; }
+        let blocks = end.div_ceil(KV_POS).max(1);
+        let target = blocks.saturating_sub(self.win);
+        if target <= self.first { return; }
+        if target > self.spill_blocks { panic!("KV streaming: a context of {end} positions needs {target} spill blocks, the spill holds {}", self.spill_blocks); }
+        let check = std::env::var_os("PYROCLAST_SPILL_SUMS").is_some();
+        self.main.record(self.spill_src_ev);
+        self.copy.wait_event(self.spill_src_ev);
+        for b in self.first..target {
+            let src = self.win_base + ((b & self.win_mask as usize) * KV_KV_BLOCK) as Ptr;
+            let dst = unsafe { self.spill_host.add(b * KV_SPILL_BLOCK) };
+            self.copy.copy_d2h(dst, src, KV_KV_BLOCK);
+            if check {
+                self.copy.sync();
+                let mut back = vec![0u8; KV_KV_BLOCK];
+                self.copy.copy_d2h(back.as_mut_ptr(), src, KV_KV_BLOCK);
+                self.copy.sync();
+                let host = unsafe { std::slice::from_raw_parts(dst, KV_KV_BLOCK) };
+                if back != host { panic!("spilled block {b} differs from its window slot ({} bytes)", KV_KV_BLOCK); }
+            }
+        }
+        self.first = target;
+        self.copy.record(self.spill_ev);
+        self.main.wait_event(self.spill_ev);
+    }
     /// Slots that a context or a picture must leave.
     fn fewest(&self) -> usize { let n = self.svc.cache.lock().unwrap().0.lone.len(); if n == 0 { FEWEST } else { n + LOOSE } }
     /// Slots whose experts may give way while a prompt is read.
     fn loose(&self) -> usize { self.n_slots - self.svc.cache.lock().unwrap().0.lone.len() }
     /// Room for experts if the context grew to `pos`; used to refuse contexts that cannot fit.
-    pub fn max_ctx(&self) -> usize { (((self.arena_len - self.fewest() * self.m.slot() - self.small.size(self.opt.chunk)) / KV_BLOCK) * KV_POS).min(self.opt.ctx).min(self.m.ctx) }
+    pub fn max_ctx(&self) -> usize {
+        let (fit, cap) = if self.win > 0 {
+            let fit = self.arena_len.saturating_sub(self.fewest() * self.m.slot() + self.small.size(self.opt.chunk) + self.win * KV_KV_BLOCK) / KV_IDX_BLOCK;
+            (fit * KV_POS, (self.win + self.spill_blocks) * KV_POS)
+        } else {
+            (((self.arena_len - self.fewest() * self.m.slot() - self.small.size(self.opt.chunk)) / KV_BLOCK) * KV_POS, usize::MAX)
+        };
+        fit.min(cap).min(self.opt.ctx).min(self.m.ctx)
+    }
 
     /// Between two tokens: keep the busiest experts in VRAM without ever stalling the GPU. A batch of swaps takes three steps:
     /// 1. the victims leave the GPU's table, in stream order; 2. once every token that could still use them has finished
@@ -1081,12 +1195,25 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
             self.pairs = self.pairs.saturating_sub(self.tokens.len() - pos);
             self.last_n = 0;
             self.tokens.truncate(pos);
+            if self.win > 0 {
+                let blocks = self.tokens.len().div_ceil(KV_POS);
+                let target = blocks.saturating_sub(self.win);
+                if target < self.first {
+                    for b in target..self.first.min(blocks) {
+                        let src = unsafe { self.spill_host.add(b * KV_SPILL_BLOCK) };
+                        let slot = self.win_base + ((b & self.win_mask as usize) * KV_KV_BLOCK) as Ptr;
+                        self.main.copy_h2d(slot, src, KV_KV_BLOCK);
+                    }
+                    self.first = target;
+                    self.main.sync();
+                }
+            }
         }
         self.turned();
         let reused = self.tokens.len();
         let rest = &ids[reused..want];
         for (at, p) in self.pictures.clone() { if at < want && at + p.tokens() > reused && p.seen().is_none() && !self.cancel.load(Relaxed) { self.read_picture(&p); } }
-        if rest.len() <= 4 && rest.iter().all(|&t| word(t) == t) { self.fit_kv(want + 1); if !rest.is_empty() { self.feed(rest, 1, None); } } else { self.prefill(rest, None); }
+        if rest.len() <= 4 && rest.iter().all(|&t| word(t) == t) { let next = (want + 1).min(self.max_ctx()); self.fit_kv(next); if !rest.is_empty() { self.feed(rest, 1, None); } } else { self.prefill(rest, None); }
         self.splits.clear();
         self.mark(false);
         (reused, rest.len())
@@ -1094,7 +1221,9 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
     /// Loads the picture reader into RAM if it is not there yet. Needed before a prompt with these pictures (and their places).
     pub fn open_eyes(&mut self, file: Option<&std::path::Path>, pictures: &[(usize, Arc<Picture>)]) -> Result<(), String> {
         for (at, p) in pictures {
-            if Eyes::room(p) + at.div_ceil(KV_POS).max(1) * KV_BLOCK + self.fewest() * self.m.slot() > self.arena_len { return Err("this picture needs more VRAM than this graphics card can spare: send a smaller one".into()); }
+            let blocks = at.div_ceil(KV_POS).max(1);
+            let kv = if self.win > 0 { self.win * KV_KV_BLOCK + blocks * KV_IDX_BLOCK } else { blocks * KV_BLOCK };
+            if Eyes::room(p) + kv + self.fewest() * self.m.slot() > self.arena_len { return Err("this picture needs more VRAM than this graphics card can spare: send a smaller one".into()); }
         }
         if self.eyes.is_none() { self.eyes = Some(Eyes::load(file.ok_or("there is no picture reader")?)?); }
         Ok(())
@@ -1104,7 +1233,9 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         let (pos, size) = (self.tokens.len(), Eyes::room(p));
         self.main.sync();
         self.room(pos, size);
-        self.eyes.as_ref().expect("open_eyes comes first").read(p, self.kv_end - (pos.div_ceil(KV_POS).max(1) * KV_BLOCK + size) as Ptr, self.main, self.copy, &self.ferry);
+        let blocks = pos.div_ceil(KV_POS).max(1);
+        let at = if self.win > 0 { self.win_base - (blocks * KV_IDX_BLOCK + size) as Ptr } else { self.kv_end - (blocks * KV_BLOCK + size) as Ptr };
+        self.eyes.as_ref().expect("open_eyes comes first").read(p, at, self.main, self.copy, &self.ferry);
     }
     /// Keeps a checkpoint at this position of the next prompt: a point where other conversations are likely to branch off.
     pub fn split_at(&mut self, pos: usize) { if pos >= 1024 { self.splits.push(pos); } }
@@ -1132,8 +1263,9 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
     }
     fn set_aside(&mut self) {
         self.main.sync();
-        let grab = |from: Ptr, n: usize| { let mut v: Vec<u8> = Vec::with_capacity(n); unsafe { v.set_len(n); } self.main.copy_d2h(v.as_mut_ptr(), from, n); self.main.sync(); v };
-        let n = self.tokens.len().div_ceil(KV_POS) * KV_BLOCK;
+        if self.win > 0 { self.copy.sync(); }
+        let blocks = self.tokens.len().div_ceil(KV_POS);
+        let n = if self.win > 0 { blocks * (KV_IDX_BLOCK + KV_KV_BLOCK) } else { blocks * KV_BLOCK };
         let newest = self.marks.len().saturating_sub(3);
         let keep: Vec<&Checkpoint> = self.marks.iter().enumerate().filter(|(i, m)| m.base || *i >= newest).map(|x| x.1).collect();
         let need = n + (1 + keep.len()) * STATE;
@@ -1145,15 +1277,54 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
             let i = (0..self.parked.len()).min_by_key(|&i| self.parked[i].used).unwrap();
             self.parked.remove(i);
         }
+        let kv = if self.win > 0 {
+            let (idx, full) = (blocks * KV_IDX_BLOCK, blocks * KV_KV_BLOCK);
+            let mut v = vec![0u8; idx + full];
+            if blocks > 0 {
+                // the indexer stack in its native order, then the full blocks in ascending order (spill or window slot)
+                self.main.copy_d2h(v.as_mut_ptr(), self.win_base - idx as Ptr, idx);
+                for b in 0..blocks.min(self.first) {
+                    let src = unsafe { self.spill_host.add(b * KV_SPILL_BLOCK) };
+                    unsafe { std::ptr::copy_nonoverlapping(src, v.as_mut_ptr().add(idx + b * KV_KV_BLOCK), KV_KV_BLOCK) };
+                }
+                self.main.sync();
+                for b in self.first..blocks {
+                    let slot = self.win_base + ((b & self.win_mask as usize) * KV_KV_BLOCK) as Ptr;
+                    self.main.copy_d2h(unsafe { v.as_mut_ptr().add(idx + b * KV_KV_BLOCK) }, slot, KV_KV_BLOCK);
+                }
+                self.main.sync();
+            }
+            v
+        } else { grab(self.main, self.kv_end - n as Ptr, n) };
         let marks = keep.iter().map(|m| (m.pos, m.base, unsafe { std::slice::from_raw_parts(m.buf, STATE) }.to_vec())).collect();
+        let state = grab(self.main, self.state[self.ring], STATE);
         self.clock += 1;
-        self.parked.push(Parked { tokens: self.tokens.clone(), kv: grab(self.kv_end - n as Ptr, n), state: grab(self.state[self.ring], STATE), marks, used: self.clock });
+        self.parked.push(Parked { tokens: self.tokens.clone(), kv, state, marks, used: self.clock, streaming: self.win > 0 });
     }
     fn bring_back(&mut self, p: Parked) {
         self.main.sync();
+        if self.win > 0 { self.copy.sync(); }
         while let Some(m) = self.marks.pop() { self.spare.push(m.buf); }
-        self.fit_kv(p.tokens.len() + 1);
-        self.main.copy_h2d(self.kv_end - p.kv.len() as Ptr, p.kv.as_ptr(), p.kv.len());
+        self.room(p.tokens.len() + 1, 0);
+        if self.win > 0 {
+            let blocks = p.tokens.len().div_ceil(KV_POS);
+            let idx = blocks * KV_IDX_BLOCK;
+            let first = blocks.saturating_sub(self.win);
+            if blocks > 0 {
+                self.main.copy_h2d(self.win_base - idx as Ptr, p.kv.as_ptr(), idx);
+                for b in 0..first {
+                    let dst = unsafe { self.spill_host.add(b * KV_SPILL_BLOCK) };
+                    unsafe { std::ptr::copy_nonoverlapping(p.kv.as_ptr().add(idx + b * KV_KV_BLOCK), dst, KV_KV_BLOCK) };
+                }
+                for b in first..blocks {
+                    let slot = self.win_base + ((b & self.win_mask as usize) * KV_KV_BLOCK) as Ptr;
+                    self.main.copy_h2d(slot, unsafe { p.kv.as_ptr().add(idx + b * KV_KV_BLOCK) }, KV_KV_BLOCK);
+                }
+            }
+            self.first = first;
+        } else {
+            self.main.copy_h2d(self.kv_end - p.kv.len() as Ptr, p.kv.as_ptr(), p.kv.len());
+        }
         self.main.copy_h2d(self.state[self.ring], p.state.as_ptr(), STATE);
         self.main.sync();
         for (pos, base, v) in &p.marks {
@@ -1173,6 +1344,7 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         self.turned();
         (self.pairs, self.last_n) = (0, 0);
         while let Some(m) = self.marks.pop() { self.spare.push(m.buf); }
+        self.first = 0;
     }
     /// Saves the recurrent state so that a later prompt can branch off here.
     fn mark(&mut self, base: bool) {
@@ -1253,7 +1425,8 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         self.back.sync();
         self.sc = self.small;
         self.set_ahead(0);
-        self.fit_kv(self.tokens.len() + 1);
+        let next = (self.tokens.len() + 1).min(self.max_ctx());
+        self.fit_kv(next);
         self.rebalance((ids.len() / 16).min(1200));
         self.times[5] += t0.elapsed().as_secs_f64();
     }
@@ -1264,7 +1437,9 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         let (pos, size) = (self.tokens.len() + t, self.small.size(c));
         self.main.sync();
         self.room(pos, size);
-        let mut at = self.kv_end - (pos.div_ceil(KV_POS).max(1) * KV_BLOCK + size) as Ptr;
+        self.advance_kv(pos);
+        let blocks = pos.div_ceil(KV_POS).max(1);
+        let mut at = if self.win > 0 { self.win_base - (blocks * KV_IDX_BLOCK + size) as Ptr } else { self.kv_end - (blocks * KV_BLOCK + size) as Ptr };
         self.sc = self.small.sized(&mut |n| { let p = at; at += n.next_multiple_of(4096) as Ptr; p }, c, 0);
         self.set_ahead((t / AHEAD_TOKENS).min(self.missing() * 4 / 3).min(self.loose() / 8));
     }
@@ -1642,5 +1817,33 @@ mod tests {
                 assert!(t == 7 || (t == 9 && temp > 0.0), "{t}");
             }
         }
+    }
+    fn stream_opt(ctx: usize, spill: usize, window: usize) -> Options {
+        Options { ram: None, chunk: 16384, reserve: 0.0, card: 0, threads: 1, ctx, swaps: 0, checkpoints: 0, park: 0, guess: 0, copy: 0, bar: 0.0, memory: 0.0, profile: None, kv_spill: spill, kv_window: window }
+    }
+    #[test] fn kv_plan_sizes_the_streamed_layout() {
+        assert_eq!((pow2_le(0), pow2_le(1), pow2_le(7), pow2_le(8)), (0, 1, 4, 8));
+        let mut o = stream_opt(1 << 16, 0, 0);
+        let p = kv_plan(&mut o, |_| 0, 1 << 30, 4096).unwrap();
+        assert_eq!((p.win, p.spill_blocks, p.spill_bytes), (0, 0, 0));
+        let mut o = stream_opt(1 << 16, KV_SPILL_BLOCK - 1, 0);
+        assert!(kv_plan(&mut o, |_| 0, 1 << 30, 4096).is_err());
+        let mut o = stream_opt(1 << 16, KV_SPILL_BLOCK, 0);
+        assert_eq!(kv_plan(&mut o, |_| 0, 1 << 30, 4096).unwrap().spill_blocks, 1);
+        let arena = 8 * KV_KV_BLOCK + KV_IDX_BLOCK + (8 << 20);
+        let mut o = stream_opt(1 << 16, KV_SPILL_BLOCK, 0);
+        let p = kv_plan(&mut o, |_| 0, arena, 4096).unwrap();
+        assert_eq!((p.win, p.win_mask, p.spill_blocks), (8, 7, 1));
+        assert_eq!(o.chunk, 16384);
+        let mut o = stream_opt(1 << 16, KV_SPILL_BLOCK, 6);
+        assert!(kv_plan(&mut o, |_| 0, arena, 4096).is_err());
+        let mut o = stream_opt(1 << 16, KV_SPILL_BLOCK, 8);
+        assert_eq!(kv_plan(&mut o, |_| 0, arena, 4096).unwrap().win, 8);
+        let mut o = stream_opt(1 << 16, KV_SPILL_BLOCK, usize::MAX);
+        assert!(kv_plan(&mut o, |_| 0, arena, 4096).is_err());
+        let tight = 4 * KV_KV_BLOCK + KV_IDX_BLOCK + (8 << 20);
+        let mut o = stream_opt(1 << 16, KV_SPILL_BLOCK, 0);
+        let p = kv_plan(&mut o, |_| 0, tight, 4096).unwrap();
+        assert_eq!((p.win, o.chunk), (4, 8192));
     }
 }

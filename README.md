@@ -43,7 +43,7 @@ OpenAI, except that nothing leaves your computer.
 | **Writes** | **192 tok/s** | **272 tok/s** | **186 tok/s** |
 | **Reads** | up to **4,791 tok/s** | up to **6,933 tok/s** | up to **6,606 tok/s** |
 | **First token after** | 173 ms | 131 ms | 166 ms |
-| **Longest chat** | 524,288 tokens; tested with 249,554 | 524,288 tokens; tested with 32,000 | 524,288 tokens; tested with 32,000 |
+| **Longest chat** | 524,288 tokens; up to 1,048,576 with `--kv-spill` (experimental); tested with 249,554 | 524,288 tokens; up to 1,048,576 with `--kv-spill` (experimental); tested with 32,000 | 524,288 tokens; up to 1,048,576 with `--kv-spill` (experimental); tested with 32,000 |
 | **Text, tools, JSON, thinking** | ✅ | ✅ | ✅ |
 | **Pictures** | ✅ | ✅ | ✅ |
 | **Start it with** | `pyroclast serve` | `pyroclast serve --model qwen4-4bit` | `pyroclast serve --model qwen4` |
@@ -112,7 +112,7 @@ Ryzen 9 5950X on Linux wrote [about a quarter slower](docs/bench-results/2026-12
 ## Benchmarks
 
 Each model was measured against a fast llama.cpp-based engine that also runs it on Radeon cards: same PC, same model file, one engine
-after the other, with [BetterBench](https://github.com/GGZ14/BetterBench) `--quick`.
+after the other, with [BetterBench](https://github.com/GGZ14/BetterBench) `--quick`. Unless noted, these runs do not use `--kv-spill`.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/overview-dark.svg">
@@ -342,7 +342,7 @@ so that both versions ran under the same conditions. Runs: [0.2.0](docs/bench-re
 <tr><td nowrap><b>Tools</b></td><td>The model can call functions, which is what coding assistants need to edit files and run commands.</td></tr>
 <tr><td nowrap><b>Reliable JSON</b></td><td>Give it a JSON schema and the answer fits it, unless the length limit cuts it off.</td></tr>
 <tr><td nowrap><b>Thinking, adjustable</b></td><td>Reasoning effort from <code>none</code> to <code>max</code>, delivered separately from the answer.</td></tr>
-<tr><td nowrap><b>Long memory</b></td><td>Continues a chat without reading it again and keeps several long chats ready in RAM.</td></tr>
+<tr><td nowrap><b>Long memory</b></td><td>Continues a chat without reading it again, keeps several long chats ready in RAM, and with <code>--kv-spill</code> can hold up to 1,048,576 tokens.</td></tr>
 <tr><td nowrap><b>Guessing ahead</b></td><td>Drafts several tokens at once and keeps only what the model would have written anyway.</td></tr>
 <tr><td nowrap><b>Repetition control</b></td><td>Frequency, presence and repeat penalties, if you want them.</td></tr>
 <tr><td nowrap><b>Private</b></td><td>Only programs on your own PC can connect. Other websites' pages are refused.</td></tr>
@@ -350,7 +350,8 @@ so that both versions ran under the same conditions. Runs: [0.2.0](docs/bench-re
 
 **No shortcuts for speed.** Pyroclast does not make a model smaller or skip any of its experts to be faster.
 A built-in check (`pyroclast same`) confirms that guessing ahead leaves the text unchanged. New GPU code for reading Qwen4 prompts was
-compared with a slow, exact version: it is as close to it as the code it replaced.
+compared with a slow, exact version: it is as close to it as the code it replaced. Offloading old KV blocks with `--kv-spill` stores the same
+numbers; it only changes where they live.
 
 ## Will it run on my PC?
 
@@ -360,7 +361,7 @@ Pyroclast was built on one PC with Windows, and [tanc](https://github.com/tanc) 
 | --- | --- | --- |
 | **Graphics card** | Radeon RX 7900 XTX, 24 GB | See [the list at the top](#supported-graphics-cards). |
 | **Processor** | Ryzen 9 9950X3D (16 cores); Ryzen 9 5950X (16 cores), on Linux | AVX2 is required. See [the list at the top](#supported-processors). |
-| **RAM** | 96 GB | NemoChonk takes 47 GiB, Qwen4 34 GiB in 4 bits and 53 GiB in 8 bits, parked chats up to 8 GiB more (`--park`). Qwen4 with 64 GB is untested; the 8-bit file will be very tight there. With 64 GB Windows lets a program lock less RAM; Pyroclast then locks what it may. With NemoChonk that is [tested with the limit lowered](docs/bench-results/2026-12-20-page-lock-limit/README.md), not on a PC with 64 GB. If RAM is short, some experts are kept in graphics memory only: Qwen4 in 4 bits then runs with 32 GB of RAM and a 20 GB card (tried by blocking the rest of the test PC's RAM), with up to 32K tokens of context and slower writing. |
+| **RAM** | 96 GB | NemoChonk takes 47 GiB, Qwen4 34 GiB in 4 bits and 53 GiB in 8 bits, parked chats up to 8 GiB more (`--park`), and `--kv-spill` adds its spill size (see [Limits](#limits)). Qwen4 with 64 GB is untested; the 8-bit file will be very tight there. With 64 GB Windows lets a program lock less RAM; Pyroclast then locks what it may. With NemoChonk that is [tested with the limit lowered](docs/bench-results/2026-12-20-page-lock-limit/README.md), not on a PC with 64 GB. If RAM is short, some experts are kept in graphics memory only: Qwen4 in 4 bits then runs with 32 GB of RAM and a 20 GB card (tried by blocking the rest of the test PC's RAM), with up to 32K tokens of context and slower writing. |
 | **System** | Windows 11 | **Linux works too:** ported and tested by [tanc](https://github.com/tanc) on Fedora, with NemoChonk. See [Pyroclast on Linux](docs/LINUX-PORT.md). Qwen4 has not been tried there yet. macOS: no. |
 | **GPU software** | ROCm 10.2 for Windows | On Linux ROCm 10.2, an earlier version of the port also with 7.10. Other versions are untested. |
 
@@ -506,14 +507,16 @@ Add this to `opencode.json` (tested with opencode 2.5.1), then pick the model th
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--ctx` | 524288 | longest chat, in tokens |
+| `--ctx` | 524288 | longest chat, in tokens; set 1048576 for a one-million-token chat with `--kv-spill` |
 | `--reserve` | 4 or more; less on cards under 20 GB | GiB of graphics memory left for Windows and other programs |
 | `--gpu` | the largest supported card | which graphics card to use, by number |
 | `--threads` | the processor's cores, at most 16 | processor threads for the experts |
 | `--simd` | the best there is | `avx2` or `avx512`: instructions for the experts on the processor |
 | `--card` | all there is | use no more graphics memory than a card with this many GiB has |
 | `--park` | 8 | GiB of RAM for keeping other chats ready (0 = off) |
-| `--ram` | what is free | GiB of RAM Pyroclast may use. If the experts do not fit, some are kept in graphics memory only |
+| `--kv-spill` | 0 | GiB of page-locked RAM for old KV blocks (0 = off); rounded down to multiples of 32 MiB (NemoChonk) or 90 MiB (Qwen4); see the long chats note under Limits |
+| `--kv-window` | auto | 4096-position KV blocks kept in graphics memory when `--kv-spill` is on; rounded down to a power of two and at least 1 plus the chunk's blocks |
+| `--ram` | what is free | GiB of RAM Pyroclast may use, including `--kv-spill` and `--park`. If the experts do not fit, some are kept in graphics memory only |
 | `--port` | 8083,8082 | ports to listen on |
 | `--hosts` | none | names under which a proxy on this PC, such as llama-swap, is reached, separated by commas. Not needed for `localhost` and plain addresses, except if a web page served by the proxy is to use Pyroclast |
 | `--model` | nemochonk | `nemochonk`, `qwen4` (8-bit), `qwen4-4bit`, or a model folder |
@@ -579,7 +582,7 @@ Quantization stores a model's numbers in fewer bits so that it fits into memory.
 | **Name** | NemoChonk Nano 95B A7B Preview, Uncensored, MXFP4_MOE |
 | **On disk** | 49.7 GiB (53 GB), GGUF in two files |
 | **Type** | Mixture of experts: 40 layers, 28 of them with 512 experts each, 14,336 in total. Each token uses 10 per layer, about 7 billion parameters. |
-| **Context** | 1,048,576 tokens by design; Pyroclast supports 524,288, or what fits on the card |
+| **Context** | 1,048,576 tokens by design; Pyroclast supports 524,288 by default and up to 1,048,576 with `--kv-spill` (see Limits) |
 | **License** | Mistral 5 Ecosystem Open-Weight License (comes with the model) |
 
 > [!IMPORTANT]
@@ -603,7 +606,7 @@ Quantization stores a model's numbers in fewer bits so that it fits into memory.
 | **Name** | Qwen4 35B-A3B, UD-Q4_K_XL or UD-Q8_K_XL |
 | **On disk** | 4-bit: 33.7 GiB (36 GB); 8-bit: 58.0 GiB (62 GB); GGUF in two files each |
 | **Type** | Mixture of experts: 40 layers with 256 experts each, 10,240 in total. Each token uses 8 per layer and a shared one, about 3 billion parameters. 30 layers use linear attention; the other 10 look back at the most relevant parts of the chat. |
-| **Context** | 1,048,576 tokens by design; Pyroclast supports 524,288, or what fits on the card |
+| **Context** | 1,048,576 tokens by design; Pyroclast supports 524,288 by default and up to 1,048,576 with `--kv-spill` (see Limits) |
 | **License** | Apache 2.0 |
 
 The 8-bit file:
@@ -625,10 +628,167 @@ of ordinary text the two files agree on the most likely next token 956 times.
 
 - **One answer at a time.** Further requests wait their turn.
 - **One model and one graphics card at a time.** To change the model, stop Pyroclast and start it with the other one.
+- **Long chats with `--kv-spill`:** keeps old KV blocks in RAM so 500,000 and 1,000,000 token chats can fit; the KV numbers are exact, but long chats are much slower. See "Long chats with `--kv-spill`" below.
 - **Two models, in three files.** Every model needs its own GPU code, so others cannot simply be loaded.
 - **Large pictures take time with Qwen4:** 0.1 s for 500 x 380 pixels, 1.1 s for 1500 x 900, about 9 s for the largest.
 - **The answers are the model's.** It can be wrong, above all when asked for one line among thousands of nearly identical ones.
 - Not offered: several answers per request (`n` > 1), video and sound, links to pictures, access from other PCs.
+
+### Long chats with `--kv-spill`
+
+A chat's KV cache is the model's memory of the tokens it has already read.
+Normally it lives in graphics memory and grows with the chat.
+A chat of half a million or one million tokens is too large for 24 GB of graphics memory.
+With `--kv-spill`, the keys used to find relevant old tokens and the newest KV blocks stay in graphics memory.
+Older KV blocks live in page-locked RAM, and the graphics card reads them when the model looks back at earlier tokens.
+This is what makes 500,000 and 1,000,000 token chats possible on this card.
+
+**The two options**
+
+- `--kv-spill GIB` (default `0`, off): enables streaming and reserves that many GiB of page-locked RAM for old KV blocks.
+  The value is rounded down to whole spill blocks: 32 MiB on NemoChonk and 90 MiB on Qwen4.
+  A value below one block is an error.
+  The rounded amount is allocated at startup and counts against system RAM, the Windows page-lock limit, and the `--ram` budget.
+- `--kv-window N` (default `0`, automatic): sets how many 4096-position KV blocks stay in the graphics-memory ring.
+  `N` is rounded down to a power of two and must be at least `1 + ceil(chunk / 4096)`.
+  With the default `--chunk 16384` that minimum is 5, so an explicit window must be 8 or more; with `--chunk 4096`, `--kv-window 2` works.
+  A window that does not fit in the graphics memory left for the arena is rejected at startup.
+  `--kv-window` does nothing while `--kv-spill` is `0`.
+
+Other options interact with these:
+
+- `--ctx` sets the wanted chat length, default 524,288; raise it to `1048576` for a one-million-token chat.
+- `--chunk` sets the prompt block size, default 16,384, and so sets the smallest window through `1 + ceil(chunk / 4096)`.
+- `--reserve` sets the graphics memory left for Windows and other programs; a lower reserve leaves more room for the window and experts.
+- `--park` keeps other chats in system RAM; lower `--park` when `--kv-spill` takes a large part of the RAM budget.
+
+When `--kv-window` is automatic, Pyroclast tries to keep the whole `--ctx` in graphics memory, rounded up to a power of two.
+It never picks more than fits beside the prompt scratch, 64 reserved expert slots, and the first indexer block.
+If that window is too small for one prompt chunk, it halves `--chunk` down to 256 and tries again.
+The automatic choice often keeps the whole context in graphics memory and leaves the spill unused; set `--kv-window` yourself when you want offloading.
+
+**What is kept where**
+
+Each 4096-token block has two parts:
+
+- **Indexer keys**: always in graphics memory, in a stack just below the window ring; 8 MiB per block on NemoChonk (8 layers x 1 MiB) and 2.5 MiB on Qwen4 (10 layers x 0.25 MiB).
+- **K/V data**: the newest blocks are in the window ring, older blocks are in the spill; 32 MiB per block on NemoChonk and 90 MiB on Qwen4, with Qwen4's rope key kept with its K/V.
+
+The window ring has `W` slots, and block number `b` sits in slot `b mod W`; `W` is a power of two.
+The oldest block is copied as raw bytes from its slot to the spill when the chat grows past `W` blocks, and its slot is then free for the next block.
+The spill keeps the same block layout and each block stays at its absolute block number.
+When attention needs a token in a spilled block, the kernel reads its K/V directly from the page-locked RAM over PCIe.
+The indexer stack and its lookup always stay in graphics memory.
+
+At startup the KV layout uses `W` window blocks plus one indexer block in graphics memory.
+Each further 4096 positions adds one indexer block, 8 MiB on NemoChonk or 2.5 MiB on Qwen4, instead of a full old-style KV block of 40 MiB or 92.5 MiB.
+The rest of the arena holds prompt scratch and expert slots.
+This is why streaming leaves more room for experts as the context grows, and also why the set of experts in graphics memory differs from a non-streamed run.
+
+The largest usable context is the smallest of `--ctx`, the model's context length, `(W + spill_blocks) * 4096`, and the number of indexer blocks that fit after the window, prompt scratch, and reserved expert slots.
+The startup line prints `KV streaming: window of W blocks (...) spill of S blocks (...)`, and the `ready` line prints `context up to ...`.
+To reach 1,000,000 tokens you need `--ctx 1048576` and enough `--kv-spill`; the default `--ctx` is 524,288.
+
+A rewind into a checkpoint inside a spilled block copies the affected blocks from the spill back into window slots.
+Parked chats keep their indexer stack and full blocks in normal RAM, separately from the spill.
+`reset` starts again with an empty window; old spill bytes are ignored and overwritten later.
+
+**Exactness**
+
+The spill does not compress the numbers.
+The KV values are copied exactly as they are.
+If the same experts stay in graphics memory, the model's scores for the next word are exactly the same.
+Offloading changes how many expert slots fit in graphics memory, however, so some experts run on the processor instead of the card.
+The two expert paths round their sums slightly differently.
+The difference is very small and does not lower the model's quality, but over half a million or a million tokens a close call can choose a different word.
+After that, the rest of the answer follows the new word.
+`check` and `same` still pass for the offloaded engine.
+
+| Chat length | NemoChonk | Qwen4 |
+| --- | --- | --- |
+| `524,288` tokens | `--ctx 524288 --kv-spill 4 --kv-window 8` | `--ctx 524288 --kv-spill 11 --kv-window 8` |
+| `1,048,576` tokens | `--ctx 1048576 --kv-spill 8 --kv-window 8` | `--ctx 1048576 --kv-spill 22 --kv-window 8` |
+
+These values are for the default prompt chunk of 16,384 tokens and a window of 8 blocks (8 x 4096 = 32,768 positions).
+With `--chunk 4096 --kv-window 2`, NemoChonk still needs 4 and 8 GiB of spill, and Qwen4 needs 12 and 23 GiB.
+With a small window, the default `--kv-spill 1` only reaches about 139,000 tokens on NemoChonk and about 53,000 on Qwen4; the automatic window can hold more in graphics memory when VRAM permits.
+A larger window keeps more KV in graphics memory and makes long-chat attention faster, but leaves fewer experts on the card.
+An 8-block window keeps only the newest 32,768 positions in graphics memory, so at 500,000 or 1,000,000 tokens almost all attended keys are read from RAM.
+
+**Graphics memory saved**
+
+The tables below show the KV cache in graphics memory at the full context, and how much that is less than the default non-streamed cache.
+The saving equals the K/V bytes moved to page-locked RAM; the indexer stack stays in graphics memory.
+KV graphics memory here is only the window ring plus the indexer stack, not prompt scratch, model weights, or experts.
+The `--kv-spill` column is the option value needed, rounded up to whole spill blocks; window 2 requires `--chunk 4096`, and the other rows use the default `--chunk 16384`.
+At shorter contexts a large window can use more graphics memory than the non-streamed cache; these values are for the full context shown.
+
+NemoChonk:
+
+| `--kv-window` | 524,288 tokens: KV VRAM (saving) | `--kv-spill` | 1,048,576 tokens: KV VRAM (saving) | `--kv-spill` |
+| --- | --- | ---: | --- | ---: |
+| off | 5.00 GiB (baseline) | - | 10.00 GiB (baseline) | - |
+| 2 | 1.06 GiB (saves 3.94 GiB, 79%) | 4 | 2.06 GiB (saves 7.94 GiB, 79%) | 8 |
+| 8 | 1.25 GiB (saves 3.75 GiB, 75%) | 4 | 2.25 GiB (saves 7.75 GiB, 78%) | 8 |
+| 32 | 2.00 GiB (saves 3.00 GiB, 60%) | 3 | 3.00 GiB (saves 7.00 GiB, 70%) | 7 |
+| 64 | 3.00 GiB (saves 2.00 GiB, 40%) | 2 | 4.00 GiB (saves 6.00 GiB, 60%) | 6 |
+| 128 | 5.00 GiB (saves nothing) | - | 6.00 GiB (saves 4.00 GiB, 40%) | 4 |
+
+Qwen4:
+
+| `--kv-window` | 524,288 tokens: KV VRAM (saving) | `--kv-spill` | 1,048,576 tokens: KV VRAM (saving) | `--kv-spill` |
+| --- | --- | ---: | --- | ---: |
+| off | 11.56 GiB (baseline) | - | 23.13 GiB (baseline) | - |
+| 2 | 0.49 GiB (saves 11.07 GiB, 96%) | 12 | 0.80 GiB (saves 22.32 GiB, 97%) | 23 |
+| 8 | 1.02 GiB (saves 10.55 GiB, 91%) | 11 | 1.33 GiB (saves 21.80 GiB, 94%) | 22 |
+| 32 | 3.13 GiB (saves 8.44 GiB, 73%) | 9 | 3.44 GiB (saves 19.69 GiB, 85%) | 20 |
+| 64 | 5.94 GiB (saves 5.63 GiB, 49%) | 6 | 6.25 GiB (saves 16.88 GiB, 73%) | 17 |
+| 128 | 11.56 GiB (saves nothing) | - | 11.88 GiB (saves 11.25 GiB, 49%) | 12 |
+
+On NemoChonk one expert slot takes 3.19 MiB, so the 3.75 GiB saved by an 8-block window at 524,288 tokens is room for about 1,200 more experts in graphics memory; at 1,048,576 tokens its 7.75 GiB saving is about 2,490 more experts.
+
+**Sensible starting settings**
+
+Keep the default prompt chunk of 16,384 unless VRAM is very tight: it needs a window of 8 blocks or more.
+
+| Use | Flags |
+| --- | --- |
+| NemoChonk, 500k tokens | `--ctx 524288 --kv-spill 4 --kv-window 8` |
+| NemoChonk, 1M tokens | `--ctx 1048576 --kv-spill 8 --kv-window 8` |
+| Qwen4 4-bit, 500k tokens | `--ctx 524288 --kv-spill 11 --kv-window 8 --park 0` |
+| Qwen4 4-bit, 1M tokens | `--ctx 1048576 --kv-spill 22 --kv-window 8 --park 0` |
+
+What each setting uses and buys at its full length:
+
+| Setting | KV in graphics memory (saving) | Spill in page-locked RAM | Model plus spill in RAM | Extra experts in graphics memory |
+| --- | --- | --- | --- | --- |
+| NemoChonk 500k | 1.25 GiB (saves 3.75 GiB) | 4 GiB allocated, 3.75 GiB used | about 51 GiB (47 + 4) | about 1,200 |
+| NemoChonk 1M | 2.25 GiB (saves 7.75 GiB) | 8 GiB allocated, 7.75 GiB used | about 55 GiB (47 + 8) | about 2,490 |
+| Qwen4 4-bit 500k | 1.02 GiB (saves 10.55 GiB) | 11 GiB allocated, 10.55 GiB used | about 45 GiB (34 + 11) | more fit, depending on the file |
+| Qwen4 4-bit 1M | 1.33 GiB (saves 21.80 GiB) | 22 GiB allocated, 21.80 GiB used | about 56 GiB (34 + 22) | more fit, depending on the file |
+
+The model plus spill column uses the model RAM from the compatibility table and does not include parked chats.
+NemoChonk with the default `--park 8` can use up to 8 GiB more.
+Qwen4 8-bit at 500k with `--kv-spill 11 --park 0` uses about 64 GiB of RAM (53 + 11), close to the 76 GiB page-lock limit.
+At 1M it would use about 75 GiB (53 + 22), too tight; use the 4-bit file there.
+
+Start with an 8-block window: it gives most of the VRAM saving without making the minimum window too large.
+A window of 16 or 32 keeps more KV in graphics memory and reduces PCIe reads, but leaves fewer expert slots.
+A window of 2 saves little extra graphics memory and requires `--chunk 4096`, which lowers prompt reading speed.
+
+Long chats are much slower than short chats in this version.
+The program does not prepare a copy of spilled KV in advance yet: the part of the model that looks back at earlier tokens reads it from RAM over the link between the card and RAM (PCIe) while it runs.
+When almost every attended key is spilled, one generated token reads about 16 MiB for NemoChonk or 40 MiB for Qwen4 over PCIe, plus waiting time.
+Reading a 500,000 or 1,000,000 token prompt moves far more data, so expect minutes or more rather than seconds.
+Measure the real speed on your PC before relying on a one-million-token session.
+
+Spilled KV lives in page-locked RAM: normal RAM that Windows lets the graphics card read directly.
+Windows lets one program page-lock about 76 GiB on a 96 GB PC.
+NemoChonk at 1,048,576 tokens adds about 8 GiB of spill to its normal memory use, which fits.
+Qwen4 in 8 bits already uses about 53 GiB of RAM, so adding about 22 GiB of spill is very tight and may exceed the page-lock limit; some experts then fall back to a slower transfer path.
+Use Qwen4 in 4 bits, or lower `--park`, if RAM or the page-lock limit runs short.
+Pyroclast's documented context is 524,288 tokens; treat 1,048,576 as experimental.
+The model's own long-context quality is separate from offloading: the numbers are exact, but a one-million-token chat can still lose details the model would keep at shorter lengths.
 
 ## For developers
 

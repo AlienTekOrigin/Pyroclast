@@ -16,7 +16,7 @@ pub struct Penalty { pub repeat: f32, pub window: usize, pub frequency: f32, pub
 impl Default for Penalty { fn default() -> Penalty { Penalty { repeat: 1.0, window: 64, frequency: 0.0, presence: 0.0 } } }
 
 /// `ram`: bytes of RAM the engine may still take, if known.
-pub struct Options { pub ram: Option<usize>, pub chunk: usize, pub reserve: f64, pub card: usize, pub threads: usize, pub ctx: usize, pub swaps: usize, pub checkpoints: usize, pub park: usize, pub guess: usize, pub copy: usize, pub bar: f32, pub memory: f32, pub profile: Option<std::path::PathBuf> }
+pub struct Options { pub ram: Option<usize>, pub chunk: usize, pub reserve: f64, pub card: usize, pub threads: usize, pub ctx: usize, pub swaps: usize, pub checkpoints: usize, pub park: usize, pub guess: usize, pub copy: usize, pub bar: f32, pub memory: f32, pub profile: Option<std::path::PathBuf>, pub kv_spill: usize, pub kv_window: usize }
 
 /// One model on one GPU with one conversation at a time. src/engine.rs implements it once per model.
 pub trait Engine: Send {

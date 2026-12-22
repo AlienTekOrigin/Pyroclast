@@ -4,6 +4,7 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [Versions](R
 
 ## Unreleased
 
+- Opt-in KV cache streaming: `--kv-spill GIB` keeps the indexer keys and the newest KV blocks (a power-of-two window of 4096 positions, `--kv-window N`) in graphics memory and older blocks in page-locked RAM, so `--ctx` can pass what the card holds. Off by default; with the same experts in VRAM the logits are bit-identical.
 - Qwen4 writes 3 to 5% faster, in 4 and in 8 bits: the gates of its mixers read their weights first and are split into smaller pieces. The text stays
   the same.
 - NemoChonk writes up to 1% faster: the routed experts start while the block's attention or recurrence is still at work. The text stays the same.

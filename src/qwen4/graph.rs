@@ -29,6 +29,15 @@ const CHOOSE: usize = 32768; // blocks up to which decode's choice is a single k
 const KEYS: usize = 2304; // room for their positions and the open block
 const KV_LAYER: usize = KV_POS * 2 * (4 * 256 + 128 + 32);
 const KV_BLOCK: usize = ATTN * KV_LAYER;
+// Streamed KV layout: the block key (kv_b) stays in VRAM; the window ring and the host spill hold the same block shape
+// (K, V and the rope key), so a spill block == a window block.
+const KV_LAYERS: usize = 10;
+const KV_IDX_LAYER: usize = KV_POS * 64;                   // kv_b: 128 f16 per four positions
+const KV_IDX_BLOCK: usize = KV_LAYERS * KV_IDX_LAYER;
+const KV_KV_LAYER: usize = KV_POS * (2 * 2 * 256 + 128) * 2; // K, V and the rope key per position
+const KV_KV_BLOCK: usize = KV_LAYERS * KV_KV_LAYER;
+const KV_SPILL_LAYER: usize = KV_KV_LAYER;
+const KV_SPILL_BLOCK: usize = KV_LAYERS * KV_SPILL_LAYER;
 const VT: usize = 4; // most tokens in one decode pass: one real token and the guesses
 const DRAFTS: usize = 3; // guesses in a row from the draft head
 const SEEN: usize = 2048; // pairs the draft head attends to; kernels know this number too
@@ -63,7 +72,7 @@ const STATE: usize = PAST + 9 * WIDE * 4;
 #[repr(C)] #[derive(Clone, Copy)] struct PRoute { logits: Ptr, ids: Ptr, wts: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct Join { table: Ptr, ids: Ptr, h: Ptr, ne: Ptr, nh: Ptr, y: Ptr, eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct ExpertA { groups: Ptr, tasks: Ptr, lat: Ptr, inter: Ptr, part: Ptr, kind: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct AttnA { x: Ptr, kv: Ptr, q: Ptr, iq: Ptr, nq: Ptr, nk: Ptr, niq: Ptr, nik: Ptr, rot: Ptr, y: Ptr, score: Ptr, blocks: Ptr, list: Ptr, dots: Ptr, part: Ptr, layer: i32, pos: i32, t: i32, chunk: i32, stride: i32, eps: f32, placed: i32, shift: i32, place: Ptr }
+#[repr(C)] #[derive(Clone, Copy)] struct AttnA { x: Ptr, kv: Ptr, q: Ptr, iq: Ptr, nq: Ptr, nk: Ptr, niq: Ptr, nik: Ptr, rot: Ptr, y: Ptr, score: Ptr, blocks: Ptr, list: Ptr, dots: Ptr, part: Ptr, layer: i32, pos: i32, t: i32, chunk: i32, stride: i32, eps: f32, placed: i32, shift: i32, place: Ptr, win_base: Ptr, spill: Ptr, win_mask: u32, first: u32 }
 
 kernels! {
     d_table d_token d_copy d_flag s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit b_hist b_pick b_count b_emit
@@ -139,7 +148,7 @@ pub fn attn_test(pos: usize, t: usize, chosen: bool) -> Result<(), String> {
     let (dy, dy2, dots, part) = (hip::malloc(t * 16 * AD * 2), hip::malloc(t * 16 * AD * 2), hip::malloc(t * 16 * KEYS * 4), hip::malloc(t * (KEYS / 64) * 16 * AD * 4));
     let (dots2, part2) = (hip::malloc(t * 16 * KEYS * 4), hip::malloc(t * (KEYS / 64) * 16 * AD * 4)); // the old kernels' own
     let a = AttnA { x: dx, kv: block + KV_BLOCK as Ptr, q: dq, iq: 0, nq: 0, nk: 0, niq: 0, nik: 0, rot: 0, y: dy, score: 0, blocks: 0, list: if chosen { dl } else { 0 }, dots, part, placed: 0, shift: 0, place: 0,
-        layer: 0, pos: pos as i32, t: t as i32, chunk: 64, stride: 1, eps: 0.0 };
+        layer: 0, pos: pos as i32, t: t as i32, chunk: 64, stride: 1, eps: 0.0, win_base: 0, spill: 0, win_mask: 0, first: 0 };
     let most = keys.iter().map(|l| l.len()).max().unwrap();
     let flash = || { s.launch(k[0], (2 * FA_SPLIT, t as u32), 128, &a); s.launch(k[5], (16, t as u32), 256, &a); };
     let old = || {
@@ -294,7 +303,7 @@ pub fn choose_test() -> Result<(), String> {
             s.copy_h2d(list, fill.as_ptr() as _, fill.len() * 4);
             s.copy_h2d(blocks, fill.as_ptr() as _, (T * BEST + GUARD) * 4);
             s.sync();
-            let a = AttnA { x: 0, kv: 0, q: 0, iq: 0, nq: 0, nk: 0, niq: 0, nik: 0, rot: 0, y: 0, score, blocks, list, dots: 0, part: 0, layer: 0, pos: len as i32 - 1, t: T as i32, chunk: 0, stride: stride as i32, eps: 0.0, placed: 0, shift: 0, place: 0 };
+            let a = AttnA { x: 0, kv: 0, q: 0, iq: 0, nq: 0, nk: 0, niq: 0, nik: 0, rot: 0, y: 0, score, blocks, list, dots: 0, part: 0, layer: 0, pos: len as i32 - 1, t: T as i32, chunk: 0, stride: stride as i32, eps: 0.0, placed: 0, shift: 0, place: 0, win_base: 0, spill: 0, win_mask: 0, first: 0 };
             let t0 = Instant::now();
             for _ in 0..50 { s.launch(module.get("d_choose"), (T as u32, 1), 256, &a); }
             s.sync();
@@ -666,7 +675,7 @@ impl Engine {
     fn attn_args(&self, a: &Attn, pos: usize, n: usize, chunk: usize) -> AttnA {
         let sc = &self.sc;
         AttnA { x: sc.proj, kv: self.kv_end, q: sc.aq, iq: sc.iq, nq: a.nq, nk: a.nk, niq: a.niq, nik: a.nik, rot: self.m.rot, y: sc.o, score: sc.score, blocks: sc.blocks, list: 0, dots: sc.dots, part: sc.apart,
-            layer: a.layer as i32, pos: pos as i32, t: n as i32, chunk: chunk as i32, stride: ((pos + n) / 4).max(1) as i32, eps: self.m.eps, place: self.placed.0, placed: self.placed.1, shift: self.placed.2 }
+            layer: a.layer as i32, pos: pos as i32, t: n as i32, chunk: chunk as i32, stride: ((pos + n) / 4).max(1) as i32, eps: self.m.eps, place: self.placed.0, placed: self.placed.1, shift: self.placed.2, win_base: self.win_base, spill: self.spill_dev, win_mask: self.win_mask, first: self.first as u32 }
     }
     /// Keys, softmax, values for the tokens of `t`, whose queries are ready; `score` computes the scores of the blocks, `per` in a group.
     fn look_up(&self, t: &mut AttnA, sum: Kernel, per: usize, score: impl Fn(&AttnA, u32)) {
@@ -765,7 +774,7 @@ impl Engine {
         self.gemv_to(&d.attn.proj, sc.xa, sc.proj, n, ADIM);
         s.launch(k.m_prep, (18, tn), 256, &self.draft_attn(d, at, n));
     }
-    fn draft_attn(&self, d: &Draft, at: usize, n: usize) -> AttnA { AttnA { kv: self.sc.dkv + KV_BLOCK as Ptr, ..self.attn_args(&d.attn, at, n, 32) } }
+    fn draft_attn(&self, d: &Draft, at: usize, n: usize) -> AttnA { AttnA { kv: self.sc.dkv + KV_BLOCK as Ptr, win_base: 0, spill: 0, win_mask: 0, first: 0, ..self.attn_args(&d.attn, at, n, 32) } }
     /// One guess: takes in `n` pairs, then puts the most likely token after the last one at `out` and into `host`.
     /// Returns where the streams are that led to it. Nothing here touches the model's own state.
     #[allow(clippy::too_many_arguments)]
@@ -861,7 +870,7 @@ impl Engine {
             self.enter(k.p_enter, 0, n, Some(&d.amix), EnterA::default());
             self.mix_many(&d.amix, big.xa, n);
             self.gemm(&kv, big.xa, big.proj + 8192 * 2, n, ADIM);
-            s.launch(k.m_prep_many, (2, n as u32), 256, &AttnA { kv: big.dkv + KV_BLOCK as Ptr, ..self.attn_args(&d.attn, self.pairs, n, 32) });
+            s.launch(k.m_prep_many, (2, n as u32), 256, &AttnA { kv: big.dkv + KV_BLOCK as Ptr, win_base: 0, spill: 0, win_mask: 0, first: 0, ..self.attn_args(&d.attn, self.pairs, n, 32) });
             self.pairs += n;
         }
         self.sc = big;
@@ -1195,7 +1204,11 @@ impl Engine {
         let q = f(get(sc.iq, 2048));
         let mut worst = 0f32;
         for j in (0..nb).step_by((nb / 400).max(1)) {
-            let at = self.kv_end - ((j * 4 / KV_POS + 1) * KV_BLOCK) as Ptr + (a.layer * KV_LAYER + KV_POS * 2 * (4 * 256 + 128) + j % (KV_POS / 4) * 256) as Ptr;
+            let at = if self.win > 0 {
+                self.win_base - ((j * 4 / KV_POS + 1) * KV_IDX_BLOCK) as Ptr + (a.layer * KV_IDX_LAYER + j % (KV_POS / 4) * 256) as Ptr
+            } else {
+                self.kv_end - ((j * 4 / KV_POS + 1) * KV_BLOCK) as Ptr + (a.layer * KV_LAYER + KV_POS * 2 * (4 * 256 + 128) + j % (KV_POS / 4) * 256) as Ptr
+            };
             let k: Vec<f32> = get(at, 256).iter().flat_map(|&x| [x as u16, (x >> 16) as u16]).map(crate::gguf::f16_to_f32).collect();
             let s: f32 = (0..4).map(|h| (0..128).map(|i| q[h * 128 + i] * k[i]).sum::<f32>().max(0.0)).sum();
             worst = worst.max((s - score[j]).abs());

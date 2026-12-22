@@ -1282,14 +1282,16 @@ KERNEL WG(256) void p_expert2(ExpertArgs a) {
 #define KV_POS 4096u
 #define KV_LAYER (KV_POS * 2u * (2u * AK * AD + ID + ID / 4u))
 #define KV_BLOCK (10ull * KV_LAYER)
+// Streamed layout (a.spill != 0): kv_b lives in a region growing down from win_base; K, V and the rope key of a block live
+// in the resident window ring when block >= first, in the page-locked host spill otherwise (the spill keeps the rope key: a
+// rewind into a spilled block may still finish its four-position group).
+#define KV_IDX_LAYER (KV_POS * ID / 4u * 2u)
+#define KV_IDX_BLOCK (10ull * KV_IDX_LAYER)
+#define KV_KV_LAYER (KV_POS * (2u * AK * AD + ID) * 2u)
+#define KV_KV_BLOCK (10ull * KV_KV_LAYER)
+#define KV_SPILL_LAYER KV_KV_LAYER
+#define KV_SPILL_BLOCK KV_KV_BLOCK
 DEV f16* kv_block(u8* end, int layer, u32 pos) { return (f16*)(end - ((pos / KV_POS) + 1) * KV_BLOCK + (u64)layer * KV_LAYER); }
-DEV f16* kv_k(u8* end, int layer, u32 pos) { return kv_block(end, layer, pos) + (pos % KV_POS) * (AK * AD); }
-// Values in groups of four positions, element by element: the four values of one element are one 8-byte read, which the
-// matrix units want (they sum over positions). Groups never cross a block, and a token's keys come in whole groups.
-DEV f16* kv_v4(u8* end, int layer, u32 pos) { return kv_block(end, layer, pos) + KV_POS * AK * AD + (pos % KV_POS / 4) * (4 * AK * AD); }
-DEV f16& kv_v(u8* end, int layer, u32 pos, int c) { return kv_v4(end, layer, pos)[c * 4 + (pos & 3)]; }
-DEV f16* kv_r(u8* end, int layer, u32 pos) { return kv_block(end, layer, pos) + KV_POS * 2 * AK * AD + (pos % KV_POS) * ID; }
-DEV f16* kv_b(u8* end, int layer, u32 blk) { return kv_block(end, layer, blk * 4) + KV_POS * (2 * AK * AD + ID) + (blk % (KV_POS / 4)) * ID; }
 
 struct AttnArgs {
     const void* x;                                         // the fused projection
@@ -1298,7 +1300,25 @@ struct AttnArgs {
     i32 layer, pos, T, chunk, stride; f32 eps;             // pos = position of the first token of this batch
     // Pictures: tokens before `placed` turn by place[position], those after by their position less `shift`.
     i32 placed, shift; const u32x2* place;
+    u8* win_base; u64 spill; u32 win_mask; u32 first;      // streamed KV: window ring base, host spill, oldest resident block
 };
+DEV u8* kv_spot(const AttnArgs& a, int layer, u32 pos) {
+    if (!a.spill) return (u8*)kv_block(a.kv, layer, pos);
+    const u32 b = pos / KV_POS;
+    return b >= a.first ? a.win_base + (u64)(b & a.win_mask) * KV_KV_BLOCK + (u64)layer * KV_KV_LAYER
+                        : (u8*)a.spill + (u64)b * KV_SPILL_BLOCK + (u64)layer * KV_SPILL_LAYER;
+}
+DEV f16* kv_k(const AttnArgs& a, int layer, u32 pos) { return (f16*)kv_spot(a, layer, pos) + (pos % KV_POS) * (AK * AD); }
+// Values in groups of four positions, element by element: the four values of one element are one 8-byte read, which the
+// matrix units want (they sum over positions). Groups never cross a block, and a token's keys come in whole groups.
+DEV f16* kv_v4(const AttnArgs& a, int layer, u32 pos) { return (f16*)kv_spot(a, layer, pos) + KV_POS * AK * AD + (pos % KV_POS / 4) * (4 * AK * AD); }
+DEV f16& kv_v(const AttnArgs& a, int layer, u32 pos, int c) { return kv_v4(a, layer, pos)[c * 4 + (pos & 3)]; }
+DEV f16* kv_r(const AttnArgs& a, int layer, u32 pos) { return (f16*)kv_spot(a, layer, pos) + KV_POS * 2 * AK * AD + (pos % KV_POS) * ID; }
+DEV u8* kv_iblock(const AttnArgs& a, int layer, u32 blk) {
+    if (!a.spill) return (u8*)kv_block(a.kv, layer, blk * 4) + KV_KV_LAYER;
+    return a.win_base - (u64)(blk / (KV_POS / 4) + 1) * KV_IDX_BLOCK + (u64)layer * KV_IDX_LAYER;
+}
+DEV f16* kv_b(const AttnArgs& a, int layer, u32 blk) { return (f16*)kv_iblock(a, layer, blk) + (blk % (KV_POS / 4)) * ID; }
 // How far a token's keys and queries turn: x = in time; the rows and columns of a picture's token on top of that: y = row << 16 | column.
 DEV u32x2 place_of(const AttnArgs& a, int p) {
     if (p < a.placed) return a.place[p];
@@ -1345,21 +1365,21 @@ template <class F> DEV void attn_prep(const AttnArgs& a) {
     } else if (g < 18) {
         const int h = g - 16;
         const f32 v = ready<AD>((f32)x[PK + h * AD + l], a.nk, a.rot, at, a.eps, sums, first);
-        kv_k(a.kv, a.layer, pos)[h * AD + l] = (f16)v;
-        kv_v(a.kv, a.layer, pos, h * AD + l) = (f16)x[PV + h * AD + l];
+        kv_k(a, a.layer, pos)[h * AD + l] = (f16)v;
+        kv_v(a, a.layer, pos, h * AD + l) = (f16)x[PV + h * AD + l];
     } else if (g < 22) {
         const int h = g - 18;
         const f32 v = ready<ID>(l < ID ? (f32)x[PIQ + h * ID + l] : 0.0f, a.niq, a.rot, at, a.eps, sums, first);
         if (l < ID) a.iq[((i64)t * IH + h) * ID + l] = v * 0.08838834764831845f; // 1/sqrt(128)
     } else {
-        if (l < ID) kv_r(a.kv, a.layer, pos)[l] = (f16)x[PIK + l];
+        if (l < ID) kv_r(a, a.layer, pos)[l] = (f16)x[PIK + l];
         if ((pos & 3) != 3) return;
         // the block is complete: the mean of its four keys, as f16 whether they come from this pass or from the cache
         f32 v = 0;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) if (l < ID) { const int back = 3 - j; v += back <= t ? (f32)(f16)x[PIK + l - (i64)back * ADIM] : (f32)kv_r(a.kv, a.layer, pos - back)[l]; }
+        for (int j = 0; j < 4; ++j) if (l < ID) { const int back = 3 - j; v += back <= t ? (f32)(f16)x[PIK + l - (i64)back * ADIM] : (f32)kv_r(a, a.layer, pos - back)[l]; }
         v = ready<ID>(v * 0.25f, a.nik, a.rot, place_of(a, pos - 3), a.eps, sums, first);
-        if (l < ID) kv_b(a.kv, a.layer, pos >> 2)[l] = (f16)v;
+        if (l < ID) kv_b(a, a.layer, pos >> 2)[l] = (f16)v;
     }
 }
 KERNEL WG(256) void d_attn_prep(AttnArgs a) { attn_prep<f32>(a); }
@@ -1376,7 +1396,7 @@ template <int T, int B> DEV void idx_scores(const AttnArgs& a, int tf) {
         for (int h = 0; h < IH; ++h)
 #pragma unroll
             for (int i = 0; i < 8; ++i) q[t][h][i] = a.iq[((tf + t) * IH + h) * ID + sub * 8 + i];
-    const f16* base = kv_b(a.kv, a.layer, j0);             // B keys never cross a KV block
+    const f16* base = kv_b(a, a.layer, j0);             // B keys never cross a KV block
 #pragma unroll 4
     for (int r = 0; r < B / 2; ++r) {
         const int j = r * 2 + (lane >> 4);
@@ -1523,7 +1543,7 @@ KERNEL WG(32) void a_dot(AttnArgs a) {
 #pragma unroll 2
     for (int i = i0; i < i1; ++i) {
         const u32 p = a.list ? a.list[(i64)t * KEYS + i] : i;
-        const f16* kp = kv_k(a.kv, a.layer, p) + lane * 8;
+        const f16* kp = kv_k(a, a.layer, p) + lane * 8;
         const f16x8 k0 = *(const f16x8*)kp, k1 = *(const f16x8*)(kp + AD);
         f32 mine = 0;
 #pragma unroll
@@ -1578,7 +1598,7 @@ KERNEL WG(32) void a_val(AttnArgs a) {
     // A group of four positions at a time (i0 is a multiple of 4), then key by key in the same order as one at a time.
     for (int i = i0; i < i1; i += 4) {
         const u32 p = a.list ? a.list[(i64)t * KEYS + i] : i;  // the first of four consecutive positions
-        const f16* vp = kv_v4(a.kv, a.layer, p) + lane * 8 * 4;
+        const f16* vp = kv_v4(a, a.layer, p) + lane * 8 * 4;
         f16x4 va[8], vb[8];                                // elements lane * 8 + j of both heads, four positions each
 #pragma unroll
         for (int j = 0; j < 8; ++j) { va[j] = *(const f16x4*)(vp + j * 4); vb[j] = *(const f16x4*)(vp + (AD + j) * 4); }
@@ -1670,13 +1690,13 @@ template <bool LIST> DEV void flash(const AttnArgs& a) {
     if (k0 < nk) where(k0, kp, gp);
     for (int i0 = k0, st = 0; i0 < nk; i0 += 16, ++st) {
         // this step's keys; its values once the keys are multiplied (registers), their wait overlapping the softmax
-        const f16* kr = kv_k(a.kv, a.layer, kp) + g * AD + d0 + fa_col(n, 0);
+        const f16* kr = kv_k(a, a.layer, kp) + g * AD + d0 + fa_col(n, 0);
         Operand ko[FA_S];
 #pragma unroll
         for (int s = 0; s < FA_S; ++s) ko[s] = *(const Operand*)(kr + s * 16);
         const f16* vg[FA_OP / 4];
 #pragma unroll
-        for (int q4 = 0; q4 < FA_OP / 4; ++q4) vg[q4] = kv_v4(a.kv, a.layer, gp[q4]) + (g * AD + d0 + r) * 4;
+        for (int q4 = 0; q4 < FA_OP / 4; ++q4) vg[q4] = kv_v4(a, a.layer, gp[q4]) + (g * AD + d0 + r) * 4;
         where(i0 + 16 < nk ? i0 + 16 : i0, kp, gp);              // the positions of the next step (after the last: unused)
         f32x8 sc = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
@@ -1815,7 +1835,7 @@ KERNEL WG(256) void p_attn_exact(AttnArgs a) {
     const f32* q = a.q + ((i64)t * AH + h) * AD;
     const i32* list = a.list ? a.list + (i64)t * KEYS : nullptr;
     for (int i = l; i < n; i += 256) {
-        const f16* k = kv_k(a.kv, a.layer, list ? (u32)list[i] : (u32)i) + g * AD;
+        const f16* k = kv_k(a, a.layer, list ? (u32)list[i] : (u32)i) + g * AD;
         double d = 0;
         for (int j = 0; j < AD; ++j) d += (double)q[j] * (double)(f32)k[j];
         w[i] = d;
@@ -1834,7 +1854,7 @@ KERNEL WG(256) void p_attn_exact(AttnArgs a) {
     s = 0;
     for (int i = 0; i < 256; ++i) s += red[i];
     double o = 0;
-    for (int i = 0; i < n; ++i) o += w[i] * (double)(f32)kv_v(a.kv, a.layer, list ? (u32)list[i] : (u32)i, g * AD + l);
+    for (int i = 0; i < n; ++i) o += w[i] * (double)(f32)kv_v(a, a.layer, list ? (u32)list[i] : (u32)i, g * AD + l);
     const double gate = (double)(f32)((const f16*)a.x)[(i64)t * ADIM + h * 512 + 256 + l];
     ((f16*)a.y)[((i64)t * AH + h) * AD + l] = (f16)(o / s / (1.0 + __ocml_exp_f64(-gate)));
 }
@@ -1898,8 +1918,8 @@ template <class F> DEV void draft_prep(const AttnArgs& a, int g) {
     } else {
         const int h = g - 16;
         const f32 v = ready<AD>((f32)x[PK + h * AD + l], a.nk, a.rot, at, a.eps, sums, first);
-        kv_k(a.kv, 0, pos % SEEN)[h * AD + l] = (f16)v;
-        kv_v(a.kv, 0, pos % SEEN, h * AD + l) = (f16)x[PV + h * AD + l];
+        kv_k(a, 0, pos % SEEN)[h * AD + l] = (f16)v;
+        kv_v(a, 0, pos % SEEN, h * AD + l) = (f16)x[PV + h * AD + l];
     }
 }
 KERNEL WG(256) void m_prep(AttnArgs a) { draft_prep<f32>(a, gid()); }

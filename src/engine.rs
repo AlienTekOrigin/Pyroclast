@@ -1583,6 +1583,8 @@ pub(crate) fn pick(lg: &[f32], sp: &Sampling, u: f32) -> u32 {
     let m = lg.iter().copied().fold(f32::MIN, f32::max);
     if sp.temp <= 0.0 { return lg.iter().position(|&x| x == m).unwrap_or(0) as u32; }
     let mut v: Vec<(f32, u32)> = lg.iter().enumerate().filter(|x| *x.1 > f32::NEG_INFINITY).map(|(i, &x)| (((x - m) / sp.temp).exp(), i as u32)).collect();
+    // every logit NaN or -inf: a wrong computation upstream of here; say so instead of taking the whole server down
+    if v.is_empty() { eprintln!("pick: no token has a finite score (NaN logits?); taking the first one"); return 0; }
     v.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     let z: f64 = v.iter().map(|x| x.0 as f64).sum();
     let mut cum = 0f64;
@@ -1672,6 +1674,9 @@ mod tests {
         assert_eq!(lists(&r), vec![[6000, 1.25f32.to_bits()], [near(5002), 0.75f32.to_bits()], [near(7000), 0.75f32.to_bits()], [near(7001), 0.75f32.to_bits()]]);
         for _ in 0..5 { r.pop(); }
         assert_eq!(lists(&r), start);
+    }
+    #[test] fn no_finite_score_does_not_panic() {
+        for l in [[f32::NAN; 8], [f32::NEG_INFINITY; 8]] { assert_eq!(pick(&l, &Sampling { temp: 0.7, top_p: 0.95, min_p: 0.0, top_k: 0, seed: 0, penalty: Penalty::default() }, 0.5), 0); }
     }
     #[test] fn forbidden_tokens_are_never_picked() {
         let mut l = vec![f32::NEG_INFINITY; 50];

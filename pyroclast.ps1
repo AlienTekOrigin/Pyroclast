@@ -28,10 +28,17 @@ function StopAll {
   Say 'the old Pyroclast process has not ended after 30 s'
 }
 
+# The live display (tools\monitor.py): one window, however often this is called. PYROCLAST_MONITOR=0 switches it off.
+function OpenMonitor {
+  if ($env:PYROCLAST_MONITOR -eq '0') { return }
+  try { Start-Process -FilePath (Get-Command pythonw.exe -ErrorAction Stop).Source -ArgumentList "`"$PSScriptRoot\tools\monitor.py`" --open" -ErrorAction Stop }
+  catch { Say "the live display could not be opened: $_" }
+}
+
 $h = Health
 if ($Do -eq 'status') { if ($h) { "running: pyroclast ($($h.status)) $($h.model)" } else { & "$AI\engines\nemochonk.ps1" -Engine status }; exit 0 }
 if ($Do -eq 'stop') { StopAll; exit 0 }
-if ($h -and $h.model -like "*$FILE*") { Say "already running ($($h.status))"; exit 0 }
+if ($h -and $h.model -like "*$FILE*") { OpenMonitor; Say "already running ($($h.status))"; exit 0 }
 if (-not (Test-Path -LiteralPath $EXE)) { Say "not built: $EXE (run cargo build --release in $PSScriptRoot)"; exit 1 }
 
 StopAll
@@ -41,6 +48,7 @@ Say "starting Pyroclast ($LABEL) on http://127.0.0.1:8083/v1"
 $p = Start-Process -FilePath $EXE -ArgumentList "serve --model $Model" -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -PassThru `
      -RedirectStandardOutput "$LOGS\server.log" -RedirectStandardError "$LOGS\engine.log"
 $null = $p.Handle
+OpenMonitor
 for ($i = 0; $i -lt 300; $i++) {
   Start-Sleep 1
   if ($p.HasExited) { Say "exited during start (code $($p.ExitCode)); see Pyroclast\logs\engine.log"; Get-Content "$LOGS\engine.log" -Tail 8; exit 1 }

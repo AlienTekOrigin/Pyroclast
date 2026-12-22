@@ -49,7 +49,7 @@ The first test takes a minute and **needs no model**, only [Rust](https://rustup
 [Pyroclast on Linux](LINUX-PORT.md) for what it needs:
 
 ```sh
-git clone -b rdna2 https://github.com/AlienTekOrigin/Pyroclast
+git clone https://github.com/AlienTekOrigin/Pyroclast
 cd Pyroclast
 export PYROCLAST_ROCM=/path/to/rocm
 cargo build --release

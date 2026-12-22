@@ -4,6 +4,8 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
 
 ## Unreleased
 
+- A [live display](docs/USAGE.md#live-display) for Windows: a window with the speed, what limits it right now, the PC's load and temperatures, and what fills the graphics memory.
+- RX 6000 cards (RDNA 2) are supported experimentally, with ordinary instructions in place of the matrix units they lack. The code for RDNA 3 and 4 is the same as before.
 - Qwen4 writes 18 to 30% faster in fresh chats on cards with 12 to 20 GB when RAM is short: experts move to the card in several batches at once, and the card calculates some of those
   that are only in RAM itself, instead of waiting for the processor. Nothing changes where most experts fit on the card. `--belt` decides otherwise, `share-test` checks it.
   Tried by limiting a bigger PC: [measurements](docs/bench-results/2026-12-22-table-on-ssd/README.md).

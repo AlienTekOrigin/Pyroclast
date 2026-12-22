@@ -18,10 +18,8 @@
 </p>
 
 > [!NOTE]
-> **This is the branch `low-end`: Qwen4 for PCs with 32 GB of RAM.** Its biggest table can stay on the SSD, so the 4-bit file runs with 32 GB of RAM and a
-> 16 GB card, with the same answers. [Measured by limiting a bigger PC](docs/bench-results/2026-12-22-table-on-ssd/README.md), not on a real small one yet:
-> [please tell us how it goes](https://github.com/AlienTekOrigin/Pyroclast/issues/29). It also has the experimental support for the RX 6000 series from the
-> branch `rdna2`. With 64 GB of RAM or more there is no reason to leave the [`main` branch](https://github.com/AlienTekOrigin/Pyroclast).
+> **New, and in need of testers:** 4-bit Qwen4 on [PCs with 32 GB of RAM](docs/bench-results/2026-12-22-table-on-ssd/README.md) and a card with 12 GB or more, so far only measured by limiting a bigger PC
+> ([tell us how it goes](https://github.com/AlienTekOrigin/Pyroclast/issues/29)), and experimental support for the [RX 6000 series](docs/HARDWARE.md#testing-on-an-rx-6000).
 
 Pyroclast runs large AI models on your own PC with one AMD Radeon card. It is written from scratch in Rust, with its own GPU code for every
 model it supports. Chat apps and coding tools connect to it as they would to OpenAI, except that nothing leaves your computer.
@@ -72,7 +70,7 @@ For Windows. On Linux, get a model as in step 2, then follow [Pyroclast on Linux
 **3. Build Pyroclast.** You need [Rust](https://rustup.rs). In the `AI` folder:
 
 ```powershell
-git clone -b rdna2 https://github.com/AlienTekOrigin/Pyroclast
+git clone https://github.com/AlienTekOrigin/Pyroclast
 cd Pyroclast
 cargo build --release
 target\release\pyroclast.exe probe      # does the graphics card work as expected?

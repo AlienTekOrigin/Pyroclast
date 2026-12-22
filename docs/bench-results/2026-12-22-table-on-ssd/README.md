@@ -1,7 +1,7 @@
 # Qwen4 with 32 GB of RAM
 
-Qwen4 35B-A3B (4-bit) normally needs 34 GiB of RAM. On this branch, a PC with **32 GB of RAM, an SSD and a card with 12 GB or more** is enough, and the answers are
-the same. Asked for in [issue #29](https://github.com/AlienTekOrigin/Pyroclast/issues/29).
+Qwen4 35B-A3B (4-bit) normally needs 34 GiB of RAM. A PC with **32 GB of RAM, an SSD and a card with 12 GB or more** is enough too, with the
+same answers. Asked for in [issue #29](https://github.com/AlienTekOrigin/Pyroclast/issues/29).
 
 <picture>
 <source media="(prefers-color-scheme: dark)" srcset="../../img/small-how-dark.svg">

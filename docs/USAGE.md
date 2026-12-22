@@ -2,7 +2,7 @@
 
 [← Start page](../README.md)
 
-[Programs](#programs-that-can-use-it) · [opencode](#opencode) · [Start options](#start-options) · [API](#api)
+[Programs](#programs-that-can-use-it) · [opencode](#opencode) · [Live display](#live-display) · [Start options](#start-options) · [API](#api)
 
 ## Programs that can use it
 
@@ -61,6 +61,15 @@ Add this to `opencode.json` (tested with opencode 2.5.1), then pick the model th
 ```
 
 The `context` of Muse Glimmer depends on what else uses the graphics card. Pyroclast prints the real number when it starts; lower the values here if it is smaller.
+
+## Live display
+
+<img src="img/live-display.png" width="720" alt="The live display while Pyroclast writes: speed, the last minute, what limits the speed right now, the PC, the model and graphics memory">
+
+On Windows, `pyroclast.ps1` opens a window that shows what Pyroclast is doing: the speed, what limits it right now, how busy the PC is and what fills the graphics memory. It needs Python with
+`psutil` (`pip install psutil`) and costs no measurable speed. Closing it does not stop Pyroclast. `PYROCLAST_MONITOR=0` switches it off.
+
+If you start `pyroclast.exe` yourself, `python tools\monitor.py` opens it. The last speeds and the share of experts on the card are missing then: they come from the logs that the script writes.
 
 ## Start options
 

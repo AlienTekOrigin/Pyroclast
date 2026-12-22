@@ -4,6 +4,10 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
 
 ## Unreleased
 
+- Qwen4: `--ple FILE` takes the word table for the layers from a file of its own, for model files that come without one, or in place of the model's.
+  Besides the model's own format it can be Q8_0 or BF16, and it can stay on the SSD like any other. [More](docs/MODELS.md#a-word-table-from-another-file). By noctrex (#28).
+- Linux with several graphics cards: the memory that other programs use is that of the card Pyroclast runs on, not of the busiest one. By iojeda (#30).
+- If a wrong calculation leaves no usable score for any token, the server says so in its log instead of stopping. By iojeda (#31).
 - A [live display](docs/USAGE.md#live-display) for Windows: a window with the speed, what limits it right now, the PC's load and temperatures, and what fills the graphics memory.
 - RX 6000 cards (RDNA 2) are supported experimentally, with ordinary instructions in place of the matrix units they lack. The code for RDNA 3 and 4 is the same as before.
 - Qwen4 writes 18 to 30% faster in fresh chats on cards with 12 to 20 GB when RAM is short: experts move to the card in several batches at once, and the card calculates some of those

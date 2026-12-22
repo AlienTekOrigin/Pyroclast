@@ -112,6 +112,25 @@ The 8-bit file:
 In the 4-bit file the experts have 4 to 6 bits, the word table for the layers 4 and the output layer 6; its draft head is inside. On 1,000 positions
 of ordinary text the two files agree on the most likely next token 956 times.
 
+### A word table from another file
+
+Qwen4 has a large word table for its layers (`per_layer_token_embd.weight`). Some model files come without it. `--ple` names the file that has it, and also replaces
+the table of a complete model:
+
+```powershell
+target\release\pyroclast.exe serve --model qwen4-4bit --ple path\to\table.gguf
+```
+
+| Format of the table | Size | Works with |
+| --- | ---: | --- |
+| IQ4_NL | 10.7 GiB | 4-bit files |
+| FP8 | 19.1 GiB | NVFP4 files |
+| Q8_0 | 20.3 GiB | all |
+| BF16 | 38.1 GiB | all |
+
+The second half of the 8-bit download is such a file. The table needs that much RAM, or none with `--table disk`: then it stays on the SSD. Any file name works.
+In a model folder, a file with nothing but the table is passed over, unless it is a numbered part of the model.
+
 ### Qwen4 files with NVFP4 experts
 
 Files packed for the Ember engine also load: the experts in NVFP4 (4.5 bits), the word table for the layers in FP8, everything else in Q8_0.

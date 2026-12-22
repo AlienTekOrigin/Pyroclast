@@ -2843,3 +2843,39 @@ KERNEL WG(256) void v_put(VPutArgs a) {
         for (int s = 0; s < STREAMS; ++s) a.st[(i64)t * WIDE + s * H + i * 256 + l] = v;
     }
 }
+
+// ================================================================ n-gram tables from a separate file (--ple): Q8_0 and BF16
+// The rows of ple_row in the formats that are not the build's own. HERE as there.
+template <bool HERE> DEV u64 ple_which(const PleRowArgs& a) {
+    static const __attribute__((device)) u32 size[16] = {10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189, 10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339};
+    static const __attribute__((device)) u32 from[16] = {0, 10000019, 20000098, 30000201, 40000322, 50000461, 60000602, 70000771, 80000960, 90001183, 100001412, 110001659, 120001912, 130002173, 140002444, 150002747};
+    const int g = gid(), t = gidy(), p = a.pos + t;
+    if constexpr (HERE) return (u64)t * 16 + g;
+    const u32 t0 = a.past[p], t1 = p >= 1 ? a.past[p - 1] : EOT, t2 = t1 != EOT && p >= 2 ? a.past[p - 2] : EOT;
+    u64 m = (u64)t0 * 23703573157769ull ^ (u64)t1 * 20109073645365ull;
+    if (g >= 8) m ^= (u64)t2 * 8052911324071ull;
+    return m % size[g] + from[g];
+}
+template <class F, bool HERE = false> DEV void ple_row_q8(const PleRowArgs& a) {
+    const int lane = tid();
+    const u8* blk = a.table + (ple_which<HERE>(a) * 4 + (lane >> 3)) * 34;
+    const f32 sc = (f32)*(const f16*)blk;
+    F* y = (F*)a.y + (i64)gidy() * H + gid() * 128 + lane * 4;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) y[i] = (F)((f32)(i32)(i8)blk[2 + (lane & 7) * 4 + i] * sc);
+}
+template <class F, bool HERE = false> DEV void ple_row_bf16(const PleRowArgs& a) {
+    const int lane = tid();
+    const u16* src = (const u16*)(a.table + ple_which<HERE>(a) * 256);
+    F* y = (F*)a.y + (i64)gidy() * H + gid() * 128 + lane * 4;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) y[i] = (F)as_f32((u32)src[lane * 4 + i] << 16);
+}
+KERNEL WG(32) void d_ple_rows_q8(PleRowArgs a) { ple_row_q8<f32>(a); }
+KERNEL WG(32) void p_ple_rows_q8(PleRowArgs a) { ple_row_q8<f16>(a); }
+KERNEL WG(32) void d_ple_here_q8(PleRowArgs a) { ple_row_q8<f32, true>(a); }
+KERNEL WG(32) void p_ple_here_q8(PleRowArgs a) { ple_row_q8<f16, true>(a); }
+KERNEL WG(32) void d_ple_rows_bf16(PleRowArgs a) { ple_row_bf16<f32>(a); }
+KERNEL WG(32) void p_ple_rows_bf16(PleRowArgs a) { ple_row_bf16<f16>(a); }
+KERNEL WG(32) void d_ple_here_bf16(PleRowArgs a) { ple_row_bf16<f32, true>(a); }
+KERNEL WG(32) void p_ple_here_bf16(PleRowArgs a) { ple_row_bf16<f16, true>(a); }

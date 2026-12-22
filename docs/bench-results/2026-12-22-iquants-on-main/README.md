@@ -1,0 +1,164 @@
+# Qwen4 files with experts in i-quants, and a faster table on the SSD outside Windows
+
+Two things, measured on one PC by [D4rkTT](https://github.com/D4rkTT):
+
+- **Qwen4 files with experts in i-quants** (GSQ-RCO) load and run. All checks pass with two such files.
+- **The word table for the layers is read faster from the SSD on Linux.** The first prompt after the start takes 23 to 31% less time with
+  4,096 tokens and 8 to 10% less with 40,000, later prompts 2 to 7% less. Writing is as fast as before. The Windows reader is as it was.
+
+> [!IMPORTANT]
+> **One PC, one drive, Linux only.** AMD Radeon RX 7900 XTX (24 GB), AMD Ryzen 9 7950X3D, 32 GB of RAM (30.5 GiB usable), Ubuntu 26.04 with
+> Linux 7.0, ROCm 10.1, models on a Crucial T500 1 TB formatted with NTFS. Nothing here was run on Windows (the code was only type-checked for
+> it), on another card or on another drive. The RDNA 2 and RDNA 4 kernels for these files were compiled; the RDNA 4 ones were run on the
+> RX 7900 XTX with `--features as-rdna4`, the RDNA 2 ones never.
+
+Settings: defaults everywhere (16 threads, AVX-512, prompts in chunks of 16,384 tokens, 4 GiB of graphics memory reserved), no power limit,
+nothing else running on the card. Each command line is the first line of its file in `raw`.
+
+## The files
+
+| | GSQ-RCO IQ3_XXS | Dark-Frost RCO IQ3_XXS | Dark-Frost NVFP4 (for comparison) |
+| --- | --- | --- | --- |
+| Experts | i-quants | i-quants | NVFP4 |
+| Word table for the layers | IQ4_NL, 10.7 GiB, 72 bytes a row | BF16, 38.1 GiB, 256 bytes a row | FP8, 19.1 GiB, 128 bytes a row |
+| Where the table was in these runs | on the SSD (`--table disk`), and in RAM (`--table ram`) to compare | on the SSD, chosen by the program: it is larger than the RAM | on the SSD (`--table disk`) |
+| Experts in graphics memory | 10,240 of 10,240 | 10,240 of 10,240 | 9,877 of 10,240 |
+| Longest chat the start names | 524,288 tokens | 524,288 tokens | 524,288 tokens |
+
+The experts of a file with i-quants are IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS or IQ3_S, another type in every block. In memory every expert takes
+the same 3.625 bits per weight, whatever its type was, and nothing is rounded except the experts of the draft head (4 bits in the file). The
+large projections are Q4_K, Q5_K, Q6_K or IQ4_XS, the words are in 16 bits.
+
+With the table of the first file in RAM (`--table ram`) the PC is short of RAM: 2,944 experts then live in graphics memory only, and the start
+names 507,904 tokens. The table of the second file is larger than the PC's RAM, so it can only stay on the SSD.
+
+## Checks
+
+| Check | Result | File in `raw` |
+| --- | --- | --- |
+| `cargo test --release` | 79 pass; 5 that need model files or measure speed are left out | `unit-tests.txt` |
+| Type check for Windows (`cargo check --target x86_64-pc-windows-msvc`) | no errors, no warnings | `windows-check.txt` |
+| The readers against gguf-py (`iq::tests::real_files`) | 20 tensors of all ten types, 1,048,576 weights each: none differs | `readers.txt` |
+| `iq-test`: the kernels against `iq.rs` | passes | `kernel-tests.txt` |
+| `kv-test`, `nv-test` | pass | `kernel-tests.txt` |
+| `table-test` with the GSQ file | same bits as with the table in memory | `kernel-tests.txt` |
+| `share-test --card 12` with the GSQ file | same bits from RAM and from graphics memory | `kernel-tests.txt` |
+| `logits` with `--table ram` and `--table disk`, GSQ file | the same bytes, when writing and when reading a prompt | `logits-md5.txt` |
+| `check`: GSQ (`--table disk`), Dark-Frost, NVFP4 (`--table disk`) | passes; 2, 3 and 4 tokens per pass identical to the last bit at all seven positions | `check-*.txt` |
+| `same --at 5000`: all three files, reader before and after | 200 of 200 tokens identical at all three temperatures, and the same texts before and after | `same-*.txt` |
+| `tools/server_test.py` with the Dark-Frost file | all 40 checks pass | `server-test-dark.txt` |
+| `--features as-rdna4` | `iq-test` passes; logits of 60 positions are the same bytes as the normal build's (GSQ with the table in RAM and on the SSD, Dark-Frost) | `as-rdna4.txt` |
+| Kernels of all 13 chips against `main` | see below | `kernels-main-and-this.txt` |
+
+In `check` the two paths chose the same best token 12 times of 12, except once 11 of 12 with the GSQ file (position 60) and once with the NVFP4
+file (position 1). The largest mean KL was 0.005 for GSQ, 0.003 for Dark-Frost and 0.013 for NVFP4.
+
+**The kernels of the other files are the same.** Of the 10,291 kernels that `main` builds for its 13 chips, 9,985 are identical instruction for
+instruction. The other 306 differ in one number each: the distance to their table of constants, which moved because the files grew
+(`d_ple_rows`, `p_ple_rows` and their `_q8` and `_bf16` twins in all 39 Qwen4 files; `p_flash*`, `p_int8` and `p_int8_list` in the nine RDNA 2
+files). None differs otherwise and none is gone. New are nine kernels per Qwen4 file (`d_mulk_2048_t1` to `t4`, `d_mulk_4096_t1` to `t4`, `p_mul_k`:
+K-quants as large projections) and the 13 files `qwen4i-*.co`. `raw/kernels-compare.py` is the program that compared them.
+
+### The standard benchmark
+
+`python tools/bench.py` with the Dark-Frost file, the table on the SSD: [the run](standard-dark-frost/2026-12-22-pyroclast-xtx-182309/README.md).
+
+| Case | Prompt tokens | Reads (median) | Writes (median) |
+| --- | ---: | ---: | ---: |
+| short | 54 | 214 tok/s | 236 tok/s |
+| prompt-4k | 5,552 | 6,184 tok/s | 225 tok/s |
+| prompt-16k | 22,197 | 6,059 tok/s | 223 tok/s |
+
+10 of its 12 sanity checks pass. The two that fail (I2 and R4) ask for one JSON value, and both answers are JSON inside a code fence, which the
+checks do not accept. [Another file of this finetune](../2026-12-22-nvfp4-kv-on-main/README.md) did the same.
+
+## The table on the SSD
+
+`src/rows.rs` reads the rows of a table that stays on the SSD. Outside Windows it used 64 threads that took the rows of a request in sorted
+order and read each row with one read. Four changes, each measured alone on the drive with `rows::tests::drive` (rows per second, without the
+engine):
+
+| | 4-bit table, 65,536 rows | 262,144 rows | bf16 table, 65,536 rows | 262,144 rows |
+| --- | ---: | ---: | ---: | ---: |
+| As it was | 312,000 | 138,000 | 299,000 | 253,000 |
+| A row across two pages is two reads of one page | 335,000 | 142,000 | 415,000 | 307,000 |
+| The threads take the sorted rows in long strides | 495,000 | 495,000 | 470,000 | 469,000 |
+| 128 threads | 643,000 | 646,000 | 613,000 | 613,000 |
+
+- **Two reads.** One read of two pages slows the drive's other answers down. In the bf16 table one row of 16 lies across two pages, in
+  the 4-bit table one of 64, so the bf16 table gains more.
+- **Strides.** The rows of a request are sorted. If the threads take neighbours from that list, the drive is asked for rows that lie side by side
+  at the same time, and answers far fewer of them. Job `k` of `n` is now row `k * 4099 % n` of the list (65,537 if `n` is a multiple of 4,099).
+- **128 threads**, each with one read in flight.
+
+A drive that rests gets slow, so there is a fourth change:
+
+| 65,536 rows after 4 s of rest | 4-bit table | bf16 table | FP8 table |
+| --- | ---: | ---: | ---: |
+| As it was | 161,000 to 165,000 | 112,000 | not measured |
+| With the three changes above | 416,000 to 419,000 | 258,000 to 267,000 | 341,000 to 365,000 |
+| And one row read every second | 613,000 to 637,000 | 590,000 to 607,000 | 609,000 to 626,000 |
+
+- **The drive is kept awake** by a thread that reads one row a second, and one every 0.5 ms while an answer is written (for 50 ms after a token
+  asked for its rows). At the start, right after the speed of the drive is measured, 65,536 rows are read in the background while the model
+  loads: the first reads after a rest are slow, and this way they are not the first prompt's.
+
+The 16 rows of a token, asked for every 7 ms (the time of a pass with all experts on the card), took 0.23 ms before and take 0.19 to 0.23 ms
+now. With 15 ms between them they take 0.30 to 0.34 ms without the row every 0.5 ms and 0.19 to 0.23 ms with it. That is little against a pass
+of 7 ms, and writing did not get faster (below).
+
+All of this is in `raw/reader-step-by-step` (the changes one by one) and `raw/drive.txt` (the final reader, three tables).
+
+### What it does for the engine
+
+`bench` with the table on the SSD (`--table disk`), seconds for a prompt. Two starts each, with the reader as it was (`was`) and as it is
+(`now`); the engine and the kernels are the same in both.
+
+| | Table in RAM | SSD, was | SSD, now |
+| --- | ---: | ---: | ---: |
+| **GSQ**, first prompt of 4,096 tokens | 0.66 | 0.94 | 0.72 to 0.73 |
+| the next two | 0.67 | 0.74 to 0.76 | 0.70 to 0.72 |
+| 40,000 tokens, first | 6.52 | 7.34 | 6.69 to 6.76 |
+| 40,000 tokens, second | 6.54 | 6.77 to 6.78 | 6.59 to 6.66 |
+| **Dark-Frost**, first prompt of 4,096 tokens | does not fit | 1.06 | 0.73 |
+| the next two | | 0.76 to 0.78 | 0.71 to 0.72 |
+| 40,000 tokens, first | | 7.44 | 6.70 to 6.73 |
+| 40,000 tokens, second | | 6.98 to 6.99 | 6.60 to 6.63 |
+| **NVFP4**, first prompt of 4,096 tokens | not measured | 0.98 to 1.00 | 0.71 |
+| the next two | | 0.73 to 0.74 | 0.69 to 0.70 |
+| 40,000 tokens, first | | 7.12 to 7.13 | 6.54 to 6.55 |
+| 40,000 tokens, second | | 6.68 to 6.69 | 6.42 to 6.43 |
+
+Writing without guesses (`same --at 5000`, tokens per second):
+
+| | Table in RAM | SSD, was | SSD, now |
+| --- | ---: | ---: | ---: |
+| GSQ | 136 to 137 | 133 | 133 |
+| Dark-Frost | does not fit | 132 to 133 | 133 |
+| NVFP4 | not measured | 126 to 127 | 125 to 127 |
+
+With guesses the files with i-quants wrote 188 to 286 tokens per second in `same` and 222 to 317 in `bench`, the same before and after within 1%.
+Between 67 and 95% of the guesses were right in `bench`.
+
+## What remains
+
+- **Writing is as fast as before**, 2 to 3% slower than with the table in RAM. The rows of a token come in 0.2 ms. The rest comes from the rule
+  that no kernel waits for a drive: the processor waits for the rows before it launches the pass, and single tokens are not queued ahead.
+- **A prompt still takes 1 to 10% longer than with the table in RAM** (GSQ file: 0.70 to 0.73 s against 0.66 to 0.67 for 4,096 tokens, 6.59 to
+  6.76 s against 6.52 to 6.54 for 40,000).
+- **The numbers of the drive are those of one drive.** The strides, the two reads, the 128 threads and the pauses were chosen by measuring a
+  Crucial T500 under Linux with NTFS. `PYROCLAST_TABLE=FILE cargo test --release rows::tests::drive -- --ignored --nocapture` says what another
+  drive does.
+- **Windows:** its reader (8 threads with 64 reads in flight each) was not changed and nothing here was run there.
+- **Small cards:** every run here had all or nearly all experts in graphics memory. `share-test --card 12` checks the kernels that read
+  i-quant experts from RAM, but no chat was run that way.
+
+## Files
+
+- `raw/unit-tests.txt`, `raw/windows-check.txt`, `raw/readers.txt`, `raw/kernel-tests.txt`, `raw/as-rdna4.txt`: the checks
+- `raw/kernels-main-and-this.txt`, `raw/kernels-compare.py`: the kernels of all chips against `main`
+- `raw/logits-md5.txt`, `raw/ids6000.txt`: the logits from token 5,900 on with the table in RAM and on the SSD, and the 6,000 tokens they were made with
+- `raw/check-*.txt`, `raw/same-*-was.txt`, `raw/same-*-now.txt`, `raw/same-gsq-ram.txt`: `check` and `same`
+- `raw/bench-*-was.txt`, `raw/bench-*-now.txt`, `raw/bench-gsq-ram.txt`: `bench`, two starts each
+- `raw/drive.txt`, `raw/reader-step-by-step/`: the drive alone
+- `raw/server-test-dark.txt`, `raw/bench-py.txt`, `standard-dark-frost/`: the server test and the standard benchmark

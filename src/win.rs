@@ -12,6 +12,19 @@ mod imp {
         fn PdhGetFormattedCounterArrayW(c: H, fmt: u32, size: *mut u32, n: *mut u32, items: *mut Item) -> u32;
         fn PdhCloseQuery(q: H) -> u32;
     }
+    #[link(name = "kernel32")]
+    extern "system" { fn GetLocalTime(t: *mut [u16; 8]); }
+    /// Year, month and day here.
+    pub fn today() -> (u32, u32, u32) { let mut t = [0u16; 8]; unsafe { GetLocalTime(&mut t); } (t[0] as u32, t[1] as u32, t[3] as u32) }
+    #[repr(C)]
+    struct Status { len: u32, load: u32, total: u64, free: u64, rest: [u64; 5] }
+    #[link(name = "kernel32")]
+    extern "system" { fn GlobalMemoryStatusEx(s: *mut Status) -> i32; }
+    /// Bytes of RAM that programs can still get without anything being moved to disk.
+    pub fn free_ram() -> Option<usize> {
+        let mut s = Status { len: std::mem::size_of::<Status>() as u32, load: 0, total: 0, free: 0, rest: [0; 5] };
+        if unsafe { GlobalMemoryStatusEx(&mut s) } != 0 { Some(s.free as usize) } else { None }
+    }
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct Item { name: *mut u16, status: u32, value: i64 }
@@ -41,6 +54,14 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
+    extern "C" { fn time(t: *mut i64) -> i64; fn localtime_r(t: *const i64, to: *mut [i32; 16]) -> *mut u8; }
+    /// Year, month and day here.
+    pub fn today() -> (u32, u32, u32) { let mut t = [0i32; 16]; unsafe { let now = time(std::ptr::null_mut()); localtime_r(&now, &mut t); } (t[5] as u32 + 1900, t[4] as u32 + 1, t[3] as u32) }
+    /// Bytes of RAM that programs can still get without anything being moved to disk.
+    pub fn free_ram() -> Option<usize> {
+        let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+        s.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.trim().trim_end_matches(" kB").parse::<usize>().ok().map(|k| k * 1024)
+    }
     /// GiB of VRAM in use on every DRM card, named after its sysfs node ("card0", ...).
     pub fn vram_in_use() -> Vec<(String, f64)> {
         let mut all = vec![];
@@ -58,7 +79,7 @@ mod imp {
     }
 }
 
-pub use imp::vram_in_use;
+pub use imp::{free_ram, vram_in_use, today};
 
 /// The entry of one card. Windows names adapters like "luid_0x00000000_0x0000d2b1_phys_0". If none fits, the busiest one.
 /// Linux has no adapter LUIDs in sysfs, so the busiest one (the card in use, on a one-GPU machine) answers.

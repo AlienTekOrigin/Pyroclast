@@ -15,7 +15,41 @@ pub struct Sampling { pub temp: f32, pub top_p: f32, pub min_p: f32, pub top_k: 
 pub struct Penalty { pub repeat: f32, pub window: usize, pub frequency: f32, pub presence: f32 }
 impl Default for Penalty { fn default() -> Penalty { Penalty { repeat: 1.0, window: 64, frequency: 0.0, presence: 0.0 } } }
 
-pub struct Options { pub chunk: usize, pub reserve: f64, pub card: usize, pub threads: usize, pub ctx: usize, pub swaps: usize, pub checkpoints: usize, pub park: usize, pub guess: usize, pub copy: usize, pub bar: f32, pub memory: f32, pub profile: Option<std::path::PathBuf> }
+/// How keys and values are kept (--kv): as f16, which is exact, or at 8.25 or 4.5 bits per element for more context (Qwen4 only;
+/// see src/qwen4/kvq.rs).
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum Kv { #[default] F16, Nvfp4, Q4, Int8 }
+impl Kv {
+    pub fn parse(s: &str) -> Result<Kv, String> {
+        match s.to_ascii_lowercase().as_str() { "f16" => Ok(Kv::F16), "nvfp4" => Ok(Kv::Nvfp4), "q4_0" | "q4" => Ok(Kv::Q4), "int8" | "i8" => Ok(Kv::Int8), _ => Err(format!("--kv: '{s}' is none of f16, int8, nvfp4, q4_0")) }
+    }
+    /// Bits of an element of a key or value, scales apart.
+    pub fn bits(self) -> usize { match self { Kv::F16 => 16, Kv::Int8 => 8, _ => 4 } }
+    pub fn name(self) -> &'static str { match self { Kv::F16 => "f16", Kv::Nvfp4 => "nvfp4", Kv::Q4 => "q4_0", Kv::Int8 => "int8" } }
+}
+/// `ram`: bytes of RAM the engine may still take, if known.
+pub struct Options { pub prefill_cpu_cost: f64, pub prefill_cpu_cost_1k: Option<f64>, pub ram: Option<usize>, pub chunk: usize, pub reserve: f64, pub card: usize, pub threads: usize, pub ctx: usize, pub swaps: usize, pub checkpoints: usize, pub park: usize, pub kv: Kv, pub guess: usize, pub copy: usize, pub bar: f32, pub memory: f32, pub profile: Option<std::path::PathBuf> }
+
+/// With short chunks, CPU computation can overlap transfers of missing experts.
+/// Scale the estimate by the number of new tokens, capped at the fixed cost.
+pub fn prefill_cost(fixed: f64, per_1k: Option<f64>, tokens: usize) -> f64 {
+    match per_1k {
+        Some(cost) => fixed.min(cost * (tokens.max(1024) as f64 / 1024.0)),
+        None => fixed,
+    }
+}
+
+#[test]
+fn prefill_cost_limits() {
+    for size in [1, 512, 1024, 1536, 4096, 16384] {
+        assert_eq!(prefill_cost(64.0, None, size), 64.0);
+    }
+    for (size, want) in [(1, 4.0), (512, 4.0), (1024, 4.0), (1536, 6.0),
+                         (4096, 16.0), (16384, 64.0), (32768, 64.0)] {
+        assert_eq!(prefill_cost(64.0, Some(4.0), size), want);
+    }
+    assert_eq!(prefill_cost(1.0, Some(4.0), 512), 1.0);
+}
 
 /// One model on one GPU with one conversation at a time. src/engine.rs implements it once per model.
 pub trait Engine: Send {
@@ -27,6 +61,8 @@ pub trait Engine: Send {
     fn reset(&mut self);
     fn switch_to(&mut self, ids: &[u32]) -> bool;
     fn split_at(&mut self, pos: usize);
+    /// The next prompt's last `n` tokens will be missing when the chat goes on: `prepare` keeps its checkpoint before them.
+    fn passing(&mut self, _n: usize) {}
     fn open_eyes(&mut self, file: Option<&Path>, pictures: &[(usize, Arc<Picture>)]) -> Result<(), String>;
     fn set_pictures(&mut self, p: Vec<(usize, Arc<Picture>)>);
     fn set_cancel(&mut self, c: Arc<AtomicBool>);
@@ -48,7 +84,9 @@ pub trait Engine: Send {
     fn lookups(&self) -> usize;
     /// Most tokens in one decode pass.
     fn widest(&self) -> usize;
-    fn verify_indexer(&self) -> Result<String, String>;
+    fn verify_indexer(&mut self) -> Result<String, String>;
+    fn verify_sampler(&mut self) -> Result<String, String>;
+    fn verify_experts(&mut self) -> Result<String, String>;
     fn profile(&mut self);
-    fn timeline(&self);
+    fn timeline(&mut self);
 }

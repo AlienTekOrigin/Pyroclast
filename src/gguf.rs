@@ -23,6 +23,7 @@ pub enum Value { Int(i64), Float(f64), Str(Vec<u8>), Strs(Vec<Vec<u8>>), Ints(Ve
 pub struct Tensor { pub name: String, pub ty: u32, pub dims: Vec<usize>, pub file: usize, pub off: u64 }
 pub const F32: u32 = 0;
 pub const F16: u32 = 1;
+pub const Q4_0: u32 = 2;
 pub const Q8_0: u32 = 8;
 pub const Q4_K: u32 = 12;
 pub const Q5_K: u32 = 13;
@@ -30,12 +31,14 @@ pub const Q6_K: u32 = 14;
 pub const IQ4_NL: u32 = 20;
 pub const BF16: u32 = 30;
 pub const MXFP4: u32 = 39;
+pub const NVFP4: u32 = 40; // 64 weights: four scales, then 4 bits each
+pub const F8: u32 = 43; // FP8 (E4M3), a byte per number
 
 impl Tensor {
     pub fn count(&self) -> usize { self.dims.iter().product() }
     /// Bytes of `n` consecutive elements (a multiple of the block size).
     pub fn bytes_of(&self, n: usize) -> usize {
-        match self.ty { F32 => n * 4, F16 | BF16 => n * 2, Q8_0 => n / 32 * 34, MXFP4 => n / 32 * 17, Q4_K => n / 256 * 144, Q5_K => n / 256 * 176, Q6_K => n / 256 * 210, IQ4_NL => n / 32 * 18, t => panic!("{}: tensor type {t} is not supported", self.name) }
+        match self.ty { F32 => n * 4, F16 | BF16 => n * 2, Q8_0 => n / 32 * 34, MXFP4 => n / 32 * 17, NVFP4 => n / 64 * 36, F8 => n, Q4_K => n / 256 * 144, Q5_K => n / 256 * 176, Q6_K => n / 256 * 210, Q4_0 | IQ4_NL => n / 32 * 18, t => panic!("{}: tensor type {t} is not supported", self.name) }
     }
 }
 
@@ -155,7 +158,7 @@ impl Gguf {
         }
         Ok(&buf.slice()[skip..skip + len])
     }
-    /// A small tensor as f32 (F32 or F16).
+    /// A small tensor as f32 (F32, F16 or BF16).
     pub fn floats(&self, name: &str) -> Result<Vec<f32>, String> {
         let t = self.tensor(name)?;
         let mut b = Aligned::new();
@@ -163,6 +166,7 @@ impl Gguf {
         Ok(match t.ty {
             F32 => d.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
             F16 => d.chunks_exact(2).map(|c| f16_to_f32(u16::from_le_bytes(c.try_into().unwrap()))).collect(),
+            BF16 => d.chunks_exact(2).map(|c| bf16_to_f32(u16::from_le_bytes(c.try_into().unwrap()))).collect(),
             t => return Err(format!("{name}: expected floats, found type {t}")),
         })
     }
@@ -176,6 +180,8 @@ pub fn f32_to_f16(x: f32) -> u16 {
     use std::arch::x86_64::*;
     unsafe { _mm_extract_epi16::<0>(_mm_cvtps_ph::<0>(_mm_set_ss(x))) as u16 }
 }
+/// BF16 is the top half of an f32; widening it is a shift.
+pub fn bf16_to_f32(b: u16) -> f32 { f32::from_bits((b as u32) << 16) }
 
 /// A 4096-byte aligned, growable byte buffer.
 pub struct Aligned { p: *mut u8, n: usize }

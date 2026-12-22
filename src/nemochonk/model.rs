@@ -3,7 +3,8 @@ use super::experts::{pack2, SLOT, W_NIB, W_SCL};
 use crate::gguf::{self, f32_to_f16, Aligned, Gguf};
 use crate::hip::{self, Ptr, Stream};
 pub use crate::mem::Vram;
-use crate::mem::{self, big_host, gpu_host, lock, ENGINE_PINS};
+use crate::mem::{self, gpu_host};
+use crate::store::Store;
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 use std::sync::Mutex;
 
@@ -16,6 +17,8 @@ pub const DSA: [usize; 8] = [3, 7, 12, 17, 22, 27, 32, 36];
 const NO_FFN: [usize; 8] = [2, 6, 11, 16, 21, 26, 31, 35];
 const DENSE: [usize; 4] = [0, 1, 38, 39];
 pub const GDIM: usize = 18528;
+/// The keep16 cut: some quants (unsloth's) keep tensors this small at F32; mat() converts them instead of refusing.
+const KEEP16: usize = 65_536;
 
 /// A Q8 matrix in VRAM: int8 [n][k], then one f16 scale per 32 columns.
 #[derive(Clone, Copy, Default)]
@@ -48,8 +51,9 @@ pub struct Model {
     pub blocks: Vec<Block>,
     pub head: Mat,
     pub head_read: ReadOp,
-    pub experts: *const u8, // [mi * 512 + e] slots
-    pub locked: usize,      // so many of them, from the first on, are page-locked: the GPU fetches those by itself
+    pub store: Store,         // the experts in RAM, by mi * 512 + e
+    later: [Vec<Job>; 2],     // what loads them, for the model and for the draft head
+    pub host: usize,          // bytes of RAM the rest takes
     pub embed_dev: Ptr,       // page-locked Q8_0 rows, 96 x 34 bytes each, as the GPU addresses them
     pub eps: f32,
     pub ctx: usize,
@@ -79,6 +83,7 @@ impl Loader<'_> {
         Ok(self.dev(unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }))
     }
     /// Stacks Q8_0 tensors with the same number of columns into one matrix.
+    /// Tensors the file keeps at BF16/F16, or at F32 and no bigger than KEEP16, convert here, so every row of a Mat is Q8_0 however it shipped.
     fn mat(&mut self, names: &[(String, usize)], k: usize) -> Result<Mat, String> {
         let n: usize = names.iter().map(|x| x.1).sum();
         let w = self.v.get(n * k / 32 * 34);
@@ -87,10 +92,24 @@ impl Loader<'_> {
         for (name, rows) in names {
             if name.is_empty() { at += rows; continue; } // unused rows that only keep the layout
             let t = self.g.tensor(name)?;
-            if t.ty != gguf::Q8_0 || t.dims[0] != k || t.count() != k * rows { return Err(format!("{name}: expected Q8_0 {k} x {rows}, found type {} {:?}", t.ty, t.dims)); }
-            let step = (8 << 20) / k;
-            for from in (0..*rows).step_by(step) {
-                self.jobs.push(Job::Q8 { name: name.clone(), from, rows: step.min(rows - from), to: m, at: at + from });
+            // The official MXFP4 file keeps its dense weights at BF16; other files may use F16 or F32.
+            // Small F32 tensors convert synchronously here. BF16/F16 can far exceed KEEP16, so they convert in chunks via Job::Q8 (see run()).
+            let convert = t.ty == gguf::F32 && t.count() <= KEEP16;
+            let chunked = t.ty == gguf::Q8_0 || t.ty == gguf::BF16 || t.ty == gguf::F16;
+            if t.dims[0] != k || t.count() != k * rows || (!convert && !chunked) {
+                return Err(format!("{name}: expected Q8_0, BF16 or F16 (F32 up to KEEP16) {k} x {rows}, found type {} {:?}", t.ty, t.dims));
+            }
+            if convert {
+                let x = self.g.floats(name)?;
+                let (q, d) = q8_0(&x);
+                self.s.copy_h2d(m.w + (at * k) as Ptr, q.as_ptr(), q.len());
+                self.s.copy_h2d(m.s + (at * k / 32 * 2) as Ptr, d.as_ptr(), d.len());
+                self.s.sync();
+            } else {
+                let step = (8 << 20) / k;
+                for from in (0..*rows).step_by(step) {
+                    self.jobs.push(Job::Q8 { name: name.clone(), from, rows: step.min(rows - from), to: m, at: at + from });
+                }
             }
             at += rows;
         }
@@ -132,31 +151,11 @@ impl Loader<'_> {
         }
         Ok(())
     }
-    /// Reads everything that was planned, in file order, so the drive sees long sequential runs.
-    fn run(&mut self, threads: usize, experts: *mut u8, embed: *mut u8) -> Result<(), String> {
-        let g = self.g;
-        let mut jobs = std::mem::take(&mut self.jobs);
-        let key = |j: &Job| { let (n, f) = match j { Job::Q8 { name, from, .. } => (name.as_str(), from * 1000), Job::Experts { name, e0, .. } => (name.as_str(), *e0), Job::Embed { from, .. } => ("token_embd.weight", *from) }; let t = g.tensor(n).unwrap(); (t.file, t.off, f) };
-        jobs.sort_by_key(key);
-        let next = AtomicUsize::new(0);
-        let err: Mutex<Option<String>> = Mutex::new(None);
-        let (ex, em) = (experts as usize, embed as usize);
-        std::thread::scope(|sc| {
-            for _ in 0..threads {
-                sc.spawn(|| {
-                    hip::bind_thread();
-                    let s = Stream::new();
-                    let stage = hip::host_alloc(9 << 20, false);
-                    let mut buf = Aligned::new();
-                    while let Some(j) = jobs.get(next.fetch_add(1, Relaxed)) {
-                        if let Err(e) = run(g, j, &mut buf, stage, &s, ex as *mut u8, em as *mut u8) { *err.lock().unwrap() = Some(e); break; }
-                    }
-                    s.sync();
-                    hip::host_free(stage);
-                });
-            }
-        });
-        match err.into_inner().unwrap() { Some(e) => Err(e), None => Ok(()) }
+    /// Reads everything that was planned but the experts, whose jobs it returns.
+    fn run(&mut self, threads: usize, embed: *mut u8) -> Result<Vec<Job>, String> {
+        let (later, now) = std::mem::take(&mut self.jobs).into_iter().partition(|j| matches!(j, Job::Experts { .. }));
+        run_all(self.g, now, threads, &Store::none(), embed, false)?;
+        Ok(later)
     }
     fn vec3(&self, name: &str) -> Result<[f32; 3], String> { self.g.floats(name)?.try_into().map_err(|_| format!("{name}: expected 3 values")) }
     fn read(&mut self, r: &str, norm: &str) -> Result<ReadOp, String> { Ok(ReadOp { r: self.vec3(r)?, norm: self.floats(norm)? }) }
@@ -166,14 +165,44 @@ impl Loader<'_> {
     }
 }
 
+/// Runs the jobs in file order, so the drive sees long sequential runs.
+fn run_all(g: &Gguf, mut jobs: Vec<Job>, threads: usize, store: &Store, embed: *mut u8, together: bool) -> Result<(), String> {
+    let key = |j: &Job| { let (n, f) = match j { Job::Q8 { name, from, .. } => (name.as_str(), from * 1000), Job::Experts { name, e0, .. } => (name.as_str(), *e0), Job::Embed { from, .. } => ("token_embd.weight", *from) }; let t = g.tensor(n).unwrap(); (t.file, t.off, f) };
+    // expert by expert if they need a place only until they are whole
+    if together { jobs.sort_by_key(|j| if let Job::Experts { mi, e0, which, .. } = j { (*mi, *e0, *which) } else { (0, 0, 0) }); } else { jobs.sort_by_key(key); }
+    let next = AtomicUsize::new(0);
+    let err: Mutex<Option<String>> = Mutex::new(None);
+    let em = embed as usize;
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| {
+                hip::bind_thread();
+                let s = Stream::new();
+                let stage = hip::host_alloc(9 << 20, false);
+                let mut buf = Aligned::new();
+                while let Some(j) = jobs.get(next.fetch_add(1, Relaxed)) {
+                    if let Err(e) = run(g, j, &mut buf, stage, &s, store, em as *mut u8) { *err.lock().unwrap() = Some(e); break; }
+                }
+                s.sync();
+                hip::host_free(stage);
+            });
+        }
+    });
+    match err.into_inner().unwrap() { Some(e) => Err(e), None => Ok(()) }
+}
+
 impl Model {
     pub fn load(g: &Gguf, draft: Option<&Gguf>, threads: usize) -> Result<Model, String> {
         match g.meta.get("general.architecture") {
             Some(gguf::Value::Str(s)) if s == b"nemochonk" => {}
             a => return Err(format!("Pyroclast only runs the nemochonk architecture, this file is {a:?}")),
         }
-        for (k, want) in [("block_count", BLOCKS), ("embedding_length", H), ("expert_count", EXPERTS), ("expert_used_count", 10)] {
+        for (k, want) in [("embedding_length", H), ("expert_count", EXPERTS), ("expert_used_count", 10)] {
             if g.int(&format!("nemochonk.{k}")).is_some_and(|v| v as usize != want) { return Err(format!("nemochonk.{k} is not {want}: only NemoChonk Nano 95B is supported")); }
+        }
+        // block_count is BLOCKS, or BLOCKS+1 when the file carries its own MTP block at blk.40
+        if let Some(v) = g.int("nemochonk.block_count") {
+            if v != BLOCKS as i64 && v != BLOCKS as i64 + 1 { return Err(format!("nemochonk.block_count is not {BLOCKS} or {BLOCKS}+1 (built-in MTP block): only NemoChonk Nano 95B is supported")); }
         }
         let mut l = Loader { g, jobs: vec![], v: Vram::new(), s: Stream::new() };
         let mut blocks = vec![];
@@ -212,22 +241,35 @@ impl Model {
         }
         let head = l.mat(&[("output.weight".into(), VOCAB)], H)?;
         let head_read = l.read("hc_head_read.weight", "output_norm.weight")?;
+        let t = g.tensor("token_embd.weight")?;
+        if t.dims[0] != H || t.count() != VOCAB * H || ![gguf::Q8_0, gguf::BF16, gguf::F16, gguf::F32].contains(&t.ty) {
+            return Err(format!("token_embd.weight: expected Q8_0, BF16, F16 or F32 {H} x {VOCAB}, found type {} {:?}", t.ty, t.dims));
+        }
         for from in (0..VOCAB).step_by(4096) { l.jobs.push(Job::Embed { from, rows: 4096 }); }
 
         let t = std::time::Instant::now();
-        let layers = MOE + draft.is_some() as usize; // the draft head's experts come last
-        let n = VOCAB * 96 * 34;
-        let (embed, embed_dev) = gpu_host(n)?;
-        let experts = big_host(layers * EXPERTS * SLOT)?;
-        let locked = lock(experts, layers, EXPERTS * SLOT, ENGINE_PINS) * EXPERTS;
-        mem::told(locked * SLOT + n, layers * EXPERTS - locked, t);
-        l.run(threads, experts, embed)?;
+        let host = VOCAB * 96 * 34;
+        let (embed, embed_dev) = gpu_host(host)?;
+        mem::told(host, 0, t);
+        let mut later = [l.run(threads, embed)?, vec![]];
         let mut vram = l.v.total;
-        let draft = match draft { None => None, Some(g) => { let (d, n) = Draft::load(g, threads, experts)?; vram += n; Some(d) } };
+        let draft = match draft { None => None, Some(g) => { let (d, n, jobs) = Draft::load(g, threads)?; vram += n; later[1] = jobs; Some(d) } };
         let eps = match g.meta.get("nemochonk.attention.layer_norm_rms_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-5 };
         let ctx = g.int("nemochonk.context_length").unwrap_or(1 << 20) as usize;
-        Ok(Model { draft, blocks, head, head_read, embed_dev, experts, locked, eps, ctx, vram })
+        Ok(Model { draft, blocks, head, head_read, embed_dev, store: Store::none(), later, host, eps, ctx, vram })
     }
+    /// Loads the experts into `places` places in RAM; the ones with an address in `direct` end up there, in VRAM, and only there.
+    pub fn load_experts(&mut self, g: &Gguf, draft: Option<&Gguf>, threads: usize, places: usize, direct: Vec<Ptr>) -> Result<(), String> {
+        let (t, all) = (std::time::Instant::now(), direct.len());
+        self.store = Store::new(SLOT, places, if places < all { 64 } else { EXPERTS }, 2, direct)?;
+        mem::told(self.store.locked * SLOT, self.store.places - self.store.locked, t);
+        let [main, more] = std::mem::take(&mut self.later);
+        run_all(g, main, threads, &self.store, std::ptr::null_mut(), places < all)?;
+        if let Some(g) = draft { run_all(g, more, threads, &self.store, std::ptr::null_mut(), places < all)?; }
+        Ok(())
+    }
+    /// How many experts there are, the draft head's included.
+    pub fn all(&self) -> usize { (MOE + self.draft.is_some() as usize) * EXPERTS }
     pub fn moe_blocks(&self) -> Vec<usize> { self.blocks.iter().enumerate().filter(|b| matches!(b.1.ffn, Ffn::Moe(_))).map(|b| b.0).collect() }
     pub fn code(&self) -> &'static [u8] { crate::hip::gpu().nemochonk() }
     pub fn slot(&self) -> usize { SLOT }
@@ -235,11 +277,11 @@ impl Model {
     /// Microseconds a thread pool needs for one expert from RAM, and for one token of one expert.
     pub fn cost(&self) -> (f64, f64) { super::experts::COST }
     pub fn weights(&self, id: usize) -> *const u8 { self.expert(id) }
-    pub fn expert(&self, id: usize) -> *const u8 { unsafe { self.experts.add(id * SLOT) } }
+    pub fn expert(&self, id: usize) -> *const u8 { self.store.at(id) }
 }
 
 impl Draft {
-    fn load(g: &Gguf, threads: usize, experts: *mut u8) -> Result<(Draft, usize), String> {
+    fn load(g: &Gguf, threads: usize) -> Result<(Draft, usize, Vec<Job>), String> {
         let b = BLOCKS;
         let n = |s: &str| format!("blk.{b}.{s}.weight");
         let mut l = Loader { g, jobs: vec![], v: Vram::new(), s: Stream::new() };
@@ -248,25 +290,62 @@ impl Draft {
             attn: l.attn(b, 0)?, ffn_norm: l.floats(&n("ffn_norm"))?, moe: l.moe(b, 0, false)?, norm: l.floats(&n("nextn.shared_head_norm"))?,
         };
         l.experts(b, MOE)?;
-        l.run(threads, experts, std::ptr::null_mut())?;
-        Ok((d, l.v.total))
+        let later = l.run(threads, std::ptr::null_mut())?;
+        Ok((d, l.v.total, later))
     }
 }
 
-fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, experts: *mut u8, embed: *mut u8) -> Result<(), String> {
+/// Decode one element of a raw tensor read, at element index `ei`.
+#[inline]
+fn dec_el(ty: u32, d: &[u8], ei: usize) -> f32 {
+    match ty {
+        gguf::BF16 => gguf::bf16_to_f32(u16::from_le_bytes(d[ei * 2..ei * 2 + 2].try_into().unwrap())),
+        gguf::F16 => gguf::f16_to_f32(u16::from_le_bytes(d[ei * 2..ei * 2 + 2].try_into().unwrap())),
+        _ => f32::from_le_bytes(d[ei * 4..ei * 4 + 4].try_into().unwrap()),
+    }
+}
+
+/// Quantize 32 f32 values into one Q8_0 block:
+/// the max-abs scale is rounded to f16 first, then values are scaled by the reciprocal of that f16 scale.
+#[inline]
+fn q8_block(vals: &[f32; 32]) -> (u16, [i8; 32]) {
+    let s = f32_to_f16(vals.iter().fold(0f32, |m, &x| m.max(x.abs())) / 127.0);
+    let up = if s == 0 { 0.0 } else { gguf::f16_to_f32(s).recip() };
+    let mut q = [0i8; 32];
+    for i in 0..32 { q[i] = if s == 0 { 0 } else { (vals[i] * up).round().clamp(-127.0, 127.0) as i8 }; }
+    (s, q)
+}
+
+fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: &Store, embed: *mut u8) -> Result<(), String> {
     match j {
         Job::Q8 { name, from, rows, to, at } => {
             let k = to.k;
-            let d = g.read(g.tensor(name)?, from * k, rows * k, buf)?;
-            let nb = rows * k / 32;
-            let sc = unsafe { stage.add(rows * k) };
-            for b in 0..nb {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(d.as_ptr().add(b * 34), sc.add(b * 2), 2);
-                    std::ptr::copy_nonoverlapping(d.as_ptr().add(b * 34 + 2), stage.add(b * 32), 32);
+            let t = g.tensor(name)?;
+            let n = rows * k;
+            let nb = n / 32;
+            let d = g.read(t, from * k, n, buf)?;
+            let sc = unsafe { stage.add(n) };
+            if t.ty == gguf::Q8_0 {
+                for b in 0..nb {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(d.as_ptr().add(b * 34), sc.add(b * 2), 2);
+                        std::ptr::copy_nonoverlapping(d.as_ptr().add(b * 34 + 2), stage.add(b * 32), 32);
+                    }
+                }
+            } else {
+                // BF16 / F16 dense weights: decode, then quantize each 32-element block to Q8_0
+                let mut vals = [0f32; 32];
+                for b in 0..nb {
+                    for i in 0..32 { vals[i] = dec_el(t.ty, d, b * 32 + i); }
+                    let (sf, q) = q8_block(&vals);
+                    let sfb = sf.to_le_bytes();
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(sfb.as_ptr(), sc.add(b * 2), 2);
+                        std::ptr::copy_nonoverlapping(q.as_ptr() as *const u8, stage.add(b * 32), 32);
+                    }
                 }
             }
-            s.copy_h2d(to.w + (at * k) as Ptr, stage, rows * k);
+            s.copy_h2d(to.w + (at * k) as Ptr, stage, n);
             s.copy_h2d(to.s + (at * k / 32 * 2) as Ptr, sc, nb * 2);
             s.sync();
         }
@@ -275,20 +354,95 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, experts
             let d = g.read(g.tensor(name)?, e0 * n, (e1 - e0) * n, buf)?;
             for e in *e0..*e1 {
                 let src = &d[(e - e0) * (W_NIB + W_SCL)..];
-                let dst = unsafe { experts.add((mi * EXPERTS + e) * SLOT + which * (W_NIB + W_SCL)) };
-                if *which == 1 { unsafe { pack2(src.as_ptr(), dst) }; continue; }
+                let id = mi * EXPERTS + e;
+                let dst = unsafe { store.load_to(id).add(which * (W_NIB + W_SCL)) };
+                if *which == 1 { unsafe { pack2(src.as_ptr(), dst) }; store.loaded(id, SLOT, stage, s); continue; }
                 for b in 0..W_SCL {
                     unsafe {
                         *dst.add(W_NIB + b) = src[b * 17];
                         std::ptr::copy_nonoverlapping(src.as_ptr().add(b * 17 + 1), dst.add(b * 16), 16);
                     }
                 }
+                store.loaded(id, SLOT, stage, s);
             }
         }
         Job::Embed { from, rows } => {
-            let d = g.read(g.tensor("token_embd.weight")?, from * H, rows * H, buf)?;
-            unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), embed.add(from * 96 * 34), d.len()) };
+            let t = g.tensor("token_embd.weight")?;
+            let n = rows * H;
+            let d = g.read(t, from * H, n, buf)?;
+            let out = unsafe { embed.add(from * 96 * 34) };
+            if t.ty == gguf::Q8_0 {
+                unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), out, d.len()) };
+            } else {
+                // BF16 / F32 / F16 token_embd: decode and quantize each block into the Q8_0-row layout
+                let mut vals = [0f32; 32];
+                for b in 0..n / 32 {
+                    for i in 0..32 { vals[i] = dec_el(t.ty, d, b * 32 + i); }
+                    let (sf, q) = q8_block(&vals);
+                    let sfb = sf.to_le_bytes();
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(sfb.as_ptr(), out.add(b * 34), 2);
+                        std::ptr::copy_nonoverlapping(q.as_ptr() as *const u8, out.add(b * 34 + 2), 32);
+                    }
+                }
+            }
         }
     }
     Ok(())
+}
+
+/// F32 values as Q8_0 blocks: one f16 scale per 32 (the amax over 127), then rounded values (the rounding of qwen4's as_q8).
+fn q8_0(x: &[f32]) -> (Vec<u8>, Vec<u8>) {
+    let (mut q, mut d) = (Vec::with_capacity(x.len()), Vec::with_capacity(x.len() / 32 * 2));
+    for c in x.chunks_exact(32) {
+        let (s, v) = q8_block(c.try_into().unwrap());
+        d.extend(s.to_le_bytes());
+        q.extend(v.map(|x| x as u8));
+    }
+    (q, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{dec_el, q8_0, q8_block};
+    use crate::gguf;
+
+    #[test]
+    fn f32_becomes_q8_0_blocks() {
+        let mut x = vec![0.0f32; 64];
+        x[0] = 1.0; x[1] = -2.0; x[2] = 0.5;
+        let (q, d) = q8_0(&x);
+        assert_eq!(q.len(), 64);
+        assert_eq!(d.len(), 4); // two blocks, one f16 scale each
+        let s = gguf::f16_to_f32(u16::from_le_bytes([d[0], d[1]]));
+        assert!((s - 2.0 / 127.0).abs() < 0.001, "scale {s}");
+        assert_eq!(q[1], (-127i8) as u8); // -2 rides the clamp: 2 is the block amax
+        assert_eq!(q[3], 0);
+        for (i, v) in x.iter().enumerate() {
+            let back = (q[i] as i8) as f32 * s;
+            assert!((back - *v).abs() <= s / 2.0 + 1e-6, "{i}: {v} -> {back}");
+        }
+        assert_eq!(&d[2..], &[0, 0]); // the all-zero block keeps a zero scale
+        assert!(q[32..].iter().all(|&b| b == 0));
+    }
+
+    /// What the loader makes of a BF16, F16 or F32 tensor's bytes is what q8_0 makes of the same values.
+    #[test]
+    fn dense_weights_become_q8_0_however_they_are_stored() {
+        // 8 significant digits, so that BF16, F16 and F32 all hold them exactly; the third block is zero
+        let x: Vec<f32> = (0..96).map(|i| if i >= 64 { 0.0 } else { ((i * 37 % 255) as f32 - 127.0) / 256.0 }).collect();
+        let bf16: Vec<u8> = x.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect();
+        let f16: Vec<u8> = x.iter().flat_map(|v| gguf::f32_to_f16(*v).to_le_bytes()).collect();
+        let f32s: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let (q, d) = q8_0(&x);
+        for (ty, bytes) in [(gguf::BF16, bf16), (gguf::F16, f16), (gguf::F32, f32s)] {
+            for b in 0..3 {
+                let vals: [f32; 32] = std::array::from_fn(|i| dec_el(ty, &bytes, b * 32 + i));
+                assert_eq!(vals[..], x[b * 32..b * 32 + 32], "type {ty}, block {b}");
+                let (s, v) = q8_block(&vals);
+                assert_eq!(s.to_le_bytes(), d[b * 2..b * 2 + 2]);
+                assert_eq!(v.map(|x| x as u8), q[b * 32..b * 32 + 32]);
+            }
+        }
+    }
 }

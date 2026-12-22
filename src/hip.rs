@@ -108,8 +108,9 @@ fn hip_library_in(dir: &Path) -> Option<PathBuf> {
         .or_else(|| std::fs::read_dir(dir.join("lib")).ok()?.flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("libamdhip64.so"))))
 }
 
-/// (chip, NemoChonk's kernels, Qwen4's, probe kernels, Qwen4's for 4-bit files), one entry per chip build.rs compiled for.
-type Code = (&'static str, &'static [u8], &'static [u8], &'static [u8], &'static [u8]);
+/// (chip, NemoChonk's kernels, Qwen4's, probe kernels, Qwen4's for 4-bit files, Muse's, Qwen4's for files with NVFP4 experts), one entry per
+/// chip build.rs compiled for.
+type Code = (&'static str, &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8]);
 static CODES: &[Code] = include!(concat!(env!("OUT_DIR"), "/codes.rs"));
 
 pub struct Gpu { index: i32, pub name: String, pub chip: String, pub total: usize, pub integrated: bool, pub luid: u64 }
@@ -139,6 +140,8 @@ impl Gpu {
     pub fn nemochonk(&self) -> &'static [u8] { self.codes().unwrap().1 }
     pub fn qwen4(&self) -> &'static [u8] { self.codes().unwrap().2 }
     pub fn qwen4k(&self) -> &'static [u8] { self.codes().unwrap().4 }
+    pub fn muse(&self) -> &'static [u8] { self.codes().unwrap().5 }
+    pub fn qwen4n(&self) -> &'static [u8] { self.codes().unwrap().6 }
     pub fn probe(&self) -> &'static [u8] { self.codes().unwrap().3 }
 }
 /// The card to use: the wanted one, else the largest supported one, graphics inside a processor last.
@@ -270,6 +273,20 @@ impl Event {
     pub fn wait(&self) { ck(unsafe { (api().hipEventSynchronize)(self.0) }, "hipEventSynchronize"); }
 }
 
+/// An event that is recorded again and again while others still wait for it. On Linux several take turns, so that none is recorded again
+/// while it is pending and `record` does not have to wait; on Windows it is a single one.
+pub struct Relay { events: Vec<Event>, now: Cell<usize> }
+impl Relay {
+    const TURNS: usize = if cfg!(any(target_os = "linux", feature = "as-linux")) { 16 } else { 1 };
+    pub fn new() -> Relay { Relay { events: (0..Self::TURNS).map(|_| Event::new()).collect(), now: Cell::new(0) } }
+    pub fn record(&self, s: &Stream) {
+        self.now.set((self.now.get() + 1) % Self::TURNS);
+        s.record(self.events[self.now.get()]);
+    }
+    /// The one recorded last.
+    pub fn last(&self) -> Event { self.events[self.now.get()] }
+}
+
 impl Stream {
     pub fn new() -> Stream {
         let mut s = null_mut();
@@ -278,7 +295,26 @@ impl Stream {
     }
     pub fn sync(&self) { ck(unsafe { (api().hipStreamSynchronize)(self.0) }, "hipStreamSynchronize"); }
     /// Records `e`; on Windows this is also what hands the queued work to the GPU.
-    pub fn record(&self, e: Event) { ck(unsafe { (api().hipEventRecord)(e.0, self.0) }, "hipEventRecord"); }
+    pub fn record(&self, e: Event) {
+        // HIP 7.1 leaves re-recording a pending event undefined. Synchronizing a
+        // newly created event returns immediately.
+        #[cfg(any(target_os = "linux", feature = "as-linux"))]
+        e.wait();
+        ck(unsafe { (api().hipEventRecord)(e.0, self.0) }, "hipEventRecord");
+    }
+    /// Hands the queued work to the GPU, by recording an event nobody waits for: `e` on Windows. On Linux one of 32 markers, so that the
+    /// wait in `record` is for the marker of 32 calls ago and not for the one just queued.
+    pub fn hand_over(&self, e: Event) {
+        #[cfg(not(any(target_os = "linux", feature = "as-linux")))]
+        self.record(e);
+        #[cfg(any(target_os = "linux", feature = "as-linux"))]
+        {
+            static MARKS: OnceLock<[Event; 32]> = OnceLock::new();
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let _ = e;
+            self.record(MARKS.get_or_init(|| std::array::from_fn(|_| Event::new()))[NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 32]);
+        }
+    }
     pub fn wait_event(&self, e: Event) { ck(unsafe { (api().hipStreamWaitEvent)(self.0, e.0, 0) }, "hipStreamWaitEvent"); }
     pub fn copy_h2d(&self, dst: Ptr, src: *const u8, n: usize) { ck(unsafe { (api().hipMemcpyAsync)(dst as H, src as H, n, 1, self.0) }, "copy to GPU"); }
     pub fn copy_d2h(&self, dst: *mut u8, src: Ptr, n: usize) { ck(unsafe { (api().hipMemcpyAsync)(dst as H, src as H, n, 2, self.0) }, "copy from GPU"); }

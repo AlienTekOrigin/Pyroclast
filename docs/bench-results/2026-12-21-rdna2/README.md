@@ -32,3 +32,20 @@ memory bandwidth.
 ## Wanted
 
 Somebody with an RX 6000: `pyroclast probe` (needs no model), then `pyroclast check` and `pyroclast bench`.
+
+## Again on 22 December, with version 0.2.0 and Muse Glimmer
+
+After `main` was merged into this branch, the same RX 7900 XTX ran the RDNA 2 code (`--features as-rdna2`) with all three models:
+
+| | `check --at 60,3000 --n 12`, at 3,000 tokens | `same --at 3000 --n 120`, three temperatures |
+| --- | --- | --- |
+| NemoChonk | same best token 12 of 12, mean KL 0.000079 | 120 of 120 identical |
+| Qwen4, 4-bit | same best token 12 of 12, mean KL 0.0013 | 120 of 120 identical |
+| Muse Glimmer | same best token 12 of 12, mean KL below 0.000001 | 120 of 120 identical |
+
+`probe`, the unit tests and `server_test.py` with NemoChonk and Qwen4 pass. That script does not know Muse Glimmer; a chat, a tool call and a JSON answer were
+right with it. The kernels build for `gfx1030`, `gfx1031` and `gfx1032`, and those for `gfx1100` have the same instructions as on `main`.
+Muse Glimmer now also checks the replacement of the matrix units when it starts.
+
+**Muse Glimmer writes slowly with this code:** 65 to 83 tok/s with guesses and 18 without, on the RX 7900 XTX. It also needs a card with 24 GB, which in this generation
+only the Radeon PRO W6800 has. Still nothing here has run on a real RX 6000.

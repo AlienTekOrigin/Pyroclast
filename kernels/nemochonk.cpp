@@ -1109,9 +1109,10 @@ KERNEL WG(32) void p_dot_tiles(AttnArgs a) {
             for (int j = j0; j < j0 + 4; j += 2) { d += mmul(q[j], *(const Operand*)(k + j * 16), zero); d2 += mmul(q[j + 1], *(const Operand*)(k + j * 16 + 16), zero); }
             __asm__ volatile("" ::: "memory");             // the queries fill half of the registers: a few keys at a time
         }
-        if (i + r < all)
+        // Keep all lanes active for the final matrix product, including on partial tiles.
+        // Each row has TOPN entries, chunks are 64 keys, and a_soft ignores the padding.
 #pragma unroll
-            for (int e = 0; e < 8; ++e) out[fa_row(n, e) * TOPN + i + r] = (d[e] + d2[e]) * (1.0f / 16.0f);
+        for (int e = 0; e < 8; ++e) out[fa_row(n, e) * TOPN + i + r] = (d[e] + d2[e]) * (1.0f / 16.0f);
     }
 }
 // Softmax of one head's row, in place.

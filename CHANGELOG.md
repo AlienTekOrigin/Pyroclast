@@ -5,8 +5,8 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
 ## Unreleased
 
 - Qwen4 for PCs with 32 GB of RAM: if RAM is short, its word table for the layers (10.7 GiB in the 4-bit file, 20.3 in the 8-bit one) stays on the SSD, and only the
-  rows a token needs are read. The 4-bit file now starts with a 16 GB card, or less, and with a 20 GB card the longest chat grows from 16K to 421K tokens and
-  writing gets 31 to 36% faster. The text is the same, and nothing changes with enough RAM. `--table` decides otherwise, `table-test` checks it. Tried by
+  rows a token needs are read. With 25 GiB of RAM free, the 4-bit file
+  now starts with a card of 12, 16 or 20 GB, where it did not before. The text is the same, and nothing changes with enough RAM. `--table` decides otherwise, `table-test` checks it. Tried by
   limiting a bigger PC: [measurements](docs/bench-results/2026-12-22-table-on-ssd/README.md). Asked for by tanzim-vibecoder (#29).
 - The header of a model file is read past the Windows file cache. As long as the cache had something of the file, Windows did all other reads of it one by one.
 - New model: Muse Glimmer 1.5 30B (Q4_K_M), with its DFlash2 draft model, tools, JSON, thinking and pictures. It needs a card with 24 GB. Start it with

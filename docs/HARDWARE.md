@@ -106,20 +106,23 @@ These are three short rounds each, not the BetterBench runs. With 8 GB it only s
 ### Qwen4 with 32 GB of RAM
 
 10.7 GiB of the 4-bit file (20.3 GiB of the 8-bit one) are a table of which every token needs only 16 short rows. If RAM is short, Pyroclast leaves it on the
-drive and reads just these rows. The answers are the same. A PC with 32 GB, where Windows and other programs take 7 GB, was imitated with `--ram 25`, and
-smaller cards with `--card`, on an RX 7900 XTX with 8 threads and AVX2:
+drive and reads just these rows. The answers are the same. The table below imitates PCs with 32 GB of RAM on which Windows and other programs take 7, on an
+RX 7900 XTX limited with `--card`, with 8 threads and AVX2. Of the 25 GiB that are free, Pyroclast leaves 2 alone (`--ram 23`):
 
 | Card | File | Longest chat | Reads 8,000 tokens | Writes |
 | --- | --- | ---: | ---: | ---: |
-| 20 GB | 4-bit | 421,888 | 6,443 to 6,834 tok/s | 218 to 284 tok/s |
-| 16 GB | 4-bit | 241,664 | 6,548 to 6,899 tok/s | 150 to 219 tok/s |
-| 12 GB | 4-bit | 143,360 | 6,517 to 6,792 tok/s | 107 to 173 tok/s |
-| 8 GB, with `--reserve 2` | 4-bit | 45,056 | 5,007 to 5,399 tok/s | 83 to 132 tok/s |
-| 24 GB | 8-bit | 106,496 | 6,360 to 6,591 tok/s | 122 to 168 tok/s |
+| 20 GB | 4-bit | 335,872 | 6,523 to 6,893 tok/s | 239 to 281 tok/s |
+| 16 GB | 4-bit | 151,552 | 6,599 to 6,877 tok/s | 138 to 213 tok/s |
+| 12 GB | 4-bit | 73,728 | 5,523 to 5,994 tok/s | 107 to 145 tok/s |
+| 24 GB | 8-bit | 36,864 | 5,725 to 6,326 tok/s | 122 to 150 tok/s |
 
 - **A real smaller card is slower in itself**, and nobody has reported a real PC with 32 GB yet. Two short rounds each.
+- **Every GiB counts.** The longest chat depends on what else runs: with 2 GiB more for Pyroclast it is 241,664 tokens on the 16 GB card. An 8 GB card does not start
+  with 23 GiB, only with 25.
+- **Leave Windows' page file on automatic.** Windows sets aside room for about 30 GiB while Pyroclast runs, graphics memory included, though the page file is hardly used.
 - **It needs an SSD**, best an NVMe one: a prompt of 8,000 tokens takes about 80,000 small reads. The test PC's WD SN850X does about 700,000 per second. On a hard disk
   Pyroclast does not try.
+- **Against Avalon** on an imitated 12 GB card: [reads 1.2 to 10 times as fast, writes about 10% faster](bench-results/2026-12-22-table-on-ssd/README.md#against-avalon-with-12-gb-and-32-gb).
 - NemoChonk does not fit into 32 GB: its experts alone take 46 GiB.
 
 [All runs, and how it works](bench-results/2026-12-22-table-on-ssd/README.md).

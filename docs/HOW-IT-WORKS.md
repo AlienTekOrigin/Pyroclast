@@ -21,6 +21,10 @@ graphics memory that is about a third of NemoChonk's 14,336 experts, about half 
 
 5. **Pictures.** A separate network (30 layers for NemoChonk, 27 for Qwen4, 50 for Muse Glimmer) turns a picture into tokens. It borrows graphics memory only while it works.
 
+Qwen4's n-gram table (`per_layer_token_embd.weight`) also lives in page-locked RAM, like the experts.
+A table supplied with `--ple` uses its own decoder: the build's existing kernel for the native type, or the separate Q8_0 or BF16 kernel selected at startup.
+The table bytes stay in RAM while the GPU fetches the rows each token needs.
+
 ## Muse Glimmer: all on the graphics card
 
 Muse Glimmer is a *dense* model: every token uses all 30 billion parameters, so there are no experts to spread out. It lies in graphics memory as a whole, and

@@ -2762,3 +2762,38 @@ KERNEL WG(256) void v_put(VPutArgs a) {
         for (int s = 0; s < STREAMS; ++s) a.st[(i64)t * WIDE + s * H + i * 256 + l] = v;
     }
 }
+
+// ================================================================ separate n-gram tables: Q8_0 and BF16
+// Same rows and hashes as ple_row, with their own constants and literal block sizes so the existing kernels stay unchanged.
+template <class F> DEV void ple_row_q8(const PleRowArgs& a) {
+    static const __attribute__((device)) u32 size[16] = {10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189, 10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339};
+    static const __attribute__((device)) u32 from[16] = {0, 10000019, 20000098, 30000201, 40000322, 50000461, 60000602, 70000771, 80000960, 90001183, 100001412, 110001659, 120001912, 130002173, 140002444, 150002747};
+    const int g = gid(), t = gidy(), lane = tid(), p = a.pos + t;
+    const u32 t0 = a.past[p], t1 = p >= 1 ? a.past[p - 1] : EOT, t2 = t1 != EOT && p >= 2 ? a.past[p - 2] : EOT;
+    u64 m = (u64)t0 * 23703573157769ull ^ (u64)t1 * 20109073645365ull;
+    if (g >= 8) m ^= (u64)t2 * 8052911324071ull;
+    const u64 row = m % size[g] + from[g];
+    const u8* blk = a.table + (row * 4 + (lane >> 3)) * 34;
+    const f32 sc = (f32)*(const f16*)blk;
+    F* y = (F*)a.y + (i64)t * H + g * 128 + lane * 4;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) y[i] = (F)((f32)(i32)(i8)blk[2 + (lane & 7) * 4 + i] * sc);
+}
+KERNEL WG(32) void d_ple_rows_q8(PleRowArgs a) { ple_row_q8<f32>(a); }
+KERNEL WG(32) void p_ple_rows_q8(PleRowArgs a) { ple_row_q8<f16>(a); }
+
+template <class F> DEV void ple_row_bf16(const PleRowArgs& a) {
+    static const __attribute__((device)) u32 size[16] = {10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189, 10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339};
+    static const __attribute__((device)) u32 from[16] = {0, 10000019, 20000098, 30000201, 40000322, 50000461, 60000602, 70000771, 80000960, 90001183, 100001412, 110001659, 120001912, 130002173, 140002444, 150002747};
+    const int g = gid(), t = gidy(), lane = tid(), p = a.pos + t;
+    const u32 t0 = a.past[p], t1 = p >= 1 ? a.past[p - 1] : EOT, t2 = t1 != EOT && p >= 2 ? a.past[p - 2] : EOT;
+    u64 m = (u64)t0 * 23703573157769ull ^ (u64)t1 * 20109073645365ull;
+    if (g >= 8) m ^= (u64)t2 * 8052911324071ull;
+    const u64 row = m % size[g] + from[g];
+    const u16* src = (const u16*)(a.table + row * 256);
+    F* y = (F*)a.y + (i64)t * H + g * 128 + lane * 4;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) y[i] = (F)as_f32((u32)src[lane * 4 + i] << 16);
+}
+KERNEL WG(32) void d_ple_rows_bf16(PleRowArgs a) { ple_row_bf16<f32>(a); }
+KERNEL WG(32) void p_ple_rows_bf16(PleRowArgs a) { ple_row_bf16<f16>(a); }

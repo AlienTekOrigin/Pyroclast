@@ -35,6 +35,11 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
 - Qwen4: `--kv int8`, `--kv nvfp4` and `--kv q4_0` keep the context's keys and values in 8 or 4 bits instead of 16, so 1.7 or 2.6 times as many
   tokens fit on the card. This is not exact, and the first setting that gives up precision: only when asked for, and said at the start. With
   `int8` prompts are read as fast as before, in 4 bits 2 to 7% slower. `kv-test` and `attn-test --kv` check the kernels. By D4rkTT (#22).
+- Qwen4: `--ple FILE` supplies a separate n-gram table (`per_layer_token_embd.weight`) for a backbone that lacks one, or replaces an existing table.
+  The native table type plus `Q8_0` and `BF16` are accepted, with separate kernels for the two swapped formats.
+  The table lives in page-locked RAM (10.73 to 38.15 GiB depending on the format).
+  `ple-test` checks the new kernels.
+  Any filename or extension works; no rename is needed.
 
 ## 0.2.0 - 2026-12-21
 

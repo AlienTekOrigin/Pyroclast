@@ -44,10 +44,12 @@ pub enum Mixer { Gdn(Gdn), Attn(Attn) }
 pub struct Moe { pub router: Mat, pub gate: Ptr, pub s1: Mat, pub s2: Mat, /// index into kq::KINDS
     pub kind: i32 }
 pub struct Block { pub amix: Mix, pub mixer: Mixer, pub fmix: Mix, pub moe: Moe }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PleKind { #[default] Native, Q8, Bf16 }
 #[derive(Clone, Copy, Default)]
 pub struct Ple { pub kv: Mat, pub nk: Ptr, pub nq: Ptr, pub nc: Ptr, pub conv: Ptr, /// the n-gram table, as the GPU addresses it
     pub table: Ptr, /// what an FP8 table's values are multiplied by
-    pub scale: f32 }
+    pub scale: f32, pub kind: PleKind }
 
 pub struct Model {
     pub blocks: Vec<Block>,
@@ -92,6 +94,17 @@ impl Model {
 
 fn slot(four: bool, nv: bool) -> usize { if nv { nv::SLOT } else if four { kq::SLOT } else { experts::SLOT } }
 fn is_k(t: &Tensor) -> bool { matches!(t.ty, gguf::Q4_K | gguf::Q5_K | gguf::Q6_K) }
+/// Accepted table types: the build's native one plus Q8_0 and BF16.
+fn ple_ty_ok(ty: u32, four: bool, nv: bool) -> Result<PleKind, String> {
+    let (native, name) = if nv { (gguf::F8, "F8") } else if four { (gguf::IQ4_NL, "IQ4_NL") } else { (gguf::Q8_0, "Q8_0") };
+    if ty == native { return Ok(PleKind::Native); }
+    if ty == gguf::Q8_0 { return Ok(PleKind::Q8); }
+    if ty == gguf::BF16 { return Ok(PleKind::Bf16); }
+    let mut allowed = vec![name];
+    if native != gguf::Q8_0 { allowed.push("Q8_0"); }
+    allowed.push("BF16");
+    Err(format!("per_layer_token_embd.weight: type {ty} is not supported; allowed types: {}", allowed.join(", ")))
+}
 /// Values of a tensor in a K format as Q8_0 blocks: rounds, so only for the draft head, whose guesses are all checked.
 fn as_q8(t: &Tensor, d: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(d.len() * 2);
@@ -414,6 +427,9 @@ impl Model {
         }
         let nv = g.tensor("blk.0.ffn_gate_exps.weight")?.ty == gguf::NVFP4;
         let four = !nv && g.tensor("blk.0.ffn_gate_exps.weight")?.ty != gguf::Q8_0;
+        let table_t = g.tensor("per_layer_token_embd.weight")?;
+        let ple_kind = ple_ty_ok(table_t.ty, four, nv)?;
+        if table_t.dims != [128, PLE_ROWS] { return Err(format!("per_layer_token_embd.weight: expected 128 x {PLE_ROWS}, found {:?}", table_t.dims)); }
         let mut l = Loader { g, jobs: vec![], v: Vram::new(), s: Stream::new(), halves: 0, exact: true, four, nv, kinds: vec![] };
         let mut blocks = vec![];
         for b in 0..BLOCKS {
@@ -444,9 +460,9 @@ impl Model {
         let n = |s: &str| format!("blk.1.{s}.weight");
         let mut ple = Ple {
             kv: l.half(&[(n("ple_key"), WIDE, Order::Plain), (n("ple_value"), H, Order::Plain)], H)?, nk: l.floats(&n("ple_norm_key"), WIDE)?, nq: l.floats(&n("ple_norm_query"), WIDE)?, nc: l.floats(&n("ple_norm_conv"), WIDE)?,
-            conv: l.floats(&n("ple_conv1d"), 4 * WIDE)?, table: 0, scale: 0.0,
+            conv: l.floats(&n("ple_conv1d"), 4 * WIDE)?, table: 0, scale: 0.0, kind: ple_kind,
         };
-        if nv { ple.scale = *g.floats("per_layer_token_embd.scale")?.first().ok_or("per_layer_token_embd.scale is empty")?; }
+        if nv && ple_kind == PleKind::Native { ple.scale = *g.floats("per_layer_token_embd.scale")?.first().ok_or("per_layer_token_embd.scale is empty")?; }
         let mut head_mix = l.mix("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", false)?;
         let head = if g.tensor("output.weight")?.ty == gguf::Q6_K && g.tensor("output.weight")?.dims == [H, VOCAB] {
             let w = l.v.get(kq::size(gguf::Q6_K, H * VOCAB));
@@ -457,14 +473,13 @@ impl Model {
         let rot: Vec<f32> = (0..1024).flat_map(turn).chain((0..1024).flat_map(|p| turn(p * 1024))).collect();
         let rot = l.dev(&rot);
         let block = if four { 18 } else { 34 };
-        for (name, k, n, step, to) in [("token_embd.weight", H, VOCAB, 4096, 1), ("per_layer_token_embd.weight", 128, PLE_ROWS, 65536, 2)] {
-            let t = g.tensor(name)?;
-            let ty = if nv && to == 2 { gguf::F8 } else if four { gguf::IQ4_NL } else { gguf::Q8_0 };
-            if t.ty != ty || t.dims != [k, n] { return Err(format!("{name}: expected type {ty}, {k} x {n}, found type {} {:?}", t.ty, t.dims)); }
-            for from in (0..n).step_by(step) { l.jobs.push(Job::Table { name, from, rows: step.min(n - from), to }); }
-        }
+        let t = g.tensor("token_embd.weight")?;
+        let embed_ty = if four { gguf::IQ4_NL } else { gguf::Q8_0 };
+        if t.ty != embed_ty || t.dims != [H, VOCAB] { return Err(format!("token_embd.weight: expected type {embed_ty}, {H} x {VOCAB}, found type {} {:?}", t.ty, t.dims)); }
+        for from in (0..VOCAB).step_by(4096) { l.jobs.push(Job::Table { name: "token_embd.weight", from, rows: 4096.min(VOCAB - from), to: 1 }); }
+        for from in (0..PLE_ROWS).step_by(65536) { l.jobs.push(Job::Table { name: "per_layer_token_embd.weight", from, rows: 65536.min(PLE_ROWS - from), to: 2 }); }
         let t = std::time::Instant::now();
-        let (n, table) = ((VOCAB * H / 32 * block).next_multiple_of(4096), (if nv { PLE_ROWS * 128 } else { PLE_ROWS * 128 / 32 * block }).next_multiple_of(4096));
+        let (n, table) = ((VOCAB * H / 32 * block).next_multiple_of(4096), table_t.bytes_of(table_t.count()).next_multiple_of(4096));
         let (embed, embed_dev) = gpu_host(n)?;
         let (grams, grams_dev) = gpu_host(table)?;
         mem::told(n + table, 0, t);
@@ -561,6 +576,33 @@ impl Loader<'_> {
             return Ok(to);
         }
         self.half(&[(gate.into(), M, Order::Pair(0)), (up.into(), M, Order::Pair(1))], H)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ple_types_by_build() {
+        for (four, nv, native, native_kind) in [(true, false, gguf::IQ4_NL, PleKind::Native), (false, false, gguf::Q8_0, PleKind::Native), (false, true, gguf::F8, PleKind::Native)] {
+            assert_eq!(ple_ty_ok(native, four, nv).unwrap(), native_kind);
+            assert_eq!(ple_ty_ok(gguf::Q8_0, four, nv).unwrap(), if native == gguf::Q8_0 { PleKind::Native } else { PleKind::Q8 });
+            assert_eq!(ple_ty_ok(gguf::BF16, four, nv).unwrap(), PleKind::Bf16);
+            for bad in [7u32, gguf::F16, gguf::F32, gguf::Q4_K, gguf::NVFP4] {
+                let e = ple_ty_ok(bad, four, nv).unwrap_err();
+                assert!(e.contains("allowed types") && e.contains("Q8_0") && e.contains("BF16"), "{e}");
+            }
+        }
+    }
+
+    #[test]
+    fn ple_table_bytes() {
+        let t = |ty| gguf::Tensor { name: "per_layer_token_embd.weight".into(), ty, dims: vec![128, PLE_ROWS], file: 0, off: 0 };
+        let row = |ty| t(ty).bytes_of(128);
+        assert_eq!((row(gguf::F8), row(gguf::IQ4_NL), row(gguf::Q8_0), row(gguf::BF16)), (128, 72, 136, 256));
+        let total = |ty| { let t = t(ty); t.bytes_of(t.count()) };
+        assert_eq!((total(gguf::F8), total(gguf::IQ4_NL), total(gguf::Q8_0), total(gguf::BF16)), (20_480_458_752, 11_520_258_048, 21_760_487_424, 40_960_917_504));
     }
 }
 

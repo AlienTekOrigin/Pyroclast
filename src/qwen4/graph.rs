@@ -70,7 +70,7 @@ const STATE: usize = PAST + 9 * WIDE * 4;
 
 kernels! {
     d_table d_token d_copy d_flag s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit b_hist b_pick b_count b_emit
-    d_enter p_enter d_enter_moe p_enter_moe d_embed d_ple_rows p_ple_rows d_ple p_ple p_ple_conv d_gdn p_conv p_gdn_prep p_gdn p_gdn_blocks p_gdn_scan p_gdn_norm
+    d_enter p_enter d_enter_moe p_enter_moe d_embed d_ple_rows p_ple_rows d_ple_rows_q8 p_ple_rows_q8 d_ple_rows_bf16 p_ple_rows_bf16 d_ple p_ple p_ple_conv d_gdn p_conv p_gdn_prep p_gdn p_gdn_blocks p_gdn_scan p_gdn_norm
     d_route d_ffn1 p_mul_q8 p_low1 p_lowh1 p_low2 p_mul p_mix p_router p_route p_shared1 p_expert1 p_expert2
     d_attn_prep p_attn_prep p_idx_score a_list d_choose a_dot a_soft a_val d_attn_sum p_attn_sum p_flash p_flash_list p_flash_sum p_attn_exact
     p_mix_q8 m_join m_join_many m_cast m_prep m_prep_many m_sum m_pick d_stamp v_put
@@ -335,6 +335,109 @@ pub fn kv_test(t: usize) -> Result<(), String> {
     for p in [dx, dxh, dw, drot, dq, diq] { hip::free(p); }
     if failed { return Err("kv-test: FAIL".into()); }
     println!("kv-test: PASS");
+    Ok(())
+}
+
+/// `pyroclast ple-test`: Q8_0 and BF16 n-gram rows decoded by their own kernels, against a Rust reference and the old Q8
+/// kernel. A small table covers the group-0 rows this test hashes to; launches use one group, as the other groups address
+/// the table's later ranges.
+pub fn ple_test() -> Result<(), String> {
+    use crate::gguf::{f16_to_f32, f32_to_f16};
+    const ROWS: usize = 39;
+    let module = Module::load(code())?;
+    let mut q8 = vec![0u8; ROWS * 136];
+    for row in 0..ROWS {
+        for blk in 0..4 {
+            let at = row * 136 + blk * 34;
+            let scale = 0.002f32 * (1 + ((row * 7 + blk * 5) % 19)) as f32;
+            q8[at..at + 2].copy_from_slice(&f32_to_f16(scale).to_le_bytes());
+            for i in 0..32 {
+                let v = ((row * 37 + blk * 19 + i * 11) % 251) as i32 - 125;
+                q8[at + 2 + i] = v as i8 as u8;
+            }
+        }
+    }
+    let mut bf = vec![0u8; ROWS * 256];
+    for row in 0..ROWS {
+        for i in 0..128 {
+            let x = ((row * 29 + i * 17) % 200) as f32 / 23.0 - 4.0 + (i % 7) as f32 * 0.125;
+            let b = (x.to_bits() >> 16) as u16;
+            bf[row * 256 + i * 2..row * 256 + i * 2 + 2].copy_from_slice(&b.to_le_bytes());
+        }
+    }
+    let q8_ref = |row: usize| -> Vec<f32> {
+        (0..128).map(|i| {
+            let at = row * 136 + i / 32 * 34;
+            let sc = f16_to_f32(u16::from_le_bytes([q8[at], q8[at + 1]]));
+            q8[at + 2 + i % 32] as i8 as f32 * sc
+        }).collect()
+    };
+    let bf_ref = |row: usize| -> Vec<f32> {
+        (0..128).map(|i| {
+            let at = row * 256 + i * 2;
+            let b = u16::from_le_bytes([bf[at], bf[at + 1]]);
+            f32::from_bits((b as u32) << 16)
+        }).collect()
+    };
+    let s = Stream::new();
+    let up = |v: &[u8]| -> Ptr { let p = hip::malloc(v.len()); s.copy_h2d(p, v.as_ptr(), v.len()); p };
+    let (dq8, dbf) = (up(&q8), up(&bf));
+    let dpast = hip::malloc(8);
+    let (dyf, dyh) = (hip::malloc(128 * 4), hip::malloc(128 * 2));
+    let read = |p: Ptr, n: usize| -> Vec<u8> { let mut v = vec![0u8; n]; s.copy_d2h(v.as_mut_ptr(), p, n); s.sync(); v };
+    let f32s = |v: Vec<u8>| -> Vec<f32> { v.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect() };
+    let u16s = |v: Vec<u8>| -> Vec<u16> { v.chunks_exact(2).map(|c| u16::from_le_bytes(c.try_into().unwrap())).collect() };
+    let check_f32 = |what: &str, row: usize, got: &[f32], want: &[f32]| -> Result<(), String> {
+        if got.len() != want.len() { return Err(format!("ple-test: {what} row {row}: {} values, expected {}", got.len(), want.len())); }
+        for (i, (&a, &b)) in got.iter().zip(want).enumerate() {
+            if a.to_bits() != b.to_bits() { return Err(format!("ple-test: {what} row {row} value {i}: got {a:?}, want {b:?}")); }
+        }
+        Ok(())
+    };
+    let check_f16 = |what: &str, row: usize, got: &[u16], want: &[u16]| -> Result<(), String> {
+        if got.len() != want.len() { return Err(format!("ple-test: {what} row {row}: {} values, expected {}", got.len(), want.len())); }
+        for (i, (&a, &b)) in got.iter().zip(want).enumerate() {
+            if a != b { return Err(format!("ple-test: {what} row {row} value {i}: got {:#06x}, want {:#06x}", a, b)); }
+        }
+        Ok(())
+    };
+    let row_of = |t0: u32, t1: u32| -> usize { (((t0 as u64).wrapping_mul(23703573157769) ^ (t1 as u64).wrapping_mul(20109073645365)) % 10000019) as usize };
+    let old_d = module.get("d_ple_rows");
+    let old_p = module.get("p_ple_rows");
+    for &(t0, t1, row) in &[(0u32, 0u32, 0usize), (0, 63784, 19), (0, 127568, 38)] {
+        if row_of(t0, t1) != row { return Err(format!("ple-test: test row mismatch for {t0}, {t1}")); }
+        let past = [t1, t0];
+        s.copy_h2d(dpast, past.as_ptr() as _, 8);
+        s.sync();
+        let (qwant, bwant) = (q8_ref(row), bf_ref(row));
+        let qh_want: Vec<u16> = qwant.iter().map(|&v| f32_to_f16(v)).collect();
+        let bh_want: Vec<u16> = bwant.iter().map(|&v| f32_to_f16(v)).collect();
+
+        let a = PleRow { table: dq8, past: dpast, y: dyf, pos: 1, scale: 0.0 };
+        s.launch(module.get("d_ple_rows_q8"), (1, 1), 32, &a);
+        let qgot = f32s(read(dyf, 128 * 4));
+        check_f32("d_ple_rows_q8", row, &qgot, &qwant)?;
+        s.launch(module.get("p_ple_rows_q8"), (1, 1), 32, &PleRow { y: dyh, ..a });
+        let qgoth = u16s(read(dyh, 128 * 2));
+        check_f16("p_ple_rows_q8", row, &qgoth, &qh_want)?;
+        s.launch(old_d, (1, 1), 32, &a);
+        let oldf = f32s(read(dyf, 128 * 4));
+        check_f32("d_ple_rows (Q8_0)", row, &oldf, &qwant)?;
+        if oldf.iter().zip(&qgot).any(|(a, b)| a.to_bits() != b.to_bits()) { return Err(format!("ple-test: d_ple_rows and d_ple_rows_q8 differ at row {row}")); }
+        s.launch(old_p, (1, 1), 32, &PleRow { y: dyh, ..a });
+        let oldh = u16s(read(dyh, 128 * 2));
+        check_f16("p_ple_rows (Q8_0)", row, &oldh, &qh_want)?;
+        if oldh != qgoth { return Err(format!("ple-test: p_ple_rows and p_ple_rows_q8 differ at row {row}")); }
+
+        let a = PleRow { table: dbf, past: dpast, y: dyf, pos: 1, scale: 0.0 };
+        s.launch(module.get("d_ple_rows_bf16"), (1, 1), 32, &a);
+        check_f32("d_ple_rows_bf16", row, &f32s(read(dyf, 128 * 4)), &bwant)?;
+        s.launch(module.get("p_ple_rows_bf16"), (1, 1), 32, &PleRow { y: dyh, ..a });
+        check_f16("p_ple_rows_bf16", row, &u16s(read(dyh, 128 * 2)), &bh_want)?;
+        println!("  group 0 row {row}: Q8_0 and BF16 match the Rust reference; Q8_0 matches the existing kernel");
+    }
+    for p in [dq8, dbf, dpast, dyf, dyh] { hip::free(p); }
+    println!("ple-test: PASS");
     Ok(())
 }
 
@@ -927,6 +1030,13 @@ impl Engine {
         BEST * 4 + 3
     }
     fn ple_args(&self, n: usize) -> PleA { let x = &self.m.ple; PleA { st: self.sc.st, kv: self.sc.proj, nk: x.nk, nq: x.nq, nc: x.nc, conv: x.conv, n: self.sc.part, from: 0, to: 0, t: n as i32, off: 0, eps: self.m.eps } }
+    fn ple_rows(&self) -> (Kernel, Kernel) {
+        match self.m.ple.kind {
+            PleKind::Native => (self.k.d_ple_rows, self.k.p_ple_rows),
+            PleKind::Q8 => (self.k.d_ple_rows_q8, self.k.p_ple_rows_q8),
+            PleKind::Bf16 => (self.k.d_ple_rows_bf16, self.k.p_ple_rows_bf16),
+        }
+    }
 
     /// Where a pass leaves what the draft head wants to see of the model: the four streams after the last block.
     fn for_draft(&self) -> Ptr { self.sc.st }
@@ -935,6 +1045,7 @@ impl Engine {
         let m = self.m.clone();
         let (k, kt, s, sc) = (self.k, self.kt, self.main, &self.sc);
         let (step, eps, i, tn) = (self.step, m.eps, n - 1, n as u32);
+        let (d_ple_rows, _) = self.ple_rows();
         s.launch(k.d_embed, (tn, 1), 64, &Embed { table: m.embed_dev, ids, st: sc.st, past: sc.past + (pos * 4) as Ptr });
         self.enter(k.d_enter, 0, n, Some(&m.blocks[0].amix), EnterA::default());
         let mut gi = 0;
@@ -970,7 +1081,7 @@ impl Engine {
             let next = m.blocks.get(b + 1).map_or(&m.head_mix, |x| &x.amix);
             if b == 0 {
                 self.enter(k.d_enter_moe, 0, n, None, e);
-                s.launch(k.d_ple_rows, (16, tn), 32, &PleRow { table: m.ple.table, past: sc.past, y: sc.emb, pos: pos as i32, scale: m.ple.scale });
+                s.launch(d_ple_rows, (16, tn), 32, &PleRow { table: m.ple.table, past: sc.past, y: sc.emb, pos: pos as i32, scale: m.ple.scale });
                 self.gemv(&m.ple.kv, sc.emb, sc.proj, n);
                 s.launch(k.d_ple, (4, 1), 256, &PleStep { p: self.ple_args(n), st: self.state, off: PAST as u64, ring: self.ring as i32 });
                 self.enter(k.d_enter, 0, n, Some(next), EnterA::default());
@@ -1159,6 +1270,7 @@ impl Engine {
     fn chunk(&mut self, ids: &[u32]) {
         let m = self.m.clone();
         let (t, pos, k, s, eps) = (ids.len(), self.tokens.len(), self.k, self.main, m.eps);
+        let (_, p_ple_rows) = self.ple_rows();
         for (i, &id) in ids.iter().enumerate() { unsafe { *self.h_ids.add(i) = word(id) }; }
         s.launch(k.d_embed, (t as u32, 1), 64, &Embed { table: m.embed_dev, ids: p(self.h_ids), st: self.sc.st, past: self.sc.past + (pos * 4) as Ptr });
         self.place_pictures(pos, t);
@@ -1174,7 +1286,7 @@ impl Engine {
             for (j, &(o, n)) in subs.iter().enumerate() {
                 let (from, to) = (self.state[(ring0 + j) % RING], self.state[(ring0 + j + 1) % RING]);
                 if b == 1 {
-                    s.launch(k.p_ple_rows, (16, n as u32), 32, &PleRow { table: m.ple.table, past: sc.past, y: sc.emb, pos: (pos + o) as i32, scale: m.ple.scale });
+                    s.launch(p_ple_rows, (16, n as u32), 32, &PleRow { table: m.ple.table, past: sc.past, y: sc.emb, pos: (pos + o) as i32, scale: m.ple.scale });
                     self.gemm(&m.ple.kv, sc.emb, sc.proj, n, WIDE + H);
                     let a = PleA { st: sc.st + (o * WIDE * 4) as Ptr, from: from + PAST as Ptr, to: to + PAST as Ptr, ..self.ple_args(n) };
                     s.launch(k.p_ple, (4, n as u32), 256, &a);
@@ -1272,6 +1384,7 @@ impl Engine {
     fn profile_decode(&mut self) {
         let m = self.m.clone();
         let (k, kt, lk, s, sc, eps) = (self.k, self.kt, self.look(), self.main, &self.sc, m.eps);
+        let (d_ple_rows, _) = self.ple_rows();
         let (b0, b3) = (&m.blocks[0], &m.blocks[3]);
         let (Mixer::Gdn(g), Mixer::Attn(a), q) = (&b0.mixer, &b3.mixer, &b0.moe) else { unreachable!() };
         let mut route = [0u32; 25];
@@ -1302,7 +1415,7 @@ impl Engine {
         t("experts 1", 40, m.experts_bytes(0).0, &|| s.launch(k.d_ffn1, (128, 1), 256, &f));
         t("experts 2, shared expert 2", 40, m.experts_bytes(0).1 + q.s2.bytes(), &|| s.launch(kt.d_ffn2[0], (32 + 256, 1), 128, &f));
         t("enter after experts", 40, 0, &|| self.enter(k.d_enter_moe, 0, 1, Some(&b0.fmix), EnterA { u: sc.us, route: sc.route, part: sc.part, ..e0 }));
-        t("n-grams, rows from RAM", 1, 0, &|| s.launch(k.d_ple_rows, (16, 1), 32, &PleRow { table: m.ple.table, past: sc.past, y: sc.emb, pos: 2, scale: m.ple.scale }));
+        t("n-grams, rows from RAM", 1, 0, &|| s.launch(d_ple_rows, (16, 1), 32, &PleRow { table: m.ple.table, past: sc.past, y: sc.emb, pos: 2, scale: m.ple.scale }));
         t("n-grams, key and value", 1, m.ple.kv.bytes(), &|| self.gemv(&m.ple.kv, sc.emb, sc.proj, 1));
         t("n-grams, gate, convolution", 1, 0, &|| s.launch(k.d_ple, (4, 1), 256, &PleStep { p: self.ple_args(1), st: self.state, off: PAST as u64, ring: 0 }));
         t("attention, projection", 10, a.proj.bytes() + a.idx.bytes(), &|| self.heads(a, 1));

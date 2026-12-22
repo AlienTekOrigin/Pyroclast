@@ -7,10 +7,12 @@
 //   2 bytes per block: scale and low, or the two scales
 //   4 bytes per 256 weights of a row, row by row: the two f16
 //   the upper bits of q, 4 bytes per block and bit: weight i has bit 8 * (i % 4) + i % 16 / 4 + i / 16 * 4
+// IQ4_XS, which files with experts in i-quants have beside these, lies the same way: a weight is scale * NL[q], q has 4 bits, the
+// scale of 32 weights is a whole number of 6 bits minus 32 (the first of the 2 bytes) times the one f16 of their 256.
 use super::experts::{glu, pair_row, H, M, PIECES};
 use super::{avx2, avx512};
 use crate::cpu::wide;
-use crate::gguf::{f16_to_f32, Q4_K, Q5_K, Q6_K};
+use crate::gguf::{f16_to_f32, IQ4_XS, Q4_K, Q5_K, Q6_K};
 
 /// Where the parts of a matrix of `n` weights begin (after the low bits, at 0), and its size.
 pub const fn sc_at(n: usize) -> usize { n / 2 }
@@ -34,9 +36,19 @@ pub const SLOT: usize = used(3);
 
 /// 256 weights as the file has them: q, {scale, low} of every 32 (or the 16 scales), the two f16.
 pub struct Block { pub q: [u8; 256], pub sc: [[u8; 2]; 8], pub sup: [u8; 4] }
-pub fn bytes(ty: u32) -> usize { match ty { Q4_K => 144, Q5_K => 176, Q6_K => 210, _ => unreachable!() } }
+pub fn bytes(ty: u32) -> usize { match ty { Q4_K => 144, Q5_K => 176, Q6_K => 210, IQ4_XS => 136, _ => unreachable!() } }
+/// The whole numbers that the 4 bits of IQ4_XS and IQ4_NL stand for.
+pub const NL: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
 pub fn read(ty: u32, b: &[u8]) -> Block {
     let mut r = Block { q: [0; 256], sc: [[0; 2]; 8], sup: [0; 4] };
+    if ty == IQ4_XS {
+        // the f16, two more bits of every scale, the lower four of each, then q
+        r.sup[..2].copy_from_slice(&b[..2]);
+        let high = u16::from_le_bytes([b[2], b[3]]);
+        for c in 0..8 { r.sc[c][0] = b[4 + c / 2] >> (c % 2 * 4) & 15 | ((high >> (2 * c) & 3) as u8) << 4; }
+        for i in 0..256 { r.q[i] = b[8 + i / 32 * 16 + i % 16] >> (i % 32 / 16 * 4) & 15; }
+        return r;
+    }
     if ty == Q6_K {
         for i in 0..256 {
             let (part, l) = (i / 128, i % 128);
@@ -67,6 +79,7 @@ pub fn values(ty: u32, b: &[u8]) -> Vec<f32> {
     let k = read(ty, b);
     let half = |i: usize| f16_to_f32(u16::from_le_bytes([k.sup[i], k.sup[i + 1]]));
     let (d, l) = (half(0), if ty == Q6_K { 0.0 } else { half(2) });
+    if ty == IQ4_XS { return (0..256).map(|i| d * (k.sc[i / 32][0] as i32 - 32) as f32 * NL[k.q[i] as usize] as f32).collect(); }
     (0..256).map(|i| if ty == Q6_K { d * k.sc[i / 32][i / 16 % 2] as i8 as f32 * (k.q[i] as f32 - 32.0) } else { d * k.sc[i / 32][0] as f32 * k.q[i] as f32 - l * k.sc[i / 32][1] as f32 }).collect()
 }
 /// Puts block `c` / 8 of matrix row `q` in its place. `at(c)`: the number of the row's block of 32 weights `c`.

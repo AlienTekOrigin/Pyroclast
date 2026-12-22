@@ -30,7 +30,16 @@ DEV int pair_row(int up, int r) { return (r >> 5) * 64 + up * 32 + (r & 31); }
 #define X1S (X1 / 16u)
 #define X2 (2048u * 512u)
 #define X2S (X2 / 16u)
-#ifdef K4
+#ifdef IQ
+// Files whose experts are i-quants of 2 to 3 bits (GSQ-RCO; build.rs compiles this file a fourth time): gate and up, then down, both
+// as iq_bytes in gemv.h reads them, whatever the file's formats were. `kind` says how their indices are to be read: kind % 3 for
+// gate and up, kind / 3 for down. The shared experts are 8 bits, their scales right behind the weights.
+DEV constexpr u32 iq_size(u32 n) { return n / 4 + n / 8 + n / 16 + n / 64; }
+#define IQ_DOWN iq_size(X1)
+#define SLOT_BYTES (iq_size(X1) + iq_size(X2))
+static constexpr int SHARED = Q8;
+DEV const u8* shared_scales(const u8* w, i64 rows, i64 k) { return w + rows * k; }
+#elif defined(K4)
 // 4-bit files (build.rs compiles this file twice): down first, then gate and up, in the same tiles but in the K formats: gate and
 // up 4 bits or (kind & 1) 5, down 5 bits or (kind & 2) 6. The shared experts are 8 bits, their scales right behind the weights.
 DEV constexpr u32 kq_size(u32 bits, u32 n) { return n / 2 + n / 16 + n / 64 + n / 8 * (bits - 4); }
@@ -72,7 +81,7 @@ DEV void mulv(const f32* x, int stride, At at, Fin fin) {
             xr[t][i * 4] = v.x; xr[t][i * 4 + 1] = v.y; xr[t][i * 4 + 2] = v.z; xr[t][i * 4 + 3] = v.w;
         }
     f32 xsum[T][2];
-    if constexpr (FMT == K6)
+    if constexpr (FMT == K6 || FMT == KR4 || FMT == KR5)
 #pragma unroll
         for (int t = 0; t < T; ++t)
 #pragma unroll
@@ -125,6 +134,43 @@ DEV void mulv(const f32* x, int stride, At at, Fin fin) {
                 }
 #pragma unroll
             for (int t = 0; t < T; ++t) acc[t] = (d[t][0] - 32.0f * xsum[t][0]) * k.a0 + (d[t][1] - 32.0f * xsum[t][1]) * k.a1;
+        } else if constexpr (FMT == KR4 || FMT == KR5) {
+            constexpr int BITS = FMT == KR4 ? 4 : 5;
+            const u32x4 v = ((const u32x4*)p.w)[blk];
+            u32 e0 = 0;
+            if constexpr (BITS == 5) e0 = ((const u32*)p.ext)[blk];
+            const KScale k = kq_scale<BITS>(((const u16*)p.s)[blk], ((const f16x2*)p.sup)[blk >> 3]);
+#pragma unroll
+            for (int h = 0; h < 2; ++h)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const u32 c = kq_codes<BITS>(v[i], e0, 0, i, h);
+                    const f32 q0 = (f32)(c & 255), q1 = (f32)(c >> 8 & 255), q2 = (f32)(c >> 16 & 255), q3 = (f32)(c >> 24);
+#pragma unroll
+                    for (int t = 0; t < T; ++t) {
+                        const f32* xb = xr[t] + h * 16 + i * 4;
+                        acc[t] += q0 * xb[0]; acc[t] += q1 * xb[1]; acc[t] += q2 * xb[2]; acc[t] += q3 * xb[3];
+                    }
+                }
+#pragma unroll
+            for (int t = 0; t < T; ++t) acc[t] = acc[t] * k.a0 - (xsum[t][0] + xsum[t][1]) * k.c0;
+        } else if constexpr (FMT == XR4) {
+            const u32x4 v = ((const u32x4*)p.w)[blk];
+            const f32 sc = (f32)((const f16x2*)p.sup)[blk >> 3].x * (f32)((i32)(((const u16*)p.s)[blk] & 255) - 32);
+#pragma unroll
+            for (int h = 0; h < 2; ++h)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const u32 c = nl4((h ? v[i] >> 4 : v[i]) & 0x0F0F0F0Fu);
+                    const f32 q0 = (f32)(i32)(i8)c, q1 = (f32)(i32)(i8)(c >> 8), q2 = (f32)(i32)(i8)(c >> 16), q3 = (f32)((i32)c >> 24);
+#pragma unroll
+                    for (int t = 0; t < T; ++t) {
+                        const f32* xb = xr[t] + h * 16 + i * 4;
+                        acc[t] += q0 * xb[0]; acc[t] += q1 * xb[1]; acc[t] += q2 * xb[2]; acc[t] += q3 * xb[3];
+                    }
+                }
+#pragma unroll
+            for (int t = 0; t < T; ++t) acc[t] *= sc;
         } else {
             const f16x8* wp = (const f16x8*)((const f16*)p.w + blk * 32);
             f16x8 u[4];
@@ -290,6 +336,54 @@ template <int K, int NW, i64 N, class Fin> DEV void tilen(const u8* w, const f32
     });
 }
 
+#ifdef IQ
+// The same for a matrix of N weights in i-quants, see iq_bytes.
+template <int FORM, int K, int NW, i64 N, class Fin> DEV void tileq(const u8* w, const f32* x, int r0, Fin fin) {
+    constexpr int STEPS = K / 64 / NW;
+    static_assert(STEPS * 64 <= 256);
+    LDS f32 part[NW][64];
+    const IqParts p = iq_parts(w, N);
+    const int l = tid(), wave = l >> 5, sub = l & 1, row = (l & 31) >> 1;
+    const int tile = (r0 >> 8) * 256 * K + (r0 & 255) * 64;
+    f32 unit[4], acc[4] = {0, 0, 0, 0};
+#pragma unroll
+    for (int r = 0; r < 4; ++r) unit[r] = p.unit[(r0 + r * 16 + row) * (K / 256) + (wave * STEPS * 64 >> 8)];
+#pragma unroll 1
+    for (int st = wave * STEPS; st < (wave + 1) * STEPS; ++st) {
+        const int b = (tile + st * 256 * 64) / 32 + row * 2 + sub;
+        const f32x4* xp = (const f32x4*)(x + st * 64 + sub * 32);
+        u32x2 v[4]; u32 sg[4], me[4]; f32x4 xv[8];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) v[r] = p.idx[b + r * 32];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) { sg[r] = p.sgn[b + r * 32]; me[r] = p.meta[b + r * 32]; }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) xv[i] = xp[i];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const IqBlock g = iq_bytes<FORM>(v[r], sg[r], me[r]);
+            f32 d[2] = {0, 0};
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const u32 q = g.w[j];
+                const f32x4 y = xv[j];
+                d[j >> 2] += (f32)(i32)(i8)q * y.x; d[j >> 2] += (f32)(i32)(i8)(q >> 8) * y.y; d[j >> 2] += (f32)(i32)(i8)(q >> 16) * y.z; d[j >> 2] += (f32)((i32)q >> 24) * y.w;
+            }
+            acc[r] += (d[0] * iq_scale(me[r], 0) + d[1] * iq_scale(me[r], 1)) * unit[r];
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 4; ++r) { const f32 v = lane_sum<2>(acc[r]); if (sub == 0) part[wave][r * 16 + row] = v; }
+    barrier();
+    fin([&](int r) {
+        f32 v = 0;
+#pragma unroll
+        for (int i = 0; i < NW; ++i) v += part[i][r];
+        return v;
+    });
+}
+#endif
+
 #define PER_T(M) M(1) M(2) M(3) M(4)
 struct MulArgs { const u8* w; const u8* s; const f32* x; f32* y; i32 rows; f32 scale; };
 template <int FMT, int T, int NW, int RW> DEV void mul(const MulArgs& a) {
@@ -339,7 +433,29 @@ template <int T> DEV void head6(const MulArgs& a) {
         if (l < 4 * T) a.y[(i64)(l % T) * a.rows + r0 + l / T] = sum(l / T, l % T);
     });
 }
+// A matrix whose rows lie one after the other in a K format (fmt = its bits: 4, 5, 6) or in IQ4_XS (fmt = 0), as in kq.rs: files with
+// experts in i-quants have their large projections so. a.w = all of its n rows, results lie `rows` values apart.
+struct MulKArgs { const u8* w; const f32* x; f32* y; i32 rows, n, fmt; };
+template <int FMT, int T, int NW> DEV void mulk(const MulKArgs& a) {
+    constexpr int K = NW * 1024;
+    const i64 r0 = (i64)gid() * 4;
+    const KParts p = kq_parts(a.w, (i64)a.n * K);
+    mulv<FMT, T, 32, NW, 4>(a.x, K, [&](int q) { const i64 r = r0 + q; return Row{p.low + r * (K / 2), (const u8*)p.sc + r * (K / 16), p.sup + r * (K / 64), (const u8*)p.ext + r * (FMT == K6 ? K / 4 : K / 8)}; }, [&](auto sum) {
+#pragma unroll
+        for (int j = tid(); j < 4 * T; j += NW * 32) a.y[(i64)(j % T) * a.rows + r0 + j / T] = sum(j / T, j % T);
+    });
+}
+template <int T, int NW> DEV void mulk_any(const MulKArgs& a) {
+    switch (a.fmt) {
+        case 4: mulk<KR4, T, NW>(a); break;
+        case 5: mulk<KR5, T, NW>(a); break;
+        case 6: mulk<K6, T, NW>(a); break;
+        default: mulk<XR4, T, NW>(a);
+    }
+}
 #define MULS(T)                                                                                \
+    KERNEL WG(64) void d_mulk_2048_t##T(MulKArgs a) { mulk_any<T, 2>(a); }                     \
+    KERNEL WG(128) void d_mulk_4096_t##T(MulKArgs a) { mulk_any<T, 4>(a); }                    \
     KERNEL WG(64) void d_mul_2048_t##T(MulArgs a) { mul<F16P, T, 2, 4>(a); }                   \
     KERNEL WG(128) void d_mul_4096_t##T(MulArgs a) { mul<F16P, T, 4, 4>(a); }                  \
     KERNEL WG(64) void d_head_t##T(MulArgs a) { mul<Q8, T, 2, 4>(a); }                         \
@@ -563,8 +679,9 @@ KERNEL WG(256) void p_enter_moe(EnterArgs a) {
     });
 }
 
-#ifdef K4
+#if defined(K4) || defined(IQ)
 // Tables in 4-bit files are IQ4_NL: 18 bytes per 32 values, an f16 scale and 4 bits each, which pick one of 16 whole numbers.
+// (In files with experts in i-quants only the n-gram table: their words are bf16, 2048 numbers each.)
 #define ROW32 18
 DEV f32 nl(u32 c) { c &= 15; return (f32)(i32)(i8)((c < 8 ? 0xF6EADDCFBFAD9881ull : 0x7159453526190D01ull) >> ((c & 7) * 8)); }
 DEV void two_values(const u8* blk, int i, f32 sc, f32& a, f32& b) { // values i and i + 1 of a block, i even
@@ -585,12 +702,18 @@ KERNEL WG(64) void d_embed(EmbedArgs a) {
     const int t = gid(), b = tid();
     const u32 id = a.ids[t];
     if (b == 0) a.past[t] = id;
+#ifdef IQ
+    const u32* blk = (const u32*)(a.table + ((u64)id * 64 + b) * 64);
+#else
     const u8* blk = a.table + ((u64)id * 64 + b) * ROW32;
     const f32 sc = (f32) * (const f16*)blk;
+#endif
     f32* st = a.st + (i64)t * WIDE + b * 32;
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
-#ifdef K4
+#ifdef IQ
+        const f32 v0 = as_f32(blk[i] << 16), v1 = as_f32(blk[i] & 0xFFFF0000u);   // a bf16 number is the upper half of an f32
+#elif defined(K4)
         f32 v0, v1;
         two_values(blk, i * 2, sc, v0, v1);
 #else
@@ -631,7 +754,7 @@ template <class F, bool HERE = false> DEV void ple_row(const PleRowArgs& a) {
     F* y = (F*)a.y + (i64)t * H + g * 128 + lane * 4;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-#ifdef K4
+#if defined(K4) || defined(IQ)
         f32 v0, v1;
         two_values(blk, (lane & 7) * 4 + i * 2, sc, v0, v1);
         y[i * 2] = (F)v0; y[i * 2 + 1] = (F)v1;
@@ -1236,7 +1359,14 @@ KERNEL WG(256) void d_ffn1(FfnArgs a) {
     const i32 slot = a.route[t].slots[e % KX];
     if (slot < 0) return;
     const u8* p = a.arena + (u64)slot * SLOT_BYTES;
-#ifdef NV4
+#ifdef IQ
+    const auto out = [&](auto sum) { if (l < 32) a.ey[e * XM + q * 32 + l] = silu(sum(l)) * sum(32 + l); };
+    switch (a.kind % 3) {
+        case 0: tileq<0, H, 8, X1>(p, a.x + t * H, q * 64, out); break;
+        case 1: tileq<1, H, 8, X1>(p, a.x + t * H, q * 64, out); break;
+        default: tileq<2, H, 8, X1>(p, a.x + t * H, q * 64, out);
+    }
+#elif defined(NV4)
     const f32* f = (const f32*)(p + NV_FACTORS);
     const f32 fg = f[0], fu = f[1];
     tilen<H, 8, X1>(p, a.x + t * H, q * 64, [&](auto sum) { if (l < 32) a.ey[e * XM + q * 32 + l] = silu(sum(l) * fg) * (sum(32 + l) * fu); });
@@ -1255,7 +1385,14 @@ KERNEL WG(256) void d_ffn1_both(FfnBothArgs a) {
     const i32 slot = a.route[t].slots[e % KX];
     if (slot < 0) return;
     const u8* p = weights(a, slot);
-#ifdef NV4
+#ifdef IQ
+    const auto out = [&](auto sum) { if (l < 32) a.ey[e * XM + q * 32 + l] = silu(sum(l)) * sum(32 + l); };
+    switch (a.kind % 3) {
+        case 0: tileq<0, H, 8, X1>(p, a.x + t * H, q * 64, out); break;
+        case 1: tileq<1, H, 8, X1>(p, a.x + t * H, q * 64, out); break;
+        default: tileq<2, H, 8, X1>(p, a.x + t * H, q * 64, out);
+    }
+#elif defined(NV4)
     const f32* f = (const f32*)(p + NV_FACTORS);
     const f32 fg = f[0], fu = f[1];
     tilen<H, 8, X1>(p, a.x + t * H, q * 64, [&](auto sum) { if (l < 32) a.ey[e * XM + q * 32 + l] = silu(sum(l) * fg) * (sum(32 + l) * fu); });
@@ -1282,7 +1419,15 @@ template <int T, class Args> DEV void ffn2(const Args& a) {
     const int e = (g - 32) >> 5, q = g & 31;
     const i32 slot = a.route[e / KX].slots[e % KX];
     if (slot < 0) return;
-#ifdef NV4
+#ifdef IQ
+    WEIGHTS(p, + IQ_DOWN);
+    const auto out = [&](auto sum) { if (l < 64) a.part[(i64)e * H + q * 64 + l] = sum(l); };
+    switch (a.kind / 3) {
+        case 0: tileq<0, XM, 4, X2>(p, a.ey + e * XM, q * 64, out); break;
+        case 1: tileq<1, XM, 4, X2>(p, a.ey + e * XM, q * 64, out); break;
+        default: tileq<2, XM, 4, X2>(p, a.ey + e * XM, q * 64, out);
+    }
+#elif defined(NV4)
     WEIGHTS(nv, );
     const f32 fd = ((const f32*)(nv + NV_FACTORS))[2];
     tilen<XM, 4, X2>(nv + NV_DOWN, a.ey + e * XM, q * 64, [&](auto sum) { if (l < 64) a.part[(i64)e * H + q * 64 + l] = sum(l) * fd; });
@@ -1316,6 +1461,23 @@ template <int FMT> DEV void pmul(const PMulArgs& a) {
     });
 }
 KERNEL WG(128) void p_mul_q8(PMulArgs a) { pmul<Q8>(a); }
+// The same for a matrix in a K format or IQ4_XS, see d_mulk.
+struct PMulKArgs { const u8* w; const f16* x; f16* y; i32 T, K, N, stride, fmt; };
+KERNEL WG(128) void p_mul_k(PMulKArgs a) {
+    LDS Tile<128, 128, 32> m;
+    const int t0 = gid() * 128, r0 = gidy() * 128;
+    Acc<4, 4> c;
+    const auto x = [&](int t) { return a.x + (i64)(t0 + t) * a.K; };
+    switch (a.fmt) {
+        case 4: gemm<KR4, 2, 2, 4, 4, 32>(m, a.w, 0, a.K, r0, a.N, a.T - t0, x, c); break;
+        case 5: gemm<KR5, 2, 2, 4, 4, 32>(m, a.w, 0, a.K, r0, a.N, a.T - t0, x, c); break;
+        case 6: gemm<K6, 2, 2, 4, 4, 32>(m, a.w, 0, a.K, r0, a.N, a.T - t0, x, c); break;
+        default: gemm<XR4, 2, 2, 4, 4, 32>(m, a.w, 0, a.K, r0, a.N, a.T - t0, x, c);
+    }
+    gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) {
+        if (t0 + t < a.T && r0 + r < a.N) a.y[(i64)(t0 + t) * a.stride + r0 + r] = (f16)v;
+    });
+}
 // The squeeze of a mixer: few rows, very long ones. Small tiles, so that all compute units get work.
 KERNEL WG(256) void p_low(PMulArgs a) {
     LDS Tile<128, 64, 64> m;
@@ -1436,7 +1598,14 @@ KERNEL WG(256) void p_expert1(ExpertArgs a) {
     if (tid() < g.cnt) token[tid()] = a.tasks[g.off + tid()] / KX;
     barrier();
     const auto x = [&](int t) { return a.x + (i64)token[t] * H; };
-#ifdef NV4
+#ifdef IQ
+    switch (a.kind % 3) {
+        case 0: gemm<IQ8T, 2, 4, 4, 4, 64>(m, g.expert, 0, H, y * 256, 2 * XM, g.cnt, x, c); break;
+        case 1: gemm<IQ4T, 2, 4, 4, 4, 64>(m, g.expert, 0, H, y * 256, 2 * XM, g.cnt, x, c); break;
+        default: gemm<IQ4XT, 2, 4, 4, 4, 64>(m, g.expert, 0, H, y * 256, 2 * XM, g.cnt, x, c);
+    }
+    pair_out<2>(c, 1.0f, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * XM + y * 128 + r] = (f16)v; });
+#elif defined(NV4)
     gemm<NV4T, 2, 4, 4, 4, 64>(m, g.expert, 0, H, y * 256, 2 * XM, g.cnt, x, c);
     const f32* f = (const f32*)(g.expert + NV_FACTORS);
     pair_out2<2>(c, f[0], f[1], [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * XM + y * 128 + r] = (f16)v; });
@@ -1456,7 +1625,14 @@ KERNEL WG(256) void p_expert2(ExpertArgs a) {
     const int r0 = gidy() * 256;
     Acc<4, 4> c;
     const auto x = [&](int t) { return a.inter + (i64)(g.off + t) * XM; };
-#ifdef NV4
+#ifdef IQ
+    switch (a.kind / 3) {
+        case 0: gemm<IQ8T, 2, 4, 4, 4, 64>(m, g.expert + IQ_DOWN, 0, XM, r0, H, g.cnt, x, c); break;
+        case 1: gemm<IQ4T, 2, 4, 4, 4, 64>(m, g.expert + IQ_DOWN, 0, XM, r0, H, g.cnt, x, c); break;
+        default: gemm<IQ4XT, 2, 4, 4, 4, 64>(m, g.expert + IQ_DOWN, 0, XM, r0, H, g.cnt, x, c);
+    }
+    gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * H + r0 + r] = v; });
+#elif defined(NV4)
     gemm<NV4T, 2, 4, 4, 4, 64>(m, g.expert + NV_DOWN, 0, XM, r0, H, g.cnt, x, c);
     const f32 fd = ((const f32*)(g.expert + NV_FACTORS))[2];
     gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * H + r0 + r] = v * fd; });
@@ -2683,12 +2859,18 @@ template <class F> DEV void join(const JoinArgs& a) {
     const int l = tid();
     const i64 t = gid();
     F* y = (F*)a.y + t * STREAMS * 2 * H + l * 8;
+#ifdef IQ
+    const u32* blk = (const u32*)(a.table + (u64)a.ids[t] * (H * 2)) + l * 4;
+#else
     const u8* blk = a.table + ((u64)a.ids[t] * 64 + (l >> 2)) * ROW32;
     const f32 sc = (f32) * (const f16*)blk;
+#endif
     f32 v[8], q = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-#ifdef K4
+#ifdef IQ
+        v[i * 2] = as_f32(blk[i] << 16); v[i * 2 + 1] = as_f32(blk[i] & 0xFFFF0000u);
+#elif defined(K4)
         two_values(blk, (l & 3) * 8 + i * 2, sc, v[i * 2], v[i * 2 + 1]);
 #else
         const u16 b = ((const u16*)(blk + 2))[(l & 3) * 4 + i];

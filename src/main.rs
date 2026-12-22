@@ -632,6 +632,7 @@ fn main() {
         Some("table-test") => { hip::init(gpu_wanted(&a)?)?; let mut g = gguf::Gguf::open(&model_dir(&a)?)?; if let Some(f) = a.str("ple") { other_table(&mut g, f)?; } qwen4::engine::table_test(&g) }
         Some("share-test") => { let (mut e, _) = load(&a)?; println!("{}", e.share_test()?); Ok(()) }
         Some("nv-test") => { hip::init(gpu_wanted(&a)?)?; qwen4::engine::nv_test() }
+        Some("iq-test") => { hip::init(gpu_wanted(&a)?)?; qwen4::engine::iq_test() }
         Some("gdn-test") => { hip::init(gpu_wanted(&a)?)?; qwen4::engine::gdn_test(a.pos.get(1).and_then(|n| n.parse().ok()).unwrap_or(37)) }
         Some("tokens") => {
             let tk = tok::Tokenizer::load(&gguf::Gguf::open(&model_dir(&a)?)?)?;

@@ -85,6 +85,71 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
 #pragma unroll
                 for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
             }
+        } else if constexpr (FMT == KR4 || FMT == KR5 || FMT == K6 || FMT == XR4) { // rows one after the other, in a K format or IQ4_XS
+            constexpr int BITS = FMT == KR5 ? 5 : FMT == K6 ? 6 : 4;
+            const KParts p = kq_parts(w, (i64)rows * K);
+#pragma unroll
+            for (int q = l; q < NN * (KS / 32); q += NT) {
+                const int r = q / (KS / 32), off = (q % (KS / 32)) * 32, row = row0 + r;
+                f16x8 e[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) e[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
+                if (row < rows) {
+                    const i64 b = ((i64)row * K + k0 + off) >> 5;
+                    const u32x4 v = ((const u32x4*)p.low)[b];
+                    const f16x2 sup = ((const f16x2*)p.sup)[b >> 3];
+                    KScale k;
+                    // IQ4_XS: the numbers its codes stand for, plus 128, take the place of q
+                    if constexpr (FMT == XR4) { k.a0 = k.a1 = (f32)sup.x * (f32)((i32)(p.sc[b] & 255) - 32); k.c0 = k.c1 = 128.0f * k.a0; }
+                    else k = kq_scale<BITS>(p.sc[b], sup);
+                    u32 e0 = 0, e1 = 0;
+                    if constexpr (BITS == 5) e0 = p.ext[b];
+                    if constexpr (BITS == 6) { const u32x2 x = ((const u32x2*)p.ext)[b]; e0 = x.x; e1 = x.y; }
+                    // the byte q below 0x64 is the f16 number 1024 + q; one multiply-add then gives the weight, rounded to f16 once
+                    const f32 c0 = -(k.c0 + 1024.0f * k.a0), c1 = -(k.c1 + 1024.0f * k.a1);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i)
+#pragma unroll
+                        for (int h = 0; h < 2; ++h) {
+                            u32 c = kq_codes<BITS>(v[i], e0, e1, i, h);
+                            if constexpr (FMT == XR4) c = nl4(c) ^ 0x80808080u;
+                            const f16x2 x = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c, 0x04010400u)), y = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c, 0x04030402u));
+                            const f32 a = h ? k.a1 : k.a0, o = h ? c1 : c0;
+                            f16x8& d = e[h * 2 + (i >> 1)];
+                            const int at = (i & 1) * 4;
+                            d[at] = (f16)((f32)x.x * a + o); d[at + 1] = (f16)((f32)x.y * a + o); d[at + 2] = (f16)((f32)y.x * a + o); d[at + 3] = (f16)((f32)y.y * a + o);
+                        }
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
+            }
+#ifdef IQ
+        } else if constexpr (FMT == IQ8T || FMT == IQ4T || FMT == IQ4XT) { // whole tiles, laid out as for Q8T: see iq_bytes
+            constexpr int FORM = FMT == IQ8T ? 0 : FMT == IQ4T ? 1 : 2;
+            const IqParts p = iq_parts(w, (i64)rows * K);
+#pragma unroll
+            for (int q = l; q < NN * (KS / 32); q += NT) {
+                const int r = q / (KS / 32), off = (q % (KS / 32)) * 32;
+                const i64 b = ((i64)row0 * K + (i64)k0 * NN + r * KS + off) >> 5;
+                const u32 meta = p.meta[b];
+                const IqBlock g = iq_bytes<FORM>(p.idx[b], p.sgn[b], meta);
+                const f32 unit = p.unit[(i64)(row0 + r) * (K / 256) + ((k0 + off) >> 8)];
+                const f32 a0 = unit * iq_scale(meta, 0), a1 = unit * iq_scale(meta, 1);
+                f16x8 e[4];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    // the byte weight + 128 below 0x64 is the f16 number 1152 + weight; one multiply-add then gives the weight, rounded to f16 once
+                    const u32 c = g.w[j] ^ 0x80808080u;
+                    const f16x2 x = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c, 0x04010400u)), y = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c, 0x04030402u));
+                    const f32 a = j < 4 ? a0 : a1, o = -1152.0f * a;
+                    f16x8& d = e[j >> 1];
+                    const int at = (j & 1) * 4;
+                    d[at] = (f16)((f32)x.x * a + o); d[at + 1] = (f16)((f32)x.y * a + o); d[at + 2] = (f16)((f32)y.x * a + o); d[at + 3] = (f16)((f32)y.y * a + o);
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
+            }
+#endif
         } else if constexpr (FMT == MX4) {
 #pragma unroll
             for (int q = l; q < NN * (KS / 32); q += NT) {

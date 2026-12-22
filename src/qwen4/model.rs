@@ -78,7 +78,8 @@ pub struct Model {
     pub store: Store,         // the experts in RAM, by block * 256 + e
     later: [Vec<Job>; 2],     // what loads them, for the model and for the draft head
     pub host: usize,          // bytes of RAM the rest takes
-    pub four: bool,           // a 4-bit file: experts as in kq.rs, shared experts and most dense weights 8 bits, tables 4
+    pub four: bool,           // a 3- or 4-bit file: experts as in kq.rs, shared experts and most dense weights 8 bits, tables 4
+    pub three: bool,          // a 3-bit file: smaller slots, kernels of its own
     pub nv: bool,             // experts in NVFP4 as in nv.rs, shared experts 8 bits, the n-gram table FP8
     pub iq: bool,             // experts in i-quants as in iq.rs, shared experts 8 bits, the words bf16, the n-gram table 4 bits or bf16
     pub kinds: Vec<u8>,       // of the experts, by block: index into kq::KINDS, or iq::kind; 0 in an 8-bit file
@@ -94,9 +95,9 @@ pub struct Draft { pub ne: Ptr, pub nh: Ptr, pub join: Mat, pub amix: Mix, pub a
 unsafe impl Send for Model {}
 unsafe impl Sync for Model {}
 impl Model {
-    pub fn code(&self) -> &'static [u8] { if self.iq { hip::gpu().qwen4i() } else if self.nv { hip::gpu().qwen4n() } else if self.four { hip::gpu().qwen4k() } else { hip::gpu().qwen4() } }
+    pub fn code(&self) -> &'static [u8] { if self.iq { hip::gpu().qwen4i() } else if self.nv { hip::gpu().qwen4n() } else if self.three { hip::gpu().qwen4k3() } else if self.four { hip::gpu().qwen4k() } else { hip::gpu().qwen4() } }
     /// Bytes per expert.
-    pub fn slot(&self) -> usize { slot(self.four, self.nv, self.iq) }
+    pub fn slot(&self) -> usize { slot(self.four, self.three, self.nv, self.iq) }
     /// Microseconds a thread pool needs for one expert from RAM, and for one token of one expert.
     pub fn cost(&self) -> (f64, f64) { if self.iq { iq::COST } else if self.nv { nv::COST } else if self.four { kq::COST } else { experts::COST } }
     /// Nobody has timed NVFP4 experts or experts in i-quants on that PC yet.
@@ -115,7 +116,7 @@ impl Model {
     pub fn moe_blocks(&self) -> Vec<usize> { (0..BLOCKS).collect() }
 }
 
-fn slot(four: bool, nv: bool, iq: bool) -> usize { if iq { iq::SLOT } else if nv { nv::SLOT } else if four { kq::SLOT } else { experts::SLOT } }
+fn slot(four: bool, three: bool, nv: bool, iq: bool) -> usize { if iq { iq::SLOT } else if nv { nv::SLOT } else if four { kq::slot(three) } else { experts::SLOT } }
 fn is_k(t: &Tensor) -> bool { matches!(t.ty, gguf::Q4_K | gguf::Q5_K | gguf::Q6_K | gguf::IQ4_XS) }
 /// Which way the experts of a file with i-quants are read, see iq.rs. Those of another kind of file, which only a draft head may
 /// have, are rounded into IQ3_S's codebook.
@@ -461,7 +462,7 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
                         std::ptr::copy_nonoverlapping(src.as_ptr().add(i * 34 + 2), dst.add(w + q * 32), 32);
                     }
                 }
-                store.loaded(b * EXPERTS + e, slot(four, false, false), stage, s);
+                store.loaded(b * EXPERTS + e, slot(four, false, false, false), stage, s);
             }
         }
         Job::Table { name, from, rows, to } => {
@@ -490,18 +491,23 @@ impl Model {
     /// i-quants it has 4 bits like a 4-bit file's); or why this table cannot be used.
     pub fn formats(g: &Gguf) -> Result<(bool, bool, bool, PleKind), String> {
         let ty = g.tensor("blk.0.ffn_gate_exps.weight")?.ty;
-        let (nv, iq) = (ty == gguf::NVFP4, iq::form(ty).is_some());
+        let (nv, iq) = (ty == gguf::NVFP4, Self::iquants(g));
         let four = !nv && !iq && ty != gguf::Q8_0;
         let t = g.tensor("per_layer_token_embd.weight").map_err(|e| format!("{e}: if it is in a file of its own, name that with --ple"))?;
         let kind = ple_ty_ok(t.ty, four || iq, nv)?;
         if t.dims != [128, PLE_ROWS] { return Err(format!("per_layer_token_embd.weight: expected 128 x {PLE_ROWS}, found {:?}", t.dims)); }
         Ok((four, nv, iq, kind))
     }
+    /// Whether it is a 3-bit file.
+    pub fn three(g: &Gguf) -> bool { g.tensor("blk.0.ffn_gate_exps.weight").is_ok_and(|t| matches!(t.ty, gguf::IQ3_S | gguf::IQ4_XS)) && !Self::iquants(g) }
+    /// Whether the experts are i-quants (GSQ-RCO): both matrices of an expert of block 0. A 3-bit file may have IQ3_S for gate and up
+    /// too, but its down is always Q4_K.
+    fn iquants(g: &Gguf) -> bool { ["gate", "down"].iter().all(|m| g.tensor(&format!("blk.0.ffn_{m}_exps.weight")).is_ok_and(|t| iq::form(t.ty).is_some())) }
     /// Bytes: of the n-gram table, of an expert and of all of them, the draft head's included if there is one, and of what always lies in VRAM.
     pub fn sizes(g: &Gguf, draft: bool) -> Result<(usize, usize, usize, usize), String> {
         let (four, nv, iq, _) = Self::formats(g)?;
         let t = g.tensor("per_layer_token_embd.weight")?;
-        let one = slot(four, nv, iq);
+        let one = slot(four, Self::three(g), nv, iq);
         let other = g.tensors.values().filter(|t| !t.name.contains("_exps") && !t.name.ends_with("token_embd.weight")).map(|t| t.bytes_of(t.count())).sum();
         Ok((t.bytes_of(t.count()), one, (MOE + draft as usize) * EXPERTS * one, other))
     }
@@ -591,7 +597,7 @@ impl Model {
         fix(&mut head_mix.up);
         ple.table = grams_dev;
         let eps = match g.meta.get("qwen4exp.attention.layer_norm_rms_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-6 };
-        Ok(Model { blocks, ple, head_mix, head, rot, store: Store::none(), later, host: n + table, four, nv, iq, kinds, embed_dev, eps, ctx: (g.int("qwen4exp.context_length").unwrap_or(1 << 20) as usize).min(1 << 20), vram, draft, rows })
+        Ok(Model { blocks, ple, head_mix, head, rot, store: Store::none(), later, host: n + table, four, three: Self::three(g), nv, iq, kinds, embed_dev, eps, ctx: (g.int("qwen4exp.context_length").unwrap_or(1 << 20) as usize).min(1 << 20), vram, draft, rows })
     }
     /// Loads the experts into `places` places in RAM; the ones with an address in `direct` end up there, in VRAM, and only there.
     pub fn load_experts(&mut self, g: &Gguf, draft: Option<&Gguf>, threads: usize, places: usize, direct: Vec<Ptr>) -> Result<(), String> {
@@ -647,7 +653,9 @@ impl Loader<'_> {
         }
         let ty = |t: &str| self.g.tensor(&format!("blk.{b}.ffn_{t}_exps.weight")).map(|t| t.ty);
         let (g, u, d) = (ty("gate")?, ty("up")?, ty("down")?);
-        kq::KINDS.iter().position(|k| (g, u, d) == (k.0, k.0, k.1)).map(|k| k as u8).ok_or_else(|| format!("block {b}: experts of types {g}, {u}, {d}. Of the 4-bit files only UD-Q4_K_XL is supported"))
+        let three = Model::three(self.g) || b == BLOCKS && g == gguf::Q4_K && d == gguf::Q4_K; // a draft head in a file of its own has no block 0
+        kq::kinds(three).find(|&k| (g, u, d) == (kq::KINDS[k].0, kq::KINDS[k].0, kq::KINDS[k].1)).map(|k| k as u8)
+            .ok_or_else(|| format!("block {b}: experts of types {g}, {u}, {d}. Of the 3- and 4-bit files only UD-Q3_K_XL and UD-Q4_K_XL are supported"))
     }
     fn experts(&mut self, b: usize) -> Result<(), String> {
         let kind = if self.four || self.iq { self.kind(b)? } else { 0 };

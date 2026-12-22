@@ -17,14 +17,20 @@ DEV f32 act(f32 x) { return x; }
 #endif
 
 // ================================================================ weight formats
-enum { Q8, MX4, F16P, BF16P, Q8T, MX4C, K6, K4T, K5T, K6T, NV4T, KR4, KR5, XR4, IQ8T, IQ4T, IQ4XT }; // Q8T: Q8 stored in the tiles that `gemm` reads, see there; MX4C: MXFP4 by columns, NemoChonk's second expert matrix; K*, XR4, NV4T, IQ*: see below
+enum { Q8, MX4, F16P, BF16P, Q8T, MX4C, K6, K4T, K5T, K6T, NV4T, I3T, I4T, KR4, KR5, XR4, IQ8T, IQ4T, IQ4XT }; // Q8T: Q8 stored in the tiles that `gemm` reads, see there; MX4C: MXFP4 by columns, NemoChonk's second expert matrix; K*, XR4, NV4T, IQ*: see below
 
 // The K formats of 4-bit files, 4 to 6 bits per weight (see src/qwen4/kq.rs): the low four bits of 32 weights in 16 bytes, byte j
 // holding weights j and j + 16; two bytes per 32 weights to scale them; two f16 per 256 weights of a row; the upper bits.
 // Word i of the low bits has weights 4i .. 4i + 3 (`second`: 16 more); a byte of the result is one weight's whole number q.
+// Two formats of 3-bit files lie the same way, without upper bits: BITS 3 (IQ3_S: q = (v + 15) / 2 of the odd numbers v from -15 to 15)
+// and BITS 14 (IQ4_XS: 4 bits pick one of 16 numbers; q is that number + 128).
 template <int BITS> DEV u32 kq_codes(u32 low, u32 e0, u32 e1, int i, bool second) {
     u32 q = (second ? low >> 4 : low) & 0x0F0F0F0Fu;
-    if constexpr (BITS >= 5) q |= (e0 >> (second ? 4 + i : i) & 0x01010101u) << 4;
+    if constexpr (BITS == 14) {
+        const u32 c = q & 0x07070707u, top = q >> 3 & 0x01010101u, m = (top << 8) - top;
+        return (__builtin_amdgcn_perm(0xF1D9C5B5u, 0xA6998D81u, c) & m) | (__builtin_amdgcn_perm(0x766A5D4Fu, 0x3F2D1801u, c) & ~m);
+    }
+    if constexpr (BITS == 5 || BITS == 6) q |= (e0 >> (second ? 4 + i : i) & 0x01010101u) << 4;
     if constexpr (BITS == 6) q |= (e1 >> (second ? 4 + i : i) & 0x01010101u) << 5;
     return q;
 }
@@ -33,19 +39,15 @@ struct KScale { f32 a0, a1, c0, c1; };
 template <int BITS, class Two> DEV KScale kq_scale(u32 sc, Two d) {
     KScale k;
     if constexpr (BITS == 6) { k.a0 = (f32)d.x * (f32)(i32)(i8)sc; k.a1 = (f32)d.x * (f32)(i32)(i8)(sc >> 8); k.c0 = 32.0f * k.a0; k.c1 = 32.0f * k.a1; }
+    else if constexpr (BITS == 3) { const f32 a = (f32)d.x * (f32)(sc & 255); k.a0 = k.a1 = 2.0f * a; k.c0 = k.c1 = 15.0f * a; }
+    else if constexpr (BITS == 14) { k.a0 = k.a1 = (f32)d.x * (f32)(i32)(i8)sc; k.c0 = k.c1 = 128.0f * k.a0; }
     else { k.a0 = k.a1 = (f32)d.x * (f32)(sc & 255); k.c0 = k.c1 = (f32)d.y * (f32)(sc >> 8 & 255); }
     return k;
 }
 // The parts of a matrix of n weights.
 struct KParts { const u8* low; const u16* sc; const u8* sup; const u32* ext; };
 DEV KParts kq_parts(const u8* w, i64 n) { return {w, (const u16*)(w + n / 2), w + n / 2 + n / 16, (const u32*)(w + n / 2 + n / 16 + n / 64)}; }
-// KR4, KR5: Q4_K and Q5_K with their rows one after the other, as K6 is for the output head. IQ4_XS (XR4) lies the same way: its 4
-// bits pick one of 16 whole numbers, a block of 32 has one byte to scale them (minus 32), 256 weights one f16.
-// Four such codes in the bytes of a word -> their numbers, a byte each.
-DEV u32 nl4(u32 c) {
-    const u32 lo = __builtin_amdgcn_perm(0xF6EADDCFu, 0xBFAD9881u, c & 0x07070707u), hi = __builtin_amdgcn_perm(0x71594535u, 0x26190D01u, c & 0x07070707u);
-    return lo ^ ((lo ^ hi) & (c >> 3 & 0x01010101u) * 255u);
-}
+// KR4, KR5: Q4_K and Q5_K with their rows one after the other, as K6 is for the output head. XR4: IQ4_XS the same way (BITS 14).
 
 // MXFP4 block: 16 bytes, byte j = element j (low nibble) and element j + 16 (high nibble).
 // 2*|value| as f16 has a zero low byte for all 8 codes, so one v_perm looks up four weights.

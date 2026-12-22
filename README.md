@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.3.0-257de0" alt="Version 0.3.0"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.4.0-257de0" alt="Version 0.4.0"></a>
   <a href="docs/HARDWARE.md"><img src="https://img.shields.io/badge/GPU-RDNA%203%20%7C%20RDNA%202%20and%204%20(experimental)-ED1C24?logo=amd" alt="GPU: Radeon RDNA 3; RDNA 2 and 4 experimental"></a>
   <a href="docs/HARDWARE.md#ram-and-system"><img src="https://img.shields.io/badge/OS-Windows%2011%20%7C%20Linux-0078D4" alt="Windows 11 and Linux"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-noncommercial-lightgrey" alt="License: noncommercial"></a>
@@ -18,7 +18,7 @@
 </p>
 
 > [!NOTE]
-> **New, and in need of testers:** 4-bit Qwen4 on [PCs with 32 GB of RAM](docs/bench-results/2026-12-22-table-on-ssd/README.md) and a card with 12 GB or more, so far only measured by limiting a bigger PC
+> **New, and in need of testers:** 4-bit Qwen4 on [PCs with 32 GB of RAM](docs/bench-results/2026-12-22-table-on-ssd/README.md) and a card with 12 GB or more. It works on [an RX 7900 XT](https://github.com/AlienTekOrigin/Pyroclast/issues/29); 12 and 16 GB were only measured by limiting a bigger PC
 > ([tell us how it goes](https://github.com/AlienTekOrigin/Pyroclast/issues/29)), and experimental support for the [RX 6000 series](docs/HARDWARE.md#testing-on-an-rx-6000).
 
 Pyroclast runs large AI models on your own PC with one AMD Radeon card. It is written from scratch in Rust, with its own GPU code for every
@@ -29,6 +29,7 @@ model it supports. Chat apps and coding tools connect to it as they would to Ope
 | Model | File size | Needs | Longest chat | Option |
 | --- | ---: | --- | ---: | --- |
 | **[NemoChonk Nano 95B](docs/MODELS.md#nemochonk-nano-95b)** | 50 GiB | 47 GiB of RAM | 524,288 tokens | `--model nemochonk` |
+| **[Qwen4 35B-A3B, 3-bit](docs/MODELS.md#qwen4-35b-a3b)** 🆕 | 29 GiB | 29 GiB of RAM, or 32 GB and an SSD | 524,288 tokens | `--model qwen4-3bit` |
 | **[Qwen4 35B-A3B, 4-bit](docs/MODELS.md#qwen4-35b-a3b)** | 34 GiB | 34 GiB of RAM, or 32 GB and an SSD | 524,288 tokens | `--model qwen4-4bit` |
 | **[Qwen4 35B-A3B, 8-bit](docs/MODELS.md#qwen4-35b-a3b)** | 58 GiB | 53 GiB of RAM | 524,288 tokens | `--model qwen4` |
 | **[Muse Glimmer 1.5 30B](docs/MODELS.md#muse-glimmer-15-30b)** 🆕 | 19 GiB | a 24 GB card | 80,000 tokens or more | `--model muse` |
@@ -40,7 +41,7 @@ All of them read pictures, call tools, answer in JSON and think before they answ
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/models-dark.svg">
-  <img src="docs/img/models-light.svg" width="880" alt="Pyroclast against another engine. NemoChonk Nano 95B against Avalon-TP: writes 192 instead of 110 tokens per second, reads 5,043 instead of 1,448. Qwen4 35B-A3B, 4-bit against Avalon: writes 284 instead of 157 tokens per second, reads 6,626 instead of 3,987. Qwen4 35B-A3B, 8-bit against Avalon: writes 191 instead of 122 tokens per second, reads 6,139 instead of 4,068. Muse Glimmer 1.5 30B against Avalon: writes 167 instead of 84 tokens per second, reads 1,489 instead of 1,090.">
+  <img src="docs/img/models-light.svg" width="880" alt="Pyroclast against another engine. NemoChonk Nano 95B against Avalon-TP: writes 192 instead of 110 tokens per second, reads 5,043 instead of 1,448. Qwen4 35B-A3B, 4-bit against Avalon: writes 284 instead of 157 tokens per second, reads 6,626 instead of 3,987. Qwen4 35B-A3B, 8-bit against Avalon: writes 191 instead of 122 tokens per second, reads 6,139 instead of 4,068. Qwen4 35B-A3B, 3-bit against Avalon: writes 294 instead of 169 tokens per second, reads 6,725 instead of 5,321. Muse Glimmer 1.5 30B against Avalon: writes 167 instead of 84 tokens per second, reads 1,489 instead of 1,090.">
 </picture>
 
 Reading speed depends on the length of the prompt, and the lead shrinks with longer ones: with Qwen4 in 8 bits, the two engines are about equal at 32K tokens.
@@ -53,7 +54,7 @@ One quick run each, so small differences mean nothing.
 
 | | Graphics card | Processor | System |
 | --- | --- | --- | --- |
-| ✅ **Tested** | RX 7900 XTX, RX 6800 XT (NemoChonk and 4-bit Qwen4) | Ryzen 9 9950X3D and 5950X, Ryzen 7 5700X and 5800X3D | Windows 11, Windows 10 (one report), Linux (not Muse Glimmer yet) |
+| ✅ **Tested** | RX 7900 XTX, RX 7900 XT (4-bit Qwen4), RX 6800 XT (NemoChonk and 4-bit Qwen4) | Ryzen 9 9950X3D and 5950X, Ryzen 7 5700X, 5800X3D and 7700 | Windows 11, Windows 10 (one report), Linux (not Muse Glimmer yet) |
 | 🟡 **Should work** | other RX 7000 and Radeon PRO W7000 | any other with AVX2 | |
 | 🧪 **Experimental** | other RX 6000 from the RX 6600 up, RX 9000, graphics inside Ryzen processors | | |
 | ❌ **No** | RX 6500 XT, RX 6400, RX 5000 and older, NVIDIA, Intel | without AVX2, ARM | macOS |

@@ -43,8 +43,14 @@ DEV const u8* shared_scales(const u8* w, i64 rows, i64 k) { return w + rows * k;
 // 4-bit files (build.rs compiles this file twice): down first, then gate and up, in the same tiles but in the K formats: gate and
 // up 4 bits or (kind & 1) 5, down 5 bits or (kind & 2) 6. The shared experts are 8 bits, their scales right behind the weights.
 DEV constexpr u32 kq_size(u32 bits, u32 n) { return n / 2 + n / 16 + n / 64 + n / 8 * (bits - 4); }
+#ifdef K3
+// 3-bit files (compiled once more): the same places, all in 4 bits. Gate and up are IQ3_S (kind 4), IQ4_XS (5) or Q4_K (6), down is Q4_K.
+#define UP_AT(kind) kq_size(4, X2)
+#define SLOT_BYTES (kq_size(4, X1) + kq_size(4, X2))
+#else
 #define UP_AT(kind) ((kind) & 2 ? kq_size(6, X2) : kq_size(5, X2))
 #define SLOT_BYTES (kq_size(5, X1) + kq_size(6, X2))
+#endif
 static constexpr int SHARED = Q8;
 DEV const u8* shared_scales(const u8* w, i64 rows, i64 k) { return w + rows * k; }
 #elif defined(NV4)
@@ -156,12 +162,12 @@ DEV void mulv(const f32* x, int stride, At at, Fin fin) {
             for (int t = 0; t < T; ++t) acc[t] = acc[t] * k.a0 - (xsum[t][0] + xsum[t][1]) * k.c0;
         } else if constexpr (FMT == XR4) {
             const u32x4 v = ((const u32x4*)p.w)[blk];
-            const f32 sc = (f32)((const f16x2*)p.sup)[blk >> 3].x * (f32)((i32)(((const u16*)p.s)[blk] & 255) - 32);
+            const f32 sc = (f32)((const f16x2*)p.sup)[blk >> 3].x * (f32)(i32)(i8)((const u16*)p.s)[blk];
 #pragma unroll
             for (int h = 0; h < 2; ++h)
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    const u32 c = nl4((h ? v[i] >> 4 : v[i]) & 0x0F0F0F0Fu);
+                    const u32 c = kq_codes<14>(v[i], 0, 0, i, h) ^ 0x80808080u; // the numbers themselves: without the 128
                     const f32 q0 = (f32)(i32)(i8)c, q1 = (f32)(i32)(i8)(c >> 8), q2 = (f32)(i32)(i8)(c >> 16), q3 = (f32)((i32)c >> 24);
 #pragma unroll
                     for (int t = 0; t < T; ++t) {
@@ -1383,7 +1389,11 @@ KERNEL WG(256) void d_ffn1(FfnArgs a) {
     tilen<H, 8, X1>(p, a.x + t * H, q * 64, [&](auto sum) { if (l < 32) a.ey[e * XM + q * 32 + l] = silu(sum(l) * fg) * (sum(32 + l) * fu); });
 #else
     const auto out = [&](auto sum) { if (l < 32) a.ey[e * XM + q * 32 + l] = silu(sum(l)) * sum(32 + l); };
-#ifdef K4
+#ifdef K3
+    if (a.kind == 4) tilek<3, H, 8, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
+    else if (a.kind == 5) tilek<14, H, 8, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
+    else tilek<4, H, 8, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
+#elif defined(K4)
     if (a.kind & 1) tilek<5, H, 8, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
     else tilek<4, H, 8, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
 #else
@@ -1409,7 +1419,11 @@ KERNEL WG(256) void d_ffn1_both(FfnBothArgs a) {
     tilen<H, 8, X1>(p, a.x + t * H, q * 64, [&](auto sum) { if (l < 32) a.ey[e * XM + q * 32 + l] = silu(sum(l) * fg) * (sum(32 + l) * fu); });
 #else
     const auto out = [&](auto sum) { if (l < 32) a.ey[e * XM + q * 32 + l] = silu(sum(l)) * sum(32 + l); };
-#ifdef K4
+#ifdef K3
+    if (a.kind == 4) tilek<3, H, 8, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
+    else if (a.kind == 5) tilek<14, H, 8, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
+    else tilek<4, H, 8, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
+#elif defined(K4)
     if (a.kind & 1) tilek<5, H, 8, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
     else tilek<4, H, 8, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
 #else
@@ -1444,7 +1458,10 @@ template <int T, class Args> DEV void ffn2(const Args& a) {
     tilen<XM, 4, X2>(nv + NV_DOWN, a.ey + e * XM, q * 64, [&](auto sum) { if (l < 64) a.part[(i64)e * H + q * 64 + l] = sum(l) * fd; });
 #else
     const auto out = [&](auto sum) { if (l < 64) a.part[(i64)e * H + q * 64 + l] = sum(l); };
-#ifdef K4
+#ifdef K3
+    WEIGHTS(p, );
+    tilek<4, XM, 4, X2>(p, a.ey + e * XM, q * 64, out);
+#elif defined(K4)
     WEIGHTS(p, );
     if (a.kind & 2) tilek<6, XM, 4, X2>(p, a.ey + e * XM, q * 64, out);
     else tilek<5, XM, 4, X2>(p, a.ey + e * XM, q * 64, out);
@@ -1621,7 +1638,11 @@ KERNEL WG(256) void p_expert1(ExpertArgs a) {
     const f32* f = (const f32*)(g.expert + NV_FACTORS);
     pair_out2<2>(c, f[0], f[1], [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * XM + y * 128 + r] = (f16)v; });
 #else
-#ifdef K4
+#ifdef K3
+    if (a.kind == 4) gemm<I3T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
+    else if (a.kind == 5) gemm<I4T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
+    else gemm<K4T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
+#elif defined(K4)
     if (a.kind & 1) gemm<K5T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
     else gemm<K4T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
 #else
@@ -1648,7 +1669,9 @@ KERNEL WG(256) void p_expert2(ExpertArgs a) {
     const f32 fd = ((const f32*)(g.expert + NV_FACTORS))[2];
     gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * H + r0 + r] = v * fd; });
 #else
-#ifdef K4
+#ifdef K3
+    gemm<K4T, 2, 4, 4, 4, 64>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
+#elif defined(K4)
     if (a.kind & 2) gemm<K6T, 2, 4, 4, 4, 64>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
     else gemm<K5T, 2, 4, 4, 4, 64>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
 #else

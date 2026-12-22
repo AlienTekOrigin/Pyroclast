@@ -16,7 +16,7 @@ Settings: defaults everywhere (16 threads, AVX-512, prompts in chunks of 16,384 
 nothing else running on the card. Each command line is the first line of its file in `raw`.
 
 The measurements were made just before versions 0.2.2 and 0.3.0 came out. What was run again on each is at the end: [after 0.2.2](#after-022),
-[after 0.3.0](#after-030), where prompts are faster.
+[after 0.3.0](#after-030), where prompts are faster, and [after 0.4.0](#after-040), a short round without a benchmark.
 
 ## The files
 
@@ -207,6 +207,39 @@ The standard benchmark with the Dark-Frost file ([run](raw/after-0.3.0/standard-
 tokens are read at 6,451 tokens per second (median) and 22,198 at 6,411, with 226 and 218 written after them. The same two sanity checks fail for
 the same reason.
 
+## After 0.4.0
+
+Version 0.4.0 brought Qwen4 in 3 bits (`UD-Q3_K_XL`): experts whose gate and up are IQ3_S, IQ4_XS or Q4_K, kernels of their own (`qwen4k3`).
+It touches the same places as the files with i-quants, so merging it took three decisions:
+
+- **IQ4_XS is read once.** `kq.rs` is the one of 0.4.0. It keeps the scale of 32 weights as a number from -32 to 31, where this branch kept 0 to
+  63 and took off the 32 in the kernel. The kernels for a large projection in IQ4_XS (`p_mul_k`, `d_mulk_*`) now use `kq_codes<14>` and
+  `kq_scale<14>` of 0.4.0 in place of a lookup of their own. The numbers are the same: the logits below did not change by a byte.
+- **A 3-bit file and a file with i-quants are told apart by an expert's second matrix.** Both can have IQ3_S for gate and up in block 0. In a
+  3-bit file down is always Q4_K, in a file with i-quants it is an i-quant too (`Model::iquants`, and `Model::three` is false for such a file).
+- **Both sets of kernels are built**: `qwen4k3` for 3-bit files and `qwen4i` for files with i-quants, eight code objects per chip.
+
+This time only a short round was run on the merged code, no benchmark (`raw/after-0.4.0`):
+
+| Check | Result |
+| --- | --- |
+| `cargo test --release` | 80 pass, the same 5 are left out |
+| Type check for Windows | no errors, no warnings |
+| `iq-test`, `kq-test` (4-bit and 3-bit kinds), `nv-test`, `table-test` | pass |
+| `logits` with `--table ram` and `--table disk`, GSQ file | the same bytes, and the same as before 0.3.0 and 0.4.0 |
+| `check`: Dark-Frost, NVFP4 (`--table disk`) | passes |
+| Kernels of all 13 chips against `main` 0.4.0, `qwen4k3` included | 12,762 of 13,206 are the same instructions, 444 differ in the distance to their constants only, none otherwise |
+| Registers (`llvm-readelf --notes`, all 13 chips) | as after 0.3.0: no kernel that only these files have keeps a value in memory |
+| `tools/server_test.py` with the NVFP4 file, `--kv int8`, a draft model and the picture reader | 38 of 40, see below |
+
+The two checks of the server test that fail are about the file, not about the engine. `models` wants a name that begins with "Qwen4", and this
+file is called `Dark-Frost-35B-NVFP4-Q8dense`. "Four requests at once" wants `token-2-74` back and this finetune writes `TOKEN-2-74`: it does so
+alone as well as with the three others, with 8-bit and with 16-bit keys and values, and no answer is mixed up (`four-requests.txt`).
+
+Not run again on 0.4.0: `same`, `bench`, the standard benchmark, `kv-test`, `search-test`, `share-test` and the build with `--features as-rdna4`.
+**No `UD-Q3_K_XL` file was on this PC.** That the merge leaves 3-bit files alone rests on `kq-test`, on the unit tests and on the kernels of
+`qwen4k3`, which are the instructions of `main`; no 3-bit file was loaded.
+
 ## What remains
 
 - **Writing is as fast as before**, 2 to 3% slower than with the table in RAM. The rows of a token come in 0.2 ms. The rest comes from the rule
@@ -231,3 +264,4 @@ the same reason.
 - `raw/server-test-dark.txt`, `raw/bench-py.txt`, `standard-dark-frost/`: the server test and the standard benchmark
 - `raw/after-0.2.2/`: what was run again on version 0.2.2
 - `raw/after-0.3.0/`: everything again on version 0.3.0, the two shapes of `p_mul_k`, and the registers
+- `raw/after-0.4.0/`: the short round on version 0.4.0

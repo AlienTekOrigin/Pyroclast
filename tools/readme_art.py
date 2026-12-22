@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parent.parent
 RESULTS = ROOT / "docs/bench-results"
 VERSIONS = sorted((d for d in RESULTS.iterdir() if re.fullmatch(r"v\d+\.\d+\.\d+", d.name)), key=lambda d: [int(x) for x in d.name[1:].split(".")])
 NEW = VERSIONS[-1]
-SAME_PC, QWEN, MUSE = (RESULTS / d for d in ("2026-12-20-betterbench-same-pc", "2026-12-21-betterbench-qwen4-4bit-8bit", "2026-12-22-betterbench-muse"))
+SAME_PC, QWEN, QWEN3, MUSE = (RESULTS / d for d in ("2026-12-20-betterbench-same-pc", "2026-12-21-betterbench-qwen4-4bit-8bit", "2026-12-22-qwen4-3bit", "2026-12-22-betterbench-muse"))
 # name: as short as possible; image and page: docs/img/IMAGE-*.svg, docs/benchmarks/PAGE.md; writing, reading: the other engine's setups, name and saved
 # run; tops: where the axes of the two charts end; banner: what the banner says, or None; first: Pyroclast's runs until a version has its own
 MODELS = {
@@ -19,6 +19,8 @@ MODELS = {
                        writing=[("", QWEN / "avalon-4bit-writing.json")], reading=[("", QWEN / "avalon-4bit-reading.json")]),
     "qwen4-8bit": dict(name="Qwen4 8-bit", title="Qwen4 35B-A3B, 8-bit", quant="UD-Q8_K_XL", image="qwen4", page="qwen4", rival="Avalon", tops=(250, 7000), banner=None,
                        writing=[("", QWEN / "avalon-8bit-writing.json")], reading=[("", QWEN / "avalon-8bit-reading.json")]),
+    "qwen4-3bit": dict(name="Qwen4 3-bit", title="Qwen4 35B-A3B, 3-bit", quant="UD-Q3_K_XL", image="qwen4-3bit", page="qwen4", rival="Avalon", tops=(350, 7000), banner=None,
+                       writing=[("", QWEN3 / "avalon-writing.json")], reading=[("", QWEN3 / "avalon-reading.json")], first=QWEN3 / "pyroclast"),
     "muse": dict(name="Muse Glimmer 30B", title="Muse Glimmer 1.5 30B", quant="Q4_K_M", image="muse", page="muse", rival="Avalon", tops=(250, 2000), banner="Muse Glimmer 1.5 30B",
                  writing=[("", MUSE / "avalon-writing.json")], reading=[("", MUSE / "avalon-reading.json")], first=MUSE / "pyroclast"),
 }

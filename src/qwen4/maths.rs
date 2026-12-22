@@ -1,11 +1,11 @@
-// An expert that is not in VRAM, in whichever format the file has it: 8 bits (experts.rs), 4 to 6 (kq.rs), NVFP4 (nv.rs) or 2 to 3 (iq.rs).
+// An expert that is not in VRAM, in whichever format the file has it: 8 bits (experts.rs), 3 to 6 (kq.rs), NVFP4 (nv.rs) or i-quants (iq.rs).
 use super::{experts as q8, iq, kq, nv};
 pub use super::experts::PIECES;
 
-/// The kind of an NVFP4 expert.
-pub const NV: usize = 5;
+/// The kind of an NVFP4 expert: the number after those of kq::KINDS.
+pub const NV: usize = kq::KINDS.len() + 1;
 /// The kinds of experts in i-quants: IQ + iq::kind().
-pub const IQ: usize = 6;
+pub const IQ: usize = NV + 1;
 /// One expert's weights: kind 0 is Q8_0, kind k + 1 is kq::KINDS[k], kind NV is NVFP4, kind IQ + k is iq.rs's kind k.
 #[derive(Clone, Copy)]
 pub struct E { pub p: *const u8, pub kind: usize }

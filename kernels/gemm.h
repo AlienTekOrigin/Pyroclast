@@ -56,8 +56,8 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                 m.w[off / 8][r] = lo;
                 m.w[off / 8 + 1][r] = hi;
             }
-        } else if constexpr (FMT == K4T || FMT == K5T || FMT == K6T) { // whole tiles, laid out as for Q8T
-            constexpr int BITS = FMT == K4T ? 4 : FMT == K5T ? 5 : 6;
+        } else if constexpr (FMT == K4T || FMT == K5T || FMT == K6T || FMT == I3T || FMT == I4T) { // whole tiles, laid out as for Q8T
+            constexpr int BITS = FMT == K4T ? 4 : FMT == K5T ? 5 : FMT == K6T ? 6 : FMT == I3T ? 3 : 14;
             const KParts p = kq_parts(w, (i64)rows * K);
 #pragma unroll
             for (int q = l; q < NN * (KS / 32); q += NT) {
@@ -86,7 +86,7 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                 for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
             }
         } else if constexpr (FMT == KR4 || FMT == KR5 || FMT == K6 || FMT == XR4) { // rows one after the other, in a K format or IQ4_XS
-            constexpr int BITS = FMT == KR5 ? 5 : FMT == K6 ? 6 : 4;
+            constexpr int BITS = FMT == KR5 ? 5 : FMT == K6 ? 6 : FMT == XR4 ? 14 : 4;
             const KParts p = kq_parts(w, (i64)rows * K);
 #pragma unroll
             for (int q = l; q < NN * (KS / 32); q += NT) {
@@ -98,10 +98,7 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                     const i64 b = ((i64)row * K + k0 + off) >> 5;
                     const u32x4 v = ((const u32x4*)p.low)[b];
                     const f16x2 sup = ((const f16x2*)p.sup)[b >> 3];
-                    KScale k;
-                    // IQ4_XS: the numbers its codes stand for, plus 128, take the place of q
-                    if constexpr (FMT == XR4) { k.a0 = k.a1 = (f32)sup.x * (f32)((i32)(p.sc[b] & 255) - 32); k.c0 = k.c1 = 128.0f * k.a0; }
-                    else k = kq_scale<BITS>(p.sc[b], sup);
+                    const KScale k = kq_scale<BITS>(p.sc[b], sup);
                     u32 e0 = 0, e1 = 0;
                     if constexpr (BITS == 5) e0 = p.ext[b];
                     if constexpr (BITS == 6) { const u32x2 x = ((const u32x2*)p.ext)[b]; e0 = x.x; e1 = x.y; }
@@ -111,8 +108,7 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                     for (int i = 0; i < 4; ++i)
 #pragma unroll
                         for (int h = 0; h < 2; ++h) {
-                            u32 c = kq_codes<BITS>(v[i], e0, e1, i, h);
-                            if constexpr (FMT == XR4) c = nl4(c) ^ 0x80808080u;
+                            const u32 c = kq_codes<BITS>(v[i], e0, e1, i, h);
                             const f16x2 x = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c, 0x04010400u)), y = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c, 0x04030402u));
                             const f32 a = h ? k.a1 : k.a0, o = h ? c1 : c0;
                             f16x8& d = e[h * 2 + (i >> 1)];

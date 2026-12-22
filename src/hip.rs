@@ -110,8 +110,8 @@ fn hip_library_in(dir: &Path) -> Option<PathBuf> {
 }
 
 /// (chip, NemoChonk's kernels, Qwen4's, probe kernels, Qwen4's for 4-bit files, Muse's, Qwen4's for files with NVFP4 experts, Qwen4's for
-/// files with experts in i-quants), one entry per chip build.rs compiled for.
-type Code = (&'static str, &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8]);
+/// 3-bit files, Qwen4's for files with experts in i-quants), one entry per chip build.rs compiled for.
+type Code = (&'static str, &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8]);
 static CODES: &[Code] = include!(concat!(env!("OUT_DIR"), "/codes.rs"));
 
 pub struct Gpu { index: i32, pub name: String, pub chip: String, pub total: usize, pub integrated: bool, pub luid: u64, pub pci: String }
@@ -147,22 +147,23 @@ impl Gpu {
     pub fn nemochonk(&self) -> &'static [u8] { self.codes().unwrap().1 }
     pub fn qwen4(&self) -> &'static [u8] { self.codes().unwrap().2 }
     pub fn qwen4k(&self) -> &'static [u8] { self.codes().unwrap().4 }
+    pub fn qwen4k3(&self) -> &'static [u8] { self.codes().unwrap().7 }
     pub fn muse(&self) -> &'static [u8] { self.codes().unwrap().5 }
     pub fn qwen4n(&self) -> &'static [u8] { self.codes().unwrap().6 }
-    pub fn qwen4i(&self) -> &'static [u8] { self.codes().unwrap().7 }
+    pub fn qwen4i(&self) -> &'static [u8] { self.codes().unwrap().8 }
     pub fn probe(&self) -> &'static [u8] { self.codes().unwrap().3 }
 }
 /// The card to use: the wanted one, else the largest supported one, graphics inside a processor last.
-fn choose(want: Option<usize>, all: Vec<Gpu>) -> Result<Gpu, String> {
-    let list = all.iter().map(|g| format!("\n  --gpu {}  {} ({}, {:.0} GiB){}", g.index, g.name, g.chip, g.total as f64 / (1u64 << 30) as f64, if g.codes().is_some() { "" } else { "  not supported" })).collect::<String>();
+fn choose(want: Option<usize>, all: Vec<Gpu>, built: impl Fn(&str) -> bool) -> Result<Gpu, String> {
+    let list = all.iter().map(|g| format!("\n  --gpu {}  {} ({}, {:.0} GiB){}", g.index, g.name, g.chip, g.total as f64 / (1u64 << 30) as f64, if built(&g.chip) { "" } else { "  not supported" })).collect::<String>();
     let chips = CODES.iter().map(|c| c.0).collect::<Vec<_>>().join(", ");
     let none = || format!("no supported graphics card. This program has GPU code for {chips} (RDNA 2, 3 and 4). Found:{}", if list.is_empty() { " no AMD card at all" } else { &list });
     match want {
         Some(n) => {
             let g = all.into_iter().find(|g| g.index as usize == n).ok_or_else(|| format!("--gpu {n}: there is no such card. Found:{list}"))?;
-            if g.codes().is_some() { Ok(g) } else { Err(none()) }
+            if built(&g.chip) { Ok(g) } else { Err(none()) }
         }
-        None => all.into_iter().filter(|g| g.codes().is_some()).max_by_key(|g| (!g.integrated, g.total, -g.index)).ok_or_else(none),
+        None => all.into_iter().filter(|g| built(&g.chip)).max_by_key(|g| (!g.integrated, g.total, -g.index)).ok_or_else(none),
     }
 }
 
@@ -196,7 +197,7 @@ pub fn init(want: Option<usize>) -> Result<(), String> {
         let a = Api::load(m)?;
         let _ = API.set(a);
         try_ck((api().hipInit)(0), "hipInit")?;
-        let _ = GPU.set(choose(want, Gpu::all())?);
+        let _ = GPU.set(choose(want, Gpu::all(), |chip| CODES.iter().any(|c| c.0 == chip))?);
         try_ck((api().hipSetDevice)(gpu().index), "hipSetDevice")?;
         (api().hipFree)(null_mut()); // warms up the context: the first hipMemGetInfo can fail without it
     }
@@ -376,7 +377,9 @@ mod tests {
     use super::*;
     fn g(index: i32, chip: &str, gib: usize, integrated: bool) -> Gpu { Gpu { index, name: format!("card {index}"), chip: chip.into(), total: gib << 30, integrated, luid: 0, pci: String::new() } }
     #[test] fn picks_the_right_card() {
-        let pick = |want, all| choose(want, all).map(|g| g.index);
+        // every chip of a full build, so that a build with PYROCLAST_CHIPS passes too
+        let built = |c: &str| ["gfx103", "gfx11", "gfx12"].iter().any(|p| c.starts_with(p)) && c != "gfx1036";
+        let pick = |want, all| choose(want, all, built).map(|g| g.index);
         assert_eq!(pick(None, vec![g(0, "gfx1100", 24, false)]), Ok(0));
         assert_eq!(pick(None, vec![g(0, "gfx1036", 48, true), g(1, "gfx1100", 16, false)]), Ok(1)); // a Ryzen's own graphics are RDNA 2
         assert_eq!(pick(None, vec![g(0, "gfx1103", 48, true), g(1, "gfx1102", 8, false), g(2, "gfx1100", 20, false)]), Ok(2));

@@ -193,20 +193,20 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         // the draft model lies next to the model: dflash-*.gguf
         let file = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => std::fs::read_dir(&g.dir).ok().and_then(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| { let n = n.to_string_lossy(); n.starts_with("dflash-") && n.ends_with(".gguf") }))) };
         let m = muse::model::Model::load(&g, 16)?;
-        let d = file.map(|f| muse::draft::Draft::load(&gguf::Gguf::open(&f)?, 16)).transpose()?;
+        let d = file.map(|f| muse::draft::Draft::load(&gguf::Gguf::open_draft(&f)?, 16)).transpose()?;
         let v = m.vram + d.as_ref().map_or(0, |d| d.vram);
         (Loaded::M(m, d), v, None)
     } else if qwen {
         // the draft head lies next to the model: mtp-*.gguf
         let file = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => std::fs::read_dir(&g.dir).ok().and_then(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| { let n = n.to_string_lossy(); n.starts_with("mtp-") && n.ends_with(".gguf") }))) };
-        let dg = file.map(|f| gguf::Gguf::open(&f)).transpose()?;
+        let dg = file.map(|f| gguf::Gguf::open_draft(&f)).transpose()?;
         // or it is part of the file
         let own = dg.is_none() && a.str("draft") != Some("off") && g.tensors.contains_key("blk.40.nextn.eh_proj.weight");
         let rows = table_on_disk(a, &g, dg.is_some() || own, ((card - reserve).max(0.0) * (1u64 << 30) as f64) as usize)?;
         let m = qwen4::model::Model::load(&g, dg.as_ref().or(own.then_some(&g)), 16, rows)?; let v = m.vram; let dg = if own { Some(gguf::Gguf::open(&model_dir(a)?)?) } else { dg }; (Loaded::Q(m), v, dg) } else {
         // the draft head lies next to the model: models\NemoChonk-MTP
         let dir = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => g.dir.parent().map(|p| p.join("NemoChonk-MTP")).filter(|d| d.is_dir()) };
-        let dg = dir.map(|d| gguf::Gguf::open(&d)).transpose()?;
+        let dg = dir.map(|d| gguf::Gguf::open_draft(&d)).transpose()?;
         let m = nemochonk::model::Model::load(&g, dg.as_ref(), 16)?;
         let v = m.vram;
         (Loaded::N(m), v, dg)
@@ -539,7 +539,7 @@ fn tune(a: &Args) -> Result<(), String> {
 fn served_name(a: &Args) -> Result<String, String> {
     let m = model_dir(a)?;
     let file = |p: &std::path::Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut names: Vec<String> = if m.is_dir() { std::fs::read_dir(&m).map_err(|e| format!("{}: {e}", m.display()))?.filter_map(|e| e.ok()).map(|e| file(&e.path())).filter(|n| n.ends_with(".gguf") && !n.starts_with("mmproj") && !n.starts_with("mtp") && !n.starts_with("dflash")).collect() } else { vec![file(&m)] };
+    let mut names: Vec<String> = if m.is_dir() { std::fs::read_dir(&m).map_err(|e| format!("{}: {e}", m.display()))?.filter_map(|e| e.ok()).map(|e| file(&e.path())).filter(|n| n.ends_with(".gguf") && !gguf::is_companion(n)).collect() } else { vec![file(&m)] };
     names.sort();
     let n = names.first().map_or("model", |n| n.trim_end_matches(".gguf"));
     Ok(n.split_once("-00001-of-").map_or(n, |x| x.0).to_string())

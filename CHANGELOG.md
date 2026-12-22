@@ -2,6 +2,12 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## Unreleased
+
+**Fixed**
+- `--model` with a folder no longer takes a draft model (`mtp-*`, `dflash-*`) or a picture reader (`mmproj`) in it for a part of the model. With Muse Glimmer's folder,
+  Pyroclast did not start.
+
 ## 2.2.0 - 2026-12-22
 
 **Faster**

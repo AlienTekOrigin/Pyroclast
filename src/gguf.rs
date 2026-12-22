@@ -148,7 +148,12 @@ fn ple_only(path: &Path) -> bool {
     open_raw(path).is_ok_and(|f| one(f).unwrap_or(false)) && open_one(path).is_ok_and(|(_, _, t)| t[0].name == "per_layer_token_embd.weight")
 }
 
-/// The first shard of a model given a .gguf file or a folder.
+/// Files that lie beside a model without being part of it: draft models and picture readers.
+pub fn is_draft(name: &str) -> bool { let n = name.to_lowercase(); n.starts_with("mtp") || n.starts_with("dflash") }
+pub fn is_companion(name: &str) -> bool { is_draft(name) || name.to_lowercase().contains("mmproj") }
+fn name_of(p: &Path) -> String { p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() }
+
+/// The parts of a model given a .gguf file or a folder.
 fn shards(path: &Path) -> Result<Vec<PathBuf>, String> {
     let dir = if path.is_dir() { path } else { path.parent().unwrap_or(Path::new(".")) };
     if path.is_file() && !path.to_string_lossy().contains("-of-") { return Ok(vec![path.into()]); }
@@ -158,6 +163,8 @@ fn shards(path: &Path) -> Result<Vec<PathBuf>, String> {
         let n = path.file_name().unwrap().to_string_lossy().into_owned();
         let stem = n[..n.find("-of-").unwrap() - 5].to_string();
         v.retain(|p| p.file_name().unwrap().to_string_lossy().starts_with(&stem));
+    } else if v.iter().any(|p| !is_companion(&name_of(p))) {
+        v.retain(|p| !is_companion(&name_of(p)));
     }
     v.sort();
     if v.is_empty() { Err(format!("no .gguf file in {}", dir.display())) } else { Ok(v) }
@@ -177,6 +184,14 @@ impl Gguf {
             g.files.push(f);
         }
         Ok(g)
+    }
+
+    /// A draft model given a file or a folder, which may be the folder of the model itself.
+    pub fn open_draft(path: &Path) -> Result<Gguf, String> {
+        let mut v: Vec<PathBuf> = if path.is_dir() { std::fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))?.filter_map(|e| e.ok()).map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "gguf") && is_draft(&name_of(p))).collect() } else { vec![] };
+        v.sort();
+        Gguf::open(v.first().map_or(path, |p| p))
     }
 
     /// Takes the tensor `name` from another file, and `also` if it is there; everything else stays that of the model.
@@ -353,6 +368,30 @@ mod tests {
         assert_eq!(shards(&arb).unwrap(), vec![arb.clone()]);
         assert!(Gguf::open(&arb).is_ok());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn folder_without_companions() {
+        let d = temp_dir("companions");
+        let one = |name: &str, tensor: &str| { let p = d.join(name); write_gguf(&p, &[], &[T { name: tensor, ty: F8, dims: &[4], data: &[1, 2, 3, 4] }]); p };
+        // a folder with nothing but a draft model or a picture reader still opens
+        let draft = one("dflash-Muse-Q4_0.gguf", "draft.weight");
+        assert_eq!(shards(&d).unwrap(), vec![draft.clone()]);
+        one("mmproj-Muse-BF16.gguf", "eyes.weight");
+        one("Qwen4-mmproj-F16.gguf", "eyes.weight");
+        let model = one("Muse-Q4_K_M.gguf", "blk.0.weight");
+        assert_eq!(shards(&d).unwrap(), vec![model]);
+        assert!(Gguf::open(&d).unwrap().tensor("draft.weight").is_err());
+        // as a draft, the same folder means the draft model
+        assert_eq!(Gguf::open_draft(&d).unwrap().paths, vec![draft.clone()]);
+        assert_eq!(Gguf::open_draft(&draft).unwrap().paths, vec![draft]);
+        // a model in parts beside its draft head
+        let e = temp_dir("companions-parts");
+        let part = |name: &str| { let p = e.join(name); write_gguf(&p, &[], &[T { name, ty: F8, dims: &[4], data: &[1, 2, 3, 4] }]); p };
+        let (a, b) = (part("qwen-00001-of-00002.gguf"), part("qwen-00002-of-00002.gguf"));
+        part("mtp-qwen.gguf");
+        assert_eq!(shards(&e).unwrap(), vec![a, b]);
+        for x in [d, e] { let _ = std::fs::remove_dir_all(&x); }
     }
 
     #[test]

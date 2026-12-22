@@ -127,7 +127,7 @@ target\release\pyroclast.exe serve --model qwen4-4bit --ple path\to\table.gguf
 
 | Format of the table | Size | Works with |
 | --- | ---: | --- |
-| IQ4_NL | 10.7 GiB | 3- and 4-bit files |
+| IQ4_NL | 10.7 GiB | 3- and 4-bit files, files with i-quants |
 | FP8 | 19.1 GiB | NVFP4 files |
 | Q8_0 | 20.3 GiB | all |
 | BF16 | 38.1 GiB | all |
@@ -153,6 +153,29 @@ A draft head (`mtp-*.gguf`) and a picture reader (`mmproj-*.gguf`) beside the fi
   tokens the most likely next token was the same as with 16 bits 97 to 99 times with `int8` and 94 to 98 times in 4 bits. Leave it off if the chat fits without it.
 
 [Numbers and checks](bench-results/2026-12-22-nvfp4-kv-on-main/README.md) · [what 8 and 4 bits cost](bench-results/2026-12-21-nvfp4-kv4/README.md#what-8-and-4-bits-cost)
+
+### Qwen4 files with experts in i-quants (GSQ-RCO)
+
+Files whose experts are i-quants of 2 to 3 bits (IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS or IQ3_S, another in every block), with the large projections
+in Q4_K, Q5_K, Q6_K or IQ4_XS, the words in 16 bits and the draft head inside. Added and tested by [D4rkTT](https://github.com/D4rkTT) with two files
+of 14.5 GiB (without the word table for the layers) on Linux with an RX 7900 XTX and 32 GB of RAM. Not tried on Windows.
+
+```
+pyroclast serve --model path/to/model-00001-of-00002.gguf
+```
+
+A picture reader (`mmproj-*.gguf`) beside the file is found by itself.
+
+- **All experts fit into graphics memory,** and with the word table on the SSD the start names 524,288 tokens as the longest chat.
+- **Nothing is rounded** except the experts of the draft head, which have 4 bits in the file and get about 3.6 here. Its guesses are all checked, so this
+  can cost speed and never changes the text: on the text of `bench` 71 to 86% of the guesses were right.
+- **The word table for the layers** has 4 bits in one of the files (10.7 GiB) and 16 bits in the other (38.1 GiB, more than the PC's RAM). It stays on
+  the SSD when RAM is short, like any other (`--table`), and the answers are the same to the last bit.
+- **Speed** with the table on an NVMe SSD: a prompt of 40,000 tokens is read at 6,400 to 6,500 tokens per second (6,600 with the table in RAM), one of
+  4,096 tokens at 5,800 to 6,000 (6,300 to 6,400). Writing: 133 tokens per second without guesses (135 to 136 with the table in RAM), 190 to 290 with
+  them, depending on the text.
+
+[Numbers and checks](bench-results/2026-12-22-iquants-on-main/README.md)
 
 ## Muse Glimmer 1.5 30B
 

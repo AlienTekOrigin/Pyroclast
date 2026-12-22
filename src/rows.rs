@@ -13,13 +13,18 @@ use std::sync::{Arc, Condvar, Mutex};
 const SHARDS: usize = 64;
 pub const CACHE: usize = 128 << 20; // bytes of rows
 const SLOWEST: f64 = 2000.0; // reads per second: SSDs manage 50,000 and more, hard disks a few hundred
+/// Measuring only: tables opened from now on leave the drive alone between requests.
+#[cfg(not(windows))]
+static AWAKE_OFF: AtomicBool = AtomicBool::new(false);
 
 /// Where the table is: the file, where in it, bytes per row, rows.
 #[derive(Clone)]
 pub struct Place { pub path: PathBuf, pub off: u64, pub row: usize, pub rows: usize }
 
 struct Shard { tags: Vec<u32>, data: Vec<u8> }
-struct Shared { place: Place, queue: Mutex<VecDeque<Arc<Batch>>>, wake: Condvar, ready: AtomicUsize, shards: Vec<Mutex<Shard>>, per: usize }
+struct Shared { place: Place, queue: Mutex<VecDeque<Arc<Batch>>>, wake: Condvar, ready: AtomicUsize, shards: Vec<Mutex<Shard>>, per: usize,
+    /// when the rows of a token were last asked for, in ms since `born` and one more; 0: never
+    token: AtomicUsize, born: std::time::Instant }
 pub struct Rows { s: Arc<Shared>, /// random reads per second, measured at the start
     pub speed: f64 }
 
@@ -156,26 +161,54 @@ mod drive {
     }
 }
 
-/// Elsewhere: a thread for every read in flight; they sleep almost all the time.
+/// Elsewhere: a thread for every read in flight; they sleep almost all the time. How they read was measured on one drive (Crucial
+/// T500, Linux, docs/bench-results/2026-12-22-iquants-on-main): `tests::drive` says what another one does.
 #[cfg(not(windows))]
 mod drive {
     use super::*;
     use crate::gguf::{open_raw, pread};
-    pub const THREADS: usize = 64;
+    use std::time::{Duration, Instant};
+    pub const THREADS: usize = 128;
+    /// The rows of a batch are sorted, and a drive answers far fewer of them when those it is asked for at the same time lie side by
+    /// side. So the threads take them in long strides through the list: job `k` of `n` is this one.
+    fn far(k: usize, n: usize) -> usize { k * if n % 4099 == 0 { 65537 } else { 4099 } % n }
     impl Shared {
+        /// A row across two pages is two reads of one page: one read of both slows the drive's other answers down.
         fn read<'a>(&self, f: &std::fs::File, row: u32, buf: &'a mut Aligned) -> std::io::Result<&'a [u8]> {
             let (at, skip, n) = self.pages(row);
             let (b, end) = (&mut buf.slice()[..n], skip + self.place.row);
-            let mut got = 0;
-            while got < end { let n = pread(f, &mut b[got..], at + got as u64)?; if n == 0 { return Err(std::io::ErrorKind::UnexpectedEof.into()); } got += n; }
+            for page in (0..end).step_by(4096) {
+                let (mut got, need) = (0, (end - page).min(4096));
+                while got < need { let n = pread(f, &mut b[page + got..page + 4096], at + (page + got) as u64)?; if n == 0 { return Err(std::io::ErrorKind::UnexpectedEof.into()); } got += n; }
+            }
             Ok(&b[skip..end])
+        }
+        /// Keeps the drive from resting: one that has not been asked for 10 ms takes four times as long for the 16 rows of a token,
+        /// and one that has rested for three seconds reads its next 65,536 rows at less than half the speed. So a row every 0.5 ms
+        /// while an answer is written, and one a second at all other times.
+        pub fn awake(&self) {
+            let Ok(f) = open_raw(&self.place.path) else { return };
+            let mut buf = Aligned::new();
+            buf.reserve(8192);
+            let (mut x, mut last) = (0x9E3779B97F4A7C15u64, Instant::now());
+            loop {
+                let (t, now) = (self.token.load(Relaxed), self.born.elapsed().as_millis() as usize + 1);
+                let writing = t != 0 && now - t.min(now) < 50;
+                if writing || last.elapsed() >= Duration::from_secs(1) {
+                    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+                    let _ = self.read(&f, (x % self.place.rows as u64) as u32, &mut buf);
+                    last = Instant::now();
+                }
+                std::thread::sleep(if writing { Duration::from_micros(500) } else { Duration::from_millis(20) });
+            }
         }
         pub fn work(&self) {
             let f = open_raw(&self.place.path);
             self.ready.fetch_add(1, AcqRel);
             let mut buf = Aligned::new();
             buf.reserve(8192);
-            while let Some((b, i)) = self.job(true) {
+            while let Some((b, k)) = self.job(true) {
+                let i = far(k, b.jobs.len());
                 let mut tries = 0;
                 loop {
                     match f.as_ref().ok().and_then(|f| self.read(f, b.jobs[i].row, &mut buf).ok()) {
@@ -196,12 +229,14 @@ impl Rows {
         open_raw(&place.path).map_err(|e| format!("{}: {e}", place.path.display()))?;
         let per = (CACHE / SHARDS / place.row).max(1);
         let shards = (0..SHARDS).map(|_| Mutex::new(Shard { tags: vec![u32::MAX; per], data: vec![0; per * place.row] })).collect();
-        let s = Arc::new(Shared { place, queue: Mutex::new(VecDeque::new()), wake: Condvar::new(), ready: AtomicUsize::new(0), shards, per });
+        let s = Arc::new(Shared { place, queue: Mutex::new(VecDeque::new()), wake: Condvar::new(), ready: AtomicUsize::new(0), shards, per, token: AtomicUsize::new(0), born: std::time::Instant::now() });
         for i in 0..THREADS {
             let s = s.clone();
             std::thread::Builder::new().name(format!("table {i}")).stack_size(256 << 10).spawn(move || s.work()).map_err(|e| e.to_string())?;
         }
         while s.ready.load(Acquire) < THREADS { std::thread::sleep(std::time::Duration::from_millis(1)); }
+        #[cfg(not(windows))]
+        if !AWAKE_OFF.load(Relaxed) { let s = s.clone(); std::thread::Builder::new().name("table awake".into()).stack_size(256 << 10).spawn(move || s.awake()).map_err(|e| e.to_string())?; }
         let mut r = Rows { s, speed: 0.0 };
         let mut x = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1;
         let any: Vec<u32> = (0..4096 + 256).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x % r.s.place.rows as u64) as u32 }).collect();
@@ -210,6 +245,10 @@ impl Rows {
         let mut speed = timed(&any[64..256]);
         if speed > 300.0 { speed = timed(&any[256..]); } // few reads time the threads rather than an SSD; a hard disk is spared the many
         r.speed = speed;
+        // A drive that has rested needs many reads until it is fast again: they are done now, while the model is loaded, and `awake`
+        // keeps it fast from then on. Whoever asks first does not wait for them: a model takes seconds to load.
+        #[cfg(not(windows))]
+        if r.fast() && !AWAKE_OFF.load(Relaxed) { let warm: Vec<u32> = (0..65536).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x % r.s.place.rows as u64) as u32 }).collect(); r.fetch(&warm, None); }
         Ok(r)
     }
     pub fn fast(&self) -> bool { self.speed > SLOWEST }
@@ -218,6 +257,7 @@ impl Rows {
     /// Begins to read these rows, one after another to `to` or into the batch itself. The memory at `to` must last until the batch is done.
     pub fn fetch(&self, rows: &[u32], to: Option<*mut u8>) -> Arc<Batch> {
         let n = self.row();
+        if rows.len() <= 16 { self.s.token.store(self.s.born.elapsed().as_millis() as usize + 1, Relaxed); }
         let mut own = if to.is_none() { vec![0u8; rows.len() * n] } else { vec![] };
         let base = to.unwrap_or(own.as_mut_ptr()) as usize;
         let mut miss: Vec<(u32, u32)> = rows.iter().enumerate().filter(|&(i, &r)| !self.s.cached(r, (base + i * n) as *mut u8)).map(|(i, &r)| (r, i as u32)).collect();
@@ -254,5 +294,53 @@ mod tests {
             assert!(to[3 * row..4 * row] == file[file.len() - row..] && to[4 * row..5 * row] == file[file.len() - row..] && to[..row] == file[off..off + row]);
         }
         let _ = std::fs::remove_file(path);
+    }
+    /// What a drive does with the n-gram table of a Qwen4 file. Run it before and after changing how rows are read:
+    /// PYROCLAST_TABLE=FILE cargo test --release rows::tests::drive -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn drive() {
+        let Ok(file) = std::env::var("PYROCLAST_TABLE") else { println!("PYROCLAST_TABLE is not set: nothing measured"); return };
+        let g = crate::gguf::Gguf::open(std::path::Path::new(&file)).unwrap();
+        let mut x = 0x2545F4914F6CDD1Du64;
+        let mut any = |r: &Rows, n: usize| -> Vec<u32> { (0..n).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x % r.s.place.rows as u64) as u32 }).collect() };
+        let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+        let rest = |s: u64| std::thread::sleep(std::time::Duration::from_millis(s));
+        for awake in [false, true] {
+            #[cfg(not(windows))]
+            AWAKE_OFF.store(!awake, Relaxed);
+            if cfg!(windows) && awake { break; }
+            let r = crate::qwen4::model::Model::table(&g).unwrap();
+            println!("{}rows of {} bytes, {THREADS} threads, {:.0} reads per second at the start", if awake { "with a row now and then: " } else { "" }, r.row(), r.speed);
+            if !awake {
+                let w = any(&r, 65536);
+                r.fetch(&w, None).wait();
+                for n in [65536, 262144] {
+                    let w = any(&r, n);
+                    let t = std::time::Instant::now();
+                    r.fetch(&w, None).wait();
+                    println!("  {n} rows in {:.0} ms: {:.0} a second", ms(t), n as f64 / t.elapsed().as_secs_f64());
+                }
+            }
+            for _ in 0..2 {
+                let w = any(&r, 65536);
+                rest(4000);
+                let t = std::time::Instant::now();
+                r.fetch(&w, None).wait();
+                println!("  65536 rows after 4 s of rest in {:.0} ms: {:.0} a second", ms(t), 65536.0 / t.elapsed().as_secs_f64());
+            }
+            for gap in [7, 15] { // a pass takes 7 ms with all experts on the card, and longer with fewer
+                let (mut sum, mut worst) = (0.0, 0f64);
+                for _ in 0..300 {
+                    let w = any(&r, 16);
+                    rest(gap);
+                    let t = std::time::Instant::now();
+                    r.fetch(&w, None).wait();
+                    sum += ms(t);
+                    worst = worst.max(ms(t));
+                }
+                println!("  the 16 rows of a token, every {gap} ms: {:.0} us on average, {:.0} at worst", sum / 300.0 * 1e3, worst * 1e3);
+            }
+        }
     }
 }

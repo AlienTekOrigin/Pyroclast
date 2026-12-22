@@ -106,7 +106,7 @@ fn eyes_file(a: &Args) -> Option<PathBuf> {
     let model = model_dir(a).ok()?;
     let dir = if model.is_dir() { model } else { model.parent()?.to_path_buf() };
     let find = |dir: PathBuf, kind: picture::Kind| std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()).map(|e| e.path())
-        .find(|p| p.file_name().is_some_and(|n| { let n = n.to_string_lossy(); n.starts_with("mmproj-") && n.ends_with(".gguf") }) && gguf::Gguf::open(p).is_ok_and(|g| picture::Kind::of(&g) == Some(kind)));
+        .find(|p| p.file_name().is_some_and(|n| { let n = n.to_string_lossy(); (n.starts_with("mmproj-") || n.ends_with("-mmproj.gguf")) && n.ends_with(".gguf") }) && gguf::Gguf::open(p).is_ok_and(|g| picture::Kind::of(&g) == Some(kind)));
     let up = dir.parent()?.to_path_buf();
     if family_guess(a) == tok::Family::Muse { return find(dir, picture::Kind::Muse).or_else(|| find(up, picture::Kind::Muse)); }
     find(up.join("NemoChonk-llama"), picture::Kind::Nemo).or_else(|| find(dir, picture::Kind::Qwen)).or_else(|| find(up, picture::Kind::Qwen))
@@ -191,8 +191,8 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     enum Loaded { N(nemochonk::model::Model), Q(qwen4::model::Model), M(muse::model::Model, Option<muse::draft::Draft>) }
 
     let (m, vram, dg) = if tk.family == tok::Family::Muse {
-        // the draft model lies next to the model: dflash-*.gguf
-        let file = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => std::fs::read_dir(&g.dir).ok().and_then(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| { let n = n.to_string_lossy(); n.starts_with("dflash-") && n.ends_with(".gguf") }))) };
+        // the draft model lies next to the model: dflash-*.gguf or *-dflash.gguf
+        let file = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => std::fs::read_dir(&g.dir).ok().and_then(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| { let n = n.to_string_lossy(); (n.starts_with("dflash-") || n.ends_with("-dflash.gguf")) && n.ends_with(".gguf") }))) };
         let m = muse::model::Model::load(&g, 16)?;
         let d = file.map(|f| muse::draft::Draft::load(&gguf::Gguf::open_draft(&f)?, 16)).transpose()?;
         let v = m.vram + d.as_ref().map_or(0, |d| d.vram);

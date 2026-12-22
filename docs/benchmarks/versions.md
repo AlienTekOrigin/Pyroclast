@@ -9,7 +9,7 @@
 
 What changed in each version is in the [changelog](../../CHANGELOG.md). `pyroclast --version` tells which one you have.
 
-Tokens per second, in brackets the change against the version before. 0.4.0 only added the [3-bit file of Qwen4](qwen4.md#3-bit-ud-q3_k_xl) and is not in the charts, nor is 0.4.1, which added [GSQ-RCO files of Qwen4](../MODELS.md#qwen4-files-with-experts-in-i-quants-gsq-rco). 0.3.0 reads faster: NemoChonk by 7 to 12%, Qwen4
+Tokens per second, in brackets the change against the version before. 0.4.0 only added the [3-bit file of Qwen4](qwen4.md#3-bit-ud-q3_k_xl) and is not in the charts, nor is 0.4.1, which added [GSQ-RCO files of Qwen4](../MODELS.md#qwen4-files-with-experts-in-i-quants-gsq-rco), nor 0.4.2, which added the [INT4 files of Muse Glimmer](../MODELS.md#the-int4-files). 0.3.0 reads faster: NemoChonk by 7 to 12%, Qwen4
 by up to 5%, and more the longer the prompt is. This test ends at 32K tokens; with 130,000 tokens, 8-bit Qwen4 is
 [17% faster than 0.2.2](../bench-results/2026-12-22-long-prompts/README.md). Writing has not changed.
 

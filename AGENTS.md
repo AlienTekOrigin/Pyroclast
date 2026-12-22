@@ -64,6 +64,8 @@ Rules of the road:
   A full-precision reference must cover every format of the file: see `llama-exact.patch` in `2026-12-22-qwen4-3bit`.
   Their readers must give the weights gguf-py gives (`iq::tests::real_files` with `tools/gguf_weights.py`), their kernels what `iq.rs` computes
   (`iq-test`). A kernel must never spread the bits of a codebook entry with a product: its copies overlap and carry (`iq_two`, `iq_three`).
+- With the INT4 files of Muse Glimmer one check of the server test fails ("context grows while writing"): the model repeats the list instead of counting, and full
+  precision prefers that too (`docs/bench-results/2026-12-22-muse-int4`).
 - Only the RX 7900 XTX is tested here, and an RX 6800 XT by its owner. Never claim that another card works, or how fast it is, without a run on that card.
 - After changing a kernel, check that it still fits into the registers: `llvm-readelf --notes FILE.co` must show `.vgpr_spill_count: 0`. Values the compiler
   keeps in memory made one prompt kernel take four times as long, without any warning. `PYROCLAST_STAMPS=1` with `bench` shows the GPU's time per step.

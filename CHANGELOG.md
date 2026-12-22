@@ -2,6 +2,18 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.4.2 - 2026-12-22
+
+By [noctrex](https://github.com/noctrex) (#36, asked for in #35).
+
+**New**
+- The official INT4 (Q4_K) files of Muse Glimmer 1.5 30B load, with their draft model and picture reader. Compared with the Unbound file they read about 5% faster
+  and write 23% faster on average (one of three texts was slower), and a 24 GB card has room for chats of 378,880 tokens instead of 121,856.
+  With a card limited to 20 GB there is room for about 56,000. [How to get them](docs/MODELS.md#the-int4-files) · [measurements](docs/bench-results/2026-12-22-muse-int4/README.md).
+- The server test (`tools/server_test.py`) knows Muse Glimmer.
+
+Muse Glimmer Unbound writes the same texts at the same speed as with 0.4.1, and the kernels for NemoChonk and Qwen4 are the same. The benchmarks were therefore not repeated.
+
 ## 0.4.1 - 2026-12-22
 
 Both by [D4rkTT](https://github.com/D4rkTT) (#33).

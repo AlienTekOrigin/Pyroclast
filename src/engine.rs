@@ -180,6 +180,8 @@ pub struct Engine {
     marks: Vec<Checkpoint>,
     spare: Vec<*mut u8>,
     parked: Vec<Parked>,
+    passing: usize,      // tokens at the end of the next prompt that the prompt after it will not have (0 or 2)
+    lead: Option<u32>,   // the first of them, which `prepare` leaves for the first pass of `generate`
     splits: Vec<usize>,  // positions of the next prompt to keep a checkpoint at
     clock: u64,          // counts conversation switches, to find the oldest one
     cancel: Arc<AtomicBool>, // stops a long prompt between two chunks
@@ -329,7 +331,7 @@ impl Engine {
             cache: Mutex::new((cache, Stats::default())),
         });
         let mut e = Engine {
-            own, k, kt, small: sc, look: Lookup::default(), pace: [(1.0, 8.5), (1.6, 10.5)], rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)),
+            own, k, kt, small: sc, look: Lookup::default(), pace: [(1.0, 8.5), (1.6, 10.5)], rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], passing: 0, lead: None, splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)),
             svc, pool: Pool::new(opt.threads), mails: co((MOE + 1) * VT * MAIL) as _, replies: co(MOE * VT * XO * 4) as _, reply_flags: co(MOE * 64) as _, outs: co(8192) as _,
             step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS).map(|_| Relay::new()).collect(), swap: Swap::Idle, swap_ev: Event::new(), moving: vec![], saving: vec![], leaving: VecDeque::new(), bounce: std::ptr::null_mut(), refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS).map(|_| Relay::new()).collect(), coming: vec![], ahead_ready: Relay::new(), ahead_done: Relay::new(), back: Stream::new(), lat_ready: Event::new(), lat_copied: Event::new(),
             h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
@@ -749,11 +751,12 @@ impl Engine {
         let (again, uniform) = (|pos: usize| uniform(sp.seed ^ 0xA5A5_5A5A_C3C3_3C3C, pos), |pos: usize| uniform(sp.seed, pos));
         let max = max.min(self.max_ctx().saturating_sub(self.tokens.len() + VT));
         if max == 0 { return; }
+        let lead = self.lead.take();
         self.adjust = [0; VT];
-        let mut repeats = Repeats::new(sp.penalty, self.usual.clone(), self.tokens.iter().copied().chain([first]).collect());
+        let mut repeats = Repeats::new(sp.penalty, self.usual.clone(), self.tokens.iter().copied().chain(lead).chain([first]).collect());
         if repeats.is_some() && self.h_adjust.is_null() { self.h_adjust = hip::host_alloc(VT * PENALIZED * 8, true) as _; }
         let most = if self.opt.guess == 0 { 0 } else { self.opt.copy.clamp(self.opt.guess.min(DRAFTS), VT - 1) };
-        if most > 0 { self.look.start(&self.tokens, first); }
+        if most > 0 { self.look.start(&self.tokens, lead.unwrap_or(first)); if lead.is_some() { self.look.push(first); } }
         self.service(true);
         let m_draft = self.m.draft.is_some() && most > 0;
         let mut input = first;
@@ -763,7 +766,34 @@ impl Engine {
         let (mut sent, mut seen) = (0u64, 0u64); // passes
         let mut last = Instant::now();
         let mut hold = false;    // a guess is waiting for the queue to run dry
-        loop {
+        let mut over = false;
+        if let Some(lead) = lead {
+            // `prepare` left a token out behind its checkpoint: it goes through together with `first`, like a guess known to be right
+            unsafe { *self.h_ids.add(8) = lead; *self.h_ids.add(9) = first; }
+            if m_draft { self.draft_catch_up(lead); }
+            let (pos, step) = (self.tokens.len(), self.step);
+            self.fit_kv(pos + 2);
+            let us = [uniform(pos), uniform(pos + 1)];
+            if let Some(r) = &mut repeats { self.adjust[1] = r.list(unsafe { std::slice::from_raw_parts_mut(self.h_adjust.add(PENALIZED), PENALIZED) }); }
+            self.eager = true;
+            self.pass(p(self.h_ids) + 32, pos, 2, Some((sp, &us)), false);
+            self.eager = false;
+            sent += 1;
+            self.swap_in(sent, seen);
+            self.drawn(step, 0);
+            let drawn = self.drawn(step, 1);
+            input = match drawn { Some(x) if rules.as_mut().is_none_or(|r| r.allows(x)) => x, _ => self.redraw(self.logits_at(step, 2, 1), sp, rules.as_deref_mut(), if drawn.is_some() { again(pos + 1) } else { us[1] }) };
+            if let Some(r) = &mut rules { r.take(input); }
+            if let Some(r) = &mut repeats { r.push(input); }
+            self.tokens.extend([lead, first]);
+            (got, seen, self.last_n) = (1, sent, 2);
+            if most > 0 { self.look.push(input); }
+            self.svc.cache.lock().unwrap().1.passes += 1;
+            over = !f(input) || got >= max;
+            if over { self.main.sync(); }
+            last = Instant::now();
+        }
+        while !over {
             if ahead == 0 && most > 0 {
                 let room = most.min(max - got - 1);
                 let t0 = Instant::now();
@@ -1090,9 +1120,13 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         let reused = self.tokens.len();
         let rest = &ids[reused..want];
         for (at, p) in self.pictures.clone() { if at < want && at + p.tokens() > reused && p.seen().is_none() && !self.cancel.load(Relaxed) { self.read_picture(&p); } }
-        if rest.len() <= 4 && rest.iter().all(|&t| word(t) == t) { self.fit_kv(want + 1); if !rest.is_empty() { self.feed(rest, 1, None); } } else { self.prefill(rest, None); }
+        // what will be missing in the next prompt is read after the checkpoint, together with the last token, when the answer begins
+        let (stays, passes) = rest.split_at((ids.len() - std::mem::take(&mut self.passing).min(ids.len())).clamp(reused, want) - reused);
+        if stays.len() <= 4 && stays.iter().all(|&t| word(t) == t) { self.fit_kv(want + 1); if !stays.is_empty() { self.feed(stays, 1, None); } } else { self.prefill(stays, None); }
         self.splits.clear();
         self.mark(false);
+        debug_assert!(passes.len() < 2);
+        self.lead = passes.first().copied();
         (reused, rest.len())
     }
     /// Loads the picture reader into RAM if it is not there yet. Needed before a prompt with these pictures (and their places).
@@ -1479,6 +1513,7 @@ impl crate::run::Engine for Engine {
     fn reset(&mut self) { Engine::reset(self) }
     fn switch_to(&mut self, ids: &[u32]) -> bool { Engine::switch_to(self, ids) }
     fn split_at(&mut self, pos: usize) { Engine::split_at(self, pos) }
+    fn passing(&mut self, n: usize) { self.passing = n; }
     fn open_eyes(&mut self, file: Option<&std::path::Path>, pictures: &[(usize, Arc<Picture>)]) -> Result<(), String> { Engine::open_eyes(self, file, pictures) }
     fn set_pictures(&mut self, p: Vec<(usize, Arc<Picture>)>) { self.pictures = p; }
     fn set_cancel(&mut self, c: Arc<AtomicBool>) { self.cancel = c; }

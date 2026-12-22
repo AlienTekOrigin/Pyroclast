@@ -61,6 +61,8 @@ pub trait Engine: Send {
     fn reset(&mut self);
     fn switch_to(&mut self, ids: &[u32]) -> bool;
     fn split_at(&mut self, pos: usize);
+    /// The next prompt's last `n` tokens will be missing when the chat goes on: `prepare` keeps its checkpoint before them.
+    fn passing(&mut self, _n: usize) {}
     fn open_eyes(&mut self, file: Option<&Path>, pictures: &[(usize, Arc<Picture>)]) -> Result<(), String>;
     fn set_pictures(&mut self, p: Vec<(usize, Arc<Picture>)>);
     fn set_cancel(&mut self, c: Arc<AtomicBool>);

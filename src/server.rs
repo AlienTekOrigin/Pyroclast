@@ -111,6 +111,8 @@ impl Server {
             let seen = job.pictures.len();
             e.set_pictures(std::mem::take(&mut job.pictures));
             e.split_at(job.base);
+            // NemoChonk without thoughts: the empty thought that starts this answer is not part of the chat afterwards
+            e.passing(if tk.family == Family::Tekken && job.ids.ends_with(&[tk.c.think, tk.c.think_end]) { 2 } else { 0 });
             let swapped = e.switch_to(&job.ids);
             let (cached, _) = e.prepare(&job.ids);
             let read_ms = t.elapsed().as_secs_f64() * 1000.0;

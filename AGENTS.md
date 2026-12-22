@@ -21,6 +21,9 @@ Layout:
   `src/qwen4/kvq.rs` keys and values of the context in 8 or 4 bits (`--kv int8|nvfp4|q4_0`), the same rounding as the kernels, and its tests
 - `src/rows.rs` rows of a table that stays on the SSD: Qwen4's n-gram table when RAM is short (`table_on_disk` in `main.rs`, `Near` in `src/qwen4/graph.rs`,
   kernels `d_ple_here` and `p_ple_here`). The CPU finds the rows (`rows_of` must do what `ple_row` does: `table-test` compares them)
+- Experts outside VRAM, where few fit (`Options::belt`, chosen in `Engine::new`): `swap_in` keeps several batches of swaps on their way, and `d_route_share` gives the
+  GPU some of a token's missing experts, which `d_ffn1_both` and `d_ffn2_both` read from page-locked RAM. The choice may depend on that token only, never on the others in the
+  pass: GPU and CPU round differently, and `check` must stay identical to the last bit. `share-test` checks the kernels alone
 - `src/run.rs` what commands and the server need from either engine; `src/cpu.rs` the thread pool; `src/mem.rs` VRAM and page-locked RAM
 - `src/server.rs` OpenAI-compatible HTTP server (`/v1/chat/completions`, `/health`, `/stats`, `/props`);
   `src/prompt.rs` chat layout and tool calls; `src/tok.rs` tokenizer; `src/json.rs` JSON

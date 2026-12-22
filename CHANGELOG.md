@@ -4,6 +4,9 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
 
 ## Unreleased
 
+- Qwen4 writes 18 to 30% faster in fresh chats on cards with 12 to 20 GB when RAM is short: experts move to the card in several batches at once, and the card calculates some of those
+  that are only in RAM itself, instead of waiting for the processor. Nothing changes where most experts fit on the card. `--belt` decides otherwise, `share-test` checks it.
+  Tried by limiting a bigger PC: [measurements](docs/bench-results/2026-12-22-table-on-ssd/README.md).
 - Qwen4 for PCs with 32 GB of RAM: if RAM is short, its word table for the layers (10.7 GiB in the 4-bit file, 20.3 in the 8-bit one) stays on the SSD, and only the
   rows a token needs are read. With 25 GiB of RAM free, the 4-bit file
   now starts with a card of 12, 16 or 20 GB, where it did not before. The text is the same, and nothing changes with enough RAM. `--table` decides otherwise, `table-test` checks it. Tried by

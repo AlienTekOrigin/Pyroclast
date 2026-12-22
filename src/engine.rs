@@ -189,6 +189,8 @@ pub struct Engine {
     outs: *mut Out,
     step: u64, // decode steps ever launched
     ev: Vec<Event>,
+    #[cfg(target_os = "linux")]
+    markers: ([Event; 32], std::cell::Cell<usize>),
     part_done: Vec<Event>,
     swap: Swap,
     swap_ev: Event,
@@ -328,6 +330,8 @@ impl Engine {
         let mut e = Engine {
             own, k, kt, small: sc, look: Lookup::default(), pace: [(1.0, 8.5), (1.6, 10.5)], rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)),
             svc, pool: Pool::new(opt.threads), mails: co((MOE + 1) * VT * MAIL) as _, replies: co(MOE * VT * XO * 4) as _, reply_flags: co(MOE * 64) as _, outs: co(8192) as _,
+            #[cfg(target_os = "linux")]
+            markers: (std::array::from_fn(|_| Event::new()), std::cell::Cell::new(0)),
             step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS).map(|_| Event::new()).collect(), swap: Swap::Idle, swap_ev: Event::new(), moving: vec![], saving: vec![], leaving: VecDeque::new(), bounce: std::ptr::null_mut(), refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS).map(|_| Event::new()).collect(), coming: vec![], ahead_ready: Event::new(), ahead_done: Event::new(), back: Stream::new(), lat_ready: Event::new(), lat_copied: Event::new(),
             h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
             h_groups: co(1 << 20) as _, h_tasks: co(c * KX * 4 + 4096) as _, h_table: co(ALL * 4) as _, flag: co(4096) as _, flag_seq: 0,
@@ -1200,7 +1204,17 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         self.main.launch(self.k.d_flag, (1, 1), 1, &A { flag: p(self.flag), v: self.flag_seq });
         self.flag_seq
     }
+    #[cfg(not(target_os = "linux"))]
     fn flush(&self) { self.main.record(self.ev[7]); }
+    #[cfg(target_os = "linux")]
+    fn flush(&self) {
+        // These submission markers have no consumers. Keep them separate from the decode
+        // events so we only have to wait for a previous marker when the ring wraps.
+        let (markers, next) = &self.markers;
+        let i = next.get();
+        self.main.record(markers[i]);
+        next.set((i + 1) % markers.len());
+    }
     /// Before block `b` of a pass. Queued work reaches the GPU only when it is handed over: if the GPU has nothing else to do, it
     /// gets the first blocks at once instead of waiting until the last one is queued.
     fn hand_over(&self, b: usize) { if self.eager && matches!(b, 1 | 4 | 12) { self.flush(); } }
@@ -1387,6 +1401,11 @@ if ahead > 0 { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
         self.stamp();
         for (i, part) in parts.iter().enumerate() {
             let h = i % ring;
+            // On Linux finish the previous use of this staging slot before the host
+            // queues another transfer and records the same pair of events.
+            #[cfg(target_os = "linux")]
+            self.part_done[h].wait();
+            #[cfg(not(target_os = "linux"))]
             copy.wait_event(self.part_done[h]);
             for (j, &e) in part.iter().enumerate() { self.bring(lay + e, self.slot(c.stage[h][j] as usize)); c.staged[h][j] = (lay + e) as i32; }
             copy.record(self.part_ready[h]);

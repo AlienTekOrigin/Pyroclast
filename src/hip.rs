@@ -277,7 +277,13 @@ impl Stream {
     }
     pub fn sync(&self) { ck(unsafe { (api().hipStreamSynchronize)(self.0) }, "hipStreamSynchronize"); }
     /// Records `e`; on Windows this is also what hands the queued work to the GPU.
-    pub fn record(&self, e: Event) { ck(unsafe { (api().hipEventRecord)(e.0, self.0) }, "hipEventRecord"); }
+    pub fn record(&self, e: Event) {
+        // HIP 7.1 leaves re-recording a pending event undefined. Synchronizing a
+        // newly created event returns immediately.
+        #[cfg(target_os = "linux")]
+        e.wait();
+        ck(unsafe { (api().hipEventRecord)(e.0, self.0) }, "hipEventRecord");
+    }
     pub fn wait_event(&self, e: Event) { ck(unsafe { (api().hipStreamWaitEvent)(self.0, e.0, 0) }, "hipStreamWaitEvent"); }
     pub fn copy_h2d(&self, dst: Ptr, src: *const u8, n: usize) { ck(unsafe { (api().hipMemcpyAsync)(dst as H, src as H, n, 1, self.0) }, "copy to GPU"); }
     pub fn copy_d2h(&self, dst: *mut u8, src: Ptr, n: usize) { ck(unsafe { (api().hipMemcpyAsync)(dst as H, src as H, n, 2, self.0) }, "copy from GPU"); }

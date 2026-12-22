@@ -18,7 +18,7 @@
 </p>
 
 > [!NOTE]
-> **New, and in need of testers:** 4-bit Qwen4 on [PCs with 32 GB of RAM](docs/bench-results/2026-12-22-table-on-ssd/README.md) and a card with 12 GB or more, so far only measured by limiting a bigger PC
+> **New, and in need of testers:** 4-bit Qwen4 on [PCs with 32 GB of RAM](docs/bench-results/2026-12-22-table-on-ssd/README.md) and a card with 12 GB or more. It works on [an RX 7900 XT](https://github.com/AlienTekOrigin/Pyroclast/issues/29); 12 and 16 GB were only measured by limiting a bigger PC
 > ([tell us how it goes](https://github.com/AlienTekOrigin/Pyroclast/issues/29)), and experimental support for the [RX 6000 series](docs/HARDWARE.md#testing-on-an-rx-6000).
 
 Pyroclast runs large AI models on your own PC with one AMD Radeon card. It is written from scratch in Rust, with its own GPU code for every
@@ -54,7 +54,7 @@ One quick run each, so small differences mean nothing.
 
 | | Graphics card | Processor | System |
 | --- | --- | --- | --- |
-| ✅ **Tested** | RX 7900 XTX, RX 6800 XT (NemoChonk and 4-bit Qwen4) | Ryzen 9 9950X3D and 5950X, Ryzen 7 5700X and 5800X3D | Windows 11, Windows 10 (one report), Linux (not Muse Glimmer yet) |
+| ✅ **Tested** | RX 7900 XTX, RX 7900 XT (4-bit Qwen4), RX 6800 XT (NemoChonk and 4-bit Qwen4) | Ryzen 9 9950X3D and 5950X, Ryzen 7 5700X, 5800X3D and 7700 | Windows 11, Windows 10 (one report), Linux (not Muse Glimmer yet) |
 | 🟡 **Should work** | other RX 7000 and Radeon PRO W7000 | any other with AVX2 | |
 | 🧪 **Experimental** | other RX 6000 from the RX 6600 up, RX 9000, graphics inside Ryzen processors | | |
 | ❌ **No** | RX 6500 XT, RX 6400, RX 5000 and older, NVIDIA, Intel | without AVX2, ARM | macOS |

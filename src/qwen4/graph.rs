@@ -81,6 +81,7 @@ kernels! {
     d_ple_rows_q8 p_ple_rows_q8 d_ple_here_q8 p_ple_here_q8 d_ple_rows_bf16 p_ple_rows_bf16 d_ple_here_bf16 p_ple_here_bf16
     d_route d_route_share d_ffn1 d_ffn1_both p_mul_q8 p_low1 p_lowh1 p_low2 p_mul p_mix p_router p_route p_shared1 p_expert1 p_expert2
     d_attn_prep p_attn_prep p_idx_score a_list d_choose a_dot a_soft a_val d_attn_sum p_attn_sum p_flash p_flash_list p_flash_sum p_attn_exact
+    p_find p_among p_rest p_find4 p_among4 p_rest4 p_find8 p_among8 p_rest8
     p_mix_q8 m_join m_join_many m_cast m_prep m_prep_many m_sum m_pick d_stamp v_put
     d_attn_prep_n p_attn_prep_n a_dot_n a_val_n p_flash_n p_flash_list_n p_attn_exact_n
     d_attn_prep_q p_attn_prep_q a_dot_q a_val_q p_flash_q p_flash_list_q p_attn_exact_q p_idx_score4
@@ -229,15 +230,15 @@ pub fn table_test(g: &crate::gguf::Gguf) -> Result<(), String> {
 }
 /// The attention kernels that read or write keys and values: one set for each way of keeping them (--kv). The draft head's own
 /// are always f16.
-#[derive(Clone, Copy)] struct Look { d_prep: Kernel, p_prep: Kernel, dot: Kernel, val: Kernel, flash: Kernel, flash_list: Kernel, flash_sum: Kernel, exact: Kernel, d_score: [Kernel; VT], p_score: Kernel }
+#[derive(Clone, Copy)] struct Look { d_prep: Kernel, p_prep: Kernel, dot: Kernel, val: Kernel, flash: Kernel, flash_list: Kernel, flash_sum: Kernel, exact: Kernel, d_score: [Kernel; VT], p_score: Kernel, find: [Kernel; 3] }
 impl Engine {
     fn look(&self) -> Look {
         let (k, kt) = (self.k, self.kt);
         match self.opt.kv {
-            Kv::F16 => Look { d_prep: k.d_attn_prep, p_prep: k.p_attn_prep, dot: k.a_dot, val: k.a_val, flash: k.p_flash, flash_list: k.p_flash_list, flash_sum: k.p_flash_sum, exact: k.p_attn_exact, d_score: kt.d_idx_score, p_score: k.p_idx_score },
-            Kv::Nvfp4 => Look { d_prep: k.d_attn_prep_n, p_prep: k.p_attn_prep_n, dot: k.a_dot_n, val: k.a_val_n, flash: k.p_flash_n, flash_list: k.p_flash_list_n, flash_sum: k.p_flash_sum, exact: k.p_attn_exact_n, d_score: kt.d_idx_score4, p_score: k.p_idx_score4 },
-            Kv::Q4 => Look { d_prep: k.d_attn_prep_q, p_prep: k.p_attn_prep_q, dot: k.a_dot_q, val: k.a_val_q, flash: k.p_flash_q, flash_list: k.p_flash_list_q, flash_sum: k.p_flash_sum, exact: k.p_attn_exact_q, d_score: kt.d_idx_score4, p_score: k.p_idx_score4 },
-            Kv::Int8 => Look { d_prep: k.d_attn_prep_i, p_prep: k.p_attn_prep_i, dot: k.a_dot_i, val: k.a_val_i, flash: k.p_int8, flash_list: k.p_int8_list, flash_sum: k.p_int8_sum, exact: k.p_attn_exact_i, d_score: kt.d_idx_score8, p_score: k.p_idx_score8 },
+            Kv::F16 => Look { d_prep: k.d_attn_prep, p_prep: k.p_attn_prep, dot: k.a_dot, val: k.a_val, flash: k.p_flash, flash_list: k.p_flash_list, flash_sum: k.p_flash_sum, exact: k.p_attn_exact, d_score: kt.d_idx_score, p_score: k.p_idx_score, find: [k.p_find, k.p_among, k.p_rest] },
+            Kv::Nvfp4 => Look { d_prep: k.d_attn_prep_n, p_prep: k.p_attn_prep_n, dot: k.a_dot_n, val: k.a_val_n, flash: k.p_flash_n, flash_list: k.p_flash_list_n, flash_sum: k.p_flash_sum, exact: k.p_attn_exact_n, d_score: kt.d_idx_score4, p_score: k.p_idx_score4, find: [k.p_find4, k.p_among4, k.p_rest4] },
+            Kv::Q4 => Look { d_prep: k.d_attn_prep_q, p_prep: k.p_attn_prep_q, dot: k.a_dot_q, val: k.a_val_q, flash: k.p_flash_q, flash_list: k.p_flash_list_q, flash_sum: k.p_flash_sum, exact: k.p_attn_exact_q, d_score: kt.d_idx_score4, p_score: k.p_idx_score4, find: [k.p_find4, k.p_among4, k.p_rest4] },
+            Kv::Int8 => Look { d_prep: k.d_attn_prep_i, p_prep: k.p_attn_prep_i, dot: k.a_dot_i, val: k.a_val_i, flash: k.p_int8, flash_list: k.p_int8_list, flash_sum: k.p_int8_sum, exact: k.p_attn_exact_i, d_score: kt.d_idx_score8, p_score: k.p_idx_score8, find: [k.p_find8, k.p_among8, k.p_rest8] },
         }
     }
 }
@@ -255,6 +256,11 @@ fn prompt_attn() -> PromptAttn {
         Ok("exact") => { eprintln!("prompt attention: exact (f64), slow"); PromptAttn::Exact }
         _ => PromptAttn::Flash,
     })
+}
+/// PYROCLAST_PROMPT_SEARCH = old: every block scored in FP32 and sorted, for measuring. RDNA 2 has no matrix units and always does that.
+fn fast_search() -> bool {
+    static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *P.get_or_init(|| match std::env::var("PYROCLAST_PROMPT_SEARCH").as_deref() { Ok("old") => { eprintln!("a prompt's blocks: every one in FP32"); false } Ok("new") => true, _ => hip::gpu().family() != "RDNA 2" })
 }
 /// PYROCLAST_PROMPT_GDN = fp32: the token by token kernels of the linear attention, for measuring.
 fn old_gdn() -> bool {
@@ -684,6 +690,100 @@ pub fn choose_test() -> Result<(), String> {
     for p in [score, list, blocks] { hip::free(p); }
     if bad > 0 { return Err("choose-test: FAIL".into()); }
     println!("choose-test: PASS");
+    Ok(())
+}
+
+/// `pyroclast search-test [POS]`: how a prompt's tokens find their blocks among POS positions, alone on made-up keys and queries:
+/// p_find, p_among and p_rest against p_idx_score and a sort of all scores. They must choose the same.
+pub fn search_test(pos: usize, kind: Kv) -> Result<(), String> {
+    use crate::gguf::f32_to_f16;
+    const T: usize = ABATCH;
+    const ID: usize = 128;
+    const GUARD: usize = 1024;
+    let module = Module::load(code())?;
+    let s = Stream::new();
+    let mut seed = 0x2545_F491_4F6C_DD1Du64 ^ pos as u64;
+    let mut rnd = || { let mut n = 0f32; for _ in 0..4 { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; n += (seed >> 40) as f32 / 16777216.0 - 0.5; } n * 1.73 }; // about normal
+    let (top, nb) = (pos + T, (pos + T) / 4);
+    let (parts, block) = (top.div_ceil(KV_POS), kv_block(kind)?);
+    let kv = hip::malloc(parts * block);
+    let end = kv + (parts * block) as Ptr;
+    let before_keys = KV_POS * (kvq::per_position(kind) - ID * 2 - ID / 2); // of a layer: keys, values; then the raw indexer keys and the finished ones
+    let stride = top / 4;
+    let (score, blocks, list) = (hip::malloc(stride * T * 4), hip::malloc((T * BEST + GUARD) * 4), hip::malloc((T * KEYS + GUARD) * 4));
+    let (hist, meta, cnt, iq, nik, count) = (hip::malloc(T * 2048 * 4), hip::malloc(T * 16), hip::malloc(T * 1024), hip::malloc(T * 4 * ID * 4), hip::malloc(ID * 4), hip::malloc(T * 4));
+    let k = |n: &str| module.get(n);
+    let of = ["", "4", "4", "8"][kind as usize];
+    let (old_score, new) = (k(&format!("p_idx_score{of}")), ["find", "among", "rest"].map(|n| k(&format!("p_{n}{of}"))));
+    let mut bad = 0;
+    let (mut told, mut us) = (String::new(), [f64::MAX; 5]);
+    for data in 0..6 {
+        // a finished key: normalized, weighted, its first 64 elements turned in pairs by its position
+        let n: Vec<f32> = (0..ID).map(|_| if data == 1 { rnd().exp() } else { 1.0 + rnd() * 0.4 }).collect();
+        let topics: Vec<f32> = (0..64 * ID).map(|_| rnd()).collect();
+        let mut keys = vec![0x7E00u16; nb.next_multiple_of(1024) * ID]; // never written: NaN
+        let mut x = [0f32; ID];
+        for b in 0..nb {
+            let to = b / 37 % 64;
+            match data { 2 => if b < 100 { for v in &mut x { *v = rnd(); } } else { for i in 0..ID { x[i] = topics[b % 64 * ID + i]; } }, 3 => for i in 0..ID { x[i] = topics[i] + rnd() * 0.02; }, _ => for i in 0..ID { x[i] = topics[to * ID + i] * 0.6 + rnd() * 0.8; } }
+            let r = (x.iter().map(|v| v * v).sum::<f32>() / ID as f32).sqrt();
+            let turn = if data == 2 { 0.0 } else { b as f32 };
+            for i in 0..ID {
+                let y = |i: usize| x[i] / r * n[i];
+                let (sin, cos) = (turn * 1e7f32.powf(-((i & 31) as f32) / 32.0)).sin_cos();
+                keys[b * ID + i] = f32_to_f16(if i < 32 { y(i) * cos - y(i + 32) * sin } else if i < 64 { y(i - 32) * sin + y(i) * cos } else { y(i) });
+            }
+        }
+        for p in 0..parts.min(keys.len() / ID / 1024) { s.copy_h2d(end - ((p + 1) * block) as Ptr + before_keys as Ptr + (KV_POS * ID * 2) as Ptr, keys[p * 1024 * ID..].as_ptr() as _, 1024 * ID * 2); }
+        let q: Vec<f32> = (0..T * 4 * ID).map(|i| match data { 4 if i / ID / 4 % 2 == 0 => 0.0, 5 => (topics[(i / ID * 7 % 64) * ID + i % ID] * 0.5 + rnd()) * [1e-6, 0.09, 40.0, 3000.0][i / ID % 4], _ => (topics[(i / ID * 7 % 64) * ID + i % ID] * 0.5 + rnd()) * n[i % ID] * 0.088_388_35 }).collect();
+        s.copy_h2d(iq, q.as_ptr() as _, q.len() * 4);
+        s.copy_h2d(nik, n.as_ptr() as _, ID * 4);
+        s.copy_h2d(hist, vec![0u8; T * 2048 * 4].as_ptr(), T * 2048 * 4);
+        s.sync();
+        let a = AttnA { x: 0, kv: end, q: 0, iq, nq: 0, nk: 0, niq: 0, nik, rot: 0, y: 0, score, blocks, list, dots: count, part: 0, layer: 0, pos: pos as i32, t: T as i32, chunk: -1, stride: stride as i32, eps: 0.0, placed: 0, shift: 0, place: 0 };
+        let scores = || s.launch(old_score, (groups(nb, 128), T as u32), 32, &a);
+        let choice = || {
+            let mut o = Top { v: score, hist, meta, cnt, out: blocks, stride: stride as i32, n0: pos as i32 + 1, inc: 1, level: 0 };
+            let g = (groups(nb, 8192), T as u32);
+            for level in 0..3 { o.level = level; s.launch(k("b_hist"), g, 256, &o); s.launch(k("b_pick"), (1, T as u32), 32, &o); }
+            s.launch(k("b_count"), g, 256, &o);
+            s.launch(k("b_emit"), g, 256, &o);
+            s.launch(k("a_list"), (T as u32, 1), 256, &a);
+        };
+        let find = || s.launch(new[0], (T as u32 / 4, groups(nb, 128)), 32, &a);
+        let among = || s.launch(new[1], (T as u32, 1), 256, &a);
+        let rest = || s.launch(new[2], (T as u32, 1), 256, &a);
+        let get = |f: &dyn Fn()| {
+            let fill = vec![0xFFFF_FFFEu32; T * KEYS + GUARD];
+            s.copy_h2d(list, fill.as_ptr() as _, fill.len() * 4);
+            s.copy_h2d(blocks, fill.as_ptr() as _, (T * BEST + GUARD) * 4);
+            s.sync();
+            f();
+            let (mut l, mut b, mut c) = (vec![0u32; T * KEYS + GUARD], vec![0u32; T * BEST + GUARD], vec![0u32; T]);
+            s.copy_d2h(l.as_mut_ptr() as _, list, l.len() * 4);
+            s.copy_d2h(b.as_mut_ptr() as _, blocks, b.len() * 4);
+            s.copy_d2h(c.as_mut_ptr() as _, count, T * 4);
+            s.sync();
+            l.extend(b);
+            (l, c)
+        };
+        let (l0, _) = get(&|| { scores(); choice(); });
+        let (l1, c) = get(&|| { find(); among(); rest(); });
+        let wrong = l0.iter().zip(&l1).filter(|(a, b)| a != b).count();
+        bad += wrong;
+        told += &format!(" {}..{}{}", c.iter().min().unwrap(), c.iter().max().unwrap(), if wrong > 0 { format!(" ({wrong} WRONG)") } else { String::new() });
+        if data == 0 {
+            let time = |f: &dyn Fn()| { for _ in 0..16 { f(); } s.sync(); (0..3).map(|_| { let t0 = Instant::now(); for _ in 0..16 { f(); } s.sync(); t0.elapsed().as_secs_f64() * 1e6 / 16.0 }).fold(f64::MAX, f64::min) };
+            us = [time(&scores), time(&choice), time(&|| { scores(); find(); }), time(&|| { find(); among(); rest(); }), time(&|| { find(); among(); })];
+            us[2] -= us[0];
+        }
+    }
+    // a chunk of 16384 tokens is 128 batches in each of the 10 attention layers
+    println!("{pos:7} positions, {T} tokens: before {:.0} + {:.0} us, now {:.0} us (of that {:.0} for the scores, {:.0} for p_rest); per chunk of 16384 tokens {:.0} ms before, {:.0} now", us[0], us[1], us[3], us[2], us[3] - us[4], (us[0] + us[1]) * 1.28, us[3] * 1.28);
+    println!("        scored again, for six kinds of data:{told}");
+    for p in [kv, iq, nik, count, score, blocks, list, hist, meta, cnt] { hip::free(p); }
+    if bad > 0 { return Err("search-test: FAIL".into()); }
+    println!("search-test: PASS");
     Ok(())
 }
 
@@ -1162,6 +1262,14 @@ impl Engine {
         let (lk, s, c) = (self.look(), self.main, t.t as u32);
         s.launch(if t.list != 0 { lk.flash_list } else { lk.flash }, (2 * FA_SPLIT, c), 128, t);
         s.launch(lk.flash_sum, (16, c), 256, t);
+    }
+    /// The same choice for a prompt's tokens, from scores of the matrix units: see p_find in kernels/qwen4.cpp.
+    fn search(&self, t: &mut AttnA) {
+        let ([find, among, rest], s, n) = (self.look().find, self.main, t.t as u32);
+        t.list = self.sc.list;
+        s.launch(find, (n.div_ceil(4), groups((t.pos + t.t) as usize / 4, 128)), 32, t);
+        s.launch(among, (n, 1), 256, t);
+        s.launch(rest, (n, 1), 256, t);
     }
     /// With more than BEST blocks behind them, the tokens of `t` choose theirs (positions to sc.list). Returns the most keys a token has.
     fn choose(&self, t: &mut AttnA, per: usize, score: impl Fn(&AttnA, u32)) -> usize {
@@ -1662,7 +1770,7 @@ impl Engine {
             let mut t = AttnA { x: off(sc.proj, ADIM * 2), q: off(sc.aq, 4096 * 4), iq: off(sc.iq, 512 * 4), y: off(sc.o, 4096 * 2), pos: (pos + o) as i32, t: c as i32, ..base };
             let score = |t: &AttnA, g| s.launch(lk.p_score, (g, c as u32), 32, t);
             match prompt_attn() {
-                PromptAttn::Flash => { self.choose(&mut t, 128, score); self.flash(&t); }
+                PromptAttn::Flash => { if fast_search() && t.pos as usize / 4 >= BEST { self.search(&mut t); } else { self.choose(&mut t, 128, score); } self.flash(&t); }
                 PromptAttn::Fp32 => self.look_up(&mut t, k.p_attn_sum, 128, score),
                 PromptAttn::Exact => { self.choose(&mut t, 128, score); s.launch(lk.exact, (16, c as u32), 256, &t); }
             }

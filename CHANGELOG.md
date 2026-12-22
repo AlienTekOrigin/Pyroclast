@@ -2,6 +2,12 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## Unreleased
+
+**Faster**
+- Qwen4 slows down less with long prompts on RDNA 3 and 4: at 131,072 tokens the 8-bit file reads 12% faster (6,682 instead of 5,951 tokens per second), and the longer
+  the prompt, the more it helps. The answers stay the same. [Why, and how it was checked](docs/bench-results/2026-12-22-long-prompts/README.md).
+
 ## 0.2.2 - 2026-12-22
 
 **Faster**

@@ -2231,6 +2231,248 @@ KERNEL WG(256) void p_flash_sum(AttnArgs a) {
     const f16* x = (const f16*)a.x + (i64)t * ADIM;
     ((f16*)a.y)[((i64)t * AH + h) * AD + d] = (f16)(o * (1.0f / 16384.0f) / sum * sigmoid((f32)x[h * 512 + 256 + d]));
 }
+// ---------------------------------------------------------------- the blocks of a prompt's tokens, faster and the same
+// p_idx_score, b_hist to b_emit and a_list score every block in FP32 and sort all scores: with a long chat behind them that is
+// a quarter of a prompt's time. Here the matrix units score all blocks with queries rounded to f16 (p_find), and only the blocks
+// that could be among the best 512 are scored again, with the arithmetic of p_idx_score, and sorted (p_among). The choice is
+// the same, to the last tie, because the rounding is bounded: a finished key is N x with |x| = sqrt(128), N its weights, then
+// turned in pairs, so |q . k| <= B = sqrt(128) |N' q|, N' being the larger weight of a pair, and queries that are off by 2^-11 of every element
+// move q . k by at most 2^-11 B. A score is stored as 16 bits of the sum of its heads' B, in which that is 32 steps. If 512
+// blocks have at least s steps, the 512th best exact score is no less than s - 32, and nothing below s - 64 can reach it.
+// FIND_NEAR adds what the FP32 sums and the cut to whole steps may be off.
+#define FIND_B 128                                                 // blocks per group
+#define FIND_NEAR 72
+#define FIND_MOST 2048                                             // blocks scored again; with more, p_rest scores all
+template <int KV> DEV void find(const AttnArgs& a) {
+    const int t0 = gid() * 4, j0 = gidy() * FIND_B, n = tid(), r = n & 15, half = n >> 4, t = t0 + (r >> 2);
+    if (t0 >= a.T || j0 >= (a.pos + a.T) / 4) return;
+    // row r of the queries: token t0 + r / 4, head r % 4
+    const f32* q = a.iq + ((i64)(t < a.T ? t : a.T - 1) * IH + (r & 3)) * ID;
+    f32 big = 0, ss = 0;
+#pragma unroll
+    for (int s = 0; s < 8; ++s)
+#pragma unroll
+        for (int j = 0; j < FA_OP; ++j) {
+            const int d = s * 16 + fa_col(n, j);
+            const f32 w0 = __builtin_fabsf(a.nik[d]), w1 = __builtin_fabsf(a.nik[d < 64 ? d ^ 32 : d]), v = q[d], wv = v * __builtin_fmaxf(w0, w1);
+            big = __builtin_fmaxf(big, __builtin_fabsf(v)); ss += wv * wv;
+        }
+#if RDNA4
+    big = __builtin_fmaxf(big, as_f32(swap16(as_u32(big)))); ss += as_f32(swap16(as_u32(ss)));
+#endif
+    const int ex2 = (int)((as_u32(big) >> 23) & 255) - 126;        // as in `flash`: big * 2^e < 2^15
+    int e = big > 0 ? 15 - ex2 : 0;
+    e = e < -100 ? -100 : e > 100 ? 100 : e;
+    const f32 up = two_pow(e), down = two_pow(-e);
+    const f32 bound = lane_sum<4>(__builtin_sqrtf(ss)) * (11.3137085f * 1.002f), steps = bound > 0 ? 65535.0f / bound : 0.0f;
+    Operand qo[8];
+#pragma unroll
+    for (int s = 0; s < 8; ++s)
+#pragma unroll
+        for (int j = 0; j < FA_OP; ++j) qo[s][j] = (f16)(q[s * 16 + fa_col(n, j)] * up);
+    const f16* base = kv_blk<KV>(a.kv, a.layer, j0) + r * ID + fa_col(n, 0);   // FIND_B keys never cross a KV block
+    u16* out = (u16*)(a.score + (i64)t * a.stride) + j0;
+#pragma unroll 1
+    for (int i0 = 0; i0 < FIND_B; i0 += 16) {
+        Operand ko[8];
+#pragma unroll
+        for (int s = 0; s < 8; ++s) ko[s] = *(const Operand*)(base + i0 * ID + s * 16);
+        f32x8 sc = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int s = 0; s < 8; ++s) sc = mmul(ko[s], qo[s], sc);   // [key][row]
+        u32 v[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const f32 x = lane_sum<4>(__builtin_fmaxf(sc[i], 0.0f) * down) * steps;
+            v[i] = x < 65535.0f ? (u32)x : 65535u;
+        }
+        // the four lanes of a token hold the same: each stores its part
+        const int c = r & 3;
+        const u32 x = c == 0 ? v[0] : c == 1 ? v[2] : c == 2 ? v[4] : v[6], y = c == 0 ? v[1] : c == 1 ? v[3] : c == 2 ? v[5] : v[7];
+#if RDNA4
+        if (t < a.T) *(u32*)(out + i0 + half * 8 + c * 2) = x | y << 16;
+#else
+        const u32 x1 = swap16(x), y1 = swap16(y);
+        if (half == 0 && t < a.T) { u32* o = (u32*)(out + i0 + c * 4); o[0] = x | x1 << 16; o[1] = y | y1 << 16; }
+#endif
+    }
+}
+// The exact score of p_idx_score: 16 lanes, the eight elements of each in q; every lane gets it.
+DEV f32 again(const f32 (&q)[IH][8], const f16* key) {
+    const f16x8 k = *(const f16x8*)(key + (tid() & 15) * 8);
+    f32 tot = 0;
+#pragma unroll
+    for (int h = 0; h < IH; ++h) {
+        f32 d = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) d += q[h][i] * (f32)k[i];
+        d = lane_sum<16>(d);
+        tot += d > 0 ? d : 0;
+    }
+    return tot;
+}
+DEV void find_query(const AttnArgs& a, int t, f32 (&q)[IH][8]) {
+#pragma unroll
+    for (int h = 0; h < IH; ++h)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) q[h][i] = a.iq[((i64)t * IH + h) * ID + (tid() & 15) * 8 + i];
+}
+// The sum over the lower threads of a group of 256; `sum` becomes that of all.
+DEV u32 before_all(u32& sum, u32* w) {
+    const int l = tid(), wave = l >> 5;
+    u32 pre = before(sum);
+    if ((l & 31) == 0) w[wave] = sum;
+    barrier();
+    u32 all = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) { const u32 x = w[i]; pre += i < wave ? x : 0; all += x; }
+    barrier();
+    sum = all;
+    return pre;
+}
+// The bin that holds the rem-th largest value, found by one lane; {bin, how many of it}. Lane l owns bins 2047 - 8 l downwards.
+DEV void find_bin(const u32* hb, u32* w, u32* sel, u32 rem) {
+    const int l = tid();
+    u32 b[8], own = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) { b[i] = hb[2047 - l * 8 - i]; own += b[i]; }
+    u32 all = own;
+    const u32 pre = before_all(all, w);
+    if (pre < rem && pre + own >= rem) {
+        u32 r = rem - pre;
+        int i = 0;
+        while (i < 7 && b[i] < r) r -= b[i++];
+        sel[0] = 2047 - l * 8 - i; sel[1] = r;
+    }
+    barrier();
+}
+typedef u32 u32x8 __attribute__((ext_vector_type(8)));
+template <int KV> DEV void among(const AttnArgs& a) {
+    LDS u32 hb[2048];
+    LDS u32 w[8];
+    LDS u32 sel[2];
+    LDS i32 cand[FIND_MOST];
+    LDS f32 sc[FIND_MOST];
+    const int t = gid(), l = tid(), len = a.pos + t + 1, n = len / 4;
+    i32* out = a.list + (i64)t * KEYS;
+    i32* blocks = (i32*)a.blocks + (i64)t * TOPB;
+    if (n <= TOPB) {
+        for (int j = l; j < len; j += 256) out[j] = j;
+        for (int j = l; j < n; j += 256) blocks[j] = j;
+        return;
+    }
+    const u16* v = (const u16*)(a.score + (i64)t * a.stride);
+    const int run = ((n + 255) / 256 + 15) & ~15, i0 = l * run, i1 = i0 + run < n ? i0 + run : n;   // a thread's blocks: a run, so the order stays
+#pragma unroll
+    for (int i = l; i < 2048; i += 256) hb[i] = 0;
+    barrier();
+#pragma unroll 1
+    for (int i = i0; i < i1; i += 16) {
+        const u32x8 x = *(const u32x8*)(v + i);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) if (i + j < i1) __atomic_fetch_add(&hb[(x[j >> 1] >> (j & 1) * 16 & 0xFFFF) >> 5], 1u, __ATOMIC_RELAXED);
+    }
+    barrier();
+    find_bin(hb, w, sel, TOPB);
+    const int from = (int)sel[0] * 32 - FIND_NEAR;
+    u32 mine = 0;
+#pragma unroll 1
+    for (int i = i0; i < i1; i += 16) {
+        const u32x8 x = *(const u32x8*)(v + i);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) mine += i + j < i1 && (int)(x[j >> 1] >> (j & 1) * 16 & 0xFFFF) >= from;
+    }
+    u32 m = mine;
+    u32 at = before_all(m, w);
+    if (l == 0 && a.chunk == -1) ((u32*)a.dots)[t] = m;            // search-test wants to know
+    if (m > FIND_MOST) { if (l == 0) blocks[0] = -1; return; }     // for p_rest
+    if (mine)
+#pragma unroll 1
+        for (int i = i0; i < i1; i += 16) {
+            const u32x8 x = *(const u32x8*)(v + i);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) if (i + j < i1 && (int)(x[j >> 1] >> (j & 1) * 16 & 0xFFFF) >= from) cand[at++] = i + j;
+        }
+    barrier();
+    f32 q[IH][8];
+    find_query(a, t, q);
+#pragma unroll 1
+    for (int c = l >> 4; c < (int)m; c += 16) {
+        const f32 s = again(q, kv_blk<KV>(a.kv, a.layer, cand[c]));
+        if ((l & 15) == 0) sc[c] = s;
+    }
+    barrier();
+    // the 512 best of them, as in d_choose
+    u32 th = 0, rem = TOPB;
+#pragma unroll 1
+    for (int level = 0; level < 3; ++level) {
+        const int sh = lshift(level);
+        const u32 mask = level == 0 ? 0u : ~0u << lshift(level - 1), dm = level == 2 ? 1023 : 2047;
+#pragma unroll
+        for (int i = l; i < 2048; i += 256) hb[i] = 0;
+        barrier();
+#pragma unroll
+        for (int i = l; i < FIND_MOST; i += 256) if (i < (int)m) {
+            const u32 k = okey(sc[i]);
+            if ((k & mask) == th) __atomic_fetch_add(&hb[(k >> sh) & dm], 1u, __ATOMIC_RELAXED);
+        }
+        barrier();
+        find_bin(hb, w, sel, rem);
+        th |= sel[0] << sh; rem = sel[1];
+        barrier();
+    }
+    u32 gm = 0, em = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) if (l * 8 + i < (int)m) { const u32 k = okey(sc[l * 8 + i]); gm |= (u32)(k > th) << i; em |= (u32)(k == th) << i; }
+    u32 gs = __builtin_popcount(gm), es = __builtin_popcount(em);
+    u32 gt = before_all(gs, w), eq = before_all(es, w);
+    for (u32 x = gm | em; x; x &= x - 1) {
+        const int i = __builtin_ctz(x);
+        const bool above = gm >> i & 1;
+        if (above || eq < rem) {
+            const u32 to = gt + (eq < rem ? eq : rem);
+            const int j = cand[l * 8 + i];
+            blocks[to] = j;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) out[to * 4 + c] = j * 4 + c;
+        }
+        if (above) ++gt; else ++eq;
+    }
+    if (l < len % 4) out[TOPB * 4 + l] = n * 4 + l;
+}
+// Tokens with too many blocks near the 512th (many equal scores): all blocks scored exactly, then sorted.
+template <int KV> DEV void rest(const AttnArgs& a) {
+    const int t = gid(), l = tid(), len = a.pos + t + 1, n = len / 4;
+    i32* blocks = (i32*)a.blocks + (i64)t * TOPB;
+    if (blocks[0] != -1) return;
+    f32 q[IH][8];
+    find_query(a, t, q);
+    f32* v = a.score + (i64)t * a.stride;
+#pragma unroll 1
+    for (int c = l >> 4; c < n; c += 16) {
+        const f32 s = again(q, kv_blk<KV>(a.kv, a.layer, c));
+        if ((l & 15) == 0) v[c] = s;
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
+    barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
+    top_row<TOPB>(v, blocks, n);
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
+    barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
+    i32* out = a.list + (i64)t * KEYS;
+#pragma unroll
+    for (int j = l; j < TOPB * 4; j += 256) out[j] = blocks[j / 4] * 4 + (j & 3);
+    if (l < len % 4) out[TOPB * 4 + l] = n * 4 + l;
+}
+#define FIND(S, KV)                                                                          \
+    KERNEL WG(32) void p_find##S(AttnArgs a) { find<KV>(a); }     /* groups: 4 tokens, 128 blocks */ \
+    KERNEL WG(256) void p_among##S(AttnArgs a) { among<KV>(a); }  /* one group per token */  \
+    KERNEL WG(256) void p_rest##S(AttnArgs a) { rest<KV>(a); }
+FIND(, KF16)
+FIND(4, KNV4)
+FIND(8, KI8)
+
 // The exact attention of a prompt, in f64, rounded once to f16: only for measuring how far the fast kernels are from it on
 // the model's own data (PYROCLAST_PROMPT_ATTN=exact). One workgroup per head and token; slow.
 KERNEL WG(256) void p_attn_exact(AttnArgs a) {

@@ -212,9 +212,9 @@ impl Reader for Eyes {
                 for q0 in (0..cnt_all).step_by(most) {
                     let cnt = most.min(cnt_all - q0);
                     let a = Look { q: q + off, k: kk + off, v: v + off, s, p, z, part, o: 0, n: s0.n, np: s0.np, q0: q0 as i32, cnt: cnt as i32, parts: np.div_ceil(PART) as i32, most: most as i32 };
-                    main.launch(k.dot, ((HEADS * most / 128) as u32, g(cnt_all, 128)), 128, &a);
+                    main.launch(k.dot, ((HEADS * most / 128) as u32, g(cnt_all, 128)), 256, &a);
                     main.launch(k.soft, (cnt as u32, HEADS as u32), 256, &a);
-                    main.launch(k.val, ((HEADS * most / 128) as u32, a.parts as u32), 128, &a);
+                    main.launch(k.val, ((HEADS * most / 128) as u32, a.parts as u32), 256, &a);
                     main.launch(k.sum, (cnt as u32, HEADS as u32), 128, &Sum { part, z, o: h, order: order + ((s0.i as usize + q0) * 4) as Ptr, parts: a.parts, most: a.most });
                 }
             }

@@ -15,6 +15,9 @@ Two things, measured on one PC by [D4rkTT](https://github.com/D4rkTT):
 Settings: defaults everywhere (16 threads, AVX-512, prompts in chunks of 16,384 tokens, 4 GiB of graphics memory reserved), no power limit,
 nothing else running on the card. Each command line is the first line of its file in `raw`.
 
+The measurements were made just before versions 0.2.2 and 0.3.0 came out. What was run again on each is at the end: [after 0.2.2](#after-022),
+[after 0.3.0](#after-030), where prompts are faster.
+
 ## The files
 
 | | GSQ-RCO IQ3_XXS | Dark-Frost RCO IQ3_XXS | Dark-Frost NVFP4 (for comparison) |
@@ -160,12 +163,56 @@ changed how a folder given to `--model` is searched and no kernel. With the chan
 Not run again: the comparison with gguf-py, `--features as-rdna4`, the drive alone, the prompts of 40,000 tokens, `check` with the NVFP4 file and
 the standard benchmark.
 
+## After 0.3.0
+
+Version 0.3.0 made prompts faster and changed the kernels that read them: the groups of `p_expert1`, `p_expert2`, `p_shared1` and `p_router` go the
+other way, and those of `p_mul` go along the weight rows where that shares more (`hip::tiles`). Merging it took two changes of the code for these
+files: `iq-test` launches the expert kernels in the new shape, and `p_mul_k` (a large projection in a K format, for prompts) takes its groups
+the way `p_mul` does. Both shapes give the same logits, and the new one is about 1% faster (GSQ file, table in RAM, two starts each: 40,000 tokens in
+6.05 to 6.08 s against 6.12 to 6.13 s, 4,096 tokens in 0.64 to 0.65 s against 0.65 to 0.66 s): `raw/after-0.3.0/shape-*.txt`.
+
+Everything was run again on the merged code (`raw/after-0.3.0`):
+
+| Check | Result |
+| --- | --- |
+| `cargo test --release` | 80 pass, the same 5 are left out |
+| Type check for Windows | no errors, no warnings |
+| `iq-test` (now with both shapes of `p_mul_k`), `kv-test`, `nv-test`, `search-test`, `table-test`, `share-test --card 12` | pass |
+| `logits` with `--table ram` and `--table disk`, GSQ file | the same bytes, and the same as before 0.3.0 |
+| `check`: GSQ (`--table disk`), Dark-Frost, NVFP4 (`--table disk`) | passes; 2, 3 and 4 tokens per pass identical to the last bit at all seven positions |
+| `same --at 5000`: all three files, GSQ also with the table in RAM | 200 of 200 identical at all three temperatures, the same texts as before |
+| `tools/server_test.py` with the Dark-Frost file | all 40 checks pass |
+| Kernels of all 13 chips against `main` 0.3.0 | 10,335 of 10,668 are the same instructions, 333 differ in the distance to their constants only (those named above, and `p_find`, `p_find4`, `p_find8` in the nine RDNA 2 files), none otherwise |
+| Registers (`llvm-readelf --notes`, all 13 chips) | no kernel of these files that `main` does not have keeps a value in memory; `d_enter_moe` and `p_gdn_scan` do, with the same numbers as in `main`'s own files |
+| `--features as-rdna4` | `iq-test` and `search-test` pass; logits: see below |
+
+The RDNA 4 code on this card gives the same logits as the normal build, byte for byte, with `PYROCLAST_PROMPT_GDN=fp32 PYROCLAST_PROMPT_ATTN=fp32`
+(GSQ with the table in RAM and on the SSD, Dark-Frost). With default settings it does not, which the changelog of 0.3.0 names as known since 0.2.2.
+So with these files the difference comes from the fast prompt kernels of the linear attention or of the attention; which of the two was not tried.
+
+`bench` on 0.3.0, seconds for a prompt, two starts each:
+
+| | GSQ, table in RAM | GSQ, SSD | Dark-Frost, SSD | NVFP4, SSD |
+| --- | ---: | ---: | ---: | ---: |
+| First prompt of 4,096 tokens | 0.64 | 0.70 | 0.70 | 0.70 |
+| The next two | 0.65 | 0.68 to 0.69 | 0.69 to 0.70 | 0.67 |
+| 40,000 tokens, first | 6.05 to 6.07 | 6.22 to 6.23 | 6.24 | 6.10 to 6.11 |
+| 40,000 tokens, second | 6.07 to 6.08 | 6.12 to 6.13 | 6.13 | 5.99 to 6.00 |
+
+That is 6,400 to 6,500 tokens per second for 40,000 tokens with the table on the SSD (6,600 in RAM), where the same files read 5,900 to 6,100 before
+0.3.0. Writing is unchanged: 133 tokens per second without guesses with the table on the SSD, 135 to 136 in RAM, 188 to 285 with guesses in `same`.
+The reader as it was before this pull request was not measured again on 0.3.0.
+
+The standard benchmark with the Dark-Frost file ([run](raw/after-0.3.0/standard-dark-frost/2026-12-22-pyroclast-xtx-193802/README.md)): 5,553
+tokens are read at 6,451 tokens per second (median) and 22,198 at 6,411, with 226 and 218 written after them. The same two sanity checks fail for
+the same reason.
+
 ## What remains
 
 - **Writing is as fast as before**, 2 to 3% slower than with the table in RAM. The rows of a token come in 0.2 ms. The rest comes from the rule
   that no kernel waits for a drive: the processor waits for the rows before it launches the pass, and single tokens are not queued ahead.
 - **A prompt still takes 1 to 10% longer than with the table in RAM** (GSQ file: 0.70 to 0.73 s against 0.66 to 0.67 for 4,096 tokens, 6.59 to
-  6.76 s against 6.52 to 6.54 for 40,000).
+  6.76 s against 6.52 to 6.54 for 40,000; on 0.3.0 0.68 to 0.70 s against 0.64 to 0.65, and 6.12 to 6.23 s against 6.05 to 6.08).
 - **The numbers of the drive are those of one drive.** The strides, the two reads, the 128 threads and the pauses were chosen by measuring a
   Crucial T500 under Linux with NTFS. `PYROCLAST_TABLE=FILE cargo test --release rows::tests::drive -- --ignored --nocapture` says what another
   drive does.
@@ -183,3 +230,4 @@ the standard benchmark.
 - `raw/drive.txt`, `raw/reader-step-by-step/`: the drive alone
 - `raw/server-test-dark.txt`, `raw/bench-py.txt`, `standard-dark-frost/`: the server test and the standard benchmark
 - `raw/after-0.2.2/`: what was run again on version 0.2.2
+- `raw/after-0.3.0/`: everything again on version 0.3.0, the two shapes of `p_mul_k`, and the registers

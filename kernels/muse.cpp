@@ -213,7 +213,8 @@ template <int FMT> DEV void decoded(const Coded& c, f16x8 (&e)[4]) {
 }
 template <int FMT, class Out> DEV void pmul(const MulArgs& a, Out out) {
     LDS Tile<128, 128, 32> m;
-    const int l = tid(), wave = l >> 5, n = l & 15, t0 = gid() * 128, r0 = gidy() * 128, cnt = a.T - t0, K = a.K;
+    const int l = tid(), wave = l >> 5, n = l & 15, K = a.K;
+    const int t0 = (a.parts > 1 ? gidy() : gid()) * 128, r0 = (a.parts > 1 ? gid() : gidy()) * 128, cnt = a.T - t0; // see `launch_mul`
     const int tw = (wave & 1) * 64, rw = (wave >> 1) * 64; // the first token and row of this wave
     const KParts parts = kq_parts(a.w, (i64)a.N * K);
     Acc<4, 4> acc;

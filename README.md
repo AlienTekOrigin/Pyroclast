@@ -1,9 +1,9 @@
 <p align="center">
-  <img src="docs/img/hero.svg" width="880" alt="Pyroclast: large AI models on one Radeon graphics card. Measured on an RX 7900 XTX. NemoChonk Nano 95B: writes 191 and reads up to 4,840 tokens per second, first token after 164 ms; Qwen4 35B-A3B: writes 282 and reads up to 6,895 tokens per second, first token after 130 ms; Muse Glimmer 1.5 30B: writes 164 and reads up to 1,493 tokens per second, first token after 163 ms">
+  <img src="docs/img/hero.svg" width="880" alt="Pyroclast: large AI models on one Radeon graphics card. Measured on an RX 7900 XTX. NemoChonk Nano 95B: writes 192 and reads up to 5,350 tokens per second, first token after 171 ms; Qwen4 35B-A3B: writes 284 and reads up to 7,159 tokens per second, first token after 130 ms; Muse Glimmer 1.5 30B: writes 167 and reads up to 1,536 tokens per second, first token after 161 ms">
 </p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.2.2-257de0" alt="Version 0.2.2"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.3.0-257de0" alt="Version 0.3.0"></a>
   <a href="docs/HARDWARE.md"><img src="https://img.shields.io/badge/GPU-RDNA%203%20%7C%20RDNA%202%20and%204%20(experimental)-ED1C24?logo=amd" alt="GPU: Radeon RDNA 3; RDNA 2 and 4 experimental"></a>
   <a href="docs/HARDWARE.md#ram-and-system"><img src="https://img.shields.io/badge/OS-Windows%2011%20%7C%20Linux-0078D4" alt="Windows 11 and Linux"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-noncommercial-lightgrey" alt="License: noncommercial"></a>
@@ -40,10 +40,11 @@ All of them read pictures, call tools, answer in JSON and think before they answ
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/models-dark.svg">
-  <img src="docs/img/models-light.svg" width="880" alt="Pyroclast against another engine. NemoChonk Nano 95B against Avalon-TP: writes 191 instead of 110 tokens per second, reads 4,605 instead of 1,448. Qwen4 35B-A3B, 4-bit against Avalon: writes 282 instead of 157 tokens per second, reads 6,400 instead of 3,987. Qwen4 35B-A3B, 8-bit against Avalon: writes 190 instead of 122 tokens per second, reads 5,942 instead of 4,068. Muse Glimmer 1.5 30B against Avalon: writes 164 instead of 84 tokens per second, reads 1,462 instead of 1,090.">
+  <img src="docs/img/models-light.svg" width="880" alt="Pyroclast against another engine. NemoChonk Nano 95B against Avalon-TP: writes 192 instead of 110 tokens per second, reads 5,043 instead of 1,448. Qwen4 35B-A3B, 4-bit against Avalon: writes 284 instead of 157 tokens per second, reads 6,626 instead of 3,987. Qwen4 35B-A3B, 8-bit against Avalon: writes 191 instead of 122 tokens per second, reads 6,139 instead of 4,068. Muse Glimmer 1.5 30B against Avalon: writes 167 instead of 84 tokens per second, reads 1,489 instead of 1,090.">
 </picture>
 
-Reading speed depends on the length of the prompt, and the lead shrinks with longer ones: with Qwen4 in 8 bits, the two engines are equal at 32K tokens.
+Reading speed depends on the length of the prompt, and the lead shrinks with longer ones: with Qwen4 in 8 bits, the two engines are about equal at 32K tokens.
+Pyroclast itself no longer slows down with long prompts of Qwen4: [130,000 tokens are read as fast as 32,000](docs/bench-results/2026-12-22-long-prompts/README.md).
 One quick run each, so small differences mean nothing.
 
 **[All numbers](docs/BENCHMARKS.md)** · [NemoChonk](docs/benchmarks/nemochonk.md) · [Qwen4](docs/benchmarks/qwen4.md) · [Muse Glimmer](docs/benchmarks/muse.md) · [from version to version](docs/benchmarks/versions.md)

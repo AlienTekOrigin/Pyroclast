@@ -2,7 +2,9 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
-## Unreleased
+## 0.4.1 - 2026-12-22
+
+Both by [D4rkTT](https://github.com/D4rkTT) (#33).
 
 **Faster**
 - Linux: a word table that stays on the SSD is read faster. 128 threads take the rows of a request in long strides instead of side by side, a row across
@@ -16,9 +18,13 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
 - Qwen4 files with experts in i-quants (GSQ-RCO) load: the experts in IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS or IQ3_S, another in every block, the large
   projections in Q4_K, Q5_K, Q6_K or IQ4_XS, the words in 16 bits, the draft head inside. Every expert takes 3.625 bits per weight in memory, and nothing is
   rounded but the experts of the draft head. Their word table for the layers (10.7 GiB in 4 bits, or 38.1 GiB in 16) stays on the SSD like any other.
-  Tried on the same Linux PC, not on Windows: 40,000 tokens are read at 6,400 to 6,500 per second, and 133 are written per second without guesses, 190 to
+  On the same Linux PC, 40,000 tokens are read at 6,400 to 6,500 per second, and 133 are written per second without guesses, 190 to
   290 with them. The kernels of the other files are the same; `iq-test` checks the new ones.
+  On Windows one file was tried (IQ3_XXS): it works, but on an RX 7900 XTX it is not faster than `UD-Q3_K_XL` and less close to the 8-bit file
+  ([comparison](docs/bench-results/2026-12-22-iquants-windows/README.md)).
   [More](docs/MODELS.md#qwen4-files-with-experts-in-i-quants-gsq-rco) · [measurements](docs/bench-results/2026-12-22-iquants-on-main/README.md).
+
+The other files give the same texts at the same speed as with 0.4.0. Their benchmarks were therefore not repeated.
 
 ## 0.4.0 - 2026-12-22
 

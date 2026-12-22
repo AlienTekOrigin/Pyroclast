@@ -158,7 +158,18 @@ A draft head (`mtp-*.gguf`) and a picture reader (`mmproj-*.gguf`) beside the fi
 
 Files whose experts are i-quants of 2 to 3 bits (IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS or IQ3_S, another in every block), with the large projections
 in Q4_K, Q5_K, Q6_K or IQ4_XS, the words in 16 bits and the draft head inside. Added and tested by [D4rkTT](https://github.com/D4rkTT) with two files
-of 14.5 GiB (without the word table for the layers) on Linux with an RX 7900 XTX and 32 GB of RAM. Not tried on Windows.
+of 14.5 GiB (without the word table for the layers) on Linux with an RX 7900 XTX and 32 GB of RAM. One of them, IQ3_XXS, was also
+[tried on Windows](bench-results/2026-12-22-iquants-windows/README.md).
+
+| File from [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | Works |
+| --- | --- |
+| IQ3_XXS | yes, tested |
+| IQ3_S | should, all its formats are supported, but nobody has tried it |
+| IQ2_S, Q2_K_XL | no, they contain IQ1_S |
+| Q3_K_XXS, Q3_K, Q3_K_XL, Q4_K_S | no, their experts have other formats |
+
+The word table is a file of its own there. Put it beside the model under the model's name with `00002-of-00002`, or name it with `--ple`.
+On a card with 24 GB, `UD-Q3_K_XL` is as fast and closer to the 8-bit file.
 
 ```
 pyroclast serve --model path/to/model-00001-of-00002.gguf

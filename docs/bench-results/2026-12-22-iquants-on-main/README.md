@@ -1,6 +1,6 @@
 # Qwen4 files with experts in i-quants, and a faster table on the SSD outside Windows
 
-Two things, measured on one PC by [D4rkTT](https://github.com/D4rkTT):
+Two things, measured on one PC by [D4rkTT](https://github.com/D4rkTT). Later results from Windows are [on a page of their own](../2026-12-22-iquants-windows/README.md).
 
 - **Qwen4 files with experts in i-quants** (GSQ-RCO) load and run. All checks pass with two such files.
 - **The word table for the layers is read faster from the SSD on Linux.** The first prompt after the start takes 23 to 31% less time with

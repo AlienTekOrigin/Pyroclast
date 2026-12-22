@@ -59,7 +59,8 @@ Rules of the road:
 - NVFP4 files and the 8- and 4-bit KV were tested on one Linux PC only (RX 7900 XTX, Ryzen 9 7950X3D, 32 GB RAM, ROCm 10.1), with one model
   (a Qwen4 35B-A3B finetune), not on Windows: see `docs/bench-results/2026-12-22-nvfp4-kv-on-main`, and `2026-12-21-nvfp4-kv4` for what 8 and
   4 bits cost. There the longest chat depends on `--chunk`: smaller chunks leave more VRAM for the context.
-- Files with i-quants (GSQ-RCO) were tested on that Linux PC only, with two models, not on Windows: see `docs/bench-results/2026-12-22-iquants-on-main`.
+- Files with i-quants (GSQ-RCO) were tested on that Linux PC with two models (`docs/bench-results/2026-12-22-iquants-on-main`) and on Windows with one
+  (`2026-12-22-iquants-windows`; one check of the server test fails there because that file refuses to repeat "token-3-111").
   Their readers must give the weights gguf-py gives (`iq::tests::real_files` with `tools/gguf_weights.py`), their kernels what `iq.rs` computes
   (`iq-test`). A kernel must never spread the bits of a codebook entry with a product: its copies overlap and carry (`iq_two`, `iq_three`).
 - Only the RX 7900 XTX is tested here, and an RX 6800 XT by its owner. Never claim that another card works, or how fast it is, without a run on that card.
@@ -118,3 +119,5 @@ number rises when something gets faster, new or different, the third for correct
    and the texts of `README.md` by hand. The start page stays short: details belong in `docs`, a new model is one more row (see `MODELS` in the script).
 4. A section in `CHANGELOG.md`. A slowdown is named there like a gain.
 5. After the merge, a tag `vX.Y.Z` on `main`.
+
+A newly added model or model file raises the last number by one (0.4.0 to 0.4.1). If the kernels of the other files are the same, step 2 is not needed for it.

@@ -19,6 +19,21 @@ PC: Radeon RX 7900 XTX (24 GB), Ryzen 9 9950X3D, 96 GB RAM, Windows 11, ROCm 10.
 
 One run each, so differences of a few percent mean little. 9,852 of the 10,240 experts are on the card.
 
+Against [Avalon](https://github.com/freriadoc/Avalon) with the same file, one run each:
+
+| 24 GB, BetterBench `--quick`, tokens per second | Pyroclast | Avalon | |
+| --- | ---: | ---: | ---: |
+| Writes, weighted average of 8 tasks | 294.0 | 169.4 | 1.74x |
+| Reads, 2K tokens | 5,628 | 2,911 | 1.93x |
+| Reads, 8K tokens | 6,928 | 5,741 | 1.21x |
+| Reads, 16K tokens | 7,232 | 6,180 | 1.17x |
+| Reads, 32K tokens | 7,112 | 6,450 | 1.10x |
+
+First token (weighted median): 129 ms against 154. [Chart and every task](../../benchmarks/qwen4.md#3-bit-ud-q3_k_xl).
+
+Avalon is commit `2d0c982a4`, unchanged, built with ROCm 10.2, with the settings of [the 4-bit comparison](../../bench-results/2026-12-21-betterbench-qwen4-4bit-8bit/README.md#settings).
+It keeps its memory of the chat in 8 and 4 bits, Pyroclast in 16, and it was not tuned for this test. Pyroclast is 0.3.0 plus the reader for this file.
+
 | Smaller cards, tried by limiting the same PC | 3-bit writes | 4-bit writes | | 3-bit, longest chat | 4-bit, longest chat |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | 12 GB | 199 tok/s | 152 tok/s | +31% | 184,320 tokens | 65,536 tokens |

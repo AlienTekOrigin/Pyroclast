@@ -41,7 +41,7 @@ All of them read pictures, call tools, answer in JSON and think before they answ
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/models-dark.svg">
-  <img src="docs/img/models-light.svg" width="880" alt="Pyroclast against another engine. NemoChonk Nano 95B against Avalon-TP: writes 192 instead of 110 tokens per second, reads 5,043 instead of 1,448. Qwen4 35B-A3B, 4-bit against Avalon: writes 284 instead of 157 tokens per second, reads 6,626 instead of 3,987. Qwen4 35B-A3B, 8-bit against Avalon: writes 191 instead of 122 tokens per second, reads 6,139 instead of 4,068. Muse Glimmer 1.5 30B against Avalon: writes 167 instead of 84 tokens per second, reads 1,489 instead of 1,090.">
+  <img src="docs/img/models-light.svg" width="880" alt="Pyroclast against another engine. NemoChonk Nano 95B against Avalon-TP: writes 192 instead of 110 tokens per second, reads 5,043 instead of 1,448. Qwen4 35B-A3B, 4-bit against Avalon: writes 284 instead of 157 tokens per second, reads 6,626 instead of 3,987. Qwen4 35B-A3B, 8-bit against Avalon: writes 191 instead of 122 tokens per second, reads 6,139 instead of 4,068. Qwen4 35B-A3B, 3-bit against Avalon: writes 294 instead of 169 tokens per second, reads 6,725 instead of 5,321. Muse Glimmer 1.5 30B against Avalon: writes 167 instead of 84 tokens per second, reads 1,489 instead of 1,090.">
 </picture>
 
 Reading speed depends on the length of the prompt, and the lead shrinks with longer ones: with Qwen4 in 8 bits, the two engines are about equal at 32K tokens.

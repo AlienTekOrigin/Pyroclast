@@ -3,6 +3,19 @@
 PC: Radeon RX 7900 XTX (24 GB), Ryzen 9 9950X3D, 96 GB RAM, Windows 11, ROCm 10.2. `PYROCLAST_STAMPS=1` with
 `pyroclast bench` shows how long the graphics card spends in each step.
 
+| `pyroclast bench`, tokens per second | 0.2.2 | Now | |
+| --- | ---: | ---: | ---: |
+| NemoChonk, 2,048 tokens | 4,198 | 4,375 | +4% |
+| NemoChonk, 32,768 tokens | 4,697 | 5,253 | +12% |
+| NemoChonk, 130,000 tokens | 4,412 | 4,940 | +12% |
+| Qwen4 8-bit, 2,048 tokens | 5,003 | 5,014 | same |
+| Qwen4 8-bit, 32,768 tokens | 6,653 | 6,970 | +5% |
+| Qwen4 8-bit, 130,000 tokens | 5,954 | 6,967 | +17% |
+| Qwen4 4-bit, 32,768 tokens | 6,938 | 7,347 | +6% |
+| Muse, 8,192 tokens | 1,524 | 1,522 | same |
+
+One run of each version, the best round (one to three rounds). Short prompts vary by a few percent from round to round.
+
 # Qwen4 slowed down with long prompts
 
 ## The cause
@@ -25,8 +38,6 @@ If too many blocks are too close to call, all are scored the old way.
 | 8-bit Qwen4 (`UD-Q8_K_XL`) | Before | Now | |
 | --- | ---: | ---: | ---: |
 | 131,072 tokens (`pyroclast bench`, 2 rounds) | 5,951 tok/s | 6,682 tok/s | +12% |
-
-<!-- against avalon -->
 
 ## Checks
 
@@ -57,13 +68,10 @@ Now twice as many threads do half the work each.
 A multiplication is cut into tiles that run side by side. They went along the tokens first, so in many steps the same inputs were read from
 memory again and again. Now the shorter side goes first, and tiles that run at the same time share their inputs. NemoChonk's shared expert takes about 277 instead of 410 ms.
 
-| Reading, `pyroclast bench` | Before | Now | |
-| --- | ---: | ---: | ---: |
-| NemoChonk, 32,768 tokens | 4,696 tok/s | 5,196 tok/s | +11% |
-| Qwen4 8-bit, 32,768 tokens | 6,788 tok/s | 6,918 tok/s | +2% |
-| Muse, 8,192 tokens | 1,494 tok/s | 1,528 tok/s | +2% |
+## Every token fetched once
 
-"Before" already has the faster search from above. One run each, first round; the second rounds show the same gain, for Muse 5%.
+The convolution of the linear attention needs each token and the three before it. It fetched all four for every token; now eight tokens are worked on together
+and fetched once: 35 instead of 103 ms per 16,384 tokens for NemoChonk.
 
 ## Checks
 

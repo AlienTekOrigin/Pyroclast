@@ -24,6 +24,8 @@ const KV_BLOCK: usize = 8 * KV_POS * 1280;
 /// Bytes of a block of 4096 positions of context. Keys and values at 4 bits are Qwen4's alone.
 fn kv_block(kv: Kv) -> Result<usize, String> { if kv == Kv::F16 { Ok(KV_BLOCK) } else { Err(format!("--kv {}: NemoChonk keeps its keys and values as f16 only", kv.name())) } }
 fn kv_kv_block(kv: Kv) -> usize { if kv == Kv::F16 { KV_KV_BLOCK } else { 0 } }
+fn kv_kv_layer(kv: Kv) -> usize { if kv == Kv::F16 { KV_KV_LAYER } else { 0 } }
+fn kv_stage_layer(kv: Kv) -> usize { if kv == Kv::F16 { KV_KV_LAYER } else { 0 } }
 /// Streamed KV layout: the indexer keys stay in VRAM; K and V of each block live in the window ring or host spill.
 const KV_LAYERS: usize = 8;
 const KV_IDX_LAYER: usize = KV_POS * 128 * 2;
@@ -56,7 +58,7 @@ const STATE: usize = 32 * (CONV + SSM);
 #[repr(C)] #[derive(Clone, Copy)] struct PMerge { wts: Ptr, on_gpu: Ptr, part: Ptr, cpu: Ptr, norm: Ptr, out: Ptr, eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PGdp { x: Ptr, c: Ptr, conv: Ptr, a: Ptr, dt: Ptr, norm: Ptr, conv_in: Ptr, conv_out: Ptr, ssm_in: Ptr, ssm_out: Ptr, o: Ptr, t: i32, eps: f32, prep: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct AttnA { x: Ptr, kv: Ptr, q: Ptr, iw: Ptr, nw: Ptr, nb: Ptr, y: Ptr, score: Ptr, list: Ptr, dots: Ptr, part: Ptr, layer: i32, pos: i32, t: i32, chunk: i32, stride: i32, eps: f32 }
-#[repr(C)] #[derive(Clone, Copy)] struct AttnAS { x: Ptr, kv: Ptr, q: Ptr, iw: Ptr, nw: Ptr, nb: Ptr, y: Ptr, score: Ptr, list: Ptr, dots: Ptr, part: Ptr, layer: i32, pos: i32, t: i32, chunk: i32, stride: i32, eps: f32, win_base: Ptr, spill: Ptr, win_mask: u32, first: u32 }
+#[repr(C)] #[derive(Clone, Copy)] struct AttnAS { x: Ptr, kv: Ptr, q: Ptr, iw: Ptr, nw: Ptr, nb: Ptr, y: Ptr, score: Ptr, list: Ptr, dots: Ptr, part: Ptr, layer: i32, pos: i32, t: i32, chunk: i32, stride: i32, eps: f32, win_base: Ptr, spill: Ptr, win_mask: u32, first: u32, stage: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct PrepBesideS { a: AttnAS, f: FfnA }
 #[derive(Clone, Copy)] struct SpillKernels { d_prep_s: Kernel, p_prep_s: Kernel, p_idx_score_s: Kernel, p_idx_tiles_s: Kernel, a_dot_s: Kernel, p_dot_tiles_s: Kernel, a_val_s: Kernel, p_attn_exact_s: Kernel, d_idx_score_s: [Kernel; VT], d_prep_beside_s: [Kernel; VT] }
 impl SpillKernels {
@@ -361,6 +363,9 @@ pub fn spill_test() -> Result<(), String> {
     let norm = up(host.as_ptr() as _, nbytes);
     let stream = up(stream_host.as_ptr(), stream_host.len());
     let spill = up(spill_host.as_ptr(), spill_host.len());
+    let stage_dev = hip::malloc(KV_KV_LAYER);
+    s.copy_h2d(stage_dev, unsafe { spill_host.as_ptr().add(KV_KV_LAYER) }, KV_KV_LAYER);
+    s.sync();
     let norm_end = norm + nbytes as Ptr;
     let win_base = stream + idx_host.len() as Ptr;
     let norm_at = |l: usize, pos: usize, kind: usize| -> Ptr {
@@ -394,7 +399,7 @@ pub fn spill_test() -> Result<(), String> {
     let ffn = FfnA { sw: 0, ss: 0, sx: 0, sy: 0, arena: 0, route: droute, ex: 0, ey: 0 };
     for pos in [7usize, KV_POS + 7, 2 * KV_POS + 7] {
         let na = AttnA { x: dxf, kv: norm_end, q: dq, iw: diw, nw: dnw, nb: dnb, y: 0, score: 0, list: 0, dots: 0, part: 0, layer: 3, pos: pos as i32, t: 1, chunk: 32, stride: (pos + 1) as i32, eps: 1e-6 };
-        let sa = AttnAS { x: dxf, kv: norm_end, q: dq, iw: diw, nw: dnw, nb: dnb, y: 0, score: 0, list: 0, dots: 0, part: 0, layer: 3, pos: pos as i32, t: 1, chunk: 32, stride: (pos + 1) as i32, eps: 1e-6, win_base, spill, win_mask: mask, first: first as u32 };
+        let sa = AttnAS { x: dxf, kv: norm_end, q: dq, iw: diw, nw: dnw, nb: dnb, y: 0, score: 0, list: 0, dots: 0, part: 0, layer: 3, pos: pos as i32, t: 1, chunk: 32, stride: (pos + 1) as i32, eps: 1e-6, win_base, spill, win_mask: mask, first: first as u32, stage: 0 };
         s.launch(k("d_attn_prep"), (1, 1), 256, &na);
         s.launch(k("d_attn_prep_s"), (1, 1), 256, &sa);
         s.sync();
@@ -420,7 +425,7 @@ pub fn spill_test() -> Result<(), String> {
     let pos = n - t - 1;
     let (score0, score1) = (hip::malloc(t * n * 4), hip::malloc(t * n * 4));
     let base_n = AttnA { x: diq16, kv: norm_end, q: 0, iw: diw_i, nw: 0, nb: 0, y: 0, score: score0, list: 0, dots: 0, part: 0, layer: 2, pos: pos as i32, t: t as i32, chunk: 64, stride: n as i32, eps: 1e-6 };
-    let base_s = AttnAS { x: diq16, kv: norm_end, q: 0, iw: diw_i, nw: 0, nb: 0, y: 0, score: score1, list: 0, dots: 0, part: 0, layer: 2, pos: pos as i32, t: t as i32, chunk: 64, stride: n as i32, eps: 1e-6, win_base, spill, win_mask: mask, first: first as u32 };
+    let base_s = AttnAS { x: diq16, kv: norm_end, q: 0, iw: diw_i, nw: 0, nb: 0, y: 0, score: score1, list: 0, dots: 0, part: 0, layer: 2, pos: pos as i32, t: t as i32, chunk: 64, stride: n as i32, eps: 1e-6, win_base, spill, win_mask: mask, first: first as u32, stage: 0 };
     s.zero(score0, t * n * 4);
     s.zero(score1, t * n * 4);
     s.launch(k("p_idx_score"), (groups(n, 128), t as u32), 32, &base_n);
@@ -435,7 +440,7 @@ pub fn spill_test() -> Result<(), String> {
     let (tpos, tn) = (n - 8, n);
     let (tscore0, tscore1) = (hip::malloc(tt * tn * 4), hip::malloc(tt * tn * 4));
     let tn_ = AttnA { x: diq_tiles, kv: norm_end, q: 0, iw: diw_tiles, nw: 0, nb: 0, y: 0, score: tscore0, list: 0, dots: 0, part: 0, layer: 2, pos: tpos as i32, t: tt as i32, chunk: 64, stride: tn as i32, eps: 1e-6 };
-    let ts_ = AttnAS { x: diq_tiles, kv: norm_end, q: 0, iw: diw_tiles, nw: 0, nb: 0, y: 0, score: tscore1, list: 0, dots: 0, part: 0, layer: 2, pos: tpos as i32, t: tt as i32, chunk: 64, stride: tn as i32, eps: 1e-6, win_base, spill, win_mask: mask, first: first as u32 };
+    let ts_ = AttnAS { x: diq_tiles, kv: norm_end, q: 0, iw: diw_tiles, nw: 0, nb: 0, y: 0, score: tscore1, list: 0, dots: 0, part: 0, layer: 2, pos: tpos as i32, t: tt as i32, chunk: 64, stride: tn as i32, eps: 1e-6, win_base, spill, win_mask: mask, first: first as u32, stage: 0 };
     s.zero(tscore0, tt * tn * 4);
     s.zero(tscore1, tt * tn * 4);
     s.launch(k("p_idx_tiles"), (groups(n, 16), 1), 32, &tn_);
@@ -449,7 +454,7 @@ pub fn spill_test() -> Result<(), String> {
         let (dx, dw) = (up(xh.as_ptr() as _, xh.len() * 4), up(wh.as_ptr() as _, wh.len() * 4));
         let (sc0, sc1) = (hip::malloc(batch * stride * 4), hip::malloc(batch * stride * 4));
         let bn = AttnA { x: dx, kv: norm_end, q: 0, iw: dw, nw: 0, nb: 0, y: 0, score: sc0, list: 0, dots: 0, part: 0, layer: 2, pos: p as i32, t: batch as i32, chunk: 32, stride: stride as i32, eps: 1e-6 };
-        let bs = AttnAS { x: dx, kv: norm_end, q: 0, iw: dw, nw: 0, nb: 0, y: 0, score: sc1, list: 0, dots: 0, part: 0, layer: 2, pos: p as i32, t: batch as i32, chunk: 32, stride: stride as i32, eps: 1e-6, win_base, spill, win_mask: mask, first: first as u32 };
+        let bs = AttnAS { x: dx, kv: norm_end, q: 0, iw: dw, nw: 0, nb: 0, y: 0, score: sc1, list: 0, dots: 0, part: 0, layer: 2, pos: p as i32, t: batch as i32, chunk: 32, stride: stride as i32, eps: 1e-6, win_base, spill, win_mask: mask, first: first as u32, stage: 0 };
         s.zero(sc0, batch * stride * 4);
         s.zero(sc1, batch * stride * 4);
         s.launch(k(&format!("d_idx_score_t{batch}")), (groups(n, 128), 1), 32, &bn);
@@ -478,7 +483,7 @@ pub fn spill_test() -> Result<(), String> {
     let y_n = hip::malloc(at * AH * AD * 2);
     let y_s = hip::malloc(at * AH * AD * 2);
     let a_n = AttnA { x: 0, kv: norm_end, q: dq_a, iw: diw_i, nw: 0, nb: 0, y: y_n, score: score0, list: dl, dots: dots_n, part: part_n, layer: 1, pos: pos as i32, t: at as i32, chunk: chunk as i32, stride: n as i32, eps: 1e-6 };
-    let a_s = AttnAS { x: 0, kv: norm_end, q: dq_a, iw: diw_i, nw: 0, nb: 0, y: y_s, score: score1, list: dl, dots: dots_s, part: part_s, layer: 1, pos: pos as i32, t: at as i32, chunk: chunk as i32, stride: n as i32, eps: 1e-6, win_base, spill, win_mask: mask, first: first as u32 };
+    let a_s = AttnAS { x: 0, kv: norm_end, q: dq_a, iw: diw_i, nw: 0, nb: 0, y: y_s, score: score1, list: dl, dots: dots_s, part: part_s, layer: 1, pos: pos as i32, t: at as i32, chunk: chunk as i32, stride: n as i32, eps: 1e-6, win_base, spill, win_mask: mask, first: first as u32, stage: stage_dev };
     let g = (groups(TOPN, chunk), at as u32);
     s.zero(dots_n, at * AH * TOPN * 4);
     s.zero(dots_s, at * AH * TOPN * 4);
@@ -506,6 +511,7 @@ pub fn spill_test() -> Result<(), String> {
     s.launch(k("p_attn_exact_s"), (16, at as u32), 256, &a_s);
     s.sync();
     check("p_attn_exact", y_n, y_s, at * AH * AD * 2)?;
+    hip::free(stage_dev);
 
     println!("spill-test (NemoChonk): PASS");
     Ok(())
@@ -559,7 +565,7 @@ impl Engine {
     fn near_next(&mut self, _: &[u32]) {}
 }
 impl Engine {
-    fn spill_args(&self, a: AttnA) -> AttnAS { AttnAS { x: a.x, kv: a.kv, q: a.q, iw: a.iw, nw: a.nw, nb: a.nb, y: a.y, score: a.score, list: a.list, dots: a.dots, part: a.part, layer: a.layer, pos: a.pos, t: a.t, chunk: a.chunk, stride: a.stride, eps: a.eps, win_base: self.win_base, spill: self.spill_dev, win_mask: self.win_mask, first: self.first as u32 } }
+    fn spill_args(&self, a: AttnA) -> AttnAS { AttnAS { x: a.x, kv: a.kv, q: a.q, iw: a.iw, nw: a.nw, nb: a.nb, y: a.y, score: a.score, list: a.list, dots: a.dots, part: a.part, layer: a.layer, pos: a.pos, t: a.t, chunk: a.chunk, stride: a.stride, eps: a.eps, win_base: self.win_base, spill: self.spill_dev, win_mask: self.win_mask, first: self.first as u32, stage: self.stage } }
     fn expert_args(&self, _layer: usize, b: &Batch) -> ExpertA { let sc = &self.sc; ExpertA { groups: sc.groups + (b.g0 * 16) as Ptr, tasks: sc.tasks + (b.t0 * 4) as Ptr, lat: sc.lat, inter: sc.inter, part: sc.part } }
     /// How the experts of a prompt chunk of `t` tokens run: tokens per group, threads per group, the two kernels.
     fn expert_shape(&self, t: usize) -> (usize, u32, Kernel, Kernel) {
@@ -991,6 +997,9 @@ impl Engine {
         let mut gi = 0;
         let host0 = Instant::now();
         self.stamp("");
+        let attn_layers: Vec<(usize, usize)> = m.blocks.iter().enumerate().filter_map(|(b, blk)| if let Mixer::Attn(a) = &blk.mixer { Some((b, a.layer)) } else { None }).collect();
+        if let Some(&(_, l0)) = attn_layers.first() { self.prefetch_layer(l0, 0); }
+        let mut attn_at = 0usize;
         for (b, blk) in m.blocks.iter().enumerate() {
             let mut seq = 0;
             if let Ffn::Moe(q) = &blk.ffn {
@@ -1005,6 +1014,15 @@ impl Engine {
                 self.stamp("lat_to_ram");
                 seq = self.signal();
                 self.flush();
+            }
+            if attn_at < attn_layers.len() && attn_layers[attn_at].0 == b {
+                let (cur, alt) = (attn_at & 1, (attn_at + 1) & 1);
+                if self.stage_bufs[0] != 0 && self.first > 0 && self.kv_stage > 0 {
+                    self.stage = self.stage_bufs[cur];
+                    self.main.wait_event(self.stage_ready[cur].last());
+                }
+                if let Some(&(_, ln)) = attn_layers.get(attn_at + 1) { self.prefetch_layer(ln, alt); }
+                attn_at += 1;
             }
             let sc = &self.sc;
             for j in 0..subs {

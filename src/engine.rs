@@ -193,7 +193,11 @@ pub struct Engine {
     kv_end: Ptr,
     kvb: usize,          // bytes of one block of 4096 positions of context, which depends on how keys and values are kept (--kv)
     kvkvb: usize,        // streamed: bytes of the K/V part of one block for the selected --kv format
+    kv_layer: usize,     // streamed: bytes of one layer in one block, raw indexer keys included
+    kv_stage: usize,     // streamed prompt: bytes of keys and values of one layer in one block that staging carries
     kv_idxb: usize,      // streamed: bytes of the finished indexer stack of one block
+    stage: Ptr,          // streamed prompt: VRAM staging for the current layer of the spilled blocks; 0 = direct reads
+    stage_bufs: [Ptr; 2], // streamed prompt: two staging buffers, so the next layer fetches while the current one computes
     win_base: Ptr,       // streamed: bottom of the window ring (top of the indexer stack)
     win: usize,          // streamed: blocks in the window ring; 0 = off
     win_mask: u32,
@@ -203,6 +207,9 @@ pub struct Engine {
     spill_blocks: usize,
     spill_src: Relay,
     spill_dst: Relay,
+    spill_copy: Stream,
+    stage_ready: [Relay; 2],
+    stage_free: [Relay; 2],
     table: Ptr,
     n_slots: usize,
     state: [Ptr; RING],
@@ -385,6 +392,8 @@ impl Engine {
         let arena_len = room & !((2 << 20) - 1);
         let kvb = kv_block(opt.kv)?;
         let kvkvb = kv_kv_block(opt.kv);
+        let kv_layer = kv_kv_layer(opt.kv);
+        let kv_stage = kv_stage_layer(opt.kv);
         let kv_idxb = KV_IDX_BLOCK;
         let kv_name = opt.kv.name();
         // Big chunks read fastest, but their buffers push experts out of VRAM while a prompt is read: small cards take small ones.
@@ -397,7 +406,7 @@ impl Engine {
         let sk = if plan.win > 0 { Some(SpillKernels::new(&module)) } else { None };
         std::mem::forget(module);
         let kv_ram = opt.kv_spill;
-        let kv_vram = |blocks: usize| if plan.win > 0 { plan.win * kvkvb + blocks * kv_idxb } else { blocks * kvb };
+        let kv_vram = |blocks: usize| if plan.win > 0 { plan.win * kvkvb + blocks * kv_idxb + 2 * blocks.saturating_sub(plan.win) * kv_stage } else { blocks * kvb };
         let mut alone = 0;
         if let Some(ram) = opt.ram {
             let rest = |c: usize, marks: usize, park: usize| besides(c, marks) + park + kv_ram;
@@ -453,7 +462,7 @@ impl Engine {
             cache: Mutex::new((cache, Stats::default())),
         });
         let mut e = Engine {
-            own, k, kt, sk, small: sc, look: Lookup::default(), pace: [(1.0, 8.5), (1.6, 10.5)], rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, kvkvb, kv_idxb, win_base: if plan.win > 0 { arena + arena_len as Ptr - (plan.win * kvkvb) as Ptr } else { 0 }, win: plan.win, win_mask: plan.win_mask, first: 0, spill_host, spill_dev, spill_blocks: plan.spill_blocks, spill_src: Relay::new(), spill_dst: Relay::new(), table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], passing: 0, lead: None, splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)),
+            own, k, kt, sk, small: sc, look: Lookup::default(), pace: [(1.0, 8.5), (1.6, 10.5)], rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, kvkvb, kv_layer, kv_stage, kv_idxb, stage: 0, win_base: if plan.win > 0 { arena + arena_len as Ptr - (plan.win * kvkvb) as Ptr } else { 0 }, win: plan.win, win_mask: plan.win_mask, first: 0, spill_host, spill_dev, spill_blocks: plan.spill_blocks, spill_src: Relay::new(), spill_dst: Relay::new(), spill_copy: Stream::new(), stage_bufs: [0; 2], stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], passing: 0, lead: None, splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)),
             svc, pool: Pool::new(opt.threads), mails: co((MOE + 1) * VT * MAIL) as _, share: None, replies: co(MOE * VT * XO * 4) as _, reply_flags: co(MOE * 64) as _, outs: co(8192) as _,
             step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS).map(|_| Relay::new()).collect(), belt: vec![], lanes: vec![], leaving: VecDeque::new(), refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS).map(|_| Relay::new()).collect(), coming: vec![], ahead_ready: Relay::new(), ahead_done: Relay::new(), back: Stream::new(), lat_ready: Event::new(), lat_copied: Event::new(),
             h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
@@ -701,6 +710,18 @@ impl Engine {
         self.spill_dst.record(&self.copy);
         self.main.wait_event(self.spill_dst.last());
     }
+    /// Streaming prompt: starts fetching one layer of the spilled blocks into staging buffer `buf`; attention waits for it before it reads that layer.
+    fn prefetch_layer(&self, layer: usize, buf: usize) {
+        if self.stage_bufs[0] == 0 || self.first == 0 || self.kv_stage == 0 { return; }
+        let (stage, kv_layer, kv_stage, kvkvb) = (self.stage_bufs[buf], self.kv_layer, self.kv_stage, self.kvkvb);
+        self.stage_free[buf].record(&self.main);
+        self.spill_copy.wait_event(self.stage_free[buf].last());
+        for b in 0..self.first {
+            let src = unsafe { self.spill_host.add(b * kvkvb + layer * kv_layer) };
+            self.spill_copy.copy_h2d(stage + (b * kv_stage) as Ptr, src, kv_stage);
+        }
+        self.stage_ready[buf].record(&self.spill_copy);
+    }
     /// Slots that a context or a picture must leave.
     fn fewest(&self) -> usize { let n = self.svc.cache.lock().unwrap().0.lone.len(); if n == 0 { FEWEST } else { n + LOOSE } }
     /// Slots whose experts may give way while a prompt is read.
@@ -708,8 +729,11 @@ impl Engine {
     /// Room for experts if the context grew to `pos`; used to refuse contexts that cannot fit.
     pub fn max_ctx(&self) -> usize {
         let (fit, cap) = if self.win > 0 {
-            let fit = self.arena_len.saturating_sub(self.fewest() * self.m.slot() + self.small.size(self.opt.chunk) + self.win * self.kvkvb) / self.kv_idxb;
-            (fit * KV_POS, (self.win + self.spill_blocks) * KV_POS)
+            let avail = self.arena_len.saturating_sub(self.fewest() * self.m.slot() + self.small.size(self.opt.chunk) + self.win * self.kvkvb);
+            let idx = self.kv_idxb.max(1);
+            let layer = 2 * self.kv_stage;
+            let blocks = if layer == 0 || avail <= self.win * idx { avail / idx } else { (avail + self.win * layer) / (idx + layer) };
+            (blocks * KV_POS, (self.win + self.spill_blocks) * KV_POS)
         } else {
             (((self.arena_len - self.fewest() * self.m.slot() - self.small.size(self.opt.chunk)) / self.kvb) * KV_POS, usize::MAX)
         };
@@ -1363,6 +1387,8 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
                         self.main.copy_h2d(slot, src, self.kvkvb);
                     }
                     self.first = target;
+                    self.stage = 0;
+                    self.stage_bufs = [0, 0];
                     self.main.sync();
                 }
             }
@@ -1384,7 +1410,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
     pub fn open_eyes(&mut self, file: Option<&std::path::Path>, pictures: &[(usize, Arc<Picture>)]) -> Result<(), String> {
         for (at, p) in pictures {
             let blocks = at.div_ceil(KV_POS).max(1);
-            let kv = if self.win > 0 { self.win * self.kvkvb + blocks * self.kv_idxb } else { blocks * self.kvb };
+            let kv = if self.win > 0 { self.win * self.kvkvb + blocks * self.kv_idxb + 2 * blocks.saturating_sub(self.win) * self.kv_stage } else { blocks * self.kvb };
             if Eyes::room(p) + kv + self.fewest() * self.m.slot() > self.arena_len { return Err("this picture needs more VRAM than this graphics card can spare: send a smaller one".into()); }
         }
         if self.eyes.is_none() { self.eyes = Some(Eyes::load(file.ok_or("there is no picture reader")?)?); }
@@ -1483,6 +1509,8 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
                 }
             }
             self.first = first;
+            self.stage = 0;
+            self.stage_bufs = [0, 0];
         } else {
             self.main.copy_h2d(self.kv_end - p.kv.len() as Ptr, p.kv.as_ptr(), p.kv.len());
         }
@@ -1506,6 +1534,8 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
         (self.pairs, self.last_n) = (0, 0);
         while let Some(m) = self.marks.pop() { self.spare.push(m.buf); }
         self.first = 0;
+        self.stage = 0;
+        self.stage_bufs = [0, 0];
     }
     /// Saves the recurrent state so that a later prompt can branch off here.
     fn mark(&mut self, base: bool) {
@@ -1587,6 +1617,8 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
         self.back.sync();
         self.sc = self.small;
         self.set_ahead(0);
+        self.stage = 0;
+        self.stage_bufs = [0, 0];
         let next = (self.tokens.len() + 1).min(self.max_ctx());
         self.fit_kv(next);
         self.rebalance((ids.len() / 16).min(1200));
@@ -1598,10 +1630,22 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
         let c = t.next_multiple_of(SUB).min(self.opt.chunk);
         let (pos, size) = (self.tokens.len() + t, self.small.size(c));
         self.main.sync();
-        self.room(pos, size);
-        self.advance_kv(pos);
         let blocks = pos.div_ceil(KV_POS).max(1);
-        let mut at = if self.win > 0 { self.win_base - (blocks * self.kv_idxb + size) as Ptr } else { self.kv_end - (blocks * self.kvb + size) as Ptr };
+        let spilled = if self.win > 0 { self.first.max(blocks.saturating_sub(self.win)) } else { 0 };
+        let stage_bytes = spilled * self.kv_stage;
+        let stage_slots = 2 * stage_bytes;
+        self.room(pos, size + stage_slots);
+        self.advance_kv(pos);
+        let mut at = if self.win > 0 {
+            let below_idx = self.win_base - (blocks * self.kv_idxb) as Ptr;
+            self.stage = 0;
+            self.stage_bufs = if stage_bytes > 0 { [below_idx - stage_bytes as Ptr, below_idx - (2 * stage_bytes) as Ptr] } else { [0, 0] };
+            below_idx - (stage_slots + size) as Ptr
+        } else {
+            self.stage = 0;
+            self.stage_bufs = [0, 0];
+            self.kv_end - (blocks * self.kvb + size) as Ptr
+        };
         self.sc = self.small.sized(&mut |n| { let p = at; at += n.next_multiple_of(4096) as Ptr; p }, c, 0);
         self.set_ahead((t / AHEAD_TOKENS).min(self.missing() * 4 / 3).min(self.loose() / 8));
     }

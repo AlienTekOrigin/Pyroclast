@@ -42,6 +42,8 @@ const KV_IDX_LAYER: usize = KV_POS * 64;
 const KV_IDX_BLOCK: usize = ATTN * KV_IDX_LAYER;
 fn kv_kv_layer(kv: Kv) -> usize { KV_POS * (kvq::per_position(kv) - 64) }
 fn kv_kv_block(kv: Kv) -> usize { ATTN * kv_kv_layer(kv) }
+/// Bytes of keys and values of one layer in one block, without the raw indexer keys that staging does not carry.
+fn kv_stage_layer(kv: Kv) -> usize { KV_POS * (kvq::per_position(kv) - 64 - 256) }
 const VT: usize = 4; // most tokens in one decode pass: one real token and the guesses
 const DRAFTS: usize = 3; // guesses in a row from the draft head
 const SEEN: usize = 2048; // pairs the draft head attends to; kernels know this number too
@@ -81,7 +83,7 @@ const STATE: usize = PAST + 9 * WIDE * 4;
 #[repr(C)] #[derive(Clone, Copy)] struct Join { table: Ptr, ids: Ptr, h: Ptr, ne: Ptr, nh: Ptr, y: Ptr, eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct ExpertA { groups: Ptr, tasks: Ptr, lat: Ptr, inter: Ptr, part: Ptr, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct AttnA { x: Ptr, kv: Ptr, q: Ptr, iq: Ptr, nq: Ptr, nk: Ptr, niq: Ptr, nik: Ptr, rot: Ptr, y: Ptr, score: Ptr, blocks: Ptr, list: Ptr, dots: Ptr, part: Ptr, layer: i32, pos: i32, t: i32, chunk: i32, stride: i32, eps: f32, placed: i32, shift: i32, place: Ptr }
-#[repr(C)] #[derive(Clone, Copy)] struct AttnAS { x: Ptr, kv: Ptr, q: Ptr, iq: Ptr, nq: Ptr, nk: Ptr, niq: Ptr, nik: Ptr, rot: Ptr, y: Ptr, score: Ptr, blocks: Ptr, list: Ptr, dots: Ptr, part: Ptr, layer: i32, pos: i32, t: i32, chunk: i32, stride: i32, eps: f32, placed: i32, shift: i32, place: Ptr, win_base: Ptr, spill: Ptr, win_mask: u32, first: u32 }
+#[repr(C)] #[derive(Clone, Copy)] struct AttnAS { x: Ptr, kv: Ptr, q: Ptr, iq: Ptr, nq: Ptr, nk: Ptr, niq: Ptr, nik: Ptr, rot: Ptr, y: Ptr, score: Ptr, blocks: Ptr, list: Ptr, dots: Ptr, part: Ptr, layer: i32, pos: i32, t: i32, chunk: i32, stride: i32, eps: f32, placed: i32, shift: i32, place: Ptr, win_base: Ptr, spill: Ptr, win_mask: u32, first: u32, stage: Ptr }
 
 kernels! {
     d_table d_token d_copy d_flag s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit b_hist b_pick b_count b_emit
@@ -241,8 +243,8 @@ pub fn table_test(g: &crate::gguf::Gguf) -> Result<(), String> {
 /// are always f16.
 #[derive(Clone, Copy)] struct Look { d_prep: Kernel, p_prep: Kernel, dot: Kernel, val: Kernel, flash: Kernel, flash_list: Kernel, flash_sum: Kernel, exact: Kernel, d_score: [Kernel; VT], p_score: Kernel, find: [Kernel; 3] }
 /// Streamed kernel handles, loaded only when the streamed layout is on.
-#[derive(Clone, Copy)] struct SpillKernels { d_prep: [Kernel; 4], p_prep: [Kernel; 4], dot: [Kernel; 4], val: [Kernel; 4], flash: [Kernel; 4], flash_list: [Kernel; 4], exact: [Kernel; 4], sum: [Kernel; 2], p_score: Kernel, d_score: [Kernel; VT] }
-#[derive(Clone, Copy)] struct LookSpill { d_prep: Kernel, p_prep: Kernel, dot: Kernel, val: Kernel, flash: Kernel, flash_list: Kernel, flash_sum: Kernel, exact: Kernel, d_score: [Kernel; VT], p_score: Kernel }
+#[derive(Clone, Copy)] struct SpillKernels { d_prep: [Kernel; 4], p_prep: [Kernel; 4], dot: [Kernel; 4], val: [Kernel; 4], flash: [Kernel; 4], flash_list: [Kernel; 4], exact: [Kernel; 4], sum: [Kernel; 2], p_score: Kernel, d_score: [Kernel; VT], find: [Kernel; 3] }
+#[derive(Clone, Copy)] struct LookSpill { d_prep: Kernel, p_prep: Kernel, dot: Kernel, val: Kernel, flash: Kernel, flash_list: Kernel, flash_sum: Kernel, exact: Kernel, d_score: [Kernel; VT], p_score: Kernel, find: [Kernel; 3] }
 fn kv_ix(kv: Kv) -> usize { match kv { Kv::F16 => 0, Kv::Nvfp4 => 1, Kv::Q4 => 2, Kv::Int8 => 3 } }
 impl SpillKernels {
     fn new(m: &Module) -> SpillKernels {
@@ -255,11 +257,12 @@ impl SpillKernels {
             dot: arr(&|s| m.get(&format!("a_dot_s{s}"))), val: arr(&|s| m.get(&format!("a_val_s{s}"))),
             flash, flash_list, exact: arr(&|s| m.get(&format!("p_attn_exact_s{s}"))), sum: [m.get("p_flash_sum"), m.get("p_int8_sum")],
             p_score: m.get("p_idx_score_s"), d_score: std::array::from_fn(|i| m.get(&format!("d_idx_score_s_t{}", i + 1))),
+            find: [m.get("p_find_s"), m.get("p_among_s"), m.get("p_rest_s")],
         }
     }
     fn look(&self, kv: Kv) -> LookSpill {
         let i = kv_ix(kv);
-        LookSpill { d_prep: self.d_prep[i], p_prep: self.p_prep[i], dot: self.dot[i], val: self.val[i], flash: self.flash[i], flash_list: self.flash_list[i], flash_sum: self.sum[if kv == Kv::Int8 { 1 } else { 0 }], exact: self.exact[i], d_score: self.d_score, p_score: self.p_score }
+        LookSpill { d_prep: self.d_prep[i], p_prep: self.p_prep[i], dot: self.dot[i], val: self.val[i], flash: self.flash[i], flash_list: self.flash_list[i], flash_sum: self.sum[if kv == Kv::Int8 { 1 } else { 0 }], exact: self.exact[i], d_score: self.d_score, p_score: self.p_score, find: self.find }
     }
 }
 impl Engine {
@@ -1350,6 +1353,9 @@ fn spill_test_kind(module: &Module, kv: Kv) -> Result<(), String> {
     let norm_dev = up(norm_host.as_ptr() as _, nbytes);
     let stream_dev = up(stream_host.as_ptr(), stream_host.len());
     let spill_dev = up(spill_host.as_ptr(), spill_host.len());
+    let stage_dev = hip::malloc(kv_stage_layer(kv));
+    s.copy_h2d(stage_dev, unsafe { spill_host.as_ptr().add(kvkl) }, kv_stage_layer(kv));
+    s.sync();
     let norm_end = norm_dev + nbytes as Ptr;
     let win_base = stream_dev + idx_host.len() as Ptr;
     let kbytes = if kv == Kv::F16 { AK * AD * 2 } else { AK * kvq::head(kv) };
@@ -1386,7 +1392,7 @@ fn spill_test_kind(module: &Module, kv: Kv) -> Result<(), String> {
     let (dq, diq) = (hip::malloc(AH * AD * 4), hip::malloc(IH * ID * 4));
     for pos in [3usize, KV_POS + 3, 2 * KV_POS + 3] {
         let na = AttnA { x: dxf, kv: norm_end, q: dq, iq: diq, nq: dnq, nk: dnk, niq: dniq, nik: dnik, rot: drot, y: 0, score: 0, blocks: 0, list: 0, dots: 0, part: 0, layer: 3, pos: pos as i32, t: 1, chunk: 32, stride: 1, eps: 1e-6, placed: 0, shift: 0, place: 0 };
-        let sa = AttnAS { x: dxf, kv: norm_end, q: dq, iq: diq, nq: dnq, nk: dnk, niq: dniq, nik: dnik, rot: drot, y: 0, score: 0, blocks: 0, list: 0, dots: 0, part: 0, layer: 3, pos: pos as i32, t: 1, chunk: 32, stride: 1, eps: 1e-6, placed: 0, shift: 0, place: 0, win_base, spill: spill_dev, win_mask: mask, first: first as u32 };
+        let sa = AttnAS { x: dxf, kv: norm_end, q: dq, iq: diq, nq: dnq, nk: dnk, niq: dniq, nik: dnik, rot: drot, y: 0, score: 0, blocks: 0, list: 0, dots: 0, part: 0, layer: 3, pos: pos as i32, t: 1, chunk: 32, stride: 1, eps: 1e-6, placed: 0, shift: 0, place: 0, win_base, spill: spill_dev, win_mask: mask, first: first as u32, stage: 0 };
         s.launch(k(&format!("d_attn_prep{normal_suf}")), (23, 1), 256, &na);
         s.launch(k(&format!("d_attn_prep_s{stream_suf}")), (23, 1), 256, &sa);
         s.sync();
@@ -1408,7 +1414,7 @@ fn spill_test_kind(module: &Module, kv: Kv) -> Result<(), String> {
     s.zero(psc0, tc * stride * 4);
     s.zero(psc1, tc * stride * 4);
     let pna = AttnA { x: 0, kv: norm_end, q: 0, iq: dip, nq: 0, nk: 0, niq: 0, nik: 0, rot: 0, y: 0, score: psc0, blocks: 0, list: 0, dots: 0, part: 0, layer: 2, pos: ipos as i32, t: tc as i32, chunk: 64, stride: stride as i32, eps: 1e-6, placed: 0, shift: 0, place: 0 };
-    let psa = AttnAS { x: pna.x, kv: pna.kv, q: pna.q, iq: pna.iq, nq: pna.nq, nk: pna.nk, niq: pna.niq, nik: pna.nik, rot: pna.rot, y: pna.y, score: psc1, blocks: pna.blocks, list: pna.list, dots: pna.dots, part: pna.part, layer: pna.layer, pos: pna.pos, t: pna.t, chunk: pna.chunk, stride: pna.stride, eps: pna.eps, placed: pna.placed, shift: pna.shift, place: pna.place, win_base, spill: spill_dev, win_mask: mask, first: first as u32 };
+    let psa = AttnAS { x: pna.x, kv: pna.kv, q: pna.q, iq: pna.iq, nq: pna.nq, nk: pna.nk, niq: pna.niq, nik: pna.nik, rot: pna.rot, y: pna.y, score: psc1, blocks: pna.blocks, list: pna.list, dots: pna.dots, part: pna.part, layer: pna.layer, pos: pna.pos, t: pna.t, chunk: pna.chunk, stride: pna.stride, eps: pna.eps, placed: pna.placed, shift: pna.shift, place: pna.place, win_base, spill: spill_dev, win_mask: mask, first: first as u32, stage: 0 };
     s.launch(k(&format!("p_idx_score{idx_norm}")), (groups(stride, 128), tc as u32), 32, &pna);
     s.launch(k("p_idx_score_s"), (groups(stride, 128), tc as u32), 32, &psa);
     s.sync();
@@ -1421,7 +1427,7 @@ fn spill_test_kind(module: &Module, kv: Kv) -> Result<(), String> {
         s.zero(sc0, batch * stride * 4);
         s.zero(sc1, batch * stride * 4);
         let na = AttnA { x: 0, kv: norm_end, q: 0, iq: di, nq: 0, nk: 0, niq: 0, nik: 0, rot: 0, y: 0, score: sc0, blocks: 0, list: 0, dots: 0, part: 0, layer: 2, pos: p as i32, t: batch as i32, chunk: 32, stride: stride as i32, eps: 1e-6, placed: 0, shift: 0, place: 0 };
-        let sa = AttnAS { x: na.x, kv: na.kv, q: na.q, iq: na.iq, nq: na.nq, nk: na.nk, niq: na.niq, nik: na.nik, rot: na.rot, y: na.y, score: sc1, blocks: na.blocks, list: na.list, dots: na.dots, part: na.part, layer: na.layer, pos: na.pos, t: na.t, chunk: na.chunk, stride: na.stride, eps: na.eps, placed: na.placed, shift: na.shift, place: na.place, win_base, spill: spill_dev, win_mask: mask, first: first as u32 };
+        let sa = AttnAS { x: na.x, kv: na.kv, q: na.q, iq: na.iq, nq: na.nq, nk: na.nk, niq: na.niq, nik: na.nik, rot: na.rot, y: na.y, score: sc1, blocks: na.blocks, list: na.list, dots: na.dots, part: na.part, layer: na.layer, pos: na.pos, t: na.t, chunk: na.chunk, stride: na.stride, eps: na.eps, placed: na.placed, shift: na.shift, place: na.place, win_base, spill: spill_dev, win_mask: mask, first: first as u32, stage: 0 };
         s.launch(k(&format!("d_idx_score{idx_norm}_t{batch}")), (groups(stride, 16), 1), 32, &na);
         s.launch(k(&format!("d_idx_score_s_t{batch}")), (groups(stride, 16), 1), 32, &sa);
         s.sync();
@@ -1446,7 +1452,7 @@ fn spill_test_kind(module: &Module, kv: Kv) -> Result<(), String> {
     let (part0, part1) = (hip::malloc(at * chunks * AH * AD * 4), hip::malloc(at * chunks * AH * AD * 4));
     let (y0, y1) = (hip::malloc(at * AH * AD * 2), hip::malloc(at * AH * AD * 2));
     let mk_a = |dots: Ptr, part: Ptr, y: Ptr, list: Ptr| AttnA { x: dxgate, kv: norm_end, q: dq_a, iq: 0, nq: 0, nk: 0, niq: 0, nik: 0, rot: 0, y, score: 0, blocks: 0, list, dots, part, layer: 1, pos: apos as i32, t: at as i32, chunk: chunk as i32, stride: ((apos + at) / 4).max(1) as i32, eps: 1e-6, placed: 0, shift: 0, place: 0 };
-    let mk_sa = |dots: Ptr, part: Ptr, y: Ptr, list: Ptr| { let a = mk_a(dots, part, y, list); AttnAS { x: a.x, kv: a.kv, q: a.q, iq: a.iq, nq: a.nq, nk: a.nk, niq: a.niq, nik: a.nik, rot: a.rot, y: a.y, score: a.score, blocks: a.blocks, list: a.list, dots: a.dots, part: a.part, layer: a.layer, pos: a.pos, t: a.t, chunk: a.chunk, stride: a.stride, eps: a.eps, placed: a.placed, shift: a.shift, place: a.place, win_base, spill: spill_dev, win_mask: mask, first: first as u32 } };
+    let mk_sa = |dots: Ptr, part: Ptr, y: Ptr, list: Ptr| { let a = mk_a(dots, part, y, list); AttnAS { x: a.x, kv: a.kv, q: a.q, iq: a.iq, nq: a.nq, nk: a.nk, niq: a.niq, nik: a.nik, rot: a.rot, y: a.y, score: a.score, blocks: a.blocks, list: a.list, dots: a.dots, part: a.part, layer: a.layer, pos: a.pos, t: a.t, chunk: a.chunk, stride: a.stride, eps: a.eps, placed: a.placed, shift: a.shift, place: a.place, win_base, spill: spill_dev, win_mask: mask, first: first as u32, stage: stage_dev } };
     let an = mk_a(dots0, part0, y0, dl);
     let as_ = mk_sa(dots1, part1, y1, dl);
     let g = (groups(any_keys, chunk), at as u32);
@@ -1500,6 +1506,38 @@ fn spill_test_kind(module: &Module, kv: Kv) -> Result<(), String> {
     s.sync();
     check(&format!("flash dots {kv:?}"), fd0, fd1, fd_len)?;
     check(&format!("flash part {kv:?}"), fp0, fp1, fp_len)?;
+
+    // Streamed fast search chooses the same blocks as the normal kernels.
+    let (st_t, st_pos, st_stride) = (4usize, total_blocks * KV_POS - 4, (total_blocks * KV_POS) / 4);
+    let st_iq: Vec<f32> = (0..st_t * IH * ID).map(|_| rnd() * 0.2).collect();
+    let st_nik: Vec<f32> = (0..ID).map(|i| 0.8 + 0.005 * i as f32).collect();
+    let (st_diq, st_dnik) = (up(st_iq.as_ptr() as _, st_iq.len() * 4), up(st_nik.as_ptr() as _, ID * 4));
+    let (st_sc0, st_sc1) = (hip::malloc(st_t * st_stride * 4), hip::malloc(st_t * st_stride * 4));
+    let st_blocks = (hip::malloc(st_t * 512 * 4), hip::malloc(st_t * 512 * 4));
+    let st_list = (hip::malloc(st_t * KEYS * 4), hip::malloc(st_t * KEYS * 4));
+    let (st_dots, st_count) = (hip::malloc(st_t * 4), hip::malloc(st_t * 4));
+    let st_an = AttnA { x: 0, kv: norm_end, q: 0, iq: st_diq, nq: 0, nk: 0, niq: 0, nik: st_dnik, rot: 0, y: 0, score: st_sc0, blocks: st_blocks.0, list: st_list.0, dots: st_dots, part: 0, layer: 2, pos: st_pos as i32, t: st_t as i32, chunk: -1, stride: st_stride as i32, eps: 0.0, placed: 0, shift: 0, place: 0 };
+    let st_as = AttnAS { x: 0, kv: norm_end, q: 0, iq: st_diq, nq: 0, nk: 0, niq: 0, nik: st_dnik, rot: 0, y: 0, score: st_sc1, blocks: st_blocks.1, list: st_list.1, dots: st_dots, part: 0, layer: 2, pos: st_pos as i32, t: st_t as i32, chunk: -1, stride: st_stride as i32, eps: 0.0, placed: 0, shift: 0, place: 0, win_base, spill: spill_dev, win_mask: mask, first: first as u32, stage: 0 };
+    let st_sent = vec![0xFFFF_FFFEu32; st_t * KEYS];
+    for (sc, bl, li) in [(st_sc0, st_blocks.0, st_list.0), (st_sc1, st_blocks.1, st_list.1)] {
+        s.copy_h2d(bl, st_sent.as_ptr() as _, st_t * 512 * 4);
+        s.copy_h2d(li, st_sent.as_ptr() as _, st_t * KEYS * 4);
+        s.copy_h2d(sc, vec![0u8; st_t * st_stride * 4].as_ptr(), st_t * st_stride * 4);
+    }
+    s.sync();
+    let st_g = (st_t as u32 / 4, groups(st_stride, 128));
+    let st_of = match kv { Kv::F16 => "", Kv::Int8 => "8", _ => "4" };
+    let ([nf, na, nr], [sf, sa, sr]) = ([format!("p_find{st_of}"), format!("p_among{st_of}"), format!("p_rest{st_of}")].map(|n| k(&n)), ["p_find_s", "p_among_s", "p_rest_s"].map(k));
+    s.launch(nf, st_g, 32, &st_an); s.launch(na, (st_t as u32, 1), 256, &st_an); s.launch(nr, (st_t as u32, 1), 256, &st_an);
+    s.launch(sf, st_g, 32, &st_as); s.launch(sa, (st_t as u32, 1), 256, &st_as); s.launch(sr, (st_t as u32, 1), 256, &st_as);
+    s.sync();
+    check(&format!("p_find {kv:?}"), st_sc0, st_sc1, st_t * st_stride * 4)?;
+    check(&format!("p_among blocks {kv:?}"), st_blocks.0, st_blocks.1, st_t * 512 * 4)?;
+    check(&format!("p_rest blocks {kv:?}"), st_blocks.0, st_blocks.1, st_t * 512 * 4)?;
+    check(&format!("p_among list {kv:?}"), st_list.0, st_list.1, st_t * KEYS * 4)?;
+    let _ = st_count;
+    for p in [st_diq, st_dnik, st_sc0, st_sc1, st_blocks.0, st_blocks.1, st_list.0, st_list.1, st_dots, st_count] { hip::free(p); }
+    hip::free(stage_dev);
     Ok(())
 }
 
@@ -1555,7 +1593,7 @@ impl Scratch {
 }
 
 impl Engine {
-    fn spill_args(&self, a: AttnA) -> AttnAS { AttnAS { x: a.x, kv: a.kv, q: a.q, iq: a.iq, nq: a.nq, nk: a.nk, niq: a.niq, nik: a.nik, rot: a.rot, y: a.y, score: a.score, blocks: a.blocks, list: a.list, dots: a.dots, part: a.part, layer: a.layer, pos: a.pos, t: a.t, chunk: a.chunk, stride: a.stride, eps: a.eps, placed: a.placed, shift: a.shift, place: a.place, win_base: self.win_base, spill: self.spill_dev, win_mask: self.win_mask, first: self.first as u32 } }
+    fn spill_args(&self, a: AttnA) -> AttnAS { AttnAS { x: a.x, kv: a.kv, q: a.q, iq: a.iq, nq: a.nq, nk: a.nk, niq: a.niq, nik: a.nik, rot: a.rot, y: a.y, score: a.score, blocks: a.blocks, list: a.list, dots: a.dots, part: a.part, layer: a.layer, pos: a.pos, t: a.t, chunk: a.chunk, stride: a.stride, eps: a.eps, placed: a.placed, shift: a.shift, place: a.place, win_base: self.win_base, spill: self.spill_dev, win_mask: self.win_mask, first: self.first as u32, stage: self.stage } }
     fn expert_args(&self, layer: usize, b: &Batch) -> ExpertA { let sc = &self.sc; ExpertA { groups: sc.groups + (b.g0 * 16) as Ptr, tasks: sc.tasks + (b.t0 * 4) as Ptr, lat: sc.lat, inter: sc.inter, part: sc.part, kind: self.m.kinds[layer] as i32 } }
     /// The projections at the start of a linear attention and of an attention, for `n` tokens.
     /// How the experts of a prompt chunk run: tokens per group, threads per group, the two kernels.
@@ -1682,11 +1720,20 @@ impl Engine {
     }
     /// The same choice for a prompt's tokens, from scores of the matrix units: see p_find in kernels/qwen4.cpp.
     fn search(&self, t: &mut AttnA) {
-        let ([find, among, rest], s, n) = (self.look().find, self.main, t.t as u32);
+        let (s, n) = (self.main, t.t as u32);
         t.list = self.sc.list;
-        s.launch(find, (n.div_ceil(4), groups((t.pos + t.t) as usize / 4, 128)), 32, t);
-        s.launch(among, (n, 1), 256, t);
-        s.launch(rest, (n, 1), 256, t);
+        let g = (n.div_ceil(4), groups((t.pos + t.t) as usize / 4, 128));
+        if let Some(sl) = self.sk.map(|sk| sk.look(self.opt.kv)) {
+            let ts = self.spill_args(*t);
+            s.launch(sl.find[0], g, 32, &ts);
+            s.launch(sl.find[1], (n, 1), 256, &ts);
+            s.launch(sl.find[2], (n, 1), 256, &ts);
+        } else {
+            let [find, among, rest] = self.look().find;
+            s.launch(find, g, 32, t);
+            s.launch(among, (n, 1), 256, t);
+            s.launch(rest, (n, 1), 256, t);
+        }
     }
     /// With more than BEST blocks behind them, the tokens of `t` choose theirs (positions to sc.list). Returns the most keys a token has.
     fn choose(&self, t: &mut AttnA, per: usize, score: impl Fn(&AttnA, u32)) -> usize {
@@ -2089,8 +2136,20 @@ impl Engine {
         let half = |p: Ptr, o: usize| p + (o * H * 2) as Ptr;
         let mut gi = 0;
         let host0 = Instant::now();
+        let attn_layers: Vec<(usize, usize)> = m.blocks.iter().enumerate().filter_map(|(b, blk)| if let Mixer::Attn(a) = &blk.mixer { Some((b, a.layer)) } else { None }).collect();
+        if let Some(&(_, l0)) = attn_layers.first() { self.prefetch_layer(l0, 0); }
+        let mut attn_at = 0usize;
         for (b, blk) in m.blocks.iter().enumerate() {
             if b == 1 && self.near.on { table = self.near_ready(ids, next.take().unwrap()); }
+            if attn_at < attn_layers.len() && attn_layers[attn_at].0 == b {
+                let (cur, alt) = (attn_at & 1, (attn_at + 1) & 1);
+                if self.stage_bufs[0] != 0 && self.first > 0 && self.kv_stage > 0 {
+                    self.stage = self.stage_bufs[cur];
+                    self.main.wait_event(self.stage_ready[cur].last());
+                }
+                if let Some(&(_, ln)) = attn_layers.get(attn_at + 1) { self.prefetch_layer(ln, alt); }
+                attn_at += 1;
+            }
             let sc = &self.sc;
             self.stamp("enter");
             for (j, &(o, n)) in subs.iter().enumerate() {
@@ -2188,8 +2247,7 @@ impl Engine {
             let score = |t: &AttnA, g| if let Some(sl) = self.sk.map(|sk| sk.look(self.opt.kv)) { s.launch(sl.p_score, (g, c as u32), 32, &self.spill_args(*t)); }
                 else { s.launch(lk.p_score, (g, c as u32), 32, t); };
             match prompt_attn() {
-                // p_find reads the non-streamed indexer layout; streamed prompts choose blocks through p_idx_score_s instead.
-                PromptAttn::Flash => { if self.sk.is_none() && fast_search() && t.pos as usize / 4 >= BEST { self.search(&mut t); } else { self.choose(&mut t, 128, score); } self.stamp("attention, search"); self.flash(&t); self.stamp("attention, look up"); }
+                PromptAttn::Flash => { if fast_search() && t.pos as usize / 4 >= BEST { self.search(&mut t); } else { self.choose(&mut t, 128, score); } self.stamp("attention, search"); self.flash(&t); self.stamp("attention, look up"); }
                 PromptAttn::Fp32 => self.look_up(&mut t, k.p_attn_sum, 128, score),
                 PromptAttn::Exact => {
                     self.choose(&mut t, 128, score);
@@ -2388,6 +2446,7 @@ mod layout_tests {
     #[test] fn streamed_layout_sums_to_full_block() {
         for kv in [Kv::F16, Kv::Int8, Kv::Nvfp4, Kv::Q4] {
             assert_eq!(kv_kv_block(kv) + KV_IDX_BLOCK, kv_block(kv).unwrap(), "{kv:?}");
+            assert_eq!(kv_kv_layer(kv) - kv_stage_layer(kv), KV_POS * 256, "{kv:?}");
         }
         assert_eq!((kv_kv_block(Kv::F16), KV_IDX_BLOCK), (90 << 20, 5 << 19));
         assert_eq!((kv_kv_block(Kv::Int8), KV_IDX_BLOCK), (53_739_520, 5 << 19));

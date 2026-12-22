@@ -200,7 +200,7 @@ A picture reader (`mmproj-*.gguf`) beside the file is found by itself.
 | Qwen4 int8 | 53.75 MiB | 2.5 MiB | 51.25 MiB |
 | Qwen4 nvfp4 or q4_0 | 35 MiB | 2.5 MiB | 32.5 MiB |
 
-Spilled K/V bytes stay bit-for-bit the same as resident KV bytes; only `--kv` changes precision, as documented above. Attention over spilled blocks reads them directly over PCIe, so long chats with spilled blocks are much slower than resident chats. The streamed layout has its own kernels; existing kernels still serve non-streamed runs unchanged.
+Spilled K/V bytes stay bit-for-bit the same as resident KV bytes; only `--kv` changes precision, as documented above. During prompt reading, the spilled K/V rows of each attention layer are copied into two VRAM staging buffers ahead of time, double-buffered layer by layer, so attention over spilled history reads at close to resident speed; writing still reads spilled blocks directly over PCIe. The streamed layout has its own kernels; existing kernels still serve non-streamed runs unchanged.
 
 ## Muse Glimmer 1.5 30B
 

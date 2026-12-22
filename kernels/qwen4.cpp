@@ -3136,15 +3136,18 @@ struct AttnArgsS {
     f32* score; const i32* blocks; i32* list; f32* dots; f32* part;
     i32 layer, pos, T, chunk, stride; f32 eps;
     i32 placed, shift; const u32x2* place;
-    u8* win_base; u8* spill; u32 win_mask; u32 first;
+    u8* win_base; u8* spill; u32 win_mask; u32 first; u8* stage;
 };
 template <int KV> constexpr u64 SKV_LAYER = KV == KF16
     ? (u64)KV_POS * 2u * (2u * AK * AD + ID)
     : (u64)KV_POS * (2u * AK * KQ_HEAD<KV> + 2u * ID);
 template <int KV> constexpr u64 SKV_BLOCK = 10ull * SKV_LAYER<KV>;
+// Bytes of keys and values of a layer in a block, without the raw indexer keys that staging does not carry.
+template <int KV> constexpr u64 SKV_STAGE = KV == KF16 ? (u64)KV_POS * (2u * AK * AD) * 2u : (u64)KV_POS * 2u * AK * KQ_HEAD<KV>;
 template <int KV> DEV u8* skv_layer(const AttnArgsS& a, int layer, u32 blk) {
-    return blk >= a.first ? a.win_base + (u64)(blk & a.win_mask) * SKV_BLOCK<KV> + (u64)layer * SKV_LAYER<KV>
-                          : a.spill + (u64)blk * SKV_BLOCK<KV> + (u64)layer * SKV_LAYER<KV>;
+    if (blk >= a.first) return a.win_base + (u64)(blk & a.win_mask) * SKV_BLOCK<KV> + (u64)layer * SKV_LAYER<KV>;
+    if (a.stage) return a.stage + (u64)blk * SKV_STAGE<KV>;
+    return a.spill + (u64)blk * SKV_BLOCK<KV> + (u64)layer * SKV_LAYER<KV>;
 }
 template <int KV> DEV f16* skv_k(const AttnArgsS& a, int layer, u32 pos) {
     return (f16*)(skv_layer<KV>(a, layer, pos / KV_POS) + (pos % KV_POS) * (AK * AD) * 2u);
@@ -3267,6 +3270,185 @@ template <int T, int B> DEV void idx_scores_s(const AttnArgsS& a, int tf) {
 #define IDX_S(T) KERNEL WG(32) void d_idx_score_s_t##T(AttnArgsS a) { idx_scores_s<T, 16>(a, 0); }
 PER_T(IDX_S)
 KERNEL WG(32) void p_idx_score_s(AttnArgsS a) { idx_scores_s<1, 128>(a, gidy()); }
+
+// The streamed twins of p_find, p_among and p_rest: the finished indexer keys live in the VRAM stack.
+DEV void find_query_s(const AttnArgsS& a, int t, f32 (&q)[IH][8]) {
+#pragma unroll
+    for (int h = 0; h < IH; ++h)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) q[h][i] = a.iq[((i64)t * IH + h) * ID + (tid() & 15) * 8 + i];
+}
+DEV void find_s(const AttnArgsS& a) {
+    const int t0 = gid() * 4, j0 = gidy() * FIND_B, n = tid(), r = n & 15, half = n >> 4, t = t0 + (r >> 2);
+    if (t0 >= a.T || j0 >= (a.pos + a.T) / 4) return;
+    const f32* q = a.iq + ((i64)(t < a.T ? t : a.T - 1) * IH + (r & 3)) * ID;
+    f32 big = 0, ss = 0;
+#pragma unroll
+    for (int s = 0; s < 8; ++s)
+#pragma unroll
+        for (int j = 0; j < FA_OP; ++j) {
+            const int d = s * 16 + fa_col(n, j);
+            const f32 w0 = __builtin_fabsf(a.nik[d]), w1 = __builtin_fabsf(a.nik[d < 64 ? d ^ 32 : d]), v = q[d], wv = v * __builtin_fmaxf(w0, w1);
+            big = __builtin_fmaxf(big, __builtin_fabsf(v)); ss += wv * wv;
+        }
+#if RDNA4
+    big = __builtin_fmaxf(big, as_f32(swap16(as_u32(big)))); ss += as_f32(swap16(as_u32(ss)));
+#endif
+    const int ex2 = (int)((as_u32(big) >> 23) & 255) - 126;
+    int e = big > 0 ? 15 - ex2 : 0;
+    e = e < -100 ? -100 : e > 100 ? 100 : e;
+    const f32 up = two_pow(e), down = two_pow(-e);
+    const f32 bound = lane_sum<4>(__builtin_sqrtf(ss)) * (11.3137085f * 1.002f), steps = bound > 0 ? 65535.0f / bound : 0.0f;
+    Operand qo[8];
+#pragma unroll
+    for (int s = 0; s < 8; ++s)
+#pragma unroll
+        for (int j = 0; j < FA_OP; ++j) qo[s][j] = (f16)(q[s * 16 + fa_col(n, j)] * up);
+    const f16* base = skv_blk(a, a.layer, j0) + r * ID + fa_col(n, 0);
+    u16* out = (u16*)(a.score + (i64)t * a.stride) + j0;
+#pragma unroll 1
+    for (int i0 = 0; i0 < FIND_B; i0 += 16) {
+        Operand ko[8];
+#pragma unroll
+        for (int s = 0; s < 8; ++s) ko[s] = *(const Operand*)(base + i0 * ID + s * 16);
+        f32x8 sc = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int s = 0; s < 8; ++s) sc = mmul(ko[s], qo[s], sc);
+        u32 v[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const f32 x = lane_sum<4>(__builtin_fmaxf(sc[i], 0.0f) * down) * steps;
+            v[i] = x < 65535.0f ? (u32)x : 65535u;
+        }
+        const int c = r & 3;
+        const u32 x = c == 0 ? v[0] : c == 1 ? v[2] : c == 2 ? v[4] : v[6], y = c == 0 ? v[1] : c == 1 ? v[3] : c == 2 ? v[5] : v[7];
+#if RDNA4
+        if (t < a.T) *(u32*)(out + i0 + half * 8 + c * 2) = x | y << 16;
+#else
+        const u32 x1 = swap16(x), y1 = swap16(y);
+        if (half == 0 && t < a.T) { u32* o = (u32*)(out + i0 + c * 4); o[0] = x | x1 << 16; o[1] = y | y1 << 16; }
+#endif
+    }
+}
+DEV void among_s(const AttnArgsS& a) {
+    LDS u32 hb[2048];
+    LDS u32 w[8];
+    LDS u32 sel[2];
+    LDS i32 cand[FIND_MOST];
+    LDS f32 sc[FIND_MOST];
+    const int t = gid(), l = tid(), len = a.pos + t + 1, n = len / 4;
+    i32* out = a.list + (i64)t * KEYS;
+    i32* blocks = (i32*)a.blocks + (i64)t * TOPB;
+    if (n <= TOPB) {
+        for (int j = l; j < len; j += 256) out[j] = j;
+        for (int j = l; j < n; j += 256) blocks[j] = j;
+        return;
+    }
+    const u16* v = (const u16*)(a.score + (i64)t * a.stride);
+    const int run = ((n + 255) / 256 + 15) & ~15, i0 = l * run, i1 = i0 + run < n ? i0 + run : n;
+#pragma unroll
+    for (int i = l; i < 2048; i += 256) hb[i] = 0;
+    barrier();
+#pragma unroll 1
+    for (int i = i0; i < i1; i += 16) {
+        const u32x8 x = *(const u32x8*)(v + i);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) if (i + j < i1) __atomic_fetch_add(&hb[(x[j >> 1] >> (j & 1) * 16 & 0xFFFF) >> 5], 1u, __ATOMIC_RELAXED);
+    }
+    barrier();
+    find_bin(hb, w, sel, TOPB);
+    const int from = (int)sel[0] * 32 - FIND_NEAR;
+    u32 mine = 0;
+#pragma unroll 1
+    for (int i = i0; i < i1; i += 16) {
+        const u32x8 x = *(const u32x8*)(v + i);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) mine += i + j < i1 && (int)(x[j >> 1] >> (j & 1) * 16 & 0xFFFF) >= from;
+    }
+    u32 m = mine;
+    u32 at = before_all(m, w);
+    if (l == 0 && a.chunk == -1) ((u32*)a.dots)[t] = m;
+    if (m > FIND_MOST) { if (l == 0) blocks[0] = -1; return; }
+    if (mine)
+#pragma unroll 1
+        for (int i = i0; i < i1; i += 16) {
+            const u32x8 x = *(const u32x8*)(v + i);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) if (i + j < i1 && (int)(x[j >> 1] >> (j & 1) * 16 & 0xFFFF) >= from) cand[at++] = i + j;
+        }
+    barrier();
+    f32 q[IH][8];
+    find_query_s(a, t, q);
+#pragma unroll 1
+    for (int c = l >> 4; c < (int)m; c += 16) {
+        const f32 s = again(q, skv_blk(a, a.layer, cand[c]));
+        if ((l & 15) == 0) sc[c] = s;
+    }
+    barrier();
+    u32 th = 0, rem = TOPB;
+#pragma unroll 1
+    for (int level = 0; level < 3; ++level) {
+        const int sh = lshift(level);
+        const u32 mask = level == 0 ? 0u : ~0u << lshift(level - 1), dm = level == 2 ? 1023 : 2047;
+#pragma unroll
+        for (int i = l; i < 2048; i += 256) hb[i] = 0;
+        barrier();
+#pragma unroll
+        for (int i = l; i < FIND_MOST; i += 256) if (i < (int)m) {
+            const u32 k = okey(sc[i]);
+            if ((k & mask) == th) __atomic_fetch_add(&hb[(k >> sh) & dm], 1u, __ATOMIC_RELAXED);
+        }
+        barrier();
+        find_bin(hb, w, sel, rem);
+        th |= sel[0] << sh; rem = sel[1];
+        barrier();
+    }
+    u32 gm = 0, em = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) if (l * 8 + i < (int)m) { const u32 k = okey(sc[l * 8 + i]); gm |= (u32)(k > th) << i; em |= (u32)(k == th) << i; }
+    u32 gs = __builtin_popcount(gm), es = __builtin_popcount(em);
+    u32 gt = before_all(gs, w), eq = before_all(es, w);
+    for (u32 x = gm | em; x; x &= x - 1) {
+        const int i = __builtin_ctz(x);
+        const bool above = gm >> i & 1;
+        if (above || eq < rem) {
+            const u32 to = gt + (eq < rem ? eq : rem);
+            const int j = cand[l * 8 + i];
+            blocks[to] = j;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) out[to * 4 + c] = j * 4 + c;
+        }
+        if (above) ++gt; else ++eq;
+    }
+    if (l < len % 4) out[TOPB * 4 + l] = n * 4 + l;
+}
+DEV void rest_s(const AttnArgsS& a) {
+    const int t = gid(), l = tid(), len = a.pos + t + 1, n = len / 4;
+    i32* blocks = (i32*)a.blocks + (i64)t * TOPB;
+    if (blocks[0] != -1) return;
+    f32 q[IH][8];
+    find_query_s(a, t, q);
+    f32* v = a.score + (i64)t * a.stride;
+#pragma unroll 1
+    for (int c = l >> 4; c < n; c += 16) {
+        const f32 s = again(q, skv_blk(a, a.layer, c));
+        if ((l & 15) == 0) v[c] = s;
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
+    barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
+    top_row<TOPB>(v, blocks, n);
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
+    barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
+    i32* out = a.list + (i64)t * KEYS;
+#pragma unroll
+    for (int j = l; j < TOPB * 4; j += 256) out[j] = blocks[j / 4] * 4 + (j & 3);
+    if (l < len % 4) out[TOPB * 4 + l] = n * 4 + l;
+}
+KERNEL WG(32) void p_find_s(AttnArgsS a) { find_s(a); }
+KERNEL WG(256) void p_among_s(AttnArgsS a) { among_s(a); }
+KERNEL WG(256) void p_rest_s(AttnArgsS a) { rest_s(a); }
 
 template <int KV> DEV void dot_s(const AttnArgsS& a) {
     const int t = gidy(), lane = tid(), n = keys_of_s(a, t), i0 = gid() * a.chunk;

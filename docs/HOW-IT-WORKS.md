@@ -23,7 +23,9 @@ graphics memory that is about a third of NemoChonk's 14,336 experts, about half 
 
 ## Streamed KV for very long chats
 
-With `--kv-spill GIB`, old KV blocks move to page-locked RAM and the newest blocks stay in a VRAM window set by `--kv-window N`. The model reads the same KV bytes bit for bit, using separate streamed kernels so the normal kernels stay unchanged. Reads from spilled blocks cross PCIe directly, which makes attention over spilled history slower; fetching spilled blocks ahead is not implemented.
+With `--kv-spill GIB`, old KV blocks move to page-locked RAM and the newest blocks stay in a VRAM window set by `--kv-window N`. The model reads the same KV bytes bit for bit, using separate streamed kernels so the normal kernels stay unchanged.
+During prompt reading, each attention layer fetches the spilled K/V rows of every spilled block into two VRAM staging buffers ahead of time, the next layer while the current one computes, so attention over spilled history stays close to resident speed.
+Writing (decode) still reads spilled blocks directly over PCIe.
 
 ## Muse Glimmer: all on the graphics card
 

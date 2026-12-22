@@ -1230,12 +1230,13 @@ struct AttnArgsS {
     u8* kv; f32* q; f32* iw; const f32* nw; const f32* nb; void* y;
     f32* score; i32* list; f32* dots; f32* part;
     i32 layer, pos, T, chunk, stride; f32 eps;
-    u8* win_base; u8* spill; u32 win_mask; u32 first;
+    u8* win_base; u8* spill; u32 win_mask; u32 first; u8* stage;
 };
 struct PrepBesideArgsS { AttnArgsS a; FfnArgs f; };
 DEV u8* skv_spot(const AttnArgsS& a, int layer, u32 blk) {
-    return blk >= a.first ? a.win_base + (u64)(blk & a.win_mask) * KV_KV_BLOCK + (u64)layer * KV_KV_LAYER
-                         : a.spill + (u64)blk * KV_KV_BLOCK + (u64)layer * KV_KV_LAYER;
+    if (blk >= a.first) return a.win_base + (u64)(blk & a.win_mask) * KV_KV_BLOCK + (u64)layer * KV_KV_LAYER;
+    if (a.stage) return a.stage + (u64)blk * KV_KV_LAYER;
+    return a.spill + (u64)blk * KV_KV_BLOCK + (u64)layer * KV_KV_LAYER;
 }
 DEV f16* skv_k(const AttnArgsS& a, int layer, u32 pos) { return (f16*)skv_spot(a, layer, pos / KV_POS) + (pos % KV_POS) * AD; }
 DEV f16* skv_v(const AttnArgsS& a, int layer, u32 pos) { return (f16*)skv_spot(a, layer, pos / KV_POS) + KV_POS * AD + (pos % KV_POS) * AD; }

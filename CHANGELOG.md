@@ -7,8 +7,9 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
 - `--model muse-int4` starts the INT4 files of Muse Glimmer from `models\Muse-Glimmer-1.5-30B-INT4`, also in `pyroclast.ps1`.
 - New `--kv-spill GIB` and `--kv-window N`: old KV blocks move to page-locked RAM and the newest blocks stay in a VRAM window ring. The streamed
   layout has separate kernels and argument structs for NemoChonk `f16` and every Qwen4 `--kv` format, leaving existing kernels unchanged. Default
-  off; Muse Glimmer rejects both flags. Attention over spilled blocks reads them directly over PCIe, so long chats with spilled blocks are slower;
-  fetching them ahead is not implemented yet. `spill-test` checks the streamed kernels.
+  off; Muse Glimmer rejects both flags. While a prompt is read, each attention layer's spilled K/V rows are fetched ahead over PCIe into two
+  VRAM staging buffers, so reading long chats stays close to the speed without spill; writing still reads spilled rows directly over PCIe.
+  Streamed `p_find_s`, `p_among_s` and `p_rest_s` keep the faster prompt block choice. `spill-test` checks the streamed kernels and their staging path.
 
 ## 0.4.2 - 2026-12-22
 

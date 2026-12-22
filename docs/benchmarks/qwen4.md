@@ -87,9 +87,9 @@ Against [Avalon](https://github.com/freriadoc/Avalon), set up for daily use on t
 ## Settings and saved runs
 
 The two engines were not set up identically: Avalon keeps its memory of the chat in 8 and 4 bits, Pyroclast in 16.
-Pyroclast 2.2.0 ran on 22 December, Avalon on the 21st, possibly with a lower power limit of the graphics card. Pyroclast's own speeds of those two days
+Pyroclast 0.2.2 ran on 22 December, Avalon on the 21st, possibly with a lower power limit of the graphics card. Pyroclast's own speeds of those two days
 differ [by 4% at most](versions.md).
 [Exact settings, caveats and raw results](../bench-results/2026-12-21-betterbench-qwen4-4bit-8bit/README.md) ·
-[Pyroclast 2.2.0](../bench-results/v2.2.0/README.md) · [0.2.0](../bench-results/v0.2.0/README.md)
+[Pyroclast 0.2.2](../bench-results/v0.2.2/README.md) · [0.2.0](../bench-results/v0.2.0/README.md)
 
 [The run before that](../bench-results/2026-12-21-betterbench-qwen4/README.md), 8-bit only, with an older version: writing 172.0 tok/s, reading 4,435 to 5,680 tok/s.

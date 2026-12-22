@@ -1,4 +1,4 @@
-# BetterBench of Pyroclast 2.2.0
+# BetterBench of Pyroclast 0.2.2
 
 Made on 2026-12-22 with `python tools/version_bench.py`. The version was numbered 0.3.0 at that time, so that is what the files say; only the number has
 changed since.

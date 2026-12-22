@@ -2,13 +2,7 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
-## Unreleased
-
-**Fixed**
-- `--model` with a folder no longer takes a draft model (`mtp-*`, `dflash-*`) or a picture reader (`mmproj`) in it for a part of the model. With Muse Glimmer's folder,
-  Pyroclast did not start.
-
-## 2.2.0 - 2026-12-22
+## 0.2.2 - 2026-12-22
 
 **Faster**
 - Qwen4 writes 18 to 30% faster in fresh chats on cards with 12 to 20 GB when RAM is short: experts move to the card in several batches at once, and the card calculates some of those
@@ -59,6 +53,8 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
 - The start page is much shorter. The details have pages of their own in `docs`.
 
 **Fixed**
+- `--model` with a folder no longer takes a draft model (`mtp-*`, `dflash-*`) or a picture reader (`mmproj`) in it for a part of the model. With Muse Glimmer's folder,
+  Pyroclast did not start.
 - NemoChonk could read prompts wrongly when built with another compiler than ROCm 10.2's, such as LLVM 21: in the last, incomplete group of 16 earlier
   tokens. `tiles-test` finds it. Builds with ROCm 10.2 were not affected. By tuukka-miettinen (#15).
 - Linux: HIP events are no longer recorded again while they are pending (#19), and `PYROCLAST_HUGEPAGES=1` asks for large memory pages, which shortens the

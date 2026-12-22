@@ -42,7 +42,7 @@ Against [Avalon-TP](https://github.com/chaples55/Avalon-TP) on the same PC, in t
 
 <!-- end of nemochonk -->
 
-Same thinking effort for both. Pyroclast 2.2.0 ran on 22 December, Avalon-TP on the 20th. The graphics card's power limit was changed in between, so it may
+Same thinking effort for both. Pyroclast 0.2.2 ran on 22 December, Avalon-TP on the 20th. The graphics card's power limit was changed in between, so it may
 not have been the same for both. Avalon-TP is tuned for other
 hardware (RX 7900 XT) and needed a small fix to finish the test here. Its author measured it on one and two RX 7900 XT:
 [those numbers](older-runs.md#betterbench---quick-same-benchmark-as-the-avalon-tp-card).
@@ -72,7 +72,7 @@ Measured one by one with an early version.
 
 ## Saved runs
 
-[Pyroclast 2.2.0](../bench-results/v2.2.0/README.md) · [0.2.0](../bench-results/v0.2.0/README.md) ·
+[Pyroclast 0.2.2](../bench-results/v0.2.2/README.md) · [0.2.0](../bench-results/v0.2.0/README.md) ·
 [side by side with Avalon-TP](../bench-results/2026-12-20-betterbench-same-pc/README.md) ·
 [old against new version](../bench-results/2026-12-20-betterbench-faster/README.md) ·
 [what made it faster](../bench-results/2026-12-20-skip-zeros/README.md) ·

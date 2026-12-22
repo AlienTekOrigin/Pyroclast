@@ -45,4 +45,4 @@ Against [Avalon](https://github.com/freriadoc/Avalon), unmodified, on the same P
 ## Settings and saved runs
 
 Writing speed varies with the text: two earlier builds of the same day reached 158.8 and 172.9 tokens per second in the same test.
-[Exact settings, caveats and raw results](../bench-results/2026-12-22-betterbench-muse/README.md) · [Pyroclast 2.2.0](../bench-results/v2.2.0/README.md)
+[Exact settings, caveats and raw results](../bench-results/2026-12-22-betterbench-muse/README.md) · [Pyroclast 0.2.2](../bench-results/v0.2.2/README.md)

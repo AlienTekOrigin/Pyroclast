@@ -20,44 +20,71 @@ KERNEL WG(512) void f_ffn_k4(MulArgs a) { ffn<K4T>(a); }
 // The big model's head without its bend.
 KERNEL WG(256) void f_head(MulArgs a) { mul_all<Q8T, InHead>(a, [&](int t, int r, f32 v) { a.y[(i64)t * VOCAB_ROW + r] = v * a.scale; }); }
 KERNEL WG(256) void f_head_k4(MulArgs a) { mul_all<K4T, InHead>(a, [&](int t, int r, f32 v) { a.y[(i64)t * VOCAB_ROW + r] = v * a.scale; }); }
-// BF16 matrices of the draft model: a convolution projection or the selector's hidden gate.
+// BF16 matrices of the draft model: a convolution projection or the selector's hidden gate. One wave of 16 rows over 16 tokens.
 struct Bf16Args { const u16* w; const f16* x; f32* y; i32 T, K, N, stride; f32 scale; };
+DEV u16 bf16_round(f32 v) { const u32 u = as_u32(v); return (u + 0x7FFFu + ((u >> 16) & 1)) >> 16; }
 KERNEL WG(128) void f_mul_bf16(Bf16Args a) {
-    LDS f32 xs[32][16];
-    LDS f32 ws[32][16];
-    const int l = tid(), wave = l >> 5, n = l & 31, t = n & 15;
-    const int r0 = gid() * 16, rowA = wave * 4 + (n >> 4) * 2, rowB = rowA + 1;
-    f32 accA = 0, accB = 0;
-    const int blocks = a.K >> 5;
-    for (int kb = 0; kb < blocks; ++kb) {
-        const int k0 = kb * 32;
+    LDS f16x8 x[4][2][4][16], w[4][4][16];
+    LDS f32 red[4][32][8];
+    const int l = tid(), wave = l >> 5, ln = l & 31, nb = l & 15, r0 = gid() * 16;
+    typedef u16 u16x8 __attribute__((ext_vector_type(8)));
+    Acc<1, 1> c;
+    c.c[0][0] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+    const int S = a.K >> 5, per = (S + 3) >> 2;
+#pragma unroll 1
+    for (int i = 0; i < per; ++i) {
+        const int s = wave * per + i, k0 = s * 32;
+        const bool on = s < S;
 #pragma unroll
-        for (int q = l; q < 512; q += 128) {
-            const int tt = q >> 5, kk = q & 31;
-            xs[kk][tt] = tt < a.T ? (f32)a.x[(i64)tt * a.K + k0 + kk] : 0.0f;
+        for (int q = ln; q < 64; q += 32) {
+            const int t = q >> 2, part = q & 3;
+            u16x8 hi = {0, 0, 0, 0, 0, 0, 0, 0}, lo = hi;
+            if (on && t < a.T) {
+                const f16x8 v = *(const f16x8*)(a.x + (i64)t * a.K + k0 + part * 8);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) { const f32 f = (f32)v[j]; hi[j] = bf16_round(f); lo[j] = bf16_round(f - as_f32((u32)hi[j] << 16)); }
+            }
+            x[wave][0][part][t] = __builtin_bit_cast(f16x8, hi);
+            x[wave][1][part][t] = __builtin_bit_cast(f16x8, lo);
         }
 #pragma unroll
-        for (int q = l; q < 512; q += 128) {
-            const int rr = q >> 5, kk = q & 31;
-            f32 v = 0;
-            if (r0 + rr < a.N) v = as_f32((u32)a.w[(i64)(r0 + rr) * a.K + k0 + kk] << 16);
-            ws[kk][rr] = v;
+        for (int q = ln; q < 64; q += 32) {
+            const int r = q >> 2, part = q & 3;
+            f16x8 v = {0, 0, 0, 0, 0, 0, 0, 0};
+            if (on && r0 + r < a.N) v = *(const f16x8*)((const f16*)a.w + (i64)(r0 + r) * a.K + k0 + part * 8);
+            w[wave][part][r] = v;
         }
         barrier();
-        if (t < a.T) {
+        if (on) {
 #pragma unroll
-            for (int kk = 0; kk < 32; ++kk) {
-                const f32 x = xs[kk][t];
-                accA += x * ws[kk][rowA];
-                accB += x * ws[kk][rowB];
+            for (int st = 0; st < 2; ++st) {
+                auto get = [&](const f16x8 (&m)[4][16], int row) {
+#if RDNA4
+                    return m[st * 2 + ((ln >> 4) & 1)][row];
+#else
+                    Operand o; o.lo = m[st * 2][row]; o.hi = m[st * 2 + 1][row]; return o;
+#endif
+                };
+                const Operand fb = get(w[wave], nb);
+#pragma unroll
+                for (int half = 1; half >= 0; --half) {
+                    const Operand fa = get(x[wave][half], nb);
+                    c.c[0][0] = mmul_b(__builtin_bit_cast(OperandB, fa), __builtin_bit_cast(OperandB, fb), c.c[0][0]);
+                }
             }
         }
         barrier();
     }
-    if (t < a.T) {
-        if (r0 + rowA < a.N) a.y[(i64)t * a.stride + r0 + rowA] = accA * a.scale;
-        if (r0 + rowB < a.N) a.y[(i64)t * a.stride + r0 + rowB] = accB * a.scale;
-    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) red[wave][ln][i] = c.c[0][0][i];
+    barrier();
+    if (wave == 0)
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            const f32 v = red[0][ln][q] + red[1][ln][q] + red[2][ln][q] + red[3][ln][q];
+            const int t = mm_token(0, ln, q);
+            if (t < a.T && r0 + (ln & 15) < a.N) a.y[(i64)t * a.stride + r0 + (ln & 15)] = v * a.scale;
+        }
 }
 
 // Every token mixed with the one before it: o[t] = (dyn[t][0] + base[0]) x[t] + (dyn[t][1] + base[1]) x[t - 1], by columns.

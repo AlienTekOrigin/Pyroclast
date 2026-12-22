@@ -220,27 +220,30 @@ impl Engine {
     /// One pass over the `n` tokens whose ids are at `ids`, from position `pos` on. Afterwards sc.x has the input of the output
     /// head, unless `blind`: then only the caches are of interest.
     fn graph(&self, ids: Ptr, pos: usize, n: usize, prompt: bool, blind: bool) {
+        use crate::gguf::Q4_K;
         let (m, s, k, sc) = (&self.m, &self.main, &self.k, &self.sc);
         let t = n as u32;
         let turn = |y: Ptr, wy: Ptr, wx: Ptr, sums: bool, parts: usize, tap: Ptr| s.launch(if prompt { k.p_turn } else { k.m_turn }, (t, 1), if prompt { 224 } else { 256 }, &Turn { y, wy, h: sc.h, wx, x: sc.x, sx: if sums && !prompt { sc.sx } else { 0 }, tap, parts: if prompt { 1 } else { parts as i32 } });
         self.embed(ids, sc.h, 0, n);
         self.place_pictures(pos, n);
-        turn(0, 0, m.blocks[0].norm, false, 1, 0);
+        turn(0, 0, m.blocks[0].norm, !prompt && m.blocks[0].qkgv.ty == Q4_K, 1, 0);
         for (i, b) in m.blocks.iter().enumerate() {
             // Queued work reaches the GPU only when it is handed over: the first blocks go at once.
             if !prompt && matches!(i, 1 | 6 | 20) { s.hand_over(self.ev[3]); }
-            self.mul(&b.qkgv, sc.x, 0, sc.y, n, 1.0, prompt);
+            // a_sum and m_turn already leave the block sums of sc.att and sc.x, so Q4_K matmuls take them from there
+            self.mul(&b.qkgv, sc.x, if !prompt && b.qkgv.ty == Q4_K { sc.sx } else { 0 }, sc.y, n, 1.0, prompt);
             let (window, ring) = if full(i) { (1 << 30, self.ctx) } else { (WINDOW, self.ring) };
             let a = Attn { y: sc.y, wq: b.q_norm, wk: b.k_norm, turns: if full(i) { 0 } else { sc.turns }, k: self.kv[i].0, v: self.kv[i].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, sx: if prompt { 0 } else { sc.sx }, pos: pos as i32, window: window as i32, ring: ring as i32, t: n as i32, tree: self.tree };
             s.launch(k.a_prep, ((HEADS + KEYH) as u32, t), 128, &a);
             if blind && i + 1 == LAYERS { return; }
             self.look(&a, n, prompt);
-            self.mul(&b.out, sc.att, 0, sc.y, n, 1.0, prompt);
+            self.mul(&b.out, sc.att, if !prompt && b.out.ty == Q4_K { sc.sx } else { 0 }, sc.y, n, 1.0, prompt);
             turn(sc.y, b.post, b.ffn_norm, true, 1, 0);
             self.launch_mul(if prompt { k.p_ffn1 } else { k.d_ffn1 }, &b.pair, Mul { w: b.pair.w, s: 0, x: sc.x, sx: sc.sx, y: sc.mid, sy: sc.sums, t: n as i32, k: H as i32, n: b.pair.n as i32, stride: MIDDLE as i32, scale: 1.0, parts: 1 }, prompt);
             self.mul(&b.down, sc.mid, sc.sums, sc.y, n, MIDDLE_SCALE, prompt);
             let tap = match (&self.flash, TAPS.iter().position(|&l| l == i + 1)) { (Some(f), Some(at)) => f.taps + (at * H * 2) as Ptr, _ => 0 };
-            turn(sc.y, b.ffn_post, if i + 1 < LAYERS { m.blocks[i + 1].norm } else { m.norm }, false, DOWN_PARTS, tap);
+            let next_sums = !prompt && if i + 1 < LAYERS { m.blocks[i + 1].qkgv.ty == Q4_K } else { m.head.ty == Q4_K };
+            turn(sc.y, b.ffn_post, if i + 1 < LAYERS { m.blocks[i + 1].norm } else { m.norm }, next_sums, DOWN_PARTS, tap);
         }
     }
     /// Puts what the picture reader saw where the embeddings of the pictures' tokens would be, in a pass from `pos` on.
@@ -267,27 +270,31 @@ impl Engine {
         }
     }
     /// The scores of up to WIDEST tokens from their inputs at `x`.
-    fn head(&self, x: Ptr, n: usize) {
+    /// The head when the sums of x are already in sc.sx (decode turns write them), or when it needs none.
+    fn head_ready(&self, x: Ptr, n: usize) {
         let m = &self.m.head;
         if m.ty == crate::gguf::Q4_K {
-            self.sums(x, H, n);
             self.main.launch(self.k.d_head_k4, (groups(m.n, 128), 1), 256, &Mul { w: m.w, s: m.s, x, sx: self.sc.sx, y: self.sc.logits, sy: 0, t: n as i32, k: H as i32, n: m.n as i32, stride: VOCAB as i32, scale: self.m.scale, parts: 1 });
         } else {
             self.launch_mul(self.k.d_head, m, Mul { w: m.w, s: m.s, x, sx: 0, y: self.sc.logits, sy: 0, t: n as i32, k: H as i32, n: m.n as i32, stride: VOCAB as i32, scale: self.m.scale, parts: 1 }, false);
         }
     }
+    fn head(&self, x: Ptr, n: usize) {
+        if self.m.head.ty == crate::gguf::Q4_K { self.sums(x, H, n); }
+        self.head_ready(x, n);
+    }
     fn wrote(&mut self, pos: usize, n: usize) { self.held = (self.held.0.max((pos + n).saturating_sub(self.ring)), pos + n); }
 
     // ------------------------------------------------------------ the draft model
     /// y = W x, both of up to 16 tokens; returns in how many parts y is.
-    fn draft_mul(&self, m: &Mat, x: Ptr, y: Ptr, n: usize, scale: f32) -> i32 {
+    fn draft_mul(&self, m: &Mat, x: Ptr, sx: Ptr, y: Ptr, n: usize, scale: f32) -> i32 {
         use crate::gguf::{Q4_0, Q4_K};
         let wide = m.k > H;
         let parts = if m.k == MIDDLE { DOWN_PARTS } else { 1 };
         assert_eq!(m.k / 32 % (if wide { 16 } else { 4 } * parts), 0, "columns would be left out");
-        let sx = if m.ty == Q4_K { self.sums(x, m.k, n); self.sc.sx } else { 0 };
-        let k = match (m.ty, wide) { (Q4_K, true) => self.k.f_mul_wide_k4, (Q4_K, false) => self.k.f_mul_k4, (Q4_0, true) => self.k.f_mul_wide, (_, false) => self.k.f_mul, _ => self.k.f_mul_wide };
-        self.main.launch(k, (groups(m.n, 32), parts as u32), if wide { 512 } else { 128 }, &Mul { w: m.w, s: m.s, x, sx, y, sy: 0, t: n as i32, k: m.k as i32, n: m.n as i32, stride: m.rows as i32, scale, parts: parts as i32 });
+        let sx = if m.ty == Q4_K && sx == 0 { self.sums(x, m.k, n); self.sc.sx } else { sx };
+        let (k, lanes) = match (m.ty, wide) { (Q4_K, true) => (self.k.f_mul_wide_k4, 512), (Q4_K, false) => (self.k.f_mul_k4, 128), (Q4_0, true) => (self.k.f_mul_wide, 512), (_, false) => (self.k.f_mul, 128), _ => (self.k.f_mul_wide, 512) };
+        self.main.launch(k, (groups(m.n, 32), parts as u32), lanes, &Mul { w: m.w, s: m.s, x, sx, y, sy: 0, t: n as i32, k: m.k as i32, n: m.n as i32, stride: m.rows as i32, scale, parts: parts as i32 });
         parts as i32
     }
     /// A BF16 matrix of the draft model: y = W x, up to 16 tokens.
@@ -296,13 +303,13 @@ impl Engine {
     }
     /// A convolution projection or the selector gate of the draft model, in whichever format its file has.
     fn draft_weight(&self, w: &Weight, x: Ptr, y: Ptr, n: usize) {
-        match w { Weight::Mat(m) => { self.draft_mul(m, x, y, n, 1.0); }, Weight::Bf16(m) => self.draft_bf16(m, x, y, n) }
+        match w { Weight::Mat(m) => { self.draft_mul(m, x, 0, y, n, 1.0); }, Weight::Bf16(m) => self.draft_bf16(m, x, y, n) }
     }
-    /// Gate and up of the draft model together; Q4_K needs the sums of its input.
+    /// Gate and up of the draft model together; Q4_K needs the sums of its input and leaves the sums of its output for `down`.
     fn draft_ffn(&self, pair: &Mat, x: Ptr, y: Ptr) {
         let q4 = pair.ty == crate::gguf::Q4_K;
         let sx = if q4 { self.sums(x, H, BLOCK); self.sc.sx } else { 0 };
-        self.main.launch(if q4 { self.k.f_ffn_k4 } else { self.k.f_ffn }, (groups(pair.n, 64), 1), 512, &Mul { w: pair.w, s: pair.s, x, sx, y, sy: 0, t: BLOCK as i32, k: H as i32, n: pair.n as i32, stride: MIDDLE as i32, scale: 1.0, parts: 1 });
+        self.main.launch(if q4 { self.k.f_ffn_k4 } else { self.k.f_ffn }, (groups(pair.n, 64), 1), 512, &Mul { w: pair.w, s: pair.s, x, sx, y, sy: if q4 { self.sc.sums } else { 0 }, t: BLOCK as i32, k: H as i32, n: pair.n as i32, stride: MIDDLE as i32, scale: 1.0, parts: 1 });
     }
     fn look_args(&self, f: &Flash, layer: usize, pos: usize, from: usize) -> Look {
         let (l, sc) = (&f.d.layers[layer], &self.sc);
@@ -316,12 +323,14 @@ impl Engine {
         f.seen.1 = pos + n;
         f.top = f.top.max(pos + n);
         let (f, s, sc) = (self.flash.as_ref().unwrap(), &self.main, &self.sc);
+        let kv_q4 = f.d.layers[0].kv.ty == crate::gguf::Q4_K;
         for at in (0..n).step_by(WIDEST) {
             let t = (n - at).min(WIDEST);
-            self.draft_mul(&f.d.fc, f.taps + ((first + at) * TAPS.len() * H * 2) as Ptr, sc.y, t, 1.0);
-            s.launch(self.k.m_turn, (t as u32, 1), 256, &Turn { y: 0, wy: 0, h: sc.y, wx: f.d.seen_norm, x: sc.x, sx: 0, tap: 0, parts: 1 });
+            self.draft_mul(&f.d.fc, f.taps + ((first + at) * TAPS.len() * H * 2) as Ptr, 0, sc.y, t, 1.0);
+            // the five layers read the same x: m_turn writes its sums once for all of them
+            s.launch(self.k.m_turn, (t as u32, 1), 256, &Turn { y: 0, wy: 0, h: sc.y, wx: f.d.seen_norm, x: sc.x, sx: if kv_q4 { sc.sx } else { 0 }, tap: 0, parts: 1 });
             for (i, l) in f.d.layers.iter().enumerate() {
-                self.draft_mul(&l.kv, sc.x, sc.y, t, 1.0);
+                self.draft_mul(&l.kv, sc.x, if kv_q4 { sc.sx } else { 0 }, sc.y, t, 1.0);
                 s.launch(self.k.f_prep, ((DKEYS / HD) as u32, t as u32), 128, &Look { stride: 2 * DKEYS as i32, heads: 0, tree: self.tree.on, depth: self.tree.depth, ..self.look_args(f, i, pos + at, 0) });
             }
         }
@@ -343,17 +352,17 @@ impl Engine {
         for (i, l) in f.d.layers.iter().enumerate() {
             self.draft_weight(&l.conv, sc.x, dyns, BLOCK);
             s.launch(k.f_conv, (n, 1), 256, &Conv { x: sc.x, dyns, base: l.base, o: x2 });
-            self.draft_mul(&l.qkv, x2, sc.y, BLOCK, 1.0);
+            self.draft_mul(&l.qkv, x2, 0, sc.y, BLOCK, 1.0);
             let a = self.look_args(f, i, pos, from);
             s.launch(k.f_prep, ((HEADS + DKEYS / HD) as u32, n), 128, &a);
             s.launch(k.f_attn, ((DKEYS / HD * SPLIT) as u32, 1), 128, &a);
             s.launch(k.f_join, (HEADS as u32, n), 128, &a);
-            let parts = self.draft_mul(&l.out, sc.att, sc.y, BLOCK, 1.0);
+            let parts = self.draft_mul(&l.out, sc.att, 0, sc.y, BLOCK, 1.0);
             s.launch(k.f_turn, (n, 1), 256, &Mix { y: sc.y, dyns, base: l.base, h: sc.h, wx: l.ffn_norm, x: sc.x, parts });
             self.draft_weight(&l.ffn_conv, sc.x, dyns, BLOCK);
             s.launch(k.f_conv, (n, 1), 256, &Conv { x: sc.x, dyns, base: l.ffn_base, o: x2 });
             self.draft_ffn(&l.pair, x2, sc.mid);
-            let parts = self.draft_mul(&l.down, sc.mid, sc.y, BLOCK, MIDDLE_SCALE);
+            let parts = self.draft_mul(&l.down, sc.mid, if l.pair.ty == crate::gguf::Q4_K { sc.sums } else { 0 }, sc.y, BLOCK, MIDDLE_SCALE);
             s.launch(k.f_turn, (n, 1), 256, &Mix { y: sc.y, dyns, base: l.ffn_base, h: sc.h, wx: f.d.layers.get(i + 1).map_or(f.d.norm, |l| l.norm), x: sc.x, parts });
             if i == 0 { s.hand_over(self.ev[2]); } // the GPU may begin
         }
@@ -542,7 +551,7 @@ impl Engine {
         let at = unsafe { self.h_ids.add(self.ctx) };
         for (i, &id) in ids.iter().enumerate() { unsafe { *at.add(i) = word(id) }; }
         self.graph(p(at), pos, n, false, false);
-        if logits || sample.is_some() { self.head(self.sc.x, n); }
+        if logits || sample.is_some() { self.head_ready(self.sc.x, n); }
         self.step = self.step.wrapping_add(1).max(1);
         if let Some((sp, us, adjust)) = sample { self.draw(n, sp, us, adjust); }
         self.main.hand_over(self.ev[3]);

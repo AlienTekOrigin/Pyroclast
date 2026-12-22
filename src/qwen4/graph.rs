@@ -188,7 +188,7 @@ pub fn table_test(g: &crate::gguf::Gguf) -> Result<(), String> {
     const T: usize = 4096;
     let (t, rows) = (g.tensor("per_layer_token_embd.weight")?, Model::table(g)?);
     let (four, nv, kind) = Model::formats(g)?;
-    let code = if nv { hip::gpu().qwen4n() } else if four { hip::gpu().qwen4k() } else { hip::gpu().qwen4() };
+    let code = if nv { hip::gpu().qwen4n() } else if Model::three(g) { hip::gpu().qwen4k3() } else if four { hip::gpu().qwen4k() } else { hip::gpu().qwen4() };
     let end = match kind { PleKind::Native => "", PleKind::Q8 => "_q8", PleKind::Bf16 => "_bf16" };
     let (module, s) = (Module::load(code)?, Stream::new());
     let (host, table) = crate::mem::gpu_host(t.bytes_of(t.count()))?;
@@ -787,12 +787,17 @@ pub fn search_test(pos: usize, kind: Kv) -> Result<(), String> {
     Ok(())
 }
 
-/// `pyroclast kq-test`: the kernels for 4-bit files alone, on made-up weights and without the model, compared with f64.
+/// `pyroclast kq-test`: the kernels for 4-bit and 3-bit files alone, on made-up weights and without the model, compared with f64.
 pub fn kq_test() -> Result<(), String> {
+    for three in [false, true] { println!("kernels for {}-bit files", if three { 3 } else { 4 }); kq_test_of(three)?; }
+    Ok(())
+}
+fn kq_test_of(three: bool) -> Result<(), String> {
     use super::experts::{pair_row, place};
     use super::kq;
-    use crate::gguf::{f16_to_f32, f32_to_f16, Q6_K};
-    let module = Module::load(hip::gpu().qwen4k())?;
+    use crate::gguf::{f16_to_f32, f32_to_f16, Q4_K, Q5_K, Q6_K};
+    let module = Module::load(if three { hip::gpu().qwen4k3() } else { hip::gpu().qwen4k() })?;
+    let size = kq::slot(three);
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
     let mut next = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed >> 16 };
     let s = Stream::new();
@@ -811,7 +816,7 @@ pub fn kq_test() -> Result<(), String> {
         let mut v = Vec::with_capacity(rows * k);
         for r in 0..rows { for c in 0..k / 256 {
             let mut b: Vec<u8> = (0..kq::bytes(ty)).map(|_| next() as u8).collect();
-            for at in if ty == Q6_K { vec![208] } else { vec![0, 2] } { b[at..at + 2].copy_from_slice(&f32_to_f16(if ty == Q6_K { 1e-5 } else { 1e-4 } + (next() % 100) as f32 * 1e-6).to_le_bytes()); }
+            for at in match ty { Q6_K => vec![208], Q4_K | Q5_K => vec![0, 2], _ => vec![0] } { b[at..at + 2].copy_from_slice(&f32_to_f16(if ty == Q6_K { 1e-5 } else { 1e-4 } + (next() % 100) as f32 * 1e-6).to_le_bytes()); }
             v.extend(kq::values(ty, &b));
             let q = row(r);
             unsafe { kq::store(ty, &kq::read(ty, &b), kq::parts(to, rows.max(row(rows - 1) + 1) * k), q * (k / 256) + c, |j| if tiled { place(q, c * 8 + j, k / 32) } else { (q * k / 256 + c) * 8 + j }) };
@@ -844,9 +849,9 @@ pub fn kq_test() -> Result<(), String> {
     let halves = |p: Ptr, n: usize| { let mut v = vec![0u16; n]; s.copy_d2h(v.as_mut_ptr() as _, p, n * 2); s.sync(); v.iter().map(|&h| f16_to_f32(h)).collect::<Vec<f32>>() };
     let (dsh1, dsh2) = (up(sh1.as_ptr(), sh1.len()), up(sh2.as_ptr(), sh2.len()));
     let (ey, part, us, sy, sg, inter, big) = (hip::malloc(VT * KX * XM * 4), hip::malloc(N * KX * H * 4), hip::malloc(N * H * 4), hip::malloc(N * XM * 4), up([1f32, 1.0, 1.0, 1.0].as_ptr() as _, 16), hip::malloc(N * 8 * XM * 2), hip::malloc(VT * LOGITS * 4));
-    for kind in 0..4 {
-        let mut slot = vec![0u8; 2 * kq::SLOT]; // the first one stays empty, so that a wrong slot size shows
-        let e = unsafe { slot.as_mut_ptr().add(kq::SLOT) };
+    for kind in kq::kinds(three) {
+        let mut slot = vec![0u8; 2 * size]; // the first one stays empty, so that a wrong slot size shows
+        let e = unsafe { slot.as_mut_ptr().add(size) };
         let mut both = fill(kq::KINDS[kind].0, 2 * XM, H, unsafe { e.add(kq::up_at(kind)) }, &|r| pair_row(r / XM, r % XM), true); // rows: gate, then up
         let down = fill(kq::KINDS[kind].1, H, XM, e, &|r| r, true);
         // the size of the matrix is that of its last row in place: both orders end with it
@@ -873,7 +878,7 @@ pub fn kq_test() -> Result<(), String> {
         told("decode, shared expert 2", &floats(us, H), &(0..H).map(|r| dot(&v2, r, &xs)).collect::<Vec<_>>(), 1e-6);
         // prompt: 100 tokens, all of them with this expert at rank 3
         #[repr(C)] struct G { e: Ptr, off: u32, cnt: u32 }
-        let (g, tasks) = (up(&G { e: arena + kq::SLOT as Ptr, off: 0, cnt: N as u32 } as *const G as _, 16), up((0..N as u32).map(|t| t * 8 + 3).collect::<Vec<_>>().as_ptr() as _, N * 4));
+        let (g, tasks) = (up(&G { e: arena + size as Ptr, off: 0, cnt: N as u32 } as *const G as _, 16), up((0..N as u32).map(|t| t * 8 + 3).collect::<Vec<_>>().as_ptr() as _, N * 4));
         let a = ExpertA { groups: g, tasks, lat: dxh, inter, part, kind: kind as i32 };
         s.launch(module.get("p_expert1"), (XG.0, 1), XT.1, &a);
         s.launch(module.get("p_expert2"), (XG.1, 1), XT.1, &a);

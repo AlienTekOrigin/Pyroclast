@@ -56,8 +56,8 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                 m.w[off / 8][r] = lo;
                 m.w[off / 8 + 1][r] = hi;
             }
-        } else if constexpr (FMT == K4T || FMT == K5T || FMT == K6T) { // whole tiles, laid out as for Q8T
-            constexpr int BITS = FMT == K4T ? 4 : FMT == K5T ? 5 : 6;
+        } else if constexpr (FMT == K4T || FMT == K5T || FMT == K6T || FMT == I3T || FMT == I4T) { // whole tiles, laid out as for Q8T
+            constexpr int BITS = FMT == K4T ? 4 : FMT == K5T ? 5 : FMT == K6T ? 6 : FMT == I3T ? 3 : 14;
             const KParts p = kq_parts(w, (i64)rows * K);
 #pragma unroll
             for (int q = l; q < NN * (KS / 32); q += NT) {

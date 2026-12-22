@@ -111,7 +111,7 @@ fn hip_library_in(dir: &Path) -> Option<PathBuf> {
 
 /// (chip, NemoChonk's kernels, Qwen4's, probe kernels, Qwen4's for 4-bit files, Muse's, Qwen4's for files with NVFP4 experts), one entry per
 /// chip build.rs compiled for.
-type Code = (&'static str, &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8]);
+type Code = (&'static str, &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8]);
 static CODES: &[Code] = include!(concat!(env!("OUT_DIR"), "/codes.rs"));
 
 pub struct Gpu { index: i32, pub name: String, pub chip: String, pub total: usize, pub integrated: bool, pub luid: u64, pub pci: String }
@@ -147,6 +147,7 @@ impl Gpu {
     pub fn nemochonk(&self) -> &'static [u8] { self.codes().unwrap().1 }
     pub fn qwen4(&self) -> &'static [u8] { self.codes().unwrap().2 }
     pub fn qwen4k(&self) -> &'static [u8] { self.codes().unwrap().4 }
+    pub fn qwen4k3(&self) -> &'static [u8] { self.codes().unwrap().7 }
     pub fn muse(&self) -> &'static [u8] { self.codes().unwrap().5 }
     pub fn qwen4n(&self) -> &'static [u8] { self.codes().unwrap().6 }
     pub fn probe(&self) -> &'static [u8] { self.codes().unwrap().3 }

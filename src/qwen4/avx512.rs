@@ -1,8 +1,8 @@
 // The experts' maths with AVX-512. avx2.rs does the same sums in the same order: change both together.
 use super::experts::{place, TILE};
-use super::kq::{ext_at, Matrix, Scales};
+use super::kq::{ext_at, Matrix, Scales, NL};
 use super::nv::UE;
-use crate::gguf::{Q5_K, Q6_K};
+use crate::gguf::{IQ4_XS, Q5_K, Q6_K};
 use std::arch::x86_64::*;
 
 /// x / (1 + e^-x)
@@ -107,6 +107,7 @@ unsafe fn k_block<const TY: u32>(low: *const u8, ext: *const u32, k: usize) -> (
     let f = _mm_set1_epi8(15);
     let mut q = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16::<4>(v), f), _mm_and_si128(v, f));
     let upper = |p: *const u32| _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(p.read_unaligned() as i32), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7)), _mm256_set1_epi8(1));
+    if TY == IQ4_XS { q = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_loadu_si128(NL.as_ptr() as _)), q); }
     if TY == Q5_K { q = _mm256_or_si256(q, _mm256_slli_epi16::<4>(upper(ext.add(k)))); }
     if TY == Q6_K { q = _mm256_or_si256(q, _mm256_or_si256(_mm256_slli_epi16::<4>(upper(ext.add(k * 2))), _mm256_slli_epi16::<5>(upper(ext.add(k * 2 + 1))))); }
     (_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm256_castsi256_si128(q))), _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm256_extracti128_si256::<1>(q))))

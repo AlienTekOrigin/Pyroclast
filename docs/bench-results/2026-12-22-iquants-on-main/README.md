@@ -140,6 +140,26 @@ Writing without guesses (`same --at 5000`, tokens per second):
 With guesses the files with i-quants wrote 188 to 286 tokens per second in `same` and 222 to 317 in `bench`, the same before and after within 1%.
 Between 67 and 95% of the guesses were right in `bench`.
 
+## After 0.2.2
+
+Everything above was measured with these changes on `main` as it was just before version 0.2.2 (the start lines say 0.2.0). Version 0.2.2 then
+changed how a folder given to `--model` is searched and no kernel. With the changes moved onto 0.2.2, these were run again (`raw/after-0.2.2`):
+
+| Check | Result |
+| --- | --- |
+| `cargo test --release` | 80 pass (one more test came with 0.2.2), the same 5 are left out |
+| Type check for Windows | no errors, no warnings |
+| `iq-test`, `table-test` with the GSQ file | pass, same bits |
+| `logits` with `--table ram` and `--table disk`, GSQ file | the same bytes, and the same as before 0.2.2 |
+| `check`: GSQ (`--table disk`), Dark-Frost | passes, with the same numbers at all seven positions |
+| `same --at 5000`: all three files | 200 of 200 identical at all three temperatures, the same texts as before |
+| `bench`, 4,096 tokens, GSQ and Dark-Frost | 0.72 to 0.73 s for the first prompt, 0.70 to 0.72 s for the next two, as before |
+| `tools/server_test.py` with the Dark-Frost file | all 40 checks pass |
+| Kernels against the build that was measured | all 13,180 kernels of the 91 files are the same instructions |
+
+Not run again: the comparison with gguf-py, `--features as-rdna4`, the drive alone, the prompts of 40,000 tokens, `check` with the NVFP4 file and
+the standard benchmark.
+
 ## What remains
 
 - **Writing is as fast as before**, 2 to 3% slower than with the table in RAM. The rows of a token come in 0.2 ms. The rest comes from the rule
@@ -162,3 +182,4 @@ Between 67 and 95% of the guesses were right in `bench`.
 - `raw/bench-*-was.txt`, `raw/bench-*-now.txt`, `raw/bench-gsq-ram.txt`: `bench`, two starts each
 - `raw/drive.txt`, `raw/reader-step-by-step/`: the drive alone
 - `raw/server-test-dark.txt`, `raw/bench-py.txt`, `standard-dark-frost/`: the server test and the standard benchmark
+- `raw/after-0.2.2/`: what was run again on version 0.2.2

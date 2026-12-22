@@ -580,7 +580,7 @@ pub fn see(reader: &Path, file: &str, out: Option<&str>, card: Option<usize>) ->
 /// Whether `need` more bytes fit on the card beside `used` GiB, with some left for Windows.
 fn fits(need: usize, used: f64, total: usize) -> bool { let g = (1u64 << 30) as f64; used + need as f64 / g <= total as f64 / g - 0.6 }
 /// The same as things are now.
-pub fn fits_now(need: usize) -> bool { fits(need, crate::win::of_card(&crate::win::vram_in_use(), hip::gpu().luid).unwrap_or(0.0), hip::mem_info().1) }
+pub fn fits_now(need: usize) -> bool { fits(need, crate::win::of_card(&crate::win::vram_in_use(), hip::gpu().luid, &hip::gpu().pci).unwrap_or(0.0), hip::mem_info().1) }
 fn see_with<E: Reader>(kind: Kind, reader: &Path, file: &str, out: Option<&str>, card: Option<usize>) -> Result<(), String> {
     let t = std::time::Instant::now();
     let img = open(&std::fs::read(file).map_err(|e| format!("{file}: {e}"))?)?;
@@ -591,7 +591,7 @@ fn see_with<E: Reader>(kind: Kind, reader: &Path, file: &str, out: Option<&str>,
     let (t, need, (free, total)) = (std::time::Instant::now(), E::room(&p), hip::mem_info());
     let g = (1u64 << 30) as f64;
     // a server may be running beside this: leave Windows some VRAM, or it starts moving things to RAM
-    let used = crate::win::of_card(&crate::win::vram_in_use(), hip::gpu().luid).unwrap_or(0.0);
+    let used = crate::win::of_card(&crate::win::vram_in_use(), hip::gpu().luid, &hip::gpu().pci).unwrap_or(0.0);
     println!("needs {:.2} GiB of VRAM for now; in use by all programs {used:.2}, free {:.2}", need as f64 / g, free as f64 / g);
     if !fits(need, used, total) { return Err("not enough free VRAM for this picture now".into()); }
     let e = E::load(reader)?;

@@ -44,6 +44,7 @@ hip_api! {
     hipSetDevice: fn(i32);
     hipGetDeviceCount: fn(*mut i32);
     hipGetDevicePropertiesR0600: fn(*mut c_void, i32);
+    hipDeviceGetPCIBusId: fn(*mut c_char, i32, i32);
     hipMemGetInfo: fn(*mut usize, *mut usize);
     hipMalloc: fn(*mut H, usize);
     hipFree: fn(H);
@@ -113,10 +114,16 @@ fn hip_library_in(dir: &Path) -> Option<PathBuf> {
 type Code = (&'static str, &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8]);
 static CODES: &[Code] = include!(concat!(env!("OUT_DIR"), "/codes.rs"));
 
-pub struct Gpu { index: i32, pub name: String, pub chip: String, pub total: usize, pub integrated: bool, pub luid: u64 }
+pub struct Gpu { index: i32, pub name: String, pub chip: String, pub total: usize, pub integrated: bool, pub luid: u64, pub pci: String }
 static GPU: OnceLock<Gpu> = OnceLock::new();
 /// The graphics card in use.
 pub fn gpu() -> &'static Gpu { GPU.get().expect("hip::init was not called") }
+/// The card's PCI address, such as "0000:07:00.0"; empty if the runtime does not say.
+fn pci_of(index: i32) -> String {
+    let mut s = [0u8; 32];
+    if unsafe { (api().hipDeviceGetPCIBusId)(s.as_mut_ptr() as *mut c_char, s.len() as i32, index) } != 0 { return String::new(); }
+    String::from_utf8_lossy(&s).trim_end_matches('\0').to_ascii_lowercase()
+}
 impl Gpu {
     fn all() -> Vec<Gpu> {
         let mut n = 0;
@@ -128,7 +135,7 @@ impl Gpu {
             let b = unsafe { std::slice::from_raw_parts(p.as_ptr() as *const u8, 4096) };
             let text = |at: usize| b[at..at + 256].iter().take_while(|&&c| c != 0).map(|&c| c as char).collect::<String>();
             let chip = text(1160).split(':').next().unwrap().to_string(); // without ":xnack-" and the like
-            Some(Gpu { index, name: text(0), chip, total: p[36] as usize, integrated: b[396..400] != [0; 4], luid: p[34] })
+            Some(Gpu { index, name: text(0), chip, total: p[36] as usize, integrated: b[396..400] != [0; 4], luid: p[34], pci: pci_of(index) })
         }).collect()
     }
     fn codes(&self) -> Option<&'static Code> { CODES.iter().find(|c| c.0 == self.chip) }
@@ -359,7 +366,7 @@ impl Module {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn g(index: i32, chip: &str, gib: usize, integrated: bool) -> Gpu { Gpu { index, name: format!("card {index}"), chip: chip.into(), total: gib << 30, integrated, luid: 0 } }
+    fn g(index: i32, chip: &str, gib: usize, integrated: bool) -> Gpu { Gpu { index, name: format!("card {index}"), chip: chip.into(), total: gib << 30, integrated, luid: 0, pci: String::new() } }
     #[test] fn picks_the_right_card() {
         let pick = |want, all| choose(want, all).map(|g| g.index);
         assert_eq!(pick(None, vec![g(0, "gfx1100", 24, false)]), Ok(0));

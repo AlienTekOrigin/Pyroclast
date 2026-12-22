@@ -1,9 +1,18 @@
 # Changelog
 
-Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [Versions](README.md#versions).
+Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
 ## Unreleased
 
+- New model: Muse Glimmer 1.5 30B (Q4_K_M), with its DFlash2 draft model, tools, JSON, thinking and pictures. It needs a card with 24 GB. Start it with
+  `--model muse`. [Benchmarks](docs/benchmarks/muse.md).
+- The start page is much shorter. The details have pages of their own in `docs`.
+- New model: Muse Glimmer 1.5 30B (Q4_K_M), with its DFlash2 draft model, tools, JSON, thinking and pictures. It needs a card with 24 GB. Start it with
+  `--model muse`. [Benchmarks](docs/benchmarks/muse.md).
+- The start page is much shorter. The details have pages of their own in `docs`.
+- New model: Muse Glimmer 1.5 30B (Q4_K_M), with its DFlash2 draft model, tools, JSON, thinking and pictures. It needs a card with 24 GB. Start it with
+  `--model muse`. [Benchmarks](docs/benchmarks/muse.md).
+- The start page is much shorter. The details have pages of their own in `docs`.
 - Qwen4 writes 3 to 5% faster, in 4 and in 8 bits: the gates of its mixers read their weights first and are split into smaller pieces. The text stays
   the same.
 - NemoChonk writes up to 1% faster: the routed experts start while the block's attention or recurrence is still at work. The text stays the same.

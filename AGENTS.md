@@ -1,7 +1,7 @@
 # AGENTS.md
 
-Pyroclast: a from-scratch inference engine in Rust (no crates) with HIP C++ kernels, written for two
-models, NemoChonk Nano 95B A7B (MXFP4_MOE) and Qwen4 35B-A3B (UD-Q8_K_XL), on one Radeon with RDNA 3 or RDNA 4. Developed and tested on one PC with Windows;
+Pyroclast: a from-scratch inference engine in Rust (no crates) with HIP C++ kernels, written for three
+models, NemoChonk Nano 95B A7B (MXFP4_MOE), Qwen4 35B-A3B (UD-Q8_K_XL and UD-Q4_K_XL) and Muse Glimmer 1.5 30B (Q4_K_M), on one Radeon with RDNA 3 or RDNA 4. Developed and tested on one PC with Windows;
 the Linux version (docs/LINUX-PORT.md) was tested by its author only, on one PC. Every other number comes from this PC:
 Radeon RX 7900 XTX, Ryzen 9 9950X3D, 96 GB RAM.
 See [README.md](README.md) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
@@ -10,10 +10,16 @@ Layout:
 
 - `src/main.rs` commands: `serve`, `chat`, `bench`, `logits`, `check`, `same`, `tune`, `profile`,
   `tokens`, `see`, `probe`, `prompt`, `gdn-test`, `attn-test`, `tiles-test`
-- `src/engine.rs` the engine (prefill/decode, expert cache, draft guessing), shared by both models: it is included by
+- `src/engine.rs` the engine (prefill/decode, expert cache, draft guessing), shared by NemoChonk and Qwen4: it is included by
   `src/nemochonk/mod.rs` and `src/qwen4/mod.rs`. Each of these folders holds what is the model's own: `model.rs` shapes and weight
   loading, `graph.rs` what a pass launches on the GPU, `experts.rs` the experts on the CPU, their maths
   twice: `avx512.rs` and `avx2.rs`, chosen at the start (`src/cpu.rs`)
+- `src/muse/` Muse Glimmer: a dense model that lies in VRAM as a whole, so it has an engine of its own (`engine.rs`), its draft model
+  (`draft.rs`), chat layout (`chat.rs`) and picture reader (`eyes.rs`). Kernels: `kernels/muse.cpp`, `kernels/museeyes.h`
+- `src/muse/` Muse Glimmer: a dense model that lies in VRAM as a whole, so it has an engine of its own (`engine.rs`), its draft model
+  (`draft.rs`), chat layout (`chat.rs`) and picture reader (`eyes.rs`). Kernels: `kernels/muse.cpp`, `kernels/museeyes.h`
+- `src/muse/` Muse Glimmer: a dense model that lies in VRAM as a whole, so it has an engine of its own (`engine.rs`), its draft model
+  (`draft.rs`), chat layout (`chat.rs`) and picture reader (`eyes.rs`). Kernels: `kernels/muse.cpp`, `kernels/museeyes.h`
 - `src/run.rs` what commands and the server need from either engine; `src/cpu.rs` the thread pool; `src/mem.rs` VRAM and page-locked RAM
 - `src/server.rs` OpenAI-compatible HTTP server (`/v1/chat/completions`, `/health`, `/stats`, `/props`);
   `src/prompt.rs` chat layout and tool calls; `src/tok.rs` tokenizer; `src/json.rs` JSON
@@ -66,9 +72,9 @@ Rules of the road:
 number rises when something gets faster, new or different, the third for corrections. For a new version, in this order:
 
 1. Raise `version` in `Cargo.toml`, build, run the checks (unit tests, `check`, `same`, `tools/server_test.py` with both models).
-2. `python tools/version_bench.py --models DIR`: BetterBench `--quick` with all three model files, about 11 minutes, to `docs/bench-results/vX.Y.Z`.
+2. `python tools/version_bench.py --models DIR`: BetterBench `--quick` with all four model files, about 15 minutes, to `docs/bench-results/vX.Y.Z`.
    Same PC, same power limit, same settings as the version before, or say so on the page.
-3. `python tools/readme_art.py` draws every chart with the newest version and compares it with the one before; copy the tables it prints to `README.md`
-   and adapt the texts and the badge. It fills in the table of all versions by itself.
+3. `python tools/readme_art.py` draws every chart with the newest version, compares it with the one before and fills in the tables in `docs`. Adapt the badge
+   and the texts of `README.md` by hand. The start page stays short: details belong in `docs`, a new model is one more row (see `MODELS` in the script).
 4. A section in `CHANGELOG.md`. A slowdown is named there like a gain.
 5. After the merge, a tag `vX.Y.Z` on `main`.

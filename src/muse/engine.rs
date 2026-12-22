@@ -40,6 +40,8 @@ const SPLIT: usize = 8; // DSPLIT in kernels/dflash.h
 // ---------------------------------------------------------------- kernel arguments (same layout as in kernels/)
 #[repr(C)] #[derive(Clone, Copy)] struct Mul { w: Ptr, s: Ptr, x: Ptr, sx: Ptr, y: Ptr, sy: Ptr, t: i32, k: i32, n: i32, stride: i32, scale: f32, parts: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Embed { table: Ptr, ids: Ptr, h: Ptr, plain: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct Sums { x: Ptr, sx: Ptr, k: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct Bf16Mul { w: Ptr, x: Ptr, y: Ptr, t: i32, k: i32, n: i32, stride: i32, scale: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Turn { y: Ptr, wy: Ptr, h: Ptr, wx: Ptr, x: Ptr, sx: Ptr, tap: Ptr, parts: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Tree { way: [u64; WIDEST], depth: [u8; WIDEST], on: i32, pad: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Kept { k: Ptr, v: Ptr, ring: i32, width: i32, from: i32, pad: i32 }
@@ -56,7 +58,7 @@ const SPLIT: usize = 8; // DSPLIT in kernels/dflash.h
 #[repr(C, align(64))] struct Out { seq: AtomicU32, token: u32, overflow: u32, max_logit: f32 }
 
 macro_rules! kernels { ($($n:ident)*) => { struct Kernels { $($n: Kernel,)* } impl Kernels { fn new(m: &Module) -> Kernels { Kernels { $($n: m.get(stringify!($n)),)* } } } } }
-kernels! { d_mul_q8 d_mul_k4 d_mul_k6 d_head d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_ffn1 p_turn p_attn p_sum m_embed m_turn a_prep a_flash a_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_head f_conv f_turn f_prep f_attn f_join f_top f_pick f_score d_flag v_put }
+kernels! { d_mul_q8 d_mul_k4 d_mul_k6 d_head d_head_k4 d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_ffn1 p_turn p_attn p_sum m_embed m_embed_k4 m_sums m_turn a_prep a_flash a_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_mul_k4 f_mul_wide_k4 f_ffn_k4 f_head f_head_k4 f_mul_bf16 f_conv f_turn f_prep f_attn f_join f_top f_pick f_score f_score_bf16 d_flag v_put }
 
 /// No branches: every token follows the one before it.
 const LINE: Tree = Tree { way: [0; WIDEST], depth: [0; WIDEST], on: 0, pad: 0 };
@@ -145,7 +147,7 @@ impl Engine {
         let mid = get(chunk * MIDDLE * 2)?;
         let sc = Scratch {
             h: get(chunk * H * 4)?, x: get(chunk * H * 2)?, y: get(chunk * QKGV * 4)?, mid, q: mid, att: mid + (chunk * ATT * 4) as Ptr,
-            part: get(BATCH * PARTS * ATT * 4)?, dots: get(BATCH * PARTS * HEADS * 8)?, sx: get(H / 32 * 16 * 4)?, sums: get(MIDDLE / 32 * 16 * 4)?,
+            part: get(BATCH * PARTS * ATT * 4)?, dots: get(BATCH * PARTS * HEADS * 8)?, sx: get(TAPS.len() * H / 32 * 16 * 4)?, sums: get(MIDDLE / 32 * 16 * 4)?,
             logits: get(WIDEST * LOGITS * 4)?, hist: get(WIDEST * 2048 * 4)?, meta: get(WIDEST * 16)?, cnt: get(WIDEST * 1024)?, list: get(WIDEST * 2048 * 4)?, red: get(WIDEST * 2048)?, token: get(256)?, turns: get(HD / 2 * 8)?,
         };
         let ring = (WINDOW + chunk + 32).next_multiple_of(16);
@@ -190,11 +192,19 @@ impl Engine {
     }
 
     // ------------------------------------------------------------ the graph
+    /// Block sums of `n` f16 rows of `k` values, for the K4T decode kernels.
+    fn sums(&self, x: Ptr, k: usize, n: usize) { self.main.launch(self.k.m_sums, (n as u32, 1), 256, &Sums { x, sx: self.sc.sx, k: k as i32 }); }
+    /// Tokens from the RAM table, in the format the model file has.
+    fn embed(&self, ids: Ptr, h: Ptr, plain: i32, n: usize) {
+        let k = if self.m.table_ty == crate::gguf::Q4_K { self.k.m_embed_k4 } else { self.k.m_embed };
+        self.main.launch(k, (n as u32, 1), 256, &Embed { table: self.m.table, ids, h, plain });
+    }
     /// y = W x for `n` tokens; `sx`: the sums of x, for formats that need them.
     #[allow(clippy::too_many_arguments)]
     fn mul(&self, m: &Mat, x: Ptr, sx: Ptr, y: Ptr, n: usize, scale: f32, prompt: bool) {
         use crate::gguf::{Q4_K, Q8_0};
         let k = match (m.ty, prompt) { (Q8_0, false) => self.k.d_mul_q8, (Q4_K, false) => self.k.d_mul_k4, (_, false) => self.k.d_mul_k6, (Q8_0, true) => self.k.p_mul_q8, (Q4_K, true) => self.k.p_mul_k4, _ => self.k.p_mul_k6 };
+        let sx = if !prompt && m.ty == Q4_K && sx == 0 { self.sums(x, m.k, n); self.sc.sx } else { sx };
         self.launch_mul(k, m, Mul { w: m.w, s: m.s, x, sx, y, sy: 0, t: n as i32, k: m.k as i32, n: m.n as i32, stride: m.rows as i32, scale, parts: if m.k == MIDDLE && !prompt { DOWN_PARTS as i32 } else { 1 } }, prompt);
     }
     fn launch_mul(&self, k: Kernel, m: &Mat, a: Mul, prompt: bool) {
@@ -203,7 +213,7 @@ impl Engine {
             return self.main.launch(k, g, 128, &Mul { parts: 1 + rows as i32, ..a });
         }
         // rows per group, waves that share the columns, lanes: the shapes in kernels/muse.cpp
-        let (rows, shares, lanes) = if m.k == MIDDLE { (32, 16, 512) } else if m.ty != crate::gguf::Q8_0 { (64, 16, 512) } else if m.rows == VOCAB { (128, 4, 256) } else { (32, 4, 128) };
+        let (rows, shares, lanes) = if m.k == MIDDLE { (32, 16, 512) } else if m.ty != crate::gguf::Q8_0 && m.rows == 2 * MIDDLE { (64, 16, 512) } else if m.ty != crate::gguf::Q8_0 { (32, 16, 512) } else if m.rows == VOCAB { (128, 4, 256) } else { (32, 4, 128) };
         assert_eq!(m.k / 32 % (shares * a.parts as usize), 0, "columns would be left out");
         self.main.launch(k, (groups(m.n, rows), a.parts as u32), lanes, &a);
     }
@@ -213,7 +223,7 @@ impl Engine {
         let (m, s, k, sc) = (&self.m, &self.main, &self.k, &self.sc);
         let t = n as u32;
         let turn = |y: Ptr, wy: Ptr, wx: Ptr, sums: bool, parts: usize, tap: Ptr| s.launch(if prompt { k.p_turn } else { k.m_turn }, (t, 1), if prompt { 224 } else { 256 }, &Turn { y, wy, h: sc.h, wx, x: sc.x, sx: if sums && !prompt { sc.sx } else { 0 }, tap, parts: if prompt { 1 } else { parts as i32 } });
-        s.launch(k.m_embed, (t, 1), 256, &Embed { table: m.table, ids, h: sc.h, plain: 0 });
+        self.embed(ids, sc.h, 0, n);
         self.place_pictures(pos, n);
         turn(0, 0, m.blocks[0].norm, false, 1, 0);
         for (i, b) in m.blocks.iter().enumerate() {
@@ -257,17 +267,42 @@ impl Engine {
         }
     }
     /// The scores of up to WIDEST tokens from their inputs at `x`.
-    fn head(&self, x: Ptr, n: usize) { self.launch_mul(self.k.d_head, &self.m.head, Mul { w: self.m.head.w, s: self.m.head.s, x, sx: 0, y: self.sc.logits, sy: 0, t: n as i32, k: H as i32, n: self.m.head.n as i32, stride: VOCAB as i32, scale: self.m.scale, parts: 1 }, false); }
+    fn head(&self, x: Ptr, n: usize) {
+        let m = &self.m.head;
+        if m.ty == crate::gguf::Q4_K {
+            self.sums(x, H, n);
+            self.main.launch(self.k.d_head_k4, (groups(m.n, 128), 1), 256, &Mul { w: m.w, s: m.s, x, sx: self.sc.sx, y: self.sc.logits, sy: 0, t: n as i32, k: H as i32, n: m.n as i32, stride: VOCAB as i32, scale: self.m.scale, parts: 1 });
+        } else {
+            self.launch_mul(self.k.d_head, m, Mul { w: m.w, s: m.s, x, sx: 0, y: self.sc.logits, sy: 0, t: n as i32, k: H as i32, n: m.n as i32, stride: VOCAB as i32, scale: self.m.scale, parts: 1 }, false);
+        }
+    }
     fn wrote(&mut self, pos: usize, n: usize) { self.held = (self.held.0.max((pos + n).saturating_sub(self.ring)), pos + n); }
 
     // ------------------------------------------------------------ the draft model
     /// y = W x, both of up to 16 tokens; returns in how many parts y is.
     fn draft_mul(&self, m: &Mat, x: Ptr, y: Ptr, n: usize, scale: f32) -> i32 {
+        use crate::gguf::{Q4_0, Q4_K};
         let wide = m.k > H;
         let parts = if m.k == MIDDLE { DOWN_PARTS } else { 1 };
         assert_eq!(m.k / 32 % (if wide { 16 } else { 4 } * parts), 0, "columns would be left out");
-        self.main.launch(if wide { self.k.f_mul_wide } else { self.k.f_mul }, (groups(m.n, 32), parts as u32), if wide { 512 } else { 128 }, &Mul { w: m.w, s: m.s, x, sx: 0, y, sy: 0, t: n as i32, k: m.k as i32, n: m.n as i32, stride: m.rows as i32, scale, parts: parts as i32 });
+        let sx = if m.ty == Q4_K { self.sums(x, m.k, n); self.sc.sx } else { 0 };
+        let k = match (m.ty, wide) { (Q4_K, true) => self.k.f_mul_wide_k4, (Q4_K, false) => self.k.f_mul_k4, (Q4_0, true) => self.k.f_mul_wide, (_, false) => self.k.f_mul, _ => self.k.f_mul_wide };
+        self.main.launch(k, (groups(m.n, 32), parts as u32), if wide { 512 } else { 128 }, &Mul { w: m.w, s: m.s, x, sx, y, sy: 0, t: n as i32, k: m.k as i32, n: m.n as i32, stride: m.rows as i32, scale, parts: parts as i32 });
         parts as i32
+    }
+    /// A BF16 matrix of the draft model: y = W x, up to 16 tokens.
+    fn draft_bf16(&self, m: &Bf16Mat, x: Ptr, y: Ptr, n: usize) {
+        self.main.launch(self.k.f_mul_bf16, (groups(m.rows, 16), 1), 128, &Bf16Mul { w: m.w, x, y, t: n as i32, k: m.k as i32, n: m.rows as i32, stride: m.rows as i32, scale: 1.0 });
+    }
+    /// A convolution projection or the selector gate of the draft model, in whichever format its file has.
+    fn draft_weight(&self, w: &Weight, x: Ptr, y: Ptr, n: usize) {
+        match w { Weight::Mat(m) => { self.draft_mul(m, x, y, n, 1.0); }, Weight::Bf16(m) => self.draft_bf16(m, x, y, n) }
+    }
+    /// Gate and up of the draft model together; Q4_K needs the sums of its input.
+    fn draft_ffn(&self, pair: &Mat, x: Ptr, y: Ptr) {
+        let q4 = pair.ty == crate::gguf::Q4_K;
+        let sx = if q4 { self.sums(x, H, BLOCK); self.sc.sx } else { 0 };
+        self.main.launch(if q4 { self.k.f_ffn_k4 } else { self.k.f_ffn }, (groups(pair.n, 64), 1), 512, &Mul { w: pair.w, s: pair.s, x, sx, y, sy: 0, t: BLOCK as i32, k: H as i32, n: pair.n as i32, stride: MIDDLE as i32, scale: 1.0, parts: 1 });
     }
     fn look_args(&self, f: &Flash, layer: usize, pos: usize, from: usize) -> Look {
         let (l, sc) = (&f.d.layers[layer], &self.sc);
@@ -303,10 +338,10 @@ impl Engine {
         let (f, s, sc, k, n) = (self.flash.as_ref().unwrap(), &self.main, &self.sc, &self.k, BLOCK as u32);
         // more room of the same buffers: the mixed input, and the factors
         let (x2, dyns) = (sc.x + (2 * BLOCK * H * 2) as Ptr, sc.y + (4 << 20));
-        s.launch(k.m_embed, (n, 1), 256, &Embed { table: self.m.table, ids: p(f.ids), h: sc.h, plain: 1 });
+        self.embed(p(f.ids), sc.h, 1, BLOCK);
         s.launch(k.m_turn, (n, 1), 256, &Turn { y: 0, wy: 0, h: sc.h, wx: f.d.layers[0].norm, x: sc.x, sx: 0, tap: 0, parts: 1 });
         for (i, l) in f.d.layers.iter().enumerate() {
-            self.draft_mul(&l.conv, sc.x, dyns, BLOCK, 1.0);
+            self.draft_weight(&l.conv, sc.x, dyns, BLOCK);
             s.launch(k.f_conv, (n, 1), 256, &Conv { x: sc.x, dyns, base: l.base, o: x2 });
             self.draft_mul(&l.qkv, x2, sc.y, BLOCK, 1.0);
             let a = self.look_args(f, i, pos, from);
@@ -315,21 +350,26 @@ impl Engine {
             s.launch(k.f_join, (HEADS as u32, n), 128, &a);
             let parts = self.draft_mul(&l.out, sc.att, sc.y, BLOCK, 1.0);
             s.launch(k.f_turn, (n, 1), 256, &Mix { y: sc.y, dyns, base: l.base, h: sc.h, wx: l.ffn_norm, x: sc.x, parts });
-            self.draft_mul(&l.ffn_conv, sc.x, dyns, BLOCK, 1.0);
+            self.draft_weight(&l.ffn_conv, sc.x, dyns, BLOCK);
             s.launch(k.f_conv, (n, 1), 256, &Conv { x: sc.x, dyns, base: l.ffn_base, o: x2 });
-            s.launch(k.f_ffn, (groups(l.pair.n, 64), 1), 512, &Mul { w: l.pair.w, s: l.pair.s, x: x2, sx: 0, y: sc.mid, sy: 0, t: BLOCK as i32, k: H as i32, n: l.pair.n as i32, stride: MIDDLE as i32, scale: 1.0, parts: 1 });
+            self.draft_ffn(&l.pair, x2, sc.mid);
             let parts = self.draft_mul(&l.down, sc.mid, sc.y, BLOCK, MIDDLE_SCALE);
             s.launch(k.f_turn, (n, 1), 256, &Mix { y: sc.y, dyns, base: l.ffn_base, h: sc.h, wx: f.d.layers.get(i + 1).map_or(f.d.norm, |l| l.norm), x: sc.x, parts });
             if i == 0 { s.hand_over(self.ev[2]); } // the GPU may begin
         }
         // without the model's scale and bend: with them, half as many guesses came true
         let h = &self.m.head;
-        s.launch(k.f_head, (groups(h.n, 128), 1), 256, &Mul { w: h.w, s: h.s, x: sc.x, sx: 0, y: sc.logits, sy: 0, t: BLOCK as i32, k: H as i32, n: h.n as i32, stride: VOCAB as i32, scale: 1.0, parts: 1 });
-        self.draft_mul(&f.d.gate, sc.x, sc.y, BLOCK, 1.0);
+        if h.ty == crate::gguf::Q4_K {
+            self.sums(sc.x, H, BLOCK);
+            s.launch(k.f_head_k4, (groups(h.n, 128), 1), 256, &Mul { w: h.w, s: h.s, x: sc.x, sx: sc.sx, y: sc.logits, sy: 0, t: BLOCK as i32, k: H as i32, n: h.n as i32, stride: VOCAB as i32, scale: 1.0, parts: 1 });
+        } else {
+            s.launch(k.f_head, (groups(h.n, 128), 1), 256, &Mul { w: h.w, s: h.s, x: sc.x, sx: 0, y: sc.logits, sy: 0, t: BLOCK as i32, k: H as i32, n: h.n as i32, stride: VOCAB as i32, scale: 1.0, parts: 1 });
+        }
+        self.draft_weight(&f.d.gate, sc.x, sc.y, BLOCK);
         let a = Pick { logits: sc.logits, seg: f.pad, cand: f.pad + (1 << 17), unary: f.pad + (1 << 17) + 4096, gate: sc.y, prev: f.d.prev, next: f.d.next, ids: p(f.ids), host_ids: p(f.best), host_scores: p(f.scores) };
         s.launch(k.f_top, (groups(VOCAB, 8192), n - 1), 256, &a);
         s.launch(k.f_pick, (n - 1, 1), 256, &a);
-        s.launch(k.f_score, (n - 1, 1), 256, &a);
+        s.launch(if f.d.sel_bf16 { k.f_score_bf16 } else { k.f_score }, (n - 1, 1), 256, &a);
         s.launch(k.d_flag, (1, 1), 1, &Flag { flag: p(f.flag), v: f.seq });
         s.hand_over(self.ev[2]);
     }

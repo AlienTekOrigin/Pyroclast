@@ -14,8 +14,51 @@
 KERNEL WG(128) void f_mul(MulArgs a) { mul_all<Z4T, InQ8>(a, [&](int t, int r, f32 v) { a.y[(i64)(gidy() * 16 + t) * a.stride + r] = v * a.scale; }); }
 KERNEL WG(512) void f_mul_wide(MulArgs a) { mul_all<Z4T, InDown>(a, [&](int t, int r, f32 v) { a.y[(i64)(gidy() * 16 + t) * a.stride + r] = v * a.scale; }); }
 KERNEL WG(512) void f_ffn(MulArgs a) { ffn<Z4T>(a); }
+KERNEL WG(128) void f_mul_k4(MulArgs a) { mul_all<K4T, InQ8>(a, [&](int t, int r, f32 v) { a.y[(i64)(gidy() * 16 + t) * a.stride + r] = v * a.scale; }); }
+KERNEL WG(512) void f_mul_wide_k4(MulArgs a) { mul_all<K4T, InDown>(a, [&](int t, int r, f32 v) { a.y[(i64)(gidy() * 16 + t) * a.stride + r] = v * a.scale; }); }
+KERNEL WG(512) void f_ffn_k4(MulArgs a) { ffn<K4T>(a); }
 // The big model's head without its bend.
 KERNEL WG(256) void f_head(MulArgs a) { mul_all<Q8T, InHead>(a, [&](int t, int r, f32 v) { a.y[(i64)t * VOCAB_ROW + r] = v * a.scale; }); }
+KERNEL WG(256) void f_head_k4(MulArgs a) { mul_all<K4T, InHead>(a, [&](int t, int r, f32 v) { a.y[(i64)t * VOCAB_ROW + r] = v * a.scale; }); }
+// BF16 matrices of the draft model: a convolution projection or the selector's hidden gate.
+struct Bf16Args { const u16* w; const f16* x; f32* y; i32 T, K, N, stride; f32 scale; };
+KERNEL WG(128) void f_mul_bf16(Bf16Args a) {
+    LDS f32 xs[32][16];
+    LDS f32 ws[32][16];
+    const int l = tid(), wave = l >> 5, n = l & 31, t = n & 15;
+    const int r0 = gid() * 16, rowA = wave * 4 + (n >> 4) * 2, rowB = rowA + 1;
+    f32 accA = 0, accB = 0;
+    const int blocks = a.K >> 5;
+    for (int kb = 0; kb < blocks; ++kb) {
+        const int k0 = kb * 32;
+#pragma unroll
+        for (int q = l; q < 512; q += 128) {
+            const int tt = q >> 5, kk = q & 31;
+            xs[kk][tt] = tt < a.T ? (f32)a.x[(i64)tt * a.K + k0 + kk] : 0.0f;
+        }
+#pragma unroll
+        for (int q = l; q < 512; q += 128) {
+            const int rr = q >> 5, kk = q & 31;
+            f32 v = 0;
+            if (r0 + rr < a.N) v = as_f32((u32)a.w[(i64)(r0 + rr) * a.K + k0 + kk] << 16);
+            ws[kk][rr] = v;
+        }
+        barrier();
+        if (t < a.T) {
+#pragma unroll
+            for (int kk = 0; kk < 32; ++kk) {
+                const f32 x = xs[kk][t];
+                accA += x * ws[kk][rowA];
+                accB += x * ws[kk][rowB];
+            }
+        }
+        barrier();
+    }
+    if (t < a.T) {
+        if (r0 + rowA < a.N) a.y[(i64)t * a.stride + r0 + rowA] = accA * a.scale;
+        if (r0 + rowB < a.N) a.y[(i64)t * a.stride + r0 + rowB] = accB * a.scale;
+    }
+}
 
 // Every token mixed with the one before it: o[t] = (dyn[t][0] + base[0]) x[t] + (dyn[t][1] + base[1]) x[t - 1], by columns.
 // dyn: [token][side][tap][CONVS], base: [side][tap][WIDE].
@@ -231,6 +274,26 @@ KERNEL WG(256) void f_score(PickArgs a) {
 #pragma unroll
     for (int c = 0; c < 32; ++c) {
         const f32 v = (f32)((i32)(q[(c & 15) >> 2] >> ((c & 3) * 8 + (c >> 4) * 4) & 15) - 8) * sc;
+        m[row][b * 32 + c] = before ? v * a.gate[(i64)t * 256 + b * 32 + c] : v;
+    }
+    barrier();
+    f32 s = 0;
+#pragma unroll 8
+    for (int c = 0; c < 256; ++c) s += m[j][c] * m[PICKS + i][c];
+    a.host_scores[t * 256 + l] = s + a.unary[t * PICKS + j];
+    if (l < PICKS) a.host_ids[t * PICKS + l] = a.cand[t * PICKS + l];
+}
+// f_score with the two selector tables of the INT4 draft model: 256 BF16 numbers per token, block of 32 per lane.
+KERNEL WG(256) void f_score_bf16(PickArgs a) {
+    LDS f32 m[2 * PICKS][256];
+    const int t = gid() + 1, l = tid(), row = l >> 3, b = l & 7, i = l >> 4, j = l & 15;
+    const bool before = row >= PICKS;
+    const u32 id = !before ? a.cand[t * PICKS + row] : t == 1 ? a.ids[0] : a.cand[(t - 1) * PICKS + row - PICKS];
+    const u16* w = (const u16*)(before ? a.prev : a.next);
+    const u16* wp = w + (i64)id * 256 + b * 32;
+#pragma unroll
+    for (int c = 0; c < 32; ++c) {
+        const f32 v = as_f32((u32)wp[c] << 16);
         m[row][b * 32 + c] = before ? v * a.gate[(i64)t * 256 + b * 32 + c] : v;
     }
     barrier();

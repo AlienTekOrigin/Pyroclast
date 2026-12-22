@@ -405,7 +405,8 @@ pub fn as_bf16<'a>(d: &'a [u8], ty: u32, name: &str) -> Result<std::borrow::Cow<
 pub fn usable(file: &Path, kind: Kind) -> Result<(), String> {
     let g = Gguf::open(file)?;
     if Kind::of(&g) != Some(kind) { return Err(format!("{} is not a picture reader for this model", file.display())); }
-    match g.tensors.values().find(|t| t.dims.len() > 1 && ![gguf::BF16, gguf::F16, gguf::F32].contains(&t.ty)) {
+    let quant = kind == Kind::Muse;
+    match g.tensors.values().find(|t| t.dims.len() > 1 && ![gguf::BF16, gguf::F16, gguf::F32].contains(&t.ty) && !(quant && [gguf::Q8_0, gguf::Q4_1].contains(&t.ty))) {
         Some(t) => Err(format!("{}: {} is quantized; pictures need the BF16 or the F16 file", file.display(), t.name)),
         None => Ok(()),
     }

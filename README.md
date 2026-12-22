@@ -36,6 +36,7 @@ model it supports. Chat apps and coding tools connect to it as they would to Ope
 
 All of them read pictures, call tools, answer in JSON and think before they answer, if you want. Only these files work;
 [the models page](docs/MODELS.md) has the download commands.
+The official INT4 QAD version of Muse Glimmer 1.5 30B is at [meta-models/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF).
 
 ## Benchmarks
 

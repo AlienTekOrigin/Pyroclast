@@ -41,7 +41,8 @@ It needs no model.
 
 The checks for cards other than the RX 7900 XTX were made with NemoChonk. Qwen4 and Muse Glimmer have been compiled for all of these chips, but run only on the RX 7900 XTX.
 
-**Muse Glimmer needs a card with 24 GB.** Unlike the other models it lies in graphics memory as a whole and takes 19.1 GiB before the first word.
+**Muse Glimmer needs a card with 24 GB for the Unbound Q4_K_M file.** Unlike the other models it lies in graphics memory as a whole and takes 19.1 GiB before the first word.
+The INT4 files of the model's makers take 15.9 GiB with the draft model, so a 20 GB card has room; tested by limiting a 24 GB card with `--card 20`.
 Of the RX 6000 generation only the Radeon PRO W6800 has that much.
 
 ### Testing on an RX 6000

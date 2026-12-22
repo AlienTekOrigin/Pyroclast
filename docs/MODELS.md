@@ -14,7 +14,7 @@ One model runs at a time. Every model needs its own GPU code, so models and file
 | **Qwen4 35B-A3B, 3-bit** | 524,288 tokens | 32,000 | 29 GiB of RAM | `--model qwen4-3bit` |
 | **Qwen4 35B-A3B, 4-bit** | 524,288 tokens | 32,000 | 34 GiB of RAM | `--model qwen4-4bit` |
 | **Qwen4 35B-A3B, 8-bit** | 524,288 tokens | 32,000 | 53 GiB of RAM | `--model qwen4` |
-| **Muse Glimmer 1.5 30B** | 80,000 to 100,000 tokens on a 24 GB card | 32,000 | a 24 GB graphics card | `--model muse` |
+| **Muse Glimmer 1.5 30B** | 80,000 to 100,000 tokens on a 24 GB card | 32,000 | a 24 GB graphics card; 20 GB with the INT4 file | `--model muse` |
 
 How fast each one is: [benchmarks](BENCHMARKS.md). Quantization (4-bit, 8-bit) stores a model's numbers in fewer bits so that it fits into memory.
 **Which Qwen4?** The 4-bit file is faster and needs less RAM, the 8-bit file is closer to the original model. The 3-bit file is for cards with 12 or 16 GB:
@@ -182,6 +182,19 @@ hf download nokeepai/Muse-Glimmer-1.5-30B-Unbound-GGUF Muse-Glimmer-1.5-30B-Unbo
 | Picture reader, separate file | BF16 (16-bit), 3.6 GiB |
 
 The other sizes on that page do not work.
+
+### The INT4 files
+
+The model's makers also offer an INT4 (Q4_K) version. It needs three files in one folder:
+
+| File | Size | Content |
+| --- | ---: | --- |
+| `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` | 14.6 GiB | the language model, all matrices in Q4_K |
+| `Muse-Glimmer-1.5-30B-INT4-dflash.gguf` | 1.7 GiB | the draft model, Q4_K with BF16 parts |
+| `Muse-Glimmer-1.5-30B-INT4-mmproj.gguf` | 1.5 GiB | the picture reader, Q8_0 and Q4_1 weights |
+
+Start it with `pyroclast serve --model path\to\Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`. The draft model and the picture reader in the same folder are found by their names (`*-dflash.gguf` and `*-mmproj.gguf`); `--draft FILE` and `--eyes FILE` point at them by hand.
+With the draft model it takes about 15.9 GiB of graphics memory, so a 20 GB card has room for a chat of about 56,000 tokens with `--reserve 3`.
 
 ## Pictures
 

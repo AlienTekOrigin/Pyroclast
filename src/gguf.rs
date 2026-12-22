@@ -29,6 +29,7 @@ pub struct Tensor { pub name: String, pub ty: u32, pub dims: Vec<usize>, pub fil
 pub const F32: u32 = 0;
 pub const F16: u32 = 1;
 pub const Q4_0: u32 = 2;
+pub const Q4_1: u32 = 3;
 pub const Q8_0: u32 = 8;
 pub const Q4_K: u32 = 12;
 pub const Q5_K: u32 = 13;
@@ -45,7 +46,7 @@ impl Tensor {
     pub fn count(&self) -> usize { self.dims.iter().product() }
     /// Bytes of `n` consecutive elements (a multiple of the block size).
     pub fn try_bytes_of(&self, n: usize) -> Option<usize> {
-        Some(match self.ty { F32 => n * 4, F16 | BF16 => n * 2, Q8_0 => n / 32 * 34, MXFP4 => n / 32 * 17, NVFP4 => n / 64 * 36, F8 => n, IQ3_S => n / 256 * 110, IQ4_XS => n / 256 * 136, Q4_K => n / 256 * 144, Q5_K => n / 256 * 176, Q6_K => n / 256 * 210, Q4_0 | IQ4_NL => n / 32 * 18, _ => return None })
+        Some(match self.ty { F32 => n * 4, F16 | BF16 => n * 2, Q8_0 => n / 32 * 34, Q4_1 => n / 32 * 20, MXFP4 => n / 32 * 17, NVFP4 => n / 64 * 36, F8 => n, IQ3_S => n / 256 * 110, IQ4_XS => n / 256 * 136, Q4_K => n / 256 * 144, Q5_K => n / 256 * 176, Q6_K => n / 256 * 210, Q4_0 | IQ4_NL => n / 32 * 18, _ => return None })
     }
     pub fn bytes_of(&self, n: usize) -> usize {
         self.try_bytes_of(n).unwrap_or_else(|| panic!("{}: tensor type {} is not supported", self.name, self.ty))

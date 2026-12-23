@@ -275,6 +275,8 @@ impl Model {
     pub fn slot(&self) -> usize { SLOT }
     pub fn size(&self, _id: usize) -> usize { SLOT }
     /// Microseconds a thread pool needs for one expert from RAM, and for one token of one expert.
+    /// See `Lists`: the kernels need no expert's number.
+    pub fn mark(&self) -> u32 { 0 }
     pub fn cost(&self) -> (f64, f64) { super::experts::COST }
     pub fn timed(&self) -> Option<(f64, f64)> { Some(super::experts::TIMED) }
     pub fn weights(&self, id: usize) -> *const u8 { self.expert(id) }

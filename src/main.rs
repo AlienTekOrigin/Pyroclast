@@ -85,6 +85,7 @@ fn model_dir(a: &Args) -> Result<PathBuf, String> {
         "qwen4" => ("Qwen4-35B-A3B-GGUF/UD-Q8_K_XL", "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf"),
         "qwen4-4bit" => ("Qwen4-35B-A3B-GGUF/UD-Q4_K_XL", "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"),
         "qwen4-3bit" => ("Qwen4-35B-A3B-GGUF/UD-Q3_K_XL", "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf"),
+        "qwen4-unbound" => ("Qwen4-35B-A3B-Unbound-GGUF/Q4_K_M-Paired", "Qwen4-35B-A3B-Unbound-Q4_K_M-Paired-00001-of-00002.gguf"),
         "muse" => ("Muse-Glimmer-1.5-30B-Unbound-GGUF", "Muse-Glimmer-1.5-30B-Unbound-Q4_K_M.gguf"),
         "muse-int4" => ("Muse-Glimmer-1.5-30B-INT4", "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"),
         m => return Ok(m.into()),
@@ -177,6 +178,8 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     if let Some(file) = a.str("ple") {
         if !qwen { return Err("--ple is only for Qwen4 models".into()); }
         other_table(&mut g, file)?;
+    } else if qwen && !g.tensor("per_layer_token_embd.weight").is_ok_and(|t| gguf::is_table(t.ty)) {
+        if let Some(p) = gguf::table_near(&g.dir) { eprintln!("  the word table for the layers comes from {}", p.display()); other_table(&mut g, &p.to_string_lossy())?; }
     }
     // Windows moves VRAM to system RAM when programs together ask for too much, and everything crawls from then on.
     // The driver takes another 1 GiB for itself (see --vram 1); 1 GiB more stays free.

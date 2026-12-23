@@ -9,12 +9,13 @@ const NONE: u32 = u32::MAX;
 /// Places more than experts that need one: for experts on their way out of VRAM, and for those the loader has read in part.
 pub const SPARE: usize = 128;
 
-pub struct Store { base: *mut u8, slot: usize, pub places: usize, pub locked: usize, place: Vec<AtomicU32>, free: Mutex<Vec<u32>>, left: Vec<AtomicU8>, direct: Vec<Ptr>, sums: Vec<AtomicU64> }
+pub struct Store { base: *mut u8, slot: usize, pub places: usize, pub locked: usize, place: Vec<AtomicU32>, free: Mutex<Vec<u32>>, left: Vec<AtomicU8>, direct: Vec<Ptr>, sums: Vec<AtomicU64>, /// by block: bits of its experts that always stay in VRAM, as the processor has them, and how many bytes of each expert
+    pub apart: Vec<(*mut u8, usize)> }
 unsafe impl Send for Store {}
 unsafe impl Sync for Store {}
 impl Store {
     /// Before the experts are loaded.
-    pub fn none() -> Store { Store { base: std::ptr::null_mut(), slot: 0, places: 0, locked: 0, place: vec![], free: Mutex::new(vec![]), left: vec![], direct: vec![], sums: vec![] } }
+    pub fn none() -> Store { Store { base: std::ptr::null_mut(), slot: 0, places: 0, locked: 0, place: vec![], free: Mutex::new(vec![]), left: vec![], direct: vec![], sums: vec![], apart: vec![] } }
     /// `direct`: for each expert the VRAM slot it is loaded into and lives in alone, or 0. `parts`: jobs that load one expert.
     /// The first places are page-locked, `group` at a time, as far as Windows allows it.
     pub fn new(slot: usize, places: usize, group: usize, parts: u8, direct: Vec<Ptr>) -> Result<Store, String> {
@@ -29,6 +30,7 @@ impl Store {
             free: Mutex::new(if full { vec![] } else { (0..places as u32).rev().collect() }), // the page-locked ones first
             left: (0..all).map(|_| AtomicU8::new(parts)).collect(),
             sums: if std::env::var_os("PYROCLAST_SUMS").is_some() { (0..all).map(|_| AtomicU64::new(0)).collect() } else { vec![] },
+            apart: vec![],
         })
     }
     fn addr(&self, place: u32) -> *mut u8 { debug_assert!((place as usize) < self.places); unsafe { self.base.add(place as usize * self.slot) } }
@@ -89,7 +91,7 @@ mod tests {
     fn store(all: usize, places: usize) -> Store {
         let mem = vec![0u8; all * 8].leak().as_mut_ptr();
         let full = places >= all;
-        Store { base: mem, slot: 8, places, locked: 2, place: (0..all).map(|e| AtomicU32::new(if full { e as u32 } else { NONE })).collect(), free: Mutex::new(if full { vec![] } else { (0..places as u32).rev().collect() }), left: (0..all).map(|_| AtomicU8::new(1)).collect(), direct: vec![0; all], sums: vec![] }
+        Store { base: mem, slot: 8, places, locked: 2, place: (0..all).map(|e| AtomicU32::new(if full { e as u32 } else { NONE })).collect(), free: Mutex::new(if full { vec![] } else { (0..places as u32).rev().collect() }), left: (0..all).map(|_| AtomicU8::new(1)).collect(), direct: vec![0; all], sums: vec![], apart: vec![] }
     }
     #[test]
     fn places_are_never_shared() {

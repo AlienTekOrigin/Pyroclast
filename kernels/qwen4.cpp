@@ -43,7 +43,23 @@ DEV const u8* shared_scales(const u8* w, i64 rows, i64 k) { return w + rows * k;
 // 4-bit files (build.rs compiles this file twice): down first, then gate and up, in the same tiles but in the K formats: gate and
 // up 4 bits or (kind & 1) 5, down 5 bits or (kind & 2) 6. The shared experts are 8 bits, their scales right behind the weights.
 DEV constexpr u32 kq_size(u32 bits, u32 n) { return n / 2 + n / 16 + n / 64 + n / 8 * (bits - 4); }
-#ifdef K3
+#ifdef KM
+// Files with mixed experts (compiled once more): in a slot every expert lies in 4 bits, down first. The upper bits of Q6_K and Q8_0 lie
+// apart and always stay in VRAM, those of a layer behind its shared expert's second matrix: for each expert gate and up's, then down's.
+// So one slot fits all, though the layers differ much. See kq.rs, also for the kinds.
+#define UP_AT(kind) kq_size(4, X2)
+#define SLOT_BYTES (kq_size(4, X1) + kq_size(4, X2))
+DEV constexpr int km_up(int kind) { return kind < 9 ? 4 : kind < 11 ? 6 : kind == 11 ? 8 : 40; }
+DEV constexpr int km_down(int kind) { return kind == 8 || kind == 10 ? 6 : kind < 10 ? 4 : kind == 11 ? 8 : 40; }
+DEV constexpr u32 km_more(int bits, u32 n) { return bits == 6 ? n / 4 : bits == 8 ? n / 2 : 0; }
+// The upper bits of expert `id`: of its gate and up, and of its down.
+struct More { const u8* up; const u8* down; };
+DEV More more_of(const u8* sh, int kind, u32 id) {
+    const u32 u = km_more(km_up(kind), X1), d = km_more(km_down(kind), X2);
+    const u8* p = sh + X2 + X2S + id * (u + d);
+    return {p, p + u};
+}
+#elif defined(K3)
 // 3-bit files (compiled once more): the same places, all in 4 bits. Gate and up are IQ3_S (kind 4), IQ4_XS (5) or Q4_K (6), down is Q4_K.
 #define UP_AT(kind) kq_size(4, X2)
 #define SLOT_BYTES (kq_size(4, X1) + kq_size(4, X2))
@@ -242,11 +258,12 @@ template <int K, int NW, class Fin> DEV void tilev(const u8* w, const u8* s, con
 }
 
 // The same for a matrix of N weights in a K format.
-template <int BITS, int K, int NW, i64 N, class Fin> DEV void tilek(const u8* w, const f32* x, int r0, Fin fin) {
+template <int BITS, int K, int NW, i64 N, class Fin> DEV void tilek(const u8* w, const f32* x, int r0, Fin fin, const u8* ext = 0) { // ext: the upper bits, if they lie apart
     constexpr int STEPS = K / 64 / NW;
     static_assert(STEPS * 64 <= 256);
     LDS f32 part[NW][64];
-    const KParts p = kq_parts(w, N);
+    KParts p = kq_parts(w, N);
+    if (ext) p.ext = (const u32*)ext;
     const int l = tid(), wave = l >> 5, sub = l & 1, row = (l & 31) >> 1;
     const int tile = (r0 >> 8) * 256 * K + (r0 & 255) * 64;
     f16x2 sup[4]; f32 acc[4] = {0, 0, 0, 0};
@@ -265,6 +282,10 @@ template <int BITS, int K, int NW, i64 N, class Fin> DEV void tilek(const u8* w,
             if constexpr (BITS == 5) e0[r] = p.ext[b + r * 32];
             if constexpr (BITS == 6) { const u32x2 e = ((const u32x2*)p.ext)[b + r * 32]; e0[r] = e.x; e1[r] = e.y; }
         }
+        u32x4 up[4];
+        if constexpr (BITS == 8)
+#pragma unroll
+            for (int r = 0; r < 4; ++r) up[r] = ((const u32x4*)p.ext)[b + r * 32];
 #pragma unroll
         for (int i = 0; i < 8; ++i) xv[i] = xp[i];
         f32 xs[2] = {0, 0};
@@ -277,12 +298,19 @@ template <int BITS, int K, int NW, i64 N, class Fin> DEV void tilek(const u8* w,
             for (int h = 0; h < 2; ++h)
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
+                    if constexpr (BITS == 8) {
+                        const u32 q = kq_codes<BITS>(v[r][i], up[r][i], 0, i, h);
+                        const f32x4 y = xv[h * 4 + i];
+                        d[h] += (f32)(i32)(i8)q * y.x; d[h] += (f32)(i32)(i8)(q >> 8) * y.y; d[h] += (f32)(i32)(i8)(q >> 16) * y.z; d[h] += (f32)((i32)q >> 24) * y.w;
+                        continue;
+                    }
                     const u32 q = kq_codes<BITS>(v[r][i], e0[r], e1[r], i, h);
                     const f32x4 y = xv[h * 4 + i];
                     d[h] += (f32)(q & 255) * y.x; d[h] += (f32)(q >> 8 & 255) * y.y; d[h] += (f32)(q >> 16 & 255) * y.z; d[h] += (f32)(q >> 24) * y.w;
                 }
             const KScale k = kq_scale<BITS>(sc[r], sup[r]);
-            if constexpr (BITS == 6) acc[r] += (d[0] - 32.0f * xs[0]) * k.a0 + (d[1] - 32.0f * xs[1]) * k.a1;
+            if constexpr (BITS == 8) acc[r] += (d[0] + d[1]) * k.a0;
+            else if constexpr (BITS == 6) acc[r] += (d[0] - 32.0f * xs[0]) * k.a0 + (d[1] - 32.0f * xs[1]) * k.a1;
             else acc[r] += (d[0] + d[1]) * k.a0 - (xs[0] + xs[1]) * k.c0;
         }
     }
@@ -697,6 +725,12 @@ DEV void two_values(const u8* blk, int i, f32 sc, f32& a, f32& b) { // values i 
 #else
 #define ROW32 34
 #endif
+// The words: as the tables, but Q8_0 in files with mixed experts.
+#ifdef KM
+#define WORD32 34
+#else
+#define WORD32 ROW32
+#endif
 #ifdef NV4
 // The n-gram table of such files is FP8 (E4M3): a byte per value, times one factor for the whole table.
 DEV f32 fp8(u32 b) { const u32 a = b & 127; const f32 v = a < 8 ? (f32)a * (1.0f / 512.0f) : as_f32((a << 20) + 0x3C000000u); return b & 128 ? -v : v; }
@@ -711,7 +745,7 @@ KERNEL WG(64) void d_embed(EmbedArgs a) {
 #ifdef IQ
     const u32* blk = (const u32*)(a.table + ((u64)id * 64 + b) * 64);
 #else
-    const u8* blk = a.table + ((u64)id * 64 + b) * ROW32;
+    const u8* blk = a.table + ((u64)id * 64 + b) * WORD32;
     const f32 sc = (f32) * (const f16*)blk;
 #endif
     f32* st = a.st + (i64)t * WIDE + b * 32;
@@ -719,7 +753,7 @@ KERNEL WG(64) void d_embed(EmbedArgs a) {
     for (int i = 0; i < 16; ++i) {
 #ifdef IQ
         const f32 v0 = as_f32(blk[i] << 16), v1 = as_f32(blk[i] & 0xFFFF0000u);   // a bf16 number is the upper half of an f32
-#elif defined(K4)
+#elif defined(K4) && !defined(KM)
         f32 v0, v1;
         two_values(blk, i * 2, sc, v0, v1);
 #else
@@ -1389,7 +1423,15 @@ KERNEL WG(256) void d_ffn1(FfnArgs a) {
     tilen<H, 8, X1>(p, a.x + t * H, q * 64, [&](auto sum) { if (l < 32) a.ey[e * XM + q * 32 + l] = silu(sum(l) * fg) * (sum(32 + l) * fu); });
 #else
     const auto out = [&](auto sum) { if (l < 32) a.ey[e * XM + q * 32 + l] = silu(sum(l)) * sum(32 + l); };
-#ifdef K3
+#ifdef KM
+    const u8* up = more_of(a.sh, a.kind, a.route[t].ids[e % KX]).up;
+    switch (km_up(a.kind)) {
+        case 4: tilek<4, H, 8, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out); break;
+        case 6: tilek<6, H, 8, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out, up); break;
+        case 8: tilek<8, H, 8, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out, up); break;
+        default: tilek<40, H, 8, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
+    }
+#elif defined(K3)
     if (a.kind == 4) tilek<3, H, 8, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
     else if (a.kind == 5) tilek<14, H, 8, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
     else tilek<4, H, 8, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
@@ -1419,7 +1461,15 @@ KERNEL WG(256) void d_ffn1_both(FfnBothArgs a) {
     tilen<H, 8, X1>(p, a.x + t * H, q * 64, [&](auto sum) { if (l < 32) a.ey[e * XM + q * 32 + l] = silu(sum(l) * fg) * (sum(32 + l) * fu); });
 #else
     const auto out = [&](auto sum) { if (l < 32) a.ey[e * XM + q * 32 + l] = silu(sum(l)) * sum(32 + l); };
-#ifdef K3
+#ifdef KM
+    const u8* up = more_of(a.sh, a.kind, a.route[t].ids[e % KX]).up;
+    switch (km_up(a.kind)) {
+        case 4: tilek<4, H, 8, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out); break;
+        case 6: tilek<6, H, 8, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out, up); break;
+        case 8: tilek<8, H, 8, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out, up); break;
+        default: tilek<40, H, 8, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
+    }
+#elif defined(K3)
     if (a.kind == 4) tilek<3, H, 8, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
     else if (a.kind == 5) tilek<14, H, 8, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
     else tilek<4, H, 8, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
@@ -1458,7 +1508,16 @@ template <int T, class Args> DEV void ffn2(const Args& a) {
     tilen<XM, 4, X2>(nv + NV_DOWN, a.ey + e * XM, q * 64, [&](auto sum) { if (l < 64) a.part[(i64)e * H + q * 64 + l] = sum(l) * fd; });
 #else
     const auto out = [&](auto sum) { if (l < 64) a.part[(i64)e * H + q * 64 + l] = sum(l); };
-#ifdef K3
+#ifdef KM
+    WEIGHTS(p, );
+    const u8* more = more_of(a.sh, a.kind, a.route[e / KX].ids[e % KX]).down;
+    switch (km_down(a.kind)) {
+        case 4: tilek<4, XM, 4, X2>(p, a.ey + e * XM, q * 64, out); break;
+        case 6: tilek<6, XM, 4, X2>(p, a.ey + e * XM, q * 64, out, more); break;
+        case 8: tilek<8, XM, 4, X2>(p, a.ey + e * XM, q * 64, out, more); break;
+        default: tilek<40, XM, 4, X2>(p, a.ey + e * XM, q * 64, out);
+    }
+#elif defined(K3)
     WEIGHTS(p, );
     tilek<4, XM, 4, X2>(p, a.ey + e * XM, q * 64, out);
 #elif defined(K4)
@@ -1616,10 +1675,21 @@ KERNEL WG(128) void p_shared1(PSharedArgs a) {
 }
 // Routed experts: up to 128 tokens of one expert per group. task = token * 8 + rank.
 struct Group { const u8* expert; u32 off; u32 cnt; };
+#ifdef KM
+// With the shared expert's second matrix, behind which the upper bits lie. A group's `cnt` has the expert's number in its upper half.
+struct ExpertArgs { const Group* groups; const u32* tasks; const f16* x; f16* inter; f32* part; i32 kind; const u8* sh; };
+DEV Group group_of(const ExpertArgs& a, u32& id) { Group g = a.groups[gidy()]; id = g.cnt >> 16; g.cnt &= 0xFFFFu; return g; }
+#else
 struct ExpertArgs { const Group* groups; const u32* tasks; const f16* x; f16* inter; f32* part; i32 kind; };
+#endif
 KERNEL WG(256) void p_expert1(ExpertArgs a) {
     LDS Tile<128, 256, 64> m;
+#ifdef KM
+    u32 id;
+    const Group g = group_of(a, id);
+#else
     const Group g = a.groups[gidy()];
+#endif
     const int y = gid();
     Acc<4, 4> c;
     LDS u32 token[128];                                     // looked up once, not again for every piece of the rows
@@ -1638,7 +1708,15 @@ KERNEL WG(256) void p_expert1(ExpertArgs a) {
     const f32* f = (const f32*)(g.expert + NV_FACTORS);
     pair_out2<2>(c, f[0], f[1], [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * XM + y * 128 + r] = (f16)v; });
 #else
-#ifdef K3
+#ifdef KM
+    const u8* up = more_of(a.sh, a.kind, id).up;
+    switch (km_up(a.kind)) {
+        case 4: gemm<K4T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c); break;
+        case 6: gemm<K6T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), up, H, y * 256, 2 * XM, g.cnt, x, c); break;
+        case 8: gemm<K8T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), up, H, y * 256, 2 * XM, g.cnt, x, c); break;
+        default: gemm<K40T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
+    }
+#elif defined(K3)
     if (a.kind == 4) gemm<I3T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
     else if (a.kind == 5) gemm<I4T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
     else gemm<K4T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
@@ -1653,7 +1731,12 @@ KERNEL WG(256) void p_expert1(ExpertArgs a) {
 }
 KERNEL WG(256) void p_expert2(ExpertArgs a) {
     LDS Tile<128, 256, 64> m;
+#ifdef KM
+    u32 id;
+    const Group g = group_of(a, id);
+#else
     const Group g = a.groups[gidy()];
+#endif
     const int r0 = gid() * 256;
     Acc<4, 4> c;
     const auto x = [&](int t) { return a.inter + (i64)(g.off + t) * XM; };
@@ -1669,7 +1752,15 @@ KERNEL WG(256) void p_expert2(ExpertArgs a) {
     const f32 fd = ((const f32*)(g.expert + NV_FACTORS))[2];
     gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * H + r0 + r] = v * fd; });
 #else
-#ifdef K3
+#ifdef KM
+    const u8* more = more_of(a.sh, a.kind, id).down;
+    switch (km_down(a.kind)) {
+        case 4: gemm<K4T, 2, 4, 4, 4, 64>(m, g.expert, 0, XM, r0, H, g.cnt, x, c); break;
+        case 6: gemm<K6T, 2, 4, 4, 4, 64>(m, g.expert, more, XM, r0, H, g.cnt, x, c); break;
+        case 8: gemm<K8T, 2, 4, 4, 4, 64>(m, g.expert, more, XM, r0, H, g.cnt, x, c); break;
+        default: gemm<K40T, 2, 4, 4, 4, 64>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
+    }
+#elif defined(K3)
     gemm<K4T, 2, 4, 4, 4, 64>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
 #elif defined(K4)
     if (a.kind & 2) gemm<K6T, 2, 4, 4, 4, 64>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
@@ -4091,7 +4182,7 @@ template <class F> DEV void join(const JoinArgs& a) {
 #ifdef IQ
     const u32* blk = (const u32*)(a.table + (u64)a.ids[t] * (H * 2)) + l * 4;
 #else
-    const u8* blk = a.table + ((u64)a.ids[t] * 64 + (l >> 2)) * ROW32;
+    const u8* blk = a.table + ((u64)a.ids[t] * 64 + (l >> 2)) * WORD32;
     const f32 sc = (f32) * (const f16*)blk;
 #endif
     f32 v[8], q = 0;
@@ -4099,7 +4190,7 @@ template <class F> DEV void join(const JoinArgs& a) {
     for (int i = 0; i < 4; ++i) {
 #ifdef IQ
         v[i * 2] = as_f32(blk[i] << 16); v[i * 2 + 1] = as_f32(blk[i] & 0xFFFF0000u);
-#elif defined(K4)
+#elif defined(K4) && !defined(KM)
         two_values(blk, (l & 3) * 8 + i * 2, sc, v[i * 2], v[i * 2 + 1]);
 #else
         const u16 b = ((const u16*)(blk + 2))[(l & 3) * 4 + i];

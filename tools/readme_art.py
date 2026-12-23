@@ -24,6 +24,8 @@ MODELS = {
     "muse": dict(name="Muse Glimmer 30B", title="Muse Glimmer 1.5 30B", quant="Q4_K_M", image="muse", page="muse", rival="Avalon", tops=(250, 2000), banner="Muse Glimmer 1.5 30B",
                  writing=[("", MUSE / "avalon-writing.json")], reading=[("", MUSE / "avalon-reading.json")], first=MUSE / "pyroclast"),
 }
+# models that were not compared with another engine: only in the tables of the versions page
+ALSO = {"qwen4-unbound": "Qwen4 35B-A3B Unbound", "muse-int4": "Muse Glimmer 30B, INT4"}
 number = lambda d: d.name[1:]
 OUT = ROOT / "docs/img"
 FONT = "font-family=\"'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif\""
@@ -196,9 +198,9 @@ def progress(old, new, cells):
 def version_tables(cells):
     """Every version, newest first, with its change against the one before."""
     o = []
-    for m, d in MODELS.items():
+    for m, name in [(m, d["name"]) for m, d in MODELS.items()] + list(ALSO.items()):
         if not any(m in c for c in cells.values()): continue
-        o += [f"**{d['name']}**", "", "| Version | Writes | Reads 2K | Reads 8K | Reads 16K | Reads 32K | First token |", "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+        o += [f"**{name}**", "", "| Version | Writes | Reads 2K | Reads 8K | Reads 16K | Reads 32K | First token |", "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
         for i, v in reversed(list(enumerate(VERSIONS))):
             if m not in cells[v]: continue
             now = [cells[v][m][0][1], *(cells[v][m][1][d] for d in sorted(cells[v][m][1]))]
@@ -426,7 +428,7 @@ def compare(key, W, R):
 
 
 # every version's own runs
-cells = {v: {m: (writing([v / f"{m}-writing.json"]), reading([v / f"{m}-reading.json"])) for m in MODELS if (v / f"{m}-reading.json").exists()} for v in VERSIONS}
+cells = {v: {m: (writing([v / f"{m}-writing.json"]), reading([v / f"{m}-reading.json"])) for m in [*MODELS, *ALSO] if (v / f"{m}-reading.json").exists()} for v in VERSIONS}
 done = {}
 for key, m in MODELS.items():
     mine = cells[NEW].get(key) or (writing([f"{m['first']}-writing.json"]), reading([f"{m['first']}-reading.json"]))

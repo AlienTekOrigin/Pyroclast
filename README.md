@@ -1,9 +1,9 @@
 <p align="center">
-  <img src="docs/img/hero.svg" width="880" alt="Pyroclast: large AI models on one Radeon graphics card. Measured on an RX 7900 XTX. NemoChonk Nano 95B: writes 192 and reads up to 5,350 tokens per second, first token after 171 ms; Qwen4 35B-A3B: writes 284 and reads up to 7,159 tokens per second, first token after 130 ms; Muse Glimmer 1.5 30B: writes 167 and reads up to 1,536 tokens per second, first token after 161 ms">
+  <img src="docs/img/hero.svg" width="880" alt="Pyroclast: large AI models on one Radeon graphics card. Measured on an RX 7900 XTX. NemoChonk Nano 95B: writes 194 and reads up to 5,311 tokens per second, first token after 163 ms; Qwen4 35B-A3B: writes 282 and reads up to 7,238 tokens per second, first token after 122 ms; Muse Glimmer 1.5 30B: writes 171 and reads up to 1,499 tokens per second, first token after 159 ms">
 </p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.5.1-257de0" alt="Version 0.5.1"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.5.2-257de0" alt="Version 0.5.2"></a>
   <a href="docs/HARDWARE.md"><img src="https://img.shields.io/badge/GPU-RDNA%203%20%7C%20RDNA%202%20and%204%20(experimental)-ED1C24?logo=amd" alt="GPU: Radeon RDNA 3; RDNA 2 and 4 experimental"></a>
   <a href="docs/HARDWARE.md#ram-and-system"><img src="https://img.shields.io/badge/OS-Windows%2011%20%7C%20Linux-0078D4" alt="Windows 11 and Linux"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-noncommercial-lightgrey" alt="License: noncommercial"></a>
@@ -32,6 +32,7 @@ model it supports. Chat apps and coding tools connect to it as they would to Ope
 | **[Qwen4 35B-A3B, 3-bit](docs/MODELS.md#qwen4-35b-a3b)** 🆕 | 29 GiB | 29 GiB of RAM, or 32 GB and an SSD | 524,288 tokens | `--model qwen4-3bit` |
 | **[Qwen4 35B-A3B, 4-bit](docs/MODELS.md#qwen4-35b-a3b)** | 34 GiB | 34 GiB of RAM, or 32 GB and an SSD | 524,288 tokens | `--model qwen4-4bit` |
 | **[Qwen4 35B-A3B, 8-bit](docs/MODELS.md#qwen4-35b-a3b)** | 58 GiB | 53 GiB of RAM | 524,288 tokens | `--model qwen4` |
+| **[Qwen4 35B-A3B Unbound](docs/MODELS.md#qwen4-35b-a3b-unbound)** 🆕 | 34 GiB | 31 GiB of RAM, or 32 GB and an SSD | 524,288 tokens | `--model qwen4-unbound` |
 | **[Muse Glimmer 1.5 30B](docs/MODELS.md#muse-glimmer-15-30b)** 🆕 | 19 GiB | a 24 GB card | 80,000 tokens or more | `--model muse` |
 | **[Muse Glimmer 1.5 30B, INT4](docs/MODELS.md#the-int4-files)** 🆕 | 15 GiB | a 24 GB card, or 20 GB (simulated) | 378,880 tokens, about 56,000 with 20 GB | `--model muse-int4` |
 
@@ -42,7 +43,7 @@ All of them read pictures, call tools, answer in JSON and think before they answ
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/models-dark.svg">
-  <img src="docs/img/models-light.svg" width="880" alt="Pyroclast against another engine. NemoChonk Nano 95B against Avalon-TP: writes 192 instead of 110 tokens per second, reads 5,043 instead of 1,448. Qwen4 35B-A3B, 4-bit against Avalon: writes 284 instead of 157 tokens per second, reads 6,626 instead of 3,987. Qwen4 35B-A3B, 8-bit against Avalon: writes 191 instead of 122 tokens per second, reads 6,139 instead of 4,068. Qwen4 35B-A3B, 3-bit against Avalon: writes 294 instead of 169 tokens per second, reads 6,725 instead of 5,321. Muse Glimmer 1.5 30B against Avalon: writes 167 instead of 84 tokens per second, reads 1,489 instead of 1,090.">
+  <img src="docs/img/models-light.svg" width="880" alt="Pyroclast against another engine. NemoChonk Nano 95B against Avalon-TP: writes 194 instead of 110 tokens per second, reads 5,026 instead of 1,448. Qwen4 35B-A3B, 4-bit against Avalon: writes 282 instead of 157 tokens per second, reads 6,666 instead of 3,987. Qwen4 35B-A3B, 8-bit against Avalon: writes 192 instead of 122 tokens per second, reads 6,183 instead of 4,068. Qwen4 35B-A3B, 3-bit against Avalon: writes 302 instead of 169 tokens per second, reads 6,745 instead of 5,321. Muse Glimmer 1.5 30B against Avalon: writes 171 instead of 84 tokens per second, reads 1,463 instead of 1,090.">
 </picture>
 
 Reading speed depends on the length of the prompt, and the lead shrinks with longer ones: with Qwen4 in 8 bits, the two engines are about equal at 32K tokens.

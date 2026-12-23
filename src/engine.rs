@@ -1741,15 +1741,15 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
         // GPU work lists: resident experts first, then the streamed ones part by part.
         let ring = c.stage.len();
         hot.sort_by_key(|&e| c.table[lay + e]);
-        let mut w = Lists { hg: self.h_groups, ht: self.h_tasks, ng: 0, nt: 0, g0: 0, t0: 0, cap: TASKS, per: shape.0, batches: vec![] };
+        let mut w = Lists { hg: self.h_groups, ht: self.h_tasks, ng: 0, nt: 0, g0: 0, t0: 0, cap: TASKS, per: shape.0, mark: self.m.mark(), batches: vec![] };
         let of = |e: usize| &tasks[start[e] as usize..start[e + 1] as usize];
-        for &e in &hot { w.add(of(e), self.slot(c.table[lay + e] as usize), None); }
+        for &e in &hot { w.add(of(e), self.slot(c.table[lay + e] as usize), e, None); }
         w.close(None);
-        for (j, &e) in coming.iter().enumerate() { w.add(of(e - lay), self.slot(c.ahead[j] as usize), Some(usize::MAX)); }
+        for (j, &e) in coming.iter().enumerate() { w.add(of(e - lay), self.slot(c.ahead[j] as usize), e - lay, Some(usize::MAX)); }
         w.close(Some(usize::MAX));
         let parts: Vec<&[usize]> = stream.chunks(STAGE).collect();
         for (i, part) in parts.iter().enumerate() {
-            for (j, &e) in part.iter().enumerate() { w.add(of(e), self.slot(c.stage[i % ring][j] as usize), Some(i)); }
+            for (j, &e) in part.iter().enumerate() { w.add(of(e), self.slot(c.stage[i % ring][j] as usize), e, Some(i)); }
             w.close(Some(i));
         }
         let (k, main, copy) = (self.k, self.main, self.copy);
@@ -1758,9 +1758,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
         main.launch(k.d_copy, (groups(w.nt * 4, 4096), 1), 256, &Cp { dst: self.sc.tasks, src: p(self.h_tasks) });
         self.stamp("lists to the GPU");
         let go = |b: &Batch| {
-            let x = self.expert_args(mi, b);
-            main.launch(shape.2, (XG.0, (b.g1 - b.g0) as u32), shape.1, &x);
-            main.launch(shape.3, (XG.1, (b.g1 - b.g0) as u32), shape.1, &x);
+            self.run_experts(mi, b, shape);
         };
         for b in w.batches.iter().filter(|b| b.part.is_none()) { go(b); }
         self.stamp("experts in VRAM");
@@ -1890,15 +1888,16 @@ impl crate::run::Engine for Engine {
 
 struct Batch { g0: usize, g1: usize, t0: usize, part: Option<usize> }
 /// Work lists for p_expert1/2: groups of up to `per` tokens of one expert, in batches whose activations fit the scratch buffer.
-struct Lists { hg: *mut Group, ht: *mut u32, ng: usize, nt: usize, g0: usize, t0: usize, cap: usize, per: usize, batches: Vec<Batch> }
+struct Lists { hg: *mut Group, ht: *mut u32, ng: usize, nt: usize, g0: usize, t0: usize, cap: usize, per: usize, /// what a group's `cnt` has added for each expert before this one: 1 << 16 if the kernels must know which expert it is
+    mark: u32, batches: Vec<Batch> }
 impl Lists {
-    fn add(&mut self, mut tasks: &[u32], at: Ptr, part: Option<usize>) {
+    fn add(&mut self, mut tasks: &[u32], at: Ptr, e: usize, part: Option<usize>) {
         while !tasks.is_empty() {
             let room = self.cap - (self.nt - self.t0);
             if room == 0 { self.close(part); continue; }
             let n = tasks.len().min(self.per).min(room);
             unsafe {
-                *self.hg.add(self.ng) = Group { expert: at, off: (self.nt - self.t0) as u32, cnt: n as u32 };
+                *self.hg.add(self.ng) = Group { expert: at, off: (self.nt - self.t0) as u32, cnt: n as u32 | self.mark * e as u32 };
                 std::ptr::copy_nonoverlapping(tasks.as_ptr(), self.ht.add(self.nt), n);
             }
             self.ng += 1;

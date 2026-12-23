@@ -2,6 +2,17 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.5.2 - 2026-12-23
+
+**New**
+- New model: Qwen4 35B-A3B Unbound (version 2.0, the "Paired" Q4_K_M file), with its draft head and pictures, started with `--model qwen4-unbound`. It is as fast as 4-bit Qwen4: it
+  writes 287 and reads up to 7,205 tokens per second. Its experts have 4, 6 or 8 bits, another mix in every layer, and nothing is rounded.
+  [How to get it](docs/MODELS.md#qwen4-35b-a3b-unbound) · [measurements](docs/bench-results/2026-12-23-qwen4-unbound/README.md).
+- A model without a word table for its layers finds one by itself: a file with "engram" in its name, in the model's folder, the one above, or a folder `engram` in either.
+- First report from a real RDNA 4 card: on an RX 9070 XT, `probe` shows what was expected. No model has run there yet. By SeanCreations15 (#38).
+
+The other models write the same texts and are as fast as before. All of them were [measured again](docs/benchmarks/versions.md).
+
 ## 0.5.1 - 2026-12-23
 
 **New**

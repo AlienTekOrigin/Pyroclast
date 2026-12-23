@@ -430,7 +430,7 @@ class Screen:
         if st != "writing": s.shown.pop("w", None)
         extra = {"writing": f"{S.total - S.first:,} tokens in {span(now - S.began)}", "reading": f"for {now - S.began:.1f} s", "loading": f"{S.stage}, {span(now - S.seen)}",
                  "idle": f"running for {span(now - S.seen)}, {S.requests:,} answer{'s' * (S.requests != 1)}"}.get(st, "") + (f", {S.active - 1} more waiting" if S.active > 1 else "")
-        low = S.model.lower(); name = "NemoChonk Nano 95B" if "nemochonk" in low else "Qwen4 35B-A3B" if "qwen4-35b" in low else "Muse Glimmer 1.5 30B" if "muse" in low else S.model
+        low = S.model.lower(); name = "NemoChonk Nano 95B" if "nemochonk" in low else "Qwen4 35B-A3B Unbound" if "qwen4-35b-a3b-unbound" in low else "Qwen4 35B-A3B" if "qwen4-35b" in low else "Muse Glimmer 1.5 30B" if "muse" in low else S.model
         quant = "8-bit" if "q8" in low else "4-bit" if "q4" in low or "fp4" in low else ""
         about = " · ".join(x for x in (quant, f"{S.ctx // 1024}K tokens of chat" if S.ctx else "", "reads pictures" if S.pictures else "") if x)
         lastr = c(TEXT, f"{S.read[0]:,} tokens at ") + c(NAME, f"{S.read[0] / max(.001, S.read[2]):,.0f} tok/s", True) if S.read else c(TEXT, "nothing yet")
@@ -482,7 +482,7 @@ class Screen:
 # ---------------------------------------------------------------- the settings
 SCRIPT, SAVED, EXE = (os.path.normpath(os.path.join(HERE if WIN else os.path.realpath(HERE), "..", *p)) for p in
                       (("pyroclast.ps1" if WIN else "pyroclast.sh",), ("settings.json",), ("target", "release", "pyroclast.exe" if WIN else "pyroclast")))
-NAMES = {"nemochonk": "NemoChonk Nano 95B", "qwen4": "Qwen4 35B-A3B, 8-bit", "qwen4-4bit": "Qwen4 35B-A3B, 4-bit", "qwen4-3bit": "Qwen4 35B-A3B, 3-bit", "muse": "Muse Glimmer 1.5 30B", "muse-int4": "Muse Glimmer 1.5 30B, INT4"}
+NAMES = {"nemochonk": "NemoChonk Nano 95B", "qwen4": "Qwen4 35B-A3B, 8-bit", "qwen4-4bit": "Qwen4 35B-A3B, 4-bit", "qwen4-3bit": "Qwen4 35B-A3B, 3-bit", "qwen4-unbound": "Qwen4 35B-A3B Unbound", "muse": "Muse Glimmer 1.5 30B", "muse-int4": "Muse Glimmer 1.5 30B, INT4"}
 def gib(*n): return [(str(x), f"{x} GiB") for x in n]
 def plain(*n): return [(str(x), str(x)) for x in n]
 # option, name, models it is for (n, q, m), values (the first one is Pyroclast's own choice and is not passed on), what it does

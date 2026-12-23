@@ -21,26 +21,26 @@ Against [Avalon](https://github.com/freriadoc/Avalon), set up for daily use on t
 
 | Task | Pyroclast | Avalon | Speedup |
 | --- | ---: | ---: | ---: |
-| Math | 322.5 | 177.4 | 1.82x |
-| JSON | 307.3 | 173.8 | 1.77x |
-| Summary | 299.0 | 165.9 | 1.80x |
-| Code | 292.7 | 164.7 | 1.78x |
-| File edit | 289.9 | 162.1 | 1.79x |
-| Reasoning | 280.0 | 139.6 | 2.01x |
-| Chat | 252.4 | 133.4 | 1.89x |
-| Prose | 235.2 | 137.5 | 1.71x |
-| **Weighted average** | **284.0** | **156.8** | **1.81x** |
+| Math | 318.5 | 177.4 | 1.80x |
+| File edit | 312.3 | 162.1 | 1.93x |
+| JSON | 309.7 | 173.8 | 1.78x |
+| Summary | 289.5 | 165.9 | 1.75x |
+| Code | 284.3 | 164.7 | 1.73x |
+| Reasoning | 279.5 | 139.6 | 2.00x |
+| Chat | 240.6 | 133.4 | 1.80x |
+| Prose | 229.4 | 137.5 | 1.67x |
+| **Weighted average** | **282.2** | **156.8** | **1.80x** |
 
 **Reading** (prompt tokens per second, median of 8, nothing reused from earlier chats)
 
 | Prompt | Pyroclast | Avalon | Speedup |
 | --- | ---: | ---: | ---: |
-| 2K tokens | 5,481 | 1,598 | 3.43x |
-| 8K tokens | 6,841 | 4,693 | 1.46x |
-| 16K tokens | 7,159 | 4,388 | 1.63x |
-| 32K tokens | 7,024 | 5,271 | 1.33x |
+| 2K tokens | 5,392 | 1,598 | 3.37x |
+| 8K tokens | 6,943 | 4,693 | 1.48x |
+| 16K tokens | 7,238 | 4,388 | 1.65x |
+| 32K tokens | 7,092 | 5,271 | 1.35x |
 
-**Time to the first token:** 130 ms against 171 ms (weighted median).
+**Time to the first token:** 122 ms against 171 ms (weighted median).
 
 <!-- end of qwen4-4bit -->
 
@@ -61,26 +61,26 @@ Against [Avalon](https://github.com/freriadoc/Avalon), set up for daily use on t
 
 | Task | Pyroclast | Avalon | Speedup |
 | --- | ---: | ---: | ---: |
-| Math | 213.0 | 136.6 | 1.56x |
-| File edit | 209.7 | 126.6 | 1.66x |
-| JSON | 202.7 | 129.2 | 1.57x |
-| Code | 198.9 | 126.3 | 1.57x |
-| Summary | 198.2 | 119.9 | 1.65x |
-| Prose | 173.7 | 106.6 | 1.63x |
-| Reasoning | 172.6 | 122.8 | 1.41x |
-| Chat | 170.7 | 106.2 | 1.61x |
-| **Weighted average** | **191.4** | **122.5** | **1.56x** |
+| Math | 217.0 | 136.6 | 1.59x |
+| File edit | 206.7 | 126.6 | 1.63x |
+| JSON | 202.4 | 129.2 | 1.57x |
+| Summary | 197.6 | 119.9 | 1.65x |
+| Code | 197.2 | 126.3 | 1.56x |
+| Reasoning | 186.4 | 122.8 | 1.52x |
+| Chat | 172.7 | 106.2 | 1.63x |
+| Prose | 168.0 | 106.6 | 1.58x |
+| **Weighted average** | **192.4** | **122.5** | **1.57x** |
 
 **Reading** (prompt tokens per second, median of 8, nothing reused from earlier chats)
 
 | Prompt | Pyroclast | Avalon | Speedup |
 | --- | ---: | ---: | ---: |
-| 2K tokens | 4,742 | 956 | 4.96x |
-| 8K tokens | 6,274 | 3,174 | 1.98x |
-| 16K tokens | 6,819 | 5,787 | 1.18x |
-| 32K tokens | 6,720 | 6,354 | 1.06x |
+| 2K tokens | 4,887 | 956 | 5.11x |
+| 8K tokens | 6,278 | 3,174 | 1.98x |
+| 16K tokens | 6,850 | 5,787 | 1.18x |
+| 32K tokens | 6,718 | 6,354 | 1.06x |
 
-**Time to the first token:** 178 ms against 468 ms (weighted median).
+**Time to the first token:** 165 ms against 468 ms (weighted median).
 
 <!-- end of qwen4-8bit -->
 
@@ -103,26 +103,26 @@ On a 24 GB card this file is hardly faster than the 4-bit one. It is meant for [
 
 | Task | Pyroclast | Avalon | Speedup |
 | --- | ---: | ---: | ---: |
-| Math | 330.1 | 188.4 | 1.75x |
-| JSON | 319.7 | 182.7 | 1.75x |
-| File edit | 310.4 | 172.5 | 1.80x |
-| Code | 309.3 | 175.7 | 1.76x |
-| Summary | 302.4 | 171.6 | 1.76x |
-| Reasoning | 279.5 | 167.7 | 1.67x |
-| Chat | 248.1 | 141.5 | 1.75x |
-| Prose | 240.7 | 142.7 | 1.69x |
-| **Weighted average** | **294.0** | **169.4** | **1.74x** |
+| Math | 338.8 | 188.4 | 1.80x |
+| JSON | 334.6 | 182.7 | 1.83x |
+| Code | 321.4 | 175.7 | 1.83x |
+| File edit | 318.2 | 172.5 | 1.84x |
+| Summary | 304.9 | 171.6 | 1.78x |
+| Reasoning | 290.8 | 167.7 | 1.73x |
+| Chat | 262.2 | 141.5 | 1.85x |
+| Prose | 230.1 | 142.7 | 1.61x |
+| **Weighted average** | **301.6** | **169.4** | **1.78x** |
 
 **Reading** (prompt tokens per second, median of 8, nothing reused from earlier chats)
 
 | Prompt | Pyroclast | Avalon | Speedup |
 | --- | ---: | ---: | ---: |
-| 2K tokens | 5,628 | 2,911 | 1.93x |
-| 8K tokens | 6,928 | 5,741 | 1.21x |
-| 16K tokens | 7,232 | 6,180 | 1.17x |
-| 32K tokens | 7,112 | 6,450 | 1.10x |
+| 2K tokens | 5,711 | 2,911 | 1.96x |
+| 8K tokens | 6,893 | 5,741 | 1.20x |
+| 16K tokens | 7,252 | 6,180 | 1.17x |
+| 32K tokens | 7,122 | 6,450 | 1.10x |
 
-**Time to the first token:** 129 ms against 154 ms (weighted median).
+**Time to the first token:** 132 ms against 154 ms (weighted median).
 
 <!-- end of qwen4-3bit -->
 

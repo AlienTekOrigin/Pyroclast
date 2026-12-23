@@ -82,6 +82,7 @@ const STATE: usize = PAST + 9 * WIDE * 4;
 #[repr(C)] #[derive(Clone, Copy)] struct PRoute { logits: Ptr, ids: Ptr, wts: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct Join { table: Ptr, ids: Ptr, h: Ptr, ne: Ptr, nh: Ptr, y: Ptr, eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct ExpertA { groups: Ptr, tasks: Ptr, lat: Ptr, inter: Ptr, part: Ptr, kind: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct ExpertMixedA { x: ExpertA, sh: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct AttnA { x: Ptr, kv: Ptr, q: Ptr, iq: Ptr, nq: Ptr, nk: Ptr, niq: Ptr, nik: Ptr, rot: Ptr, y: Ptr, score: Ptr, blocks: Ptr, list: Ptr, dots: Ptr, part: Ptr, layer: i32, pos: i32, t: i32, chunk: i32, stride: i32, eps: f32, placed: i32, shift: i32, place: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct AttnAS { x: Ptr, kv: Ptr, q: Ptr, iq: Ptr, nq: Ptr, nk: Ptr, niq: Ptr, nik: Ptr, rot: Ptr, y: Ptr, score: Ptr, blocks: Ptr, list: Ptr, dots: Ptr, part: Ptr, layer: i32, pos: i32, t: i32, chunk: i32, stride: i32, eps: f32, placed: i32, shift: i32, place: Ptr, win_base: Ptr, spill: Ptr, win_mask: u32, first: u32, stage: Ptr }
 
@@ -199,7 +200,7 @@ pub fn table_test(g: &crate::gguf::Gguf) -> Result<(), String> {
     const T: usize = 4096;
     let (t, rows) = (g.tensor("per_layer_token_embd.weight")?, Model::table(g)?);
     let (four, nv, iq, kind) = Model::formats(g)?;
-    let code = if iq { hip::gpu().qwen4i() } else if nv { hip::gpu().qwen4n() } else if Model::three(g) { hip::gpu().qwen4k3() } else if four { hip::gpu().qwen4k() } else { hip::gpu().qwen4() };
+    let code = super::model::code(four, Model::sort(g), nv, iq);
     let end = match kind { PleKind::Native => "", PleKind::Q8 => "_q8", PleKind::Bf16 => "_bf16" };
     let (module, s) = (Module::load(code)?, Stream::new());
     let (host, table) = crate::mem::gpu_host(t.bytes_of(t.count()))?;
@@ -823,15 +824,15 @@ pub fn search_test(pos: usize, kind: Kv) -> Result<(), String> {
 
 /// `pyroclast kq-test`: the kernels for 4-bit and 3-bit files alone, on made-up weights and without the model, compared with f64.
 pub fn kq_test() -> Result<(), String> {
-    for three in [false, true] { println!("kernels for {}-bit files", if three { 3 } else { 4 }); kq_test_of(three)?; }
+    for sort in super::kq::Sort::ALL { println!("kernels for {}", match sort { super::kq::Sort::Four => "4-bit files", super::kq::Sort::Three => "3-bit files", super::kq::Sort::Mixed => "files with mixed experts" }); kq_test_of(sort)?; }
     Ok(())
 }
-fn kq_test_of(three: bool) -> Result<(), String> {
+fn kq_test_of(sort: super::kq::Sort) -> Result<(), String> {
     use super::experts::{pair_row, place};
     use super::kq;
-    use crate::gguf::{f16_to_f32, f32_to_f16, Q4_K, Q5_K, Q6_K};
-    let module = Module::load(if three { hip::gpu().qwen4k3() } else { hip::gpu().qwen4k() })?;
-    let size = kq::slot(three);
+    use crate::gguf::{f16_to_f32, f32_to_f16, Q6_K};
+    let module = Module::load(sort.code())?;
+    let (size, mixed) = (sort.slot(), sort == kq::Sort::Mixed);
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
     let mut next = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed >> 16 };
     let s = Stream::new();
@@ -845,15 +846,17 @@ fn kq_test_of(three: bool) -> Result<(), String> {
         fail |= !good;
         println!("  {what:44} off by {e:.1e}{}", if good { "" } else { "  <-- FAIL" });
     };
-    // a random matrix in a K format at `to`; its values
-    let mut fill = |ty: u32, rows: usize, k: usize, to: *mut u8, row: &dyn Fn(usize) -> usize, tiled: bool| -> Vec<f32> {
+    // a random matrix in a K format at `to`, its upper bits at `ext` if that is not null; its values
+    let mut fill = |ty: u32, rows: usize, k: usize, to: *mut u8, ext: *mut u8, row: &dyn Fn(usize) -> usize, tiled: bool| -> Vec<f32> {
         let mut v = Vec::with_capacity(rows * k);
         for r in 0..rows { for c in 0..k / 256 {
             let mut b: Vec<u8> = (0..kq::bytes(ty)).map(|_| next() as u8).collect();
-            for at in match ty { Q6_K => vec![208], Q4_K | Q5_K => vec![0, 2], _ => vec![0] } { b[at..at + 2].copy_from_slice(&f32_to_f16(if ty == Q6_K { 1e-5 } else { 1e-4 } + (next() % 100) as f32 * 1e-6).to_le_bytes()); }
+            for at in kq::halves_at(ty) { b[at..at + 2].copy_from_slice(&f32_to_f16(if ty == Q6_K { 1e-5 } else { 1e-4 } + (next() % 100) as f32 * 1e-6).to_le_bytes()); }
             v.extend(kq::values(ty, &b));
             let q = row(r);
-            unsafe { kq::store(ty, &kq::read(ty, &b), kq::parts(to, rows.max(row(rows - 1) + 1) * k), q * (k / 256) + c, |j| if tiled { place(q, c * 8 + j, k / 32) } else { (q * k / 256 + c) * 8 + j }) };
+            let mut to = kq::parts(to, rows.max(row(rows - 1) + 1) * k);
+            if !ext.is_null() { to[3] = ext; }
+            unsafe { kq::store(ty, &kq::read(ty, &b), to, q * (k / 256) + c, |j| if tiled { place(q, c * 8 + j, k / 32) } else { (q * k / 256 + c) * 8 + j }) };
         } }
         v
     };
@@ -881,13 +884,21 @@ fn kq_test_of(three: bool) -> Result<(), String> {
     let silu = |g: f64| g / (1.0 + (-g).exp());
     let floats = |p: Ptr, n: usize| { let mut v = vec![0f32; n]; s.copy_d2h(v.as_mut_ptr() as _, p, n * 4); s.sync(); v };
     let halves = |p: Ptr, n: usize| { let mut v = vec![0u16; n]; s.copy_d2h(v.as_mut_ptr() as _, p, n * 2); s.sync(); v.iter().map(|&h| f16_to_f32(h)).collect::<Vec<f32>>() };
-    let (dsh1, dsh2) = (up(sh1.as_ptr(), sh1.len()), up(sh2.as_ptr(), sh2.len()));
+    let dsh1 = up(sh1.as_ptr(), sh1.len());
     let (ey, part, us, sy, sg, inter, big) = (hip::malloc(VT * KX * XM * 4), hip::malloc(N * KX * H * 4), hip::malloc(N * H * 4), hip::malloc(N * XM * 4), up([1f32, 1.0, 1.0, 1.0].as_ptr() as _, 16), hip::malloc(N * 8 * XM * 2), hip::malloc(VT * LOGITS * 4));
-    for kind in kq::kinds(three) {
+    for kind in sort.kinds() {
         let mut slot = vec![0u8; 2 * size]; // the first one stays empty, so that a wrong slot size shows
         let e = unsafe { slot.as_mut_ptr().add(size) };
-        let mut both = fill(kq::KINDS[kind].0, 2 * XM, H, unsafe { e.add(kq::up_at(kind)) }, &|r| pair_row(r / XM, r % XM), true); // rows: gate, then up
-        let down = fill(kq::KINDS[kind].1, H, XM, e, &|r| r, true);
+        // what lies apart comes behind the shared expert's second matrix: here for the experts 0 to ID, the last one is the one
+        const ID: usize = 5;
+        let (gate_up, down_ty) = kq::KINDS[kind];
+        let mut sh2 = sh2.clone();
+        sh2.resize(sh2.len() + kq::apart(kind) * (ID + 1), 0);
+        let more = if mixed { let end = sh2.len() - kq::apart(kind); sh2[end..].as_mut_ptr() } else { std::ptr::null_mut() };
+        let more_down = if mixed { more.wrapping_add(kq::upper(gate_up, kq::N1)) } else { more };
+        let mut both = fill(gate_up, 2 * XM, H, unsafe { e.add(kq::up_at(kind)) }, more, &|r| pair_row(r / XM, r % XM), true); // rows: gate, then up
+        let down = fill(down_ty, H, XM, e, more_down, &|r| r, true);
+        let dsh2 = up(sh2.as_ptr(), sh2.len());
         // the size of the matrix is that of its last row in place: both orders end with it
         both.truncate(2 * XM * H);
         let arena = up(slot.as_ptr(), slot.len());
@@ -896,7 +907,7 @@ fn kq_test_of(three: bool) -> Result<(), String> {
         let outs: Vec<Vec<f64>> = mids[..4].iter().map(|m| (0..H).map(|r| dot(&down, r, m)).collect()).collect();
         // decode: token 0 has the expert at ranks 0 and 5
         let mut route = [0u32; 25];
-        for i in 0..8 { route[17 + i] = if i == 0 || i == 5 { 1 } else { u32::MAX }; }
+        for i in 0..8 { route[1 + i] = ID as u32; route[17 + i] = if i == 0 || i == 5 { 1 } else { u32::MAX }; }
         let r = up(route.as_ptr() as _, 100);
         let f = FfnA { arena, route: r, x: dxf, ey, sh: dsh2, sy, sg, us, part, scale: 1.0, kind: kind as i32 };
         let syv: Vec<f32> = (0..XM).map(|i| xf[i]).collect();
@@ -912,10 +923,9 @@ fn kq_test_of(three: bool) -> Result<(), String> {
         told("decode, shared expert 2", &floats(us, H), &(0..H).map(|r| dot(&v2, r, &xs)).collect::<Vec<_>>(), 1e-6);
         // prompt: 100 tokens, all of them with this expert at rank 3
         #[repr(C)] struct G { e: Ptr, off: u32, cnt: u32 }
-        let (g, tasks) = (up(&G { e: arena + size as Ptr, off: 0, cnt: N as u32 } as *const G as _, 16), up((0..N as u32).map(|t| t * 8 + 3).collect::<Vec<_>>().as_ptr() as _, N * 4));
+        let (g, tasks) = (up(&G { e: arena + size as Ptr, off: 0, cnt: N as u32 | if mixed { (ID as u32) << 16 } else { 0 } } as *const G as _, 16), up((0..N as u32).map(|t| t * 8 + 3).collect::<Vec<_>>().as_ptr() as _, N * 4));
         let a = ExpertA { groups: g, tasks, lat: dxh, inter, part, kind: kind as i32 };
-        s.launch(module.get("p_expert1"), (XG.0, 1), XT.1, &a);
-        s.launch(module.get("p_expert2"), (XG.1, 1), XT.1, &a);
+        for (k, n) in [("p_expert1", XG.0), ("p_expert2", XG.1)] { if mixed { s.launch(module.get(k), (n, 1), XT.1, &ExpertMixedA { x: a, sh: dsh2 }); } else { s.launch(module.get(k), (n, 1), XT.1, &a); } }
         s.sync();
         let m = halves(inter, N * XM);
         told("prompt, first half (f16 weights and results)", &m, &mids.concat(), 6e-4);
@@ -924,9 +934,9 @@ fn kq_test_of(three: bool) -> Result<(), String> {
         told("prompt, second half", &got, &outs.concat(), 6e-4);
         // the processor's kernels on the same expert
         let mut one = vec![0f32; H];
-        unsafe { super::maths::expert(super::maths::E { p: e, kind: kind + 1 }, &[xf.as_ptr()], &[one.as_mut_ptr()], &mut vec![]) };
+        unsafe { super::maths::expert(super::maths::E { p: e, kind: kind + 1, more }, &[xf.as_ptr()], &[one.as_mut_ptr()], &mut vec![]) };
         told("processor", &one, &outs[0], 2e-6);
-        for p in [arena, r, g, tasks] { hip::free(p); }
+        for p in [arena, r, g, tasks, dsh2] { hip::free(p); }
     }
     println!("8-bit weights that are f16 in the 8-bit file");
     let x = token(0);
@@ -953,7 +963,7 @@ fn kq_test_of(three: bool) -> Result<(), String> {
     }
     // the output head: 4,096 random rows over and over
     let mut few = vec![0u8; kq::size(Q6_K, 4096 * H)];
-    let vh = fill(Q6_K, 4096, H, few.as_mut_ptr(), &|r| r, false);
+    let vh = fill(Q6_K, 4096, H, few.as_mut_ptr(), std::ptr::null_mut(), &|r| r, false);
     let (n, m) = (VOCAB * H, 4096 * H);
     let head = hip::malloc(kq::size(Q6_K, n));
     for first in (0..VOCAB).step_by(4096) {
@@ -968,7 +978,7 @@ fn kq_test_of(three: bool) -> Result<(), String> {
         let want: Vec<f64> = (0..4096).map(|r| dot(&vh, r, &x)).collect();
         told(&format!("output head, token {t} of {t} ({us:.0} us)"), &floats(big + ((t - 1) * LOGITS * 4) as Ptr, VOCAB), &(0..VOCAB).map(|r| want[r % 4096]).collect::<Vec<_>>(), 1e-6);
     }
-    for p in [dxh, dxf, dsh1, dsh2, ey, part, us, sy, sg, inter, big, gate, drw, dpq, didx, head] { hip::free(p); }
+    for p in [dxh, dxf, dsh1, ey, part, us, sy, sg, inter, big, gate, drw, dpq, didx, head] { hip::free(p); }
     if fail { return Err("kq-test: FAIL".into()); }
     println!("kq-test: PASS");
     Ok(())
@@ -1055,10 +1065,10 @@ pub fn nv_test() -> Result<(), String> {
     told("prompt, second half", &got, &outs.concat(), 6e-4);
     // the processor's kernels on the same expert
     let mut one = vec![0f32; H];
-    unsafe { super::maths::expert(super::maths::E { p: e, kind: super::maths::NV }, &[xf.as_ptr()], &[one.as_mut_ptr()], &mut vec![]) };
+    unsafe { super::maths::expert(super::maths::E::new(e, super::maths::NV), &[xf.as_ptr()], &[one.as_mut_ptr()], &mut vec![]) };
     told("processor", &one, &outs[0], 2e-6);
     let (mut m1, mut o1) = (vec![0f32; XM], vec![0f32; H]);
-    unsafe { let x = super::maths::E { p: e, kind: super::maths::NV }; super::maths::layer1(x, xf.as_ptr(), 0, XM, m1.as_mut_ptr()); for q in 0..super::maths::PIECES { super::maths::layer2(x, m1.as_ptr(), q, o1.as_mut_ptr()); } }
+    unsafe { let x = super::maths::E::new(e, super::maths::NV); super::maths::layer1(x, xf.as_ptr(), 0, XM, m1.as_mut_ptr()); for q in 0..super::maths::PIECES { super::maths::layer2(x, m1.as_ptr(), q, o1.as_mut_ptr()); } }
     told("processor, a token alone", &o1, &outs[0], 2e-6);
     println!("a mixer's squeeze as f16");
     let wh: Vec<u16> = (0..LOW * WIDE).map(|_| f32_to_f16(rnd() * 3.0)).collect();
@@ -1170,7 +1180,7 @@ pub fn iq_test() -> Result<(), String> {
         let got: Vec<f32> = (0..4).flat_map(|t| y[(t * KX + 3) * H..(t * KX + 4) * H].to_vec()).collect();
         told("prompt, second half", &got, &outs.concat(), 6e-4);
         // the processor's kernels on the same expert
-        let w = super::maths::E { p: e, kind: super::maths::IQ + kind };
+        let w = super::maths::E::new(e, super::maths::IQ + kind);
         let mut one = vec![0f32; H];
         unsafe { super::maths::expert(w, &[xf.as_ptr()], &[one.as_mut_ptr()], &mut vec![]) };
         told("processor", &one, &outs[0], 2e-6);
@@ -1594,6 +1604,16 @@ impl Scratch {
 
 impl Engine {
     fn spill_args(&self, a: AttnA) -> AttnAS { AttnAS { x: a.x, kv: a.kv, q: a.q, iq: a.iq, nq: a.nq, nk: a.nk, niq: a.niq, nik: a.nik, rot: a.rot, y: a.y, score: a.score, blocks: a.blocks, list: a.list, dots: a.dots, part: a.part, layer: a.layer, pos: a.pos, t: a.t, chunk: a.chunk, stride: a.stride, eps: a.eps, placed: a.placed, shift: a.shift, place: a.place, win_base: self.win_base, spill: self.spill_dev, win_mask: self.win_mask, first: self.first as u32, stage: self.stage } }
+    fn run_experts(&self, layer: usize, b: &Batch, (_, th, first, second): (usize, u32, Kernel, Kernel)) {
+        let (x, n) = (self.expert_args(layer, b), (b.g1 - b.g0) as u32);
+        if self.m.mixed() {
+            let x = ExpertMixedA { x, sh: self.m.blocks[layer].moe.s2.w };
+            self.main.launch(first, (XG.0, n), th, &x);
+            return self.main.launch(second, (XG.1, n), th, &x);
+        }
+        self.main.launch(first, (XG.0, n), th, &x);
+        self.main.launch(second, (XG.1, n), th, &x);
+    }
     fn expert_args(&self, layer: usize, b: &Batch) -> ExpertA { let sc = &self.sc; ExpertA { groups: sc.groups + (b.g0 * 16) as Ptr, tasks: sc.tasks + (b.t0 * 4) as Ptr, lat: sc.lat, inter: sc.inter, part: sc.part, kind: self.m.kinds[layer] as i32 } }
     /// The projections at the start of a linear attention and of an attention, for `n` tokens.
     /// How the experts of a prompt chunk run: tokens per group, threads per group, the two kernels.
@@ -2382,13 +2402,13 @@ impl Engine {
         t("shared expert 1", 80, mac(&q.s1), &|| s.launch(k.p_shared1, (8, groups(n, 128)), 128, &PFirst { w: q.s1.w, x: sc.lat, y: sc.inter, t: n as i32, scale: 1.0 }));
         t("shared expert 2", 80, mac(&q.s2), &|| self.gemm(&q.s2, sc.inter, sc.us, n, H));
         // 128 experts with 128 tokens each = 16384 pairs = one chunk of 2048
-        let mut w = Lists { hg: self.h_groups, ht: self.h_tasks, ng: 0, nt: 0, g0: 0, t0: 0, cap: TASKS, per: XT.0, batches: vec![] };
-        for e in 0..128u32 { let v: Vec<u32> = (0..128).map(|i| e * 128 + i).collect(); w.add(&v, self.slot(30 + e as usize * 7), None); }
+        let mut w = Lists { hg: self.h_groups, ht: self.h_tasks, ng: 0, nt: 0, g0: 0, t0: 0, cap: TASKS, per: XT.0, mark: m.mark(), batches: vec![] };
+        for e in 0..128u32 { let v: Vec<u32> = (0..128).map(|i| e * 128 + i).collect(); w.add(&v, self.slot(30 + e as usize * 7), e as usize, None); }
         w.close(None);
         s.copy_h2d(sc.groups, self.h_groups as *const u8, w.ng * 16);
         s.copy_h2d(sc.tasks, self.h_tasks as *const u8, w.nt * 4);
         s.sync();
-        let x = |b: &Batch| self.expert_args(0, b);
+        let x = |b: &Batch| ExpertMixedA { x: self.expert_args(0, b), sh: q.s2.w }; // files without mixed experts take the first part of it
         t("routed experts 1", 80, KX * 2 * XM * H, &|| for b in &w.batches { s.launch(k.p_expert1, (XG.0, (b.g1 - b.g0) as u32), XT.1, &x(b)); });
         t("routed experts 2", 80, KX * XM * H, &|| for b in &w.batches { s.launch(k.p_expert2, (XG.1, (b.g1 - b.g0) as u32), XT.1, &x(b)); });
         t("enter after experts", 80, 0, &|| self.enter(k.p_enter_moe, 0, n, None, EnterA { u: sc.us, part: sc.part, wts: p(self.h_wts), on_gpu: p(self.h_on), x: sc.lat, gate: q.gate, ..e0 }));

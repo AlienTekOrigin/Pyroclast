@@ -1093,19 +1093,24 @@ KERNEL WG(32 * PA) void p_attn_s(AttnArgsS a) {
 #pragma unroll
         for (int s = 0; s < PA_S; ++s) acc[m][s] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
     f32 m = -3.4e38f, sum = 0;                             // of token w's heads
+    auto run = [&]<bool SPILLED>(int from, int to) {
 #pragma unroll 1
-    for (int i0 = k0; i0 < nk; i0 += 16) {
-        const bool spilled = (u32)i0 < a.first_pos;
-        const u32 blk = spilled ? (u32)i0 / M_KV_POS : 0u, off0 = spilled ? (u32)i0 % M_KV_POS : 0u;
-        const u32 s0 = spilled ? 0u : (u32)i0 % (u32)a.ring;
-        const f16* kr;
-        if (spilled) {
-            const u32 off = i0 + r < nk ? off0 + r : off0;
-            kr = (const f16*)(a.old + (u64)blk * M_KV_BLOCK_BYTES) + ((u64)off * KEYH + (g >> 1)) * HD + d0 + fa_col(n, 0);
+    for (int i0 = from; i0 < to; i0 += 16) {
+        u32 slot0;
+        const f16* kb;
+        const f16* vb;
+        if constexpr (SPILLED) {
+            slot0 = (u32)i0 % M_KV_POS;
+            const u64 off = (u64)((u32)i0 / M_KV_POS) * M_KV_BLOCK_BYTES;
+            kb = (const f16*)(a.old + off);
+            vb = (const f16*)(a.old + off + M_KV_K_BYTES);
         } else {
-            const u32 kp = i0 + r < nk ? s0 + r : s0;
-            kr = a.k + ((i64)kp * KEYH + (g >> 1)) * HD + d0 + fa_col(n, 0);
+            slot0 = (u32)i0 % (u32)a.ring;
+            kb = a.k;
+            vb = a.v;
         }
+        const u32 kp = i0 + r < nk ? slot0 + r : slot0;
+        const f16* kr = kb + ((u64)kp * KEYH + (g >> 1)) * HD + d0 + fa_col(n, 0);
         Operand ko[PA_S];
 #pragma unroll
         for (int s = 0; s < PA_S; ++s) ko[s] = *(const Operand*)(kr + s * 16);
@@ -1121,14 +1126,8 @@ KERNEL WG(32 * PA) void p_attn_s(AttnArgsS a) {
 #pragma unroll
         for (int q4 = 0; q4 < FA_OP / 4; ++q4) {
             const int first = fa_col(n, q4 * 4), valid = nk - i0 - first;
-            const f16* vg;
-            if (spilled) {
-                const u32 off = valid > 0 ? off0 + first : off0;
-                vg = (const f16*)(a.old + (u64)blk * M_KV_BLOCK_BYTES + M_KV_K_BYTES) + (((u64)(off >> 2) * KEYH + (g >> 1)) * HD + d0 + r) * 4;
-            } else {
-                const u32 slot = valid > 0 ? s0 + first : s0;
-                vg = a.v + (((i64)(slot >> 2) * KEYH + (g >> 1)) * HD + d0 + r) * 4;
-            }
+            const u32 slot = valid > 0 ? slot0 + first : slot0;
+            const f16* vg = vb + (((u64)(slot >> 2) * KEYH + (g >> 1)) * HD + d0 + r) * 4;
 #pragma unroll
             for (int s = 0; s < PA_S; ++s) {
                 v4[s][q4] = *(const f16x4*)(vg + s * 16 * 4);
@@ -1200,6 +1199,11 @@ KERNEL WG(32 * PA) void p_attn_s(AttnArgsS a) {
             for (int s = 0; s < PA_S; ++s) acc[t][s] = mmul(po, __builtin_bit_cast(Operand, v4[s]), acc[t][s]);
         }
     }
+    };
+    const int cut = a.first_pos < (u32)nk ? (int)a.first_pos : nk;
+    if (k0 < cut) run.template operator()<true>(k0, cut);
+    const int win0 = a.first_pos > (u32)k0 ? (int)a.first_pos : k0;
+    if (win0 < nk) run.template operator()<false>(win0, nk);
     auto at = [&](int t) { return ((i64)(t0 + t) * PA_SPLIT + sp) * HEADS + g * 8; };
     if (n < 8 && t0 + w < a.T) { a.dots[(at(w) + n) * 2] = m; a.dots[(at(w) + n) * 2 + 1] = sum; }
 #pragma unroll

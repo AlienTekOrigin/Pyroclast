@@ -405,6 +405,8 @@ impl Engine {
         for (i, &id) in ids.iter().enumerate() { unsafe { *self.h_ids.add(i) = word(id) }; }
         s.launch(k.d_embed, (t as u32, 1), 160, &EmbedArgs { table: m.embed_dev, ids: p(self.h_ids), u: self.sc.u });
         let text = self.place_pictures(ids, pos);
+        // positions before a text's beginning count for nothing, but what lies there must be numbers
+        if pos < WINDOW_KEYS { s.zero(self.sc.win + ((PWIN - WINDOW_KEYS) * HD * 2) as Ptr, WINDOW_KEYS * HD * 2); }
         self.flush();
         let mut how = 1;
         for (b, blk) in m.blocks.iter().enumerate() {
@@ -433,7 +435,8 @@ impl Engine {
                     s.launch(k.g_tap, ((t - lo) as u32, 1), 256, &TapArgs { st: self.sc.st + (lo * 4 * H * 4) as Ptr, y: self.sc.tap, at: i as i32, pad: 0 });
                     if b + 1 == BLOCKS { self.guesser_keys(d, t - lo, pos + lo); }
                 }
-            }            self.flush();
+            }
+            self.flush();
             how = 0;
             if full >= t { break; }
             let n = t - full;
@@ -446,7 +449,8 @@ impl Engine {
                 let (bias, at) = (if run[0] >> 31 == 1 { blk.bias_pictures } else { blk.bias }, (o * KX * 4) as Ptr);
                 s.launch(k.p_route, (run.len() as u32, 1), 32, &PRouteArgs { logits: sc.logits + (o * EXPERTS * 4) as Ptr, bias, ids: p(self.h_route) + at, wts: p(self.h_wts) + at });
                 o += run.len();
-            }            self.lat_to_ram(n);
+            }
+            self.lat_to_ram(n);
             self.stamp("router, route");
             let seq = self.signal();
             self.flush();

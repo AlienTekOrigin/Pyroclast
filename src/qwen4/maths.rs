@@ -1,6 +1,6 @@
 // An expert that is not in VRAM, in whichever format the file has it: 8 bits (experts.rs), 3 to 6 (kq.rs), NVFP4 (nv.rs) or i-quants (iq.rs).
 use super::{experts as q8, iq, kq, nv};
-pub use super::experts::PIECES;
+pub use super::experts::{PARTS, PIECES};
 
 /// The kind of an NVFP4 expert: the number after those of kq::KINDS.
 pub const NV: usize = kq::KINDS.len() + 1;

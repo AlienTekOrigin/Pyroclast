@@ -35,6 +35,8 @@ pub unsafe fn layer1(e: *const u8, x: *const f32, r0: usize, r1: usize, mid: *mu
     }
 }
 pub const PIECES: usize = 16;
+/// The same for the first layer.
+pub const PARTS: usize = 16;
 /// Microseconds a thread pool needs for one expert from RAM, and for one token of one expert.
 pub const COST: (f64, f64) = (55.0, 2.6);
 /// What `time_cpu` finds on the same PC: microseconds per expert with 1 token and with 32. PYROCLAST_PACE=1 prints them.

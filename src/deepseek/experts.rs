@@ -30,8 +30,9 @@ pub struct E { pub p: *const u8, pub kind: Kind }
 unsafe impl Send for E {}
 unsafe impl Sync for E {}
 
-/// Parts the second layer is cut into.
-pub const PIECES: usize = 16;
+/// Parts the first and the second layer are cut into. An expert is large: with 16 of each, threads waited for the last ones.
+pub const PARTS: usize = 48;
+pub const PIECES: usize = 32;
 
 /// silu(min(g, 10)) * clamp(u, -10, 10) to `out`; `g` and `u` are overwritten.
 unsafe fn meet(g: &mut [f32], u: &mut [f32], out: *mut f32) {
@@ -65,7 +66,7 @@ pub unsafe fn layer2(e: E, mid: &[*const f32], q: usize, out: &[*mut f32]) {
 pub use layer1 as first;
 pub use layer2 as second;
 /// Microseconds a thread pool needs for one expert from RAM, and for one token of one expert (32 tokens: 1450).
-pub const COST: (f64, f64) = (125.0, 45.0);
+pub const COST: (f64, f64) = (115.0, 45.0);
 /// One whole expert for up to 32 inputs.
 pub unsafe fn expert(e: E, x: &[*const f32], out: &[*mut f32], tmp: &mut Vec<f32>) {
     tmp.resize(x.len() * M, 0.0);
@@ -113,7 +114,7 @@ pub mod tests {
             // in pieces, one token alone: as while writing
             let (mut m, mut one) = (vec![0f32; M], vec![0f32; H]);
             let w = E { p: e.as_ptr(), kind: k };
-            unsafe { for q in 0..16 { layer1(w, &[xs[1].as_ptr()], q * M / 16, (q + 1) * M / 16, &[m.as_mut_ptr()]); } for q in 0..PIECES { layer2(w, &[m.as_ptr()], q, &[one.as_mut_ptr()]); } }
+            unsafe { for q in 0..PARTS { layer1(w, &[xs[1].as_ptr()], q * M / PARTS, (q + 1) * M / PARTS, &[m.as_mut_ptr()]); } for q in 0..PIECES { layer2(w, &[m.as_ptr()], q, &[one.as_mut_ptr()]); } }
             assert!(one.iter().zip(&out[1]).all(|(a, b)| a.to_bits() == b.to_bits()), "{k:?}: a token alone comes out differently");
         }
     }

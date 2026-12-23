@@ -314,6 +314,77 @@ fn attention(l: &mut Lab) {
 }
 #[repr(C)] #[derive(Clone, Copy)] struct Top { v: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr, out: Ptr, stride: i32, n0: i32, inc: i32, level: i32 }
 
+/// Beyond 16,384 positions the finders of later layers may only choose from the best 2048 blocks of eight keys.
+fn far(l: &mut Lab) {
+    println!("The search in a long text");
+    const T: usize = 3;
+    const POS: usize = 17_500;
+    let mut mem: Vec<u8> = (0..5 * KV_BLOCK).map(|_| l.next() as u8).collect();
+    for b in 0..5 {
+        let p = &mut mem[b * KV_BLOCK + 3 * 2048 * KEY..];
+        for i in 0..4096 * 32 { p[4096 * 256 + i] = 40 + p[4096 * 256 + i] % 24; }
+        for i in 0..4096 * 4 { p[4096 * 352 + i] = 124 + p[4096 * 352 + i] % 4; }
+    }
+    let (pm, t2) = (l.up(&mem), turns(true));
+    let end = pm + mem.len() as u64;
+    let win: Vec<u16> = l.nums(256 * HD, 1.0).iter().map(|x| f32_to_f16(*x)).collect();
+    let (q, sink) = (l.nums(T * HEADS * HD, 0.6), l.nums(HEADS, 2.0));
+    let (pw, dq, ds, pt, o) = (l.up(&win), l.up(&q), l.up(&sink), l.up(&t2), l.room(T * HEADS * HD * 4));
+    let (fq, lists, blocks) = (l.room(T * FIND_Q), l.room(T * PICKS * 4), l.room(T * BLOCKS * 4));
+    let keys: Vec<Vec<f64>> = each(POS + T, |j| kept(&mem, 3, j).1);
+    let n = |t: usize| POS + t + 1;
+    let mut open: Vec<Vec<usize>> = vec![];               // the blocks each token may choose from, as the kernels chose them
+    let mut picks: Vec<Vec<usize>> = vec![];
+    for later in [false, true] {
+        let what = if later { "a later layer" } else { "the layer that offers" };
+        let (iq_, iw) = (l.nums(T * IH * ID, 1.0), l.nums(T * IH, 1.0));
+        let (pq, pwt) = (l.up(&iq_), l.up(&iw));
+        l.run("d_find_q", (T, 1), 256, &FindArgs { q: pq, w: pwt, turns: pt, out: fq, pos: POS as i32, stride: (IH * ID) as i32, wstride: IH as i32, pad: 0 });
+        let row = if later { BLOCKS * 8 } else { n(T - 1).next_multiple_of(8) };
+        let score = l.room(T * row * 4);
+        let a = ScoreArgs { end, q: fq, blocks: if later { blocks } else { 0 }, score, src: 3, n0: POS as i32 + 1, div: 1, stride: row as i32 };
+        l.run("d_score", (row.div_ceil(256), T), 64, &a);
+        let want: Vec<Vec<f64>> = each(T, |t| { let q = find_query(wide(&iq_[t * IH * ID..(t + 1) * IH * ID]), &t2, POS + t); let w = wide(&iw[t * IH..(t + 1) * IH]); (0..n(t)).map(|j| find_score(&q, &w, &keys[j])).collect() });
+        // later layers: the scores of the open blocks lie one after the other, and nothing else counts
+        let at = |t: usize, c: usize| if later { open[t][c / 8] * 8 + c % 8 } else { c };
+        let got = l.get::<f32>(score, T * row);
+        let (g, w): (Vec<f32>, Vec<f64>) = (0..T).flat_map(|t| (0..row).filter(move |&c| at(t, c) < n(t)).map(move |c| (t, c))).map(|(t, c)| (got[t * row + c], want[t][at(t, c)])).unzip();
+        l.near(&format!("{what}: scores"), &g, &w, 1e-3);
+        let none = (0..T).all(|t| (0..row).all(|c| at(t, c) < n(t) || got[t * row + c] == f32::NEG_INFINITY));
+        l.told(&format!("{what}: nothing behind the last key"), none, String::new());
+        let (n0, inc) = if later { (row as i32, 0) } else { (POS as i32 + 1, 1) };
+        l.run("k_row", (T, 1), 256, &Top { v: score, hist: 0, meta: 0, cnt: 0, out: lists, stride: row as i32, n0, inc, level: 1 });
+        let li = l.get::<i32>(lists, T * PICKS);
+        picks = (0..T).map(|t| li[t * PICKS..(t + 1) * PICKS].iter().map(|&c| at(t, c as usize)).collect()).collect();
+        let good: Vec<Vec<usize>> = (0..T).map(|t| best(&if later { let mut s = vec![f64::NEG_INFINITY; n(t)]; for c in 0..row { let j = at(t, c); if j < n(t) { s[j] = want[t][j]; } } s } else { want[t].clone() }, PICKS)).collect();
+        let other: usize = picks.iter().zip(&good).map(|(p, b)| p.iter().filter(|i| b.binary_search(i).is_err()).count()).sum();
+        l.told(&format!("{what}: the best 512"), other <= 2 && picks.iter().all(|p| p.windows(2).all(|w| w[0] < w[1])), format!("{other} of {} others", T * PICKS));
+        if !later {
+            let nb = row / 8;
+            let bs = l.room(T * nb * 4);
+            l.run("d_blocks", (nb.div_ceil(256), T), 256, &ScoreArgs { blocks: bs, ..a });
+            l.run("b_row", (T, 1), 256, &Top { v: bs, hist: 0, meta: 0, cnt: 0, out: blocks, stride: nb as i32, n0: POS as i32 + 8, inc: 1, level: 8 });
+            let b = l.get::<i32>(blocks, T * BLOCKS);
+            open = (0..T).map(|t| b[t * BLOCKS..(t + 1) * BLOCKS].iter().map(|x| *x as usize).collect()).collect();
+            let good: Vec<Vec<usize>> = want.iter().map(|w| best_blocks(w)).collect();
+            let other: usize = open.iter().zip(&good).map(|(p, b)| p.iter().filter(|i| b.binary_search(i).is_err()).count()).sum();
+            l.told(&format!("{what}: the best 2048 of {nb} blocks"), other <= 2 && open.iter().all(|p| p.windows(2).all(|w| w[0] < w[1])), format!("{other} of {} others", T * BLOCKS));
+            hip::free(bs);
+        }
+        for p in [pq, pwt, score] { hip::free(p); }
+    }
+    l.run("d_attn", (16, T), 160, &AttnArgs { q: dq, win: pw, end, list: lists, blocks, sink: ds, turns: pt, o, src: 3, pos: POS as i32, n0: POS as i32 + 1, div: 1, stride: (HEADS * HD) as i32, ring: 255 });
+    let got = wide(&l.get::<f32>(o, T * HEADS * HD));
+    let want: Vec<f64> = each(T, |t| {
+        let p = POS + t;
+        let mut keys: Vec<Vec<f64>> = (p + 1 - WIN..=p).map(|i| win[i % 256 * HD..(i % 256 + 1) * HD].iter().map(|h| f16_to_f32(*h) as f64).collect()).collect();
+        keys.extend(picks[t].iter().map(|&j| kept(&mem, 3, j).0));
+        attend(&wide(&q[t * HEADS * HD..(t + 1) * HEADS * HD]), &keys.iter().map(|k| &k[..]).collect::<Vec<_>>(), &wide(&sink), &t2, p)
+    }).concat();
+    l.few("a later layer: attention", &got, &want, 5e-4);
+    for p in [pm, pw, dq, ds, pt, o, fq, lists, blocks] { hip::free(p); }
+}
+
 fn mixture(l: &mut Lab) {
     println!("Experts");
     const T: usize = 2;
@@ -607,6 +678,7 @@ pub fn run() -> Result<(), String> {
     streams(&mut l);
     matrices(&mut l);
     attention(&mut l);
+    far(&mut l);
     mixture(&mut l);
     prompts(&mut l);
     guesser(&mut l);

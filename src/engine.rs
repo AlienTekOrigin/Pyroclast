@@ -474,7 +474,7 @@ impl Engine {
 
         let co = |n: usize| hip::host_alloc(n, true);
         let mut prior = opt.profile.as_deref().and_then(read_profile).unwrap_or(vec![0.0; MOE * EXPERTS]);
-        prior.resize(ALL, if m.draft.is_some() { 0.1 } else { -1.0 });
+        prior.resize(ALL, if m.all() > MOE * EXPERTS { 0.1 } else { -1.0 });
         let n_slots = sizes.fit(arena_len - if plan.win > 0 { plan.win * kvkvb + kv_idxb } else { kvb });
         // the busiest live in VRAM alone, in the order `fill` has
         let lone = PARTS * STAGE..PARTS * STAGE + alone;
@@ -508,7 +508,7 @@ impl Engine {
             cache: Mutex::new((cache, Stats::default())),
         });
         let mut e = Engine {
-            own, sizes, lent: 0, k, kt, sk, states, small: sc, look: Lookup::default(), pace: [(1.0, 8.5), (1.6, 10.5)], rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, kvkvb, kv_layer, kv_stage, kv_idxb, stage: 0, win_base: if plan.win > 0 { arena + arena_len as Ptr - (plan.win * kvkvb) as Ptr } else { 0 }, win: plan.win, win_mask: plan.win_mask, first: 0, spill_host, spill_dev, spill_blocks: plan.spill_blocks, spill_src: Relay::new(), spill_dst: Relay::new(), spill_copy: Stream::new(), stage_bufs: [0; 2], stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], passing: 0, lead: None, splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)),
+            own, sizes, lent: 0, k, kt, sk, states, small: sc, look: Lookup::default(), pace: PACE, rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, kvkvb, kv_layer, kv_stage, kv_idxb, stage: 0, win_base: if plan.win > 0 { arena + arena_len as Ptr - (plan.win * kvkvb) as Ptr } else { 0 }, win: plan.win, win_mask: plan.win_mask, first: 0, spill_host, spill_dev, spill_blocks: plan.spill_blocks, spill_src: Relay::new(), spill_dst: Relay::new(), spill_copy: Stream::new(), stage_bufs: [0; 2], stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], passing: 0, lead: None, splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)),
             svc, pool: Pool::new(opt.threads), mails: co((MOE + 1) * VT * MAIL) as _, share: None, replies: co(MOE * VT * XO * 4) as _, reply_flags: co(MOE * 64) as _, outs: co(8192) as _,
             step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS).map(|_| Relay::new()).collect(), belt: vec![], lanes: vec![], leaving: VecDeque::new(), refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS).map(|_| Relay::new()).collect(), from_ssd: FromSsd { read: vec![0; ALL], ..Default::default() }, coming: vec![], ahead_ready: Relay::new(), ahead_done: Relay::new(), back: Stream::new(), lat_ready: Event::new(), lat_copied: Event::new(),
             h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
@@ -1197,13 +1197,13 @@ impl Engine {
                     for i in 0..drafted.min(used) { let r = &mut self.trust[i][bin(sure[i])]; *r += 0.03 * ((i + 1 < used) as u32 as f32 - *r); }
                     let news: Vec<u32> = self.tokens[at.min(self.tokens.len())..].iter().copied().chain(std::iter::once(input)).collect();
                     self.look.learn(&text, &news);
-let ms = (t0.elapsed().as_secs_f32() * 1000.0).min(40.0);
+let ms = (t0.elapsed().as_secs_f32() * 1000.0).min(SLOW);
                     self.pace[1].0 += 0.03 * (used as f32 - self.pace[1].0);
                     self.pace[1].1 += 0.03 * (ms - self.pace[1].1);
-                    if self.pace[1].1 / self.pace[1].0 > self.pace[0].1 * 1.02 { self.rest = 60; self.pace[1] = (1.6, 10.5); } // slower than without
+                    if self.pace[1].1 / self.pace[1].0 > self.pace[0].1 * 1.02 { self.rest = 60; self.pace[1] = PACE[1]; } // slower than without
                     self.last_n = used;
                     { let mut g = self.svc.cache.lock().unwrap(); g.1.passes += 1; g.1.guesses += guess.len() as u64; g.1.right += used as u64 - 1;
-                        for i in 0..drafted { let ids = unsafe { std::ptr::read_volatile(&(*(self.mails as *const u8).add((MOE * VT + i) * MAIL).cast::<Mail>()).ids) }; for e in ids { g.0.heat[MOE * EXPERTS + e as usize % EXPERTS] += DRAFT_WORTH / self.opt.memory; } } }
+                        for i in 0..if self.m.all() > MOE * EXPERTS { drafted } else { 0 } { let ids = unsafe { std::ptr::read_volatile(&(*(self.mails as *const u8).add((MOE * VT + i) * MAIL).cast::<Mail>()).ids) }; for e in ids { g.0.heat[MOE * EXPERTS + e as usize % EXPERTS] += DRAFT_WORTH / self.opt.memory; } } }
                     self.ring = (self.ring + self.states - (n - used)) % self.states;
                     on_gpu = false;
                     hold = false;
@@ -1252,7 +1252,7 @@ let ms = (t0.elapsed().as_secs_f32() * 1000.0).min(40.0);
             if most > 0 { self.look.push(input); 
                 let now = last.elapsed().as_secs_f32() * 1000.0;
                 last = Instant::now();
-if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - self.pace[0].1); }
+if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - self.pace[0].1); }
                 self.rest = self.rest.saturating_sub(1);
                 hold = max > got + 1 && (self.look.promising() || (m_draft && self.rest == 0));
             }

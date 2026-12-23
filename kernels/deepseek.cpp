@@ -634,6 +634,7 @@ TOP(b, BLOCKS2, 8)                                          // and for blocks
 // ================================================================ attention
 // Every head of a token looks at the last 128 positions and at up to 512 keys further back; a key is its own value. One group does four
 // heads: wave 0 has the window, the others 128 of the kept keys each, and a lane has 16 of the 512 columns.
+// NEW > 0: the guesser's, whose tokens all see the same 128 + NEW positions of the ring from n0 on, the last NEW of them being these tokens.
 struct AttnArgs { const f32* q; const f16* win; const u8* end; const i32* list; const i32* blocks; const f32* sink; const double* turns; void* o; i32 src, pos, n0, div, stride, ring; };
 struct Key { f16x2 v[8]; f32 sc; };
 DEV Key window_key(const f16* win, int at, int lane) {
@@ -656,8 +657,9 @@ DEV Key kept_key(KeyAt at, int lane) {
     }
     return k;
 }
-template <class O> DEV void attn(const AttnArgs& a) {
-    LDS f32 sc[5][512], best[5][4], sums[5][4], out[4][HD];
+template <class O, int NEW = 0> DEV void attn(const AttnArgs& a) {
+    constexpr int WAVES = NEW ? 4 : 5;
+    LDS f32 sc[WAVES][512], best[WAVES][4], sums[WAVES][4], out[4][HD];
     const int l = tid(), lane = l & 31, wave = l >> 5, t = gidy(), h0 = gid() * 4, pos = a.pos + t, mine = lane & 3;
     const int n = a.src < 0 ? 0 : (a.n0 + t) / a.div, cnt = n < PICKS ? n : PICKS;
     const bool chosen = a.list && n > PICKS;               // it sees more keys than it may use
@@ -678,9 +680,9 @@ template <class O> DEV void attn(const AttnArgs& a) {
         for (int i = 0; i < 8; ++i) rotate(q[h][i * 2], q[h][i * 2 + 1], turn[i]);
     // number i of this wave's 128 keys, and whether there is one
     auto fetch = [&](int b, Key (&k)[8]) {
-        if (wave == 0) {
+        if (NEW || wave == 0) {
 #pragma unroll
-            for (int i = 0; i < 8; ++i) k[i] = window_key(a.win, (pos - (WIN - 1) + b * 8 + i) & a.ring, lane);
+            for (int i = 0; i < 8; ++i) k[i] = window_key(a.win, ((NEW ? a.n0 + wave * WIN : pos - (WIN - 1)) + b * 8 + i) & a.ring, lane);
         } else {
             int at[8];
 #pragma unroll
@@ -692,7 +694,7 @@ template <class O> DEV void attn(const AttnArgs& a) {
             for (int i = 0; i < 8; ++i) k[i] = kept_key(key_at(a.end, a.src, at[i]), lane);
         }
     };
-    const int full = wave == 0 ? WIN : cnt - (wave - 1) * 128 < 0 ? 0 : cnt - (wave - 1) * 128 < 128 ? cnt - (wave - 1) * 128 : 128;
+    const int full = wave == 0 ? WIN : NEW ? (wave == 1 ? NEW : 0) : cnt - (wave - 1) * 128 < 0 ? 0 : cnt - (wave - 1) * 128 < 128 ? cnt - (wave - 1) * 128 : 128;
     f32 m = -3.4e38f;
 #pragma unroll 1
     for (int b = 0; b * 8 < full; ++b) {
@@ -709,7 +711,7 @@ template <class O> DEV void attn(const AttnArgs& a) {
                 v[i * 4 + h] = d * k[i].sc;
             }
         const int c = b * 8 + (lane >> 2);
-        const bool there = wave == 0 ? pos - (WIN - 1) + c >= 0 : c < full;
+        const bool there = NEW ? a.n0 + wave * WIN + c >= 0 && c < full : wave == 0 ? pos - (WIN - 1) + c >= 0 : c < full;
         const f32 s = sums32(v) * 0.04419417382415922f;    // 512^-0.5
         const f32 o = there ? s : -__builtin_inff();
         sc[wave][b * 32 + lane] = o;
@@ -722,7 +724,7 @@ template <class O> DEV void attn(const AttnArgs& a) {
     const f32 sink = a.sink[h0 + mine];
     m = sink;
 #pragma unroll
-    for (int w = 0; w < 5; ++w) m = best[w][mine] > m ? best[w][mine] : m;
+    for (int w = 0; w < WAVES; ++w) m = best[w][mine] > m ? best[w][mine] : m;
     f32 z = 0;
 #pragma unroll 1
     for (int b = 0; b * 8 < full; ++b) { const f32 e = __ocml_exp_f32(sc[wave][b * 32 + lane] - m); sc[wave][b * 32 + lane] = e; z += e; }
@@ -731,7 +733,7 @@ template <class O> DEV void attn(const AttnArgs& a) {
     barrier();
     z = __ocml_exp_f32(sink - m);
 #pragma unroll
-    for (int w = 0; w < 5; ++w) z += sums[w][mine];
+    for (int w = 0; w < WAVES; ++w) z += sums[w][mine];
     z = 1.0f / z;
     f32 o[4][16];
 #pragma unroll
@@ -754,7 +756,7 @@ template <class O> DEV void attn(const AttnArgs& a) {
     }
     // the waves add their shares one after the other: the same order every time
 #pragma unroll 1
-    for (int w = 0; w < 5; ++w) {
+    for (int w = 0; w < WAVES; ++w) {
         if (wave == w)
 #pragma unroll
             for (int h = 0; h < 4; ++h)
@@ -783,15 +785,15 @@ struct Mail { volatile u32 seq; u32 n_cold; u32 batch; u32 ids[KX]; f32 wts[KX];
 struct Route { u32 n_cold; u32 ids[KX]; f32 wts[KX]; i32 slots[KX]; };
 #define MAIL 24576
 // The best 6 of 384 by score + bias, ties to the lower number; their weights are their shares of the scores, times 1.5. One wave.
-DEV void choose(const f32* logits, const f32* bias, u32* ids, f32* wts) {
-    constexpr int N = EXPERTS / 32;
+template <int ALL, int KEEP> DEV void choose_of(const f32* logits, const f32* bias, u32* ids, f32* wts) {
+    constexpr int N = ALL / 32;
     const int lane = tid() & 31;
     f32 key[N], sc[N];
 #pragma unroll
     for (int j = 0; j < N; ++j) { sc[j] = __builtin_sqrtf(softplus(logits[lane + j * 32])); key[j] = sc[j] + bias[lane + j * 32]; }
     f32 sum = 0;
 #pragma unroll 1
-    for (int k = 0; k < KX; ++k) {
+    for (int k = 0; k < KEEP; ++k) {
         f32 bk = key[0], bs = sc[0];
         u32 bi = lane;
 #pragma unroll
@@ -808,8 +810,9 @@ DEV void choose(const f32* logits, const f32* bias, u32* ids, f32* wts) {
     }
     const f32 inv = 1.5f / (sum + 1e-20f);
 #pragma unroll
-    for (int k = 0; k < KX; ++k) wts[k] *= inv;
+    for (int k = 0; k < KEEP; ++k) wts[k] *= inv;
 }
+DEV void choose(const f32* logits, const f32* bias, u32* ids, f32* wts) { choose_of<EXPERTS, KX>(logits, bias, ids, wts); }
 struct RouteArgs { const f32* logits; const f32* bias; const f32* x; const i32* table; Route* route; u8* mail; u32 seq, batch; };
 KERNEL WG(32) void d_route(RouteArgs a) {
     const int lane = tid(), t = gid();
@@ -1034,6 +1037,9 @@ KERNEL WG(256) void p_merge(PMergeArgs a) {
 #pragma unroll
     for (int i = 0; i < PARTS; ++i) a.u[(i64)t * H + i * 256 + l] += v[i];
 }
+
+// ================================================================ the guesser
+#include "deepguess.h"
 
 // ================================================================ picture reader
 #include "deepeyes.h"

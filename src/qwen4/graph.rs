@@ -48,6 +48,9 @@ const VT: usize = 6; // most tokens in one decode pass: one real token and the g
 const DRAFTS: usize = 3; // guesses in a row from the draft head
 const SEEN: usize = 2048; // pairs the draft head attends to; kernels know this number too
 const SHORT: usize = 32768; // the draft head only proposes the most common tokens: the first rows of the output head
+/// Tokens and milliseconds per pass, without and with guesses, until some have been timed; and the longest that one counts.
+const PACE: [(f32, f32); 2] = [(1.0, 8.5), (1.6, 10.5)];
+const SLOW: f32 = 40.0;
 const RING: usize = VT + 1; // recurrent states: one before and one after every token of a pass; kernels know this number too
 const FEW_STATES: usize = 5; // on cards under ROOMY: four tokens per pass, for 130 MB more of experts and context
 const ROOMY: usize = 22 << 30;

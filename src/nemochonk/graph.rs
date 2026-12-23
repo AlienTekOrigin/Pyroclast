@@ -36,6 +36,9 @@ const TOPN: usize = 2048;
 const SHARES: bool = false; // no kernels for it
 const VT: usize = 8; // most tokens in one decode pass: one real token and the guesses
 const DRAFTS: usize = 3; // guesses in a row from the draft head; text that was seen before may fill the whole pass
+/// Tokens and milliseconds per pass, without and with guesses, until some have been timed; and the longest that one counts.
+const PACE: [(f32, f32); 2] = [(1.0, 8.5), (1.6, 10.5)];
+const SLOW: f32 = 40.0;
 const RING: usize = 9; // recurrent states: one before and one after every token of a pass; kernels know this number too
 const FEW_STATES: usize = RING; // the same on every card
 const ONE_STATE: bool = false;

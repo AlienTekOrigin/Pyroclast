@@ -480,6 +480,127 @@ fn prompts(l: &mut Lab) {
     for p in [pl, pb, ids, wts] { hip::free(p); }
 }
 
+/// An expert of the guesser as its kernels want it, and its weights: gate, up, down.
+fn small_expert(l: &mut Lab) -> (Vec<u8>, [Vec<f32>; 3]) {
+    const V: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    let q: Vec<u8> = (0..GSLOT / 17 * 16).map(|_| l.next() as u8).collect();
+    let e: Vec<u8> = (0..GSLOT / 17).map(|_| 118 + (l.next() % 4) as u8).collect();
+    let w: Vec<f32> = (0..GSLOT / 17 * 32).map(|i| { let c = q[i / 32 * 16 + i % 16] >> (i % 32 / 16 * 4) & 15; V[c as usize & 7] * if c > 7 { -1.0 } else { 1.0 } * 2f32.powi(e[i / 32] as i32 - 127) }).collect();
+    (q.into_iter().chain(e).collect(), std::array::from_fn(|i| w[i * H * M..(i + 1) * H * M].to_vec()))
+}
+fn guesser(l: &mut Lab) {
+    println!("The guesser");
+    const T: usize = GT;
+    // what the last layers see, and the matrix that makes one row of it: for 1 to 6 tokens
+    let (h, nw) = (l.nums(6 * S * H, 1.0), l.nums(H, 1.0));
+    let (st, tap, pn) = (l.up(&h), l.room(6 * 3 * H * 4), l.up(&nw));
+    for at in 0..3 { l.run("g_tap", (6, 1), 256, &TapArgs { st, y: tap, at, pad: 0 }); }
+    let got = l.get::<f32>(tap, 6 * 3 * H);
+    let want: Vec<f64> = (0..6).flat_map(|t| { let one: Vec<f64> = (0..H).map(|i| (0..S).map(|j| h[(t * S + j) * H + i] as f64).sum::<f64>() / 4.0).collect(); one.repeat(3) }).collect();
+    l.near("g_tap", &got, &want, 1e-6);
+    let x = l.nums(6 * 3 * H, 1.0);
+    let (w, v) = eight(l, 64, 3 * H);
+    let (px, pw) = (l.up(&x), l.up(&w));
+    for t in 1..=6 {
+        let y = l.room(t * 64 * 4);
+        l.run(&format!("g_main_t{t}"), (16, 1), 480, &MulArgs { w: pw, x: px, y, n: 64, stride: 64 });
+        let want: Vec<f64> = (0..t).flat_map(|t| times(&v, &wide(&x[t * 3 * H..(t + 1) * 3 * H]))).collect();
+        let got = l.get::<f32>(y, t * 64); l.near(&format!("g_main, {t} tokens"), &got, &want, 1e-6);
+        hip::free(y);
+    }
+    let y = l.room(6 * H * 4);
+    l.run("g_norm", (6, 1), 256, &GNormArgs { x: px, w: pn, y });
+    let want: Vec<f64> = (0..6).flat_map(|t| plain::norm(&wide(&x[t * H..(t + 1) * H]), &wide(&nw))).collect();
+    let got = l.get::<f32>(y, 6 * H); l.near("g_norm", &got, &want, 1e-6);
+    for p in [st, tap, pn, px, pw, y] { hip::free(p); }
+    // the other large matrices
+    for (name, k, n, per, th) in [("g_qb", QR, 256usize, 16usize, 160u32), ("g_outb", 8192, 64, 4, 256), ("g_outa", 4096, 8192, 4, 128)] {
+        let (w, v) = eight(l, n, k);
+        let width = if name == "g_outa" { HEADS * HD } else { k };
+        let x = l.nums(T * width, 1.0);
+        let (pw, px, y) = (l.up(&w), l.up(&x), l.room(T * n * 4));
+        l.run(name, (n / per, 1), th, &MulArgs { w: pw, x: px, y, n: n as i32, stride: n as i32 });
+        let want: Vec<f64> = (0..T).flat_map(|t| { let x = wide(&x[t * width..(t + 1) * width]); (0..width / k).flat_map(|g| { let r = n / (width / k); times(&v[g * r * k..(g + 1) * r * k], &x[g * k..(g + 1) * k]) }).collect::<Vec<_>>() }).collect();
+        let got = l.get::<f32>(y, T * n); l.near(name, &got, &want, 1e-6);
+        for p in [pw, px, y] { hip::free(p); }
+    }
+    // a block looks at the window before it and at itself; at the beginning of a text there is little before it
+    let win: Vec<u16> = l.nums(256 * HD, 1.0).iter().map(|x| f32_to_f16(*x)).collect();
+    let (q, sink, t1) = (l.nums(T * HEADS * HD, 0.6), l.nums(HEADS, 2.0), turns(false));
+    let (pw, pq, ps, pt, o) = (l.up(&win), l.up(&q), l.up(&sink), l.up(&t1), l.room(T * HEADS * HD * 4));
+    for pos in [3usize, 700] {
+        l.run("g_attn", (16, T), 128, &AttnArgs { q: pq, win: pw, end: 0, list: 0, blocks: 0, sink: ps, turns: pt, o, src: -1, pos: pos as i32, n0: pos as i32 - WIN as i32, div: 1, stride: (HEADS * HD) as i32, ring: 255 });
+        let keys: Vec<Vec<f64>> = (pos.saturating_sub(WIN)..pos + T).map(|i| win[i % 256 * HD..(i % 256 + 1) * HD].iter().map(|h| f16_to_f32(*h) as f64).collect()).collect();
+        let keys: Vec<&[f64]> = keys.iter().map(|k| &k[..]).collect();
+        let want = each(T, |t| attend(&wide(&q[t * HEADS * HD..(t + 1) * HEADS * HD]), &keys, &wide(&sink), &t1, pos + t)).concat();
+        let got = wide(&l.get::<f32>(o, T * HEADS * HD));
+        l.few(&format!("g_attn from position {pos}"), &got, &want, 5e-4);
+    }
+    for p in [pw, pq, ps, pt, o] { hip::free(p); }
+    // experts: every one that is chosen but the first token's second is in VRAM
+    let (logits, bias, x) = (l.nums(T * GE, 2.0), l.nums(GE, 0.3), l.nums(T * H, 1.0));
+    let ((gw, gv), (w1, v1), (w2, v2)) = (brain(l, GE, H), eight(l, 2 * M, H), eight(l, H, M));
+    let (pg, p1, p2, px, sc, mid, u) = (l.up(&gw), l.up(&w1), l.up(&w2), l.up(&x), l.room(T * GE * 4), l.room(T * M * 4), l.room(T * H * 4));
+    l.run("g_gates", (GE / 4 + M / 2, 1), 160, &GateArgs { gate: pg, w: p1, x: px, logits: sc, mid });
+    let meets = |g: &[f64], u: &[f64]| -> Vec<f64> { g.iter().zip(u).map(|(g, u)| silu(g.min(10.0)) * u.clamp(-10.0, 10.0)).collect() };
+    let xs: Vec<Vec<f64>> = (0..T).map(|t| wide(&x[t * H..(t + 1) * H])).collect();
+    let want: Vec<f64> = xs.iter().flat_map(|x| times(&gv, x)).collect();
+    let got = l.get::<f32>(sc, T * GE); l.near("g_gates: the gate", &got, &want, 1e-6);
+    let mids: Vec<Vec<f64>> = xs.iter().map(|x| meets(&times(&v1[..M * H], x), &times(&v1[M * H..], x))).collect();
+    let got = l.get::<f32>(mid, T * M); l.near("g_gates: the shared expert", &got, &mids.concat(), 1e-6);
+    let chosen: Vec<Vec<(usize, f64)>> = (0..T).map(|t| {
+        let s: Vec<f64> = logits[t * GE..(t + 1) * GE].iter().map(|x| (*x as f64).exp().ln_1p().sqrt()).collect();
+        let mut by: Vec<usize> = (0..GE).collect();
+        by.sort_by(|&a, &b| (s[b] + bias[b] as f64).total_cmp(&(s[a] + bias[a] as f64)).then(a.cmp(&b)));
+        let sum: f64 = by[..GX].iter().map(|&e| s[e]).sum();
+        by[..GX].iter().map(|&e| (e, s[e] / (sum + 1e-20) * 1.5)).collect()
+    }).collect();
+    let (mut table, mut arena, mut made) = (vec![-1i32; GE], vec![], vec![]);
+    for c in &chosen { for (k, &(e, _)) in c.iter().enumerate() { if table[e] < 0 && k != 1 { table[e] = made.len() as i32; let (b, w) = small_expert(l); arena.extend(b); made.push(w); } } }
+    let (pl, pb, pt, pa, route) = (l.up(&logits), l.up(&bias), l.up(&table), l.up(&arena), l.room(T * GROUTE));
+    let told = hip::host_alloc(4096, true);
+    l.run("g_route", (T, 1), 32, &GRouteArgs { logits: pl, bias: pb, table: pt, route, told: told as u64 });
+    let r = l.get::<u32>(route, T * GROUTE / 4);
+    let good = (0..T).all(|t| chosen[t].iter().enumerate().all(|(k, c)| { let r = &r[t * 9..]; r[k] == c.0 as u32 && (f32::from_bits(r[3 + k]) as f64 - c.1).abs() < 1e-6 && r[6 + k] as i32 == table[c.0] && unsafe { *(told as *const u32).add(t * GX + k) } == c.0 as u32 }));
+    l.told("g_route", good, String::new());
+    let (y1, y2, y3) = (l.room(T * GX * 2 * M * 4), l.room(T * GX * M * 4), l.room(T * GX * H * 4));
+    let a = GFfnArgs { arena: pa, route, x: px, y: y1, w: p2, mid, u };
+    l.run("g_ffn1", (T * GX * M / 2, 1), 32, &a);
+    l.run("g_meet", (T * GX, 1), 256, &GFfnArgs { x: y1, y: y2, ..a });
+    l.run("g_ffn2", ((1 + T * GX) * H / 16, 1), 288, &GFfnArgs { x: y2, y: y3, ..a });
+    l.run("g_merge", (T, 1), 256, &GFfnArgs { x: y3, ..a });
+    let want: Vec<f64> = (0..T).flat_map(|t| {
+        let mut sum = times(&v2, &mids[t]);
+        for &(e, wt) in &chosen[t] { if table[e] >= 0 { let w = &made[table[e] as usize]; for (s, v) in sum.iter_mut().zip(times(&w[2], &meets(&times(&w[0], &xs[t]), &times(&w[1], &xs[t])))) { *s += wt * v; } } }
+        sum
+    }).collect();
+    let got = l.get::<f32>(u, T * H); l.near("the guesser's experts, all together", &got, &want, 1e-6);
+    hip::host_free(told);
+    for p in [pg, p1, p2, px, sc, mid, u, pl, pb, pt, pa, route, y1, y2, y3] { hip::free(p); }
+    // the guesses themselves
+    const V: usize = super::model::VOCAB;
+    let (logits, conf, x) = (l.nums(V, 3.0), l.nums(H + 256, 0.01), l.nums(H, 1.0));
+    let ((w2, v2), (w1, v1)) = (eight(l, V, 256), brain(l, 8, 256));
+    let v2: Vec<f32> = v2.iter().map(|x| x * 100.0).collect();
+    let w2: Vec<u8> = { let (q, s) = w2.split_at(V * 256); q.iter().copied().chain(s.chunks(2).flat_map(|s| f32_to_f16(f16_to_f32(u16::from_le_bytes([s[0], s[1]])) * 100.0).to_le_bytes())).collect() };
+    let host = hip::host_alloc(4096, true);
+    let (pl, pc, px, p2, p1, token, part) = (l.up(&logits), l.up(&conf), l.up(&x), l.up(&w2), l.up(&w1), l.up(&[5u32, 0]), l.room(8192));
+    let a = MarkovArgs { logits: pl, w2: p2, w1: p1, conf: pc, x: px, token, part, host: host as u64 };
+    l.run("g_markov", (V.div_ceil(MROWS), 1), 256, &a);
+    l.run("g_best", (1, 1), 256, &a);
+    let e = wide(&v1[5 * 256..6 * 256]);
+    let s: Vec<f64> = times(&v2, &e).iter().zip(&logits).map(|(a, b)| a + *b as f64).collect();
+    let top = (0..V).fold(0, |a, b| if s[b] > s[a] { b } else { a });
+    let z: f64 = s.iter().map(|x| (x - s[top]).exp()).sum();
+    let sure = dot(&wide(&conf[..H]), &wide(&x)) + dot(&wide(&conf[H..]), &e);
+    let h: Vec<u32> = (0..3).map(|i| unsafe { *(host as *const u32).add(i) }).collect();
+    let (g1, g2) = (f32::from_bits(h[1]) as f64, f32::from_bits(h[2]) as f64);
+    let next = l.get::<u32>(token, 2)[1];
+    l.told("g_markov, g_best", h[0] == top as u32 && next == top as u32 && (g1 * z - 1.0).abs() < 1e-3 && (g2 - sure).abs() < 1e-5, format!("token {} of {top}, {g1:.5} of {:.5}, {g2:.5} of {sure:.5}", h[0], 1.0 / z));
+    hip::host_free(host);
+    for p in [pl, pc, px, p2, p1, token, part] { hip::free(p); }
+}
+
 pub fn run() -> Result<(), String> {
     let t0 = Instant::now();
     let mut l = Lab { s: Stream::new(), m: Module::load(hip::gpu().deepseek())?, seed: 0x9E37_79B9_7F4A_7C15, fail: false };
@@ -488,6 +609,7 @@ pub fn run() -> Result<(), String> {
     attention(&mut l);
     mixture(&mut l);
     prompts(&mut l);
+    guesser(&mut l);
     println!("{} s", t0.elapsed().as_secs());
     if l.fail { Err("a kernel does not compute what it should".into()) } else { println!("all good"); Ok(()) }
 }

@@ -1,6 +1,6 @@
 // Loading DeepSeek V4.1 Flash: the dense weights to VRAM, its 15360 experts to RAM as the file has them, the words to page-locked RAM.
 // The table of word groups (103 GiB) stays on the SSD, and so do the rarest experts on a PC that cannot hold them all.
-use super::args::Part;
+use super::args::{Part, GE, GSLOT, GUESS_LAYERS};
 use super::experts::{Kind, E, M, N};
 use super::table::Table;
 use crate::gguf::{self, Aligned, Gguf};
@@ -59,9 +59,17 @@ pub struct Block {
     pub keys: Option<usize>, pub source: Option<Source>, pub finds: bool,
     pub gate: Ptr, pub bias: Ptr, pub bias_pictures: Ptr, pub shared: [Mat; 2], pub kind: Kind,
 }
-/// The guesser: not here yet.
-pub struct Draft;
-
+/// A layer of the guesser: one of the model's in small. Its large matrices are bf16 in the file and rounded to 8 bits here, as all it says
+/// is checked.
+pub struct DraftBlock { pub attn: Half, pub ffn: Half, pub first: [Part; 2], pub qn: Ptr, pub kn: Ptr, pub query: Ptr, pub outa: Ptr, pub outb: Ptr, pub sinks: Ptr, pub gate: Ptr, pub bias: Ptr, pub shared: [Ptr; 2], pub table: Ptr }
+/// The guesser ("DSpark"), see deepguess.h.
+pub struct Draft {
+    pub main: Ptr, pub main_norm: Ptr, // from what the model's last three layers see to its own inputs
+    pub blocks: Vec<DraftBlock>, pub norm: Ptr,
+    pub w1: Ptr, pub w2: Ptr,          // what usually follows a token: a row for each (page-locked RAM), and what that adds to the scores
+    pub conf: Ptr,
+    pub experts: Ptr, pub held: Vec<u32>, // those in VRAM, by layer * 128 + e
+}
 pub struct Model {
     pub draft: Option<Draft>, /// the class of each layer's experts, and the sizes
     classes: (Vec<u8>, crate::store::Sizes),
@@ -92,6 +100,10 @@ enum Job {
     /// as in the file
     Same { name: String, to: Ptr },
     Embed { from: usize, rows: usize },
+    /// a bf16 matrix of the guesser, rounded to 8 bits: rows as for Q8
+    Round { name: String, k: usize, from: usize, rows: usize, to: Ptr, n: usize, at: usize },
+    /// an expert of the guesser, MXFP4: 16 bytes per block of its three matrices, then all scales
+    Guess { b: usize, which: usize, e: usize, to: Ptr },
     /// experts e0..e1 of a layer; which: 0 gate, 1 up, 2 down
     Experts { b: usize, which: usize, e0: usize, e1: usize },
 }
@@ -187,10 +199,52 @@ impl Loader<'_> {
     }
 }
 
+impl Loader<'_> {
+    /// Rows of bf16 as 8 bits with a scale for each 32.
+    fn round(&mut self, parts: &[(String, usize)], k: usize) -> Result<Part, String> {
+        let n = parts.iter().map(|p| p.1).sum();
+        let (to, mut at, step) = (self.v.get(n * k / 32 * 34), 0, (8 << 20) / k);
+        for (name, rows) in parts {
+            self.is(name, gguf::BF16, k, *rows)?;
+            for from in (0..*rows).step_by(step) { self.jobs.push(Job::Round { name: name.clone(), k, from, rows: step.min(rows - from), to, n, at }); }
+            at += rows;
+        }
+        Ok(Part { w: to, n: n as i32, at: 0 })
+    }
+}
+impl Draft {
+    /// `held`: the experts that get a place in VRAM; the others are left out when they are chosen.
+    fn load(g: &Gguf, threads: usize, held: Vec<u32>) -> Result<(Draft, usize), String> {
+        match g.meta.get("general.architecture") { Some(gguf::Value::Str(s)) if s == b"dflash" => {} a => return Err(format!("this file is not DeepSeek's guesser but {a:?}")) }
+        let mut l = Loader { g, jobs: vec![], v: Vram::new(), s: Stream::new() };
+        let experts = l.v.get(held.len() * GSLOT);
+        let mut blocks = vec![];
+        for b in 0..GUESS_LAYERS {
+            let n = |s: &str| format!("blk.{b}.{s}.weight");
+            for which in 0..3 { let t = g.tensor(&exps(b, which))?; let k = if which == 2 { M } else { H }; if t.ty != gguf::MXFP4 || t.dims != [k, N / k, GE] { return Err(format!("{}: experts of type {} {:?} are not supported", t.name, t.ty, t.dims)); } }
+            let mut table = vec![-1i32; GE];
+            for (i, &x) in held.iter().enumerate() { if x as usize / GE == b { table[x as usize % GE] = i as i32; for which in 0..3 { l.jobs.push(Job::Guess { b, which, e: x as usize % GE, to: experts + (i * GSLOT) as Ptr }); } } }
+            let gate: Vec<u16> = { l.is(&n("ffn_gate_inp"), gguf::F32, H, GE)?; g.floats(&n("ffn_gate_inp"))?.iter().map(|x| (x.to_bits().saturating_add(0x8000) >> 16) as u16).collect() };
+            blocks.push(DraftBlock {
+                attn: l.half(b, "attn")?, ffn: l.half(b, "ffn")?, first: [l.round(&[(n("attn_q_a"), QR)], H)?, l.bf16(&[(n("attn_kv"), HD)], H, QR)?],
+                qn: l.floats(&n("attn_q_a_norm"), QR)?, kn: l.floats(&n("attn_kv_a_norm"), HD)?, query: l.round(&[(n("attn_q_b"), 64 * HD)], QR)?.w,
+                outa: l.round(&[(n("attn_output_a"), 8 * 1024)], 4096)?.w, outb: l.round(&[(n("attn_output_b"), H)], 8 * 1024)?.w, sinks: l.floats(&n("attn_sinks"), 64)?,
+                gate: l.dev(&gate), bias: l.floats(&format!("blk.{b}.exp_probs_b.bias"), GE)?, shared: [l.round(&[(n("ffn_gate_shexp"), M), (n("ffn_up_shexp"), M)], H)?.w, l.round(&[(n("ffn_down_shexp"), H)], M)?.w], table: l.dev(&table),
+            });
+        }
+        l.is("markov_w1.weight", gguf::BF16, 256, VOCAB)?;
+        let (w1, w1_dev) = gpu_host(VOCAB * 512)?;
+        { let mut buf = Aligned::new(); let d = g.read(g.tensor("markov_w1.weight")?, 0, VOCAB * 256, &mut buf)?; unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), w1, d.len()) }; }
+        let d = Draft { main: l.round(&[("fc.weight".into(), H)], 3 * H)?.w, main_norm: l.floats("enc.output_norm.weight", H)?, blocks, norm: l.floats("output_norm.weight", H)?, w1: w1_dev, w2: l.round(&[("markov_w2.weight".into(), VOCAB)], 256)?.w, conf: l.floats("conf_proj.weight", H + 256)?, experts, held };
+        run_all(g, std::mem::take(&mut l.jobs), threads, &Store::none(), &[], std::ptr::null_mut(), false)?;
+        Ok((d, l.v.total))
+    }
+}
+
 /// Runs the jobs in file order, so the drive sees long sequential runs. `together`: expert by expert, if they need a place only until they are whole.
 fn run_all(g: &Gguf, mut jobs: Vec<Job>, threads: usize, store: &Store, kinds: &[Kind], embed: *mut u8, together: bool) -> Result<(), String> {
     let key = |j: &Job| {
-        let (n, f) = match j { Job::Q8 { name, from, .. } | Job::K5 { name, from, .. } => (name.clone(), *from), Job::Same { name, .. } => (name.clone(), 0), Job::Embed { from, .. } => ("token_embd.weight".into(), *from), Job::Experts { b, which, e0, .. } => (exps(*b, *which), *e0) };
+        let (n, f) = match j { Job::Q8 { name, from, .. } | Job::K5 { name, from, .. } | Job::Round { name, from, .. } => (name.clone(), *from), Job::Guess { b, which, e, .. } => (exps(*b, *which), *e), Job::Same { name, .. } => (name.clone(), 0), Job::Embed { from, .. } => ("token_embd.weight".into(), *from), Job::Experts { b, which, e0, .. } => (exps(*b, *which), *e0) };
         let t = g.tensor(&n).unwrap();
         (t.file, t.off, f)
     };
@@ -243,8 +297,28 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
                 s.sync();
             }
         }
-        Job::Embed { from, rows } => {
-            let d = g.read(g.tensor("token_embd.weight")?, from * H, rows * H, buf)?;
+        Job::Round { name, k, from, rows, to, n, at } => {
+            let d = g.read(g.tensor(name)?, from * k, rows * k, buf)?;
+            let sc = unsafe { stage.add(rows * k) } as *mut u16;
+            for (i, x) in d.chunks_exact(64).enumerate() {
+                let v: [f32; 32] = std::array::from_fn(|j| gguf::bf16_to_f32(u16::from_le_bytes([x[2 * j], x[2 * j + 1]])));
+                let s = gguf::f32_to_f16(v.iter().fold(0f32, |a, x| a.max(x.abs())) / 127.0);
+                let up = if s == 0 { 0.0 } else { gguf::f16_to_f32(s).recip() };
+                unsafe { *sc.add(i) = s; for (j, v) in v.iter().enumerate() { *(stage.add(i * 32 + j) as *mut i8) = (v * up).round().clamp(-127.0, 127.0) as i8; } }
+            }
+            s.copy_h2d(to + ((at + from) * k) as Ptr, stage, rows * k);
+            s.copy_h2d(to + (n * k + (at + from) * k / 16) as Ptr, sc as _, rows * k / 16);
+            s.sync();
+        }
+        Job::Guess { b, which, e, to } => {
+            let d = g.read(g.tensor(&exps(*b, *which))?, e * N, N, buf)?;
+            let sc = unsafe { stage.add(N / 2) };
+            for (i, x) in d.chunks_exact(17).enumerate() { unsafe { *sc.add(i) = x[0]; std::ptr::copy_nonoverlapping(x.as_ptr().add(1), stage.add(i * 16), 16); } }
+            s.copy_h2d(to + (which * N / 2) as Ptr, stage, N / 2);
+            s.copy_h2d(to + (GSLOT / 17 * 16 + which * N / 32) as Ptr, sc, N / 32);
+            s.sync();
+        }
+        Job::Embed { from, rows } => {            let d = g.read(g.tensor("token_embd.weight")?, from * H, rows * H, buf)?;
             unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), embed.add(from * H / 32 * 34), d.len()) };
         }
         Job::Experts { b, which, e0, e1 } => {
@@ -281,7 +355,7 @@ impl Model {
         if x.ty != gguf::IQ4_NL || x.dims != [256, t.rows] { return Err(format!("{}: expected type {} [256, {}], found type {} {:?}", x.name, gguf::IQ4_NL, t.rows, x.ty, x.dims)); }
         Rows::open(Place { path: g.paths[x.file].clone(), off: x.off, row: x.bytes_of(256), rows: t.rows })
     }
-    pub fn load(g: &Gguf, threads: usize) -> Result<Model, String> {
+    pub fn load(g: &Gguf, draft: Option<&Gguf>, threads: usize) -> Result<Model, String> {
         Model::check(g)?;
         let table = Table::load(g)?;
         let rows = Model::table(g, &table)?;
@@ -300,7 +374,15 @@ impl Model {
         run_all(g, now, threads, &Store::none(), &[], embed, false)?;
         let ctx = g.int("deepseek41.context_length").unwrap_or(1 << 20) as usize;
         let classes = crate::store::Sizes::of(&blocks.iter().map(|b| b.kind.size()).collect::<Vec<_>>());
-        Ok(Model { draft: None, classes, blocks, head, norm, turns, table, rows, store: Store::none(), names: vec![], source: None, later, host: n + crate::rows::CACHE, embed_dev, ctx, vram: l.v.total })
+        let (draft, more) = match draft {
+            None => (None, (0, 0)),
+            Some(d) => {
+                let most = std::env::var("PYROCLAST_GUESS_EXPERTS").ok().and_then(|x| x.parse().ok()).unwrap_or(GUESS_LAYERS * GE).min(GUESS_LAYERS * GE);
+                let (d, vram) = Draft::load(d, threads, (0..most as u32).collect())?;
+                (Some(d), (vram, VOCAB * 512))
+            }
+        };
+        Ok(Model { draft, classes, blocks, head, norm, turns, table, rows, store: Store::none(), names: vec![], source: None, later, host: n + crate::rows::CACHE + more.1, embed_dev, ctx, vram: l.v.total + more.0 })
     }
     fn kinds(&self) -> Vec<Kind> { self.blocks.iter().map(|b| b.kind).collect() }
     /// Loads the experts into `places` places in RAM; the ones with an address in `direct` end up there, in VRAM, and only there.

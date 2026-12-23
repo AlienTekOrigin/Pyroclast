@@ -19,7 +19,10 @@ const PICKS: usize = 512; // kept keys that a token attends to
 const OFFER: usize = 2048 * 8; // keys in the blocks that layer 20 offers to later ones
 const SHARES: bool = false;
 const VT: usize = 6; // most tokens in one decode pass: one real token and the guesses
-const DRAFTS: usize = 5;
+const DRAFTS: usize = GT;
+/// Tokens and milliseconds per pass, without and with guesses, until some have been timed; and the longest that one counts.
+const PACE: [(f32, f32); 2] = [(1.0, 45.0), (2.0, 60.0)];
+const SLOW: f32 = 400.0;
 const RING: usize = VT + 1;
 const FEW_STATES: usize = RING;
 const ROOMY: usize = 0;
@@ -52,9 +55,10 @@ impl SpillKernels { fn new(_: &Module) -> SpillKernels { SpillKernels } }
 kernels! {
     d_table d_token d_copy d_flag d_stamp s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit m_sum m_pick
     d_embed d_wide d_fin d_engram d_near d_prep d_latent d_find_q d_score d_blocks k_row b_row d_attn d_route d_ffn1 d_ffn2 d_merge
+    g_tap g_norm g_qb g_outa g_outb g_attn g_gates g_route g_ffn1 g_meet g_ffn2 g_merge g_markov g_best
     p_wide p_fin p_near p_prep p_ring p_attn p_mul_q8 p_mul_b p_mul_k p_outa p_route p_shared1 p_expert1 p_expert2 p_merge
 }
-batch_kernels! { d_in d_qb d_outa d_mul_8192 d_mul_5120 d_mul_6144 d_gates }
+batch_kernels! { g_main d_in d_qb d_outa d_mul_8192 d_mul_5120 d_mul_6144 d_gates }
 
 /// VRAM scratch. The fixed one is just large enough for decode; while a prompt is read, a large one takes the place of
 /// some experts (see `room`).
@@ -67,11 +71,12 @@ struct Scratch {
     logits: Ptr, mid: Ptr, route: Ptr, y1: Ptr, part: Ptr, lat: Ptr, groups: Ptr, tasks: Ptr, // experts
     win: Ptr, pairs: Ptr, inter: Ptr, score_len: usize, // prompts: the rings, the experts' middle, room for scores
     list: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr, red: Ptr, vocab: Ptr, token: Ptr, // drawing a token
+    tap: Ptr, // for the guesser: what the last three layers saw of the latest tokens, [token][3][H]
 }
 impl Scratch {
     /// The buffers whose size is always the same.
     fn fixed(v: &mut Vram) -> Scratch {
-        Scratch { route: v.get(VT * ROUTE), hist: v.get(ABATCH * 2048 * 4), meta: v.get(ABATCH * 16), cnt: v.get(ABATCH * 1024), red: v.get(VT * 2048), vocab: v.get(VT * LOGITS * 4), token: v.get(256), list: v.get(VT * TOPN * 4), ..Scratch::default() }
+        Scratch { route: v.get(VT * ROUTE), hist: v.get(ABATCH * 2048 * 4), meta: v.get(ABATCH * 16), cnt: v.get(ABATCH * 1024), red: v.get(VT * 2048), vocab: v.get(VT * LOGITS * 4), token: v.get(256), list: v.get(VT * TOPN * 4), tap: v.get(WINDOW_KEYS * GUESS_LAYERS * H * 4), ..Scratch::default() }
     }
     /// The same scratch with the buffers whose size depends on the number of tokens `c` in a chunk taken from `get`.
     fn sized(self, get: &mut dyn FnMut(usize) -> Ptr, c: usize, ctx: usize) -> Scratch {
@@ -117,8 +122,9 @@ struct Near {
     more: Option<usize>,               // how many tokens follow the chunk before the state must be complete; None: every layer sees every token
     after: usize,                      // how many tokens of the chunk the layer after the present one sees
     holes: bool,                       // the last layers have not seen the newest tokens
+    told: usize,                       // page-locked: the experts the guesser chose, [layer][token][3]
 }
-impl Near { fn new(_: &Model, chunk: usize) -> Near { Near { ring: hip::host_alloc(NEAR * VT * NEAR_BYTES, true) as usize, big: hip::host_alloc(chunk * NEAR_BYTES, true) as usize, text: hip::host_alloc(chunk * 4, true) as usize, ..Near::default() } } }
+impl Near { fn new(_: &Model, chunk: usize) -> Near { Near { ring: hip::host_alloc(NEAR * VT * NEAR_BYTES, true) as usize, big: hip::host_alloc(chunk * NEAR_BYTES, true) as usize, text: hip::host_alloc(chunk * 4, true) as usize, told: hip::host_alloc(4096, true) as usize, ..Near::default() } } }
 impl Engine {
     fn share_test(&self) -> Result<String, String> { Err("this model has no kernels that read experts from RAM".into()) }
     /// The word of the token at position `i` of the sequence, or of `more` behind it.
@@ -202,7 +208,7 @@ impl Engine {
     fn window(&self, layer: usize) -> Ptr { self.state[0] + (layer * WINDOW) as Ptr }
     fn pairs_of(&self, source: usize) -> Ptr { self.state[0] + (LAYERS * WINDOW + source * PAIRS) as Ptr }
     /// Where a pass leaves what a guesser wants to see of the model.
-    fn for_draft(&self) -> Ptr { self.sc.xa }
+    fn for_draft(&self) -> Ptr { self.sc.tap }
     /// Gives the last half layer's result to the streams, and leaves the next one's input in sc.xa. `how`: see WideArgs.
     fn half(&self, how: i32, n: usize, h: &Half) {
         let (s, sc, tn) = (self.main, &self.sc, n as u32);
@@ -229,6 +235,7 @@ impl Engine {
                 how = 2;
             }
             self.half(how, n, &blk.attn);
+            if m.draft.is_some() && b >= BLOCKS - GUESS_LAYERS { s.launch(k.g_tap, (tn, 1), 256, &TapArgs { st: sc.st, y: sc.tap, at: (b + GUESS_LAYERS - BLOCKS) as i32, pad: 0 }); }
             how = 0;
             self.attention(blk, b, pos, n, &mut chosen);
             self.half(how, n, &blk.ffn);
@@ -286,8 +293,76 @@ impl Engine {
         s.launch(kt.d_outa[i], (groups(blk.outa.n, 4), 1), 128, &MulArgs { w: blk.outa.w, x: sc.o, y: sc.oa, n: blk.outa.n as i32, stride: blk.outa.n as i32 });
         self.gemv(&blk.outb, sc.oa, sc.u, n);
     }
-    fn draft(&mut self, _: u32, _: usize) -> (Ptr, Vec<(u32, f32)>) { unreachable!() }
-    fn draft_catch_up(&mut self, _: u32) {}
+    /// What the guesser's layers keep of `n` tokens from position `pos` on, whose traces lie in sc.tap: a key each, for its windows.
+    fn guesser_keys(&self, d: &Draft, n: usize, pos: usize) {
+        let (k, kt, s, sc) = (self.k, self.kt, self.main, &self.sc);
+        for o in (0..n).step_by(VT) {
+            let c = VT.min(n - o);
+            s.launch(kt.g_main[c - 1], (groups(H, 4), 1), 480, &MulArgs { w: d.main, x: sc.tap + (o * GUESS_LAYERS * H * 4) as Ptr, y: sc.near, n: H as i32, stride: H as i32 });
+            s.launch(k.g_norm, (c as u32, 1), 256, &GNormArgs { x: sc.near, w: d.main_norm, y: sc.near });
+            for (i, b) in d.blocks.iter().enumerate() {
+                s.launch(kt.d_in[c - 1], (groups(HD, 4), 1), 160, &InArgs { a: Part::default(), b: b.first[1], x: sc.near, y: sc.y, stride: (QR + HD) as i32, pad: 0 });
+                s.launch(k.d_prep, (c as u32, 1), 256, &PrepArgs { y: sc.y, qn: b.qn, kn: b.kn, turns: self.m.turns[0], qr: 0, win: self.window(BLOCKS + i), pairs: 0, pos: (pos + o) as i32, stride: (QR + HD) as i32, ring: WRING as i32 - 1, pring: 0 });
+            }
+        }
+    }
+    /// Before a pass with guesses from the text: the guesser still has to see the tokens of the last pass.
+    fn draft_catch_up(&mut self, _: u32) {
+        let m = self.m.clone();
+        if let (Some(d), n @ 1..) = (&m.draft, self.last_n) { self.guesser_keys(d, n, self.tokens.len() - n); }
+    }
+    /// Guesses the tokens after `input`, all in one go, and keeps as many as are likely enough to be right together.
+    /// Returns where the pass finds [input, guesses], and the guesses with the guesser's own confidence.
+    fn draft(&mut self, input: u32, most: usize) -> (Ptr, Vec<(u32, f32)>) {
+        let m = self.m.clone();
+        let d = m.draft.as_ref().unwrap();
+        self.draft_catch_up(input);
+        let (k, kt, s, sc) = (self.k, self.kt, self.main, &self.sc);
+        let (pos, tn, gid) = (self.tokens.len(), GT as u32, sc.token + 64);
+        s.launch(k.d_token, (1, 1), 1, &TokenA { token: gid, v: input });
+        unsafe { for i in 0..GT { *self.h_ids.add(i) = if i == 0 { input } else { crate::tok::deepseek::SYSTEM }; } } // what stands for a word to be guessed
+        s.launch(k.d_embed, (tn, 1), 160, &EmbedArgs { table: m.embed_dev, ids: p(self.h_ids), u: sc.u });
+        for (i, b) in d.blocks.iter().enumerate() {
+            self.half((i == 0) as i32, GT, &b.attn);
+            let (stride, win) = ((QR + HD) as i32, self.window(BLOCKS + i));
+            let [first, key] = b.first;
+            s.launch(kt.d_in[GT - 1], (groups(QR, 4) + groups(HD, 4), 1), 160, &InArgs { a: first, b: key, x: sc.xa, y: sc.y, stride, pad: 0 });
+            s.launch(k.d_prep, (tn, 1), 256, &PrepArgs { y: sc.y, qn: b.qn, kn: b.kn, turns: m.turns[0], qr: sc.qr, win, pairs: 0, pos: pos as i32, stride, ring: WRING as i32 - 1, pring: 0 });
+            s.launch(k.g_qb, (groups(64 * HD, 16), 1), 160, &MulArgs { w: b.query, x: sc.qr, y: sc.q, n: (64 * HD) as i32, stride: (64 * HD) as i32 });
+            s.launch(k.g_attn, (16, tn), 128, &AttnArgs { q: sc.q, win, end: 0, list: 0, blocks: 0, sink: b.sinks, turns: m.turns[0], o: sc.o, src: -1, pos: pos as i32, n0: pos as i32 - WINDOW_KEYS as i32, div: 1, stride: (64 * HD) as i32, ring: WRING as i32 - 1 });
+            s.launch(k.g_outa, (groups(8192, 4), 1), 128, &MulArgs { w: b.outa, x: sc.o, y: sc.oa, n: 8192, stride: 8192 });
+            s.launch(k.g_outb, (groups(H, 4), 1), 256, &MulArgs { w: b.outb, x: sc.oa, y: sc.u, n: H as i32, stride: H as i32 });
+            self.half(0, GT, &b.ffn);
+            s.launch(k.g_gates, ((GE / 4 + XM / 2) as u32, 1), 160, &GateArgs { gate: b.gate, w: b.shared[0], x: sc.xa, logits: sc.logits, mid: sc.mid });
+            s.launch(k.g_route, (tn, 1), 32, &GRouteArgs { logits: sc.logits, bias: b.bias, table: b.table, route: sc.route, told: (self.near.told + i * GT * GX * 4) as Ptr });
+            let f = GFfnArgs { arena: d.experts, route: sc.route, x: sc.xa, y: sc.y1, w: b.shared[1], mid: sc.mid, u: sc.u };
+            let all = GT * GX;
+            s.launch(k.g_ffn1, ((all * XM / 2) as u32, 1), 32, &f);
+            s.launch(k.g_meet, (all as u32, 1), 256, &GFfnArgs { x: sc.y1, y: sc.nkv, ..f });
+            s.launch(k.g_ffn2, (((1 + all) * H / 16) as u32, 1), 288, &GFfnArgs { x: sc.nkv, y: sc.part, ..f });
+            s.launch(k.g_merge, (tn, 1), 256, &GFfnArgs { x: sc.part, ..f });
+        }
+        self.half(0, GT, &Half { func: 0, scale: 0, base: 0, norm: d.norm });
+        self.gemv(&m.head, sc.xa, sc.vocab, GT);
+        for i in 0..most {
+            let host = self.guess_at(i);
+            unsafe { (*(host as *const AtomicU32)).store(u32::MAX, Release); }
+            let a = MarkovArgs { logits: sc.vocab + (i * LOGITS * 4) as Ptr, w2: d.w2, w1: d.w1, conf: d.conf, x: sc.xr + (i * H * 4) as Ptr, token: gid + (i * 4) as Ptr, part: sc.red, host: p(host) };
+            s.launch(k.g_markov, (groups(VOCAB, MROWS), 1), 256, &a);
+            s.launch(k.g_best, (1, 1), 256, &a);
+        }
+        self.flush();
+        let (mut out, mut all, mut on) = (vec![], 1.0, true);
+        for i in 0..most {
+            let host = unsafe { &*(self.guess_at(i) as *const [AtomicU32; 3]) };
+            spin(|| host[0].load(Acquire) != u32::MAX);
+            let (token, sure) = (host[0].load(Acquire), 1.0 / (1.0 + (-f32::from_bits(host[2].load(Acquire))).exp()));
+            all *= self.trust[i][bin(sure)];
+            on &= i == 0 || all >= self.opt.bar;
+            if on { out.push((token, sure)); }
+        }
+        (gid, out)
+    }
     fn prompt_pairs(&mut self, _: &[u32], _: usize, _: usize) {}
     fn profile_decode(&mut self) { println!("no timings of single kernels for this model"); }
     pub fn profile_prefill(&mut self) {}
@@ -351,7 +426,14 @@ impl Engine {
                 self.look(blk, b, pos, o, n, full.saturating_sub(o).min(n));
             }
             self.rings(b, blk, pos + t, false);
-            self.flush();
+            if let (Some(d), Some(i)) = (&m.draft, (b + GUESS_LAYERS).checked_sub(BLOCKS)) {
+                // the guesser looks at the last 128 positions
+                let lo = whole(BLOCKS - 2).max(t.saturating_sub(WINDOW_KEYS));
+                if lo < t {
+                    s.launch(k.g_tap, ((t - lo) as u32, 1), 256, &TapArgs { st: self.sc.st + (lo * 4 * H * 4) as Ptr, y: self.sc.tap, at: i as i32, pad: 0 });
+                    if b + 1 == BLOCKS { self.guesser_keys(d, t - lo, pos + lo); }
+                }
+            }            self.flush();
             how = 0;
             if full >= t { break; }
             let n = t - full;

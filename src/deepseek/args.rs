@@ -28,7 +28,22 @@ args! {
     ExpertArgs { groups: Ptr, tasks: Ptr, x: Ptr, inter: Ptr, part: Ptr, kind: i32, pad: i32 }
     PMergeArgs { wts: Ptr, on: Ptr, part: Ptr, cpu: Ptr, u: Ptr }
     MergeArgs { route: Ptr, part: Ptr, flag: Ptr, cpu: Ptr, u: Ptr, seq: u32, pad: u32 }
+    // the guesser: deepguess.h
+    TapArgs { st: Ptr, y: Ptr, at: i32, pad: i32 }
+    GNormArgs { x: Ptr, w: Ptr, y: Ptr }
+    GRouteArgs { logits: Ptr, bias: Ptr, table: Ptr, route: Ptr, told: Ptr }
+    GFfnArgs { arena: Ptr, route: Ptr, x: Ptr, y: Ptr, w: Ptr, mid: Ptr, u: Ptr }
+    MarkovArgs { logits: Ptr, w2: Ptr, w1: Ptr, conf: Ptr, x: Ptr, token: Ptr, part: Ptr, host: Ptr }
 }
+/// The guesser: layers, tokens it guesses at once, experts per token, experts per layer, bytes of one and of a token's route.
+pub const GUESS_LAYERS: usize = 3;
+pub const GT: usize = 5;
+pub const GX: usize = 3;
+pub const GE: usize = 128;
+pub const GSLOT: usize = 5120 * 2304 / 32 * 17 * 3;
+pub const GROUTE: usize = GX * 12;
+/// Scores that one group of g_markov looks at.
+pub const MROWS: usize = 1024;
 /// Bytes of the search's query per token, of a token's route, and of its letter to the CPU.
 pub const FIND_Q: usize = 32 * 32 * 4 + 32 * 4 * 4 + 32 * 4 + 32 * 4;
 pub const ROUTE: usize = 4 + 6 * 12;

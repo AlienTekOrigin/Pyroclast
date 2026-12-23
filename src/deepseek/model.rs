@@ -1,7 +1,6 @@
 // Loading DeepSeek V4.1 Flash: the dense weights to VRAM, its 15360 experts to RAM as the file has them, the words to page-locked RAM.
 // The table of word groups (103 GiB) stays on the SSD, and so do the rarest experts on a PC that cannot hold them all.
 use super::args::Part;
-pub use super::experts as maths;
 use super::experts::{Kind, E, M, N};
 use super::table::Table;
 use crate::gguf::{self, Aligned, Gguf};

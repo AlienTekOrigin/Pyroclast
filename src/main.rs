@@ -407,6 +407,17 @@ fn with_picture(a: &Args, e: &mut dyn run::Engine, tk: &tok::Tokenizer, ids: &mu
     Ok(())
 }
 
+/// The logits of DeepSeek's plain f64 calculation, in the same form as `logits`.
+fn plain(a: &Args) -> Result<(), String> {
+    let f = a.str("ids").ok_or("--ids FILE is needed")?;
+    let ids: Vec<u32> = std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?.split([',', '\n', '\r', ' ']).filter(|x| !x.is_empty()).map(|x| x.parse().map_err(|_| format!("bad id {x}"))).collect::<Result<_, _>>()?;
+    let out = a.str("out").ok_or("--out FILE is needed")?;
+    let mut g = gguf::Gguf::open(&model_dir(a)?)?;
+    if let Some(p) = gguf::table_near(&g.dir) { other_table(&mut g, &p.to_string_lossy())?; }
+    let rows = deepseek::whole::run(&g, &ids, a.num("layers", 40)?)?;
+    std::fs::write(out, rows.concat().iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).map_err(|e| format!("{out}: {e}"))
+}
+
 fn logits(a: &Args) -> Result<(), String> {
     let f = a.str("ids").ok_or("--ids FILE is needed")?;
     let mut ids: Vec<u32> = std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?.split([',', '\n', '\r', ' ']).filter(|x| !x.is_empty()).map(|x| x.parse().map_err(|_| format!("bad id {x}"))).collect::<Result<_, _>>()?;
@@ -642,6 +653,7 @@ fn main() {
         Some("see") => eyes_file(&a).ok_or("no picture reader found: use --eyes FILE".to_string()).and_then(|f| picture::see(&f, a.pos.get(1).ok_or("see needs a file")?, a.str("out"), gpu_wanted(&a)?)),
         Some("bench") => bench(&a),
         Some("logits") => logits(&a),
+        Some("plain") => plain(&a),
         Some("check") => check(&a),
         Some("same") => same(&a),
         Some("tune") => tune(&a),

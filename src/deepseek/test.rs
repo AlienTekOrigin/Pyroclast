@@ -6,7 +6,7 @@ use super::raw;
 use crate::gguf::{bf16_to_f32, f16_to_f32, f32_to_f16, IQ1_M, IQ2_XS, IQ2_XXS, Q5_K};
 use crate::hip::{self, Module, Ptr, Stream};
 use crate::qwen4::{iq, kq};
-use rayon_free::each;
+pub use rayon_free::each;
 use std::time::Instant;
 
 /// Rows of work on all cores, without a library.
@@ -73,7 +73,7 @@ fn five(l: &mut Lab, n: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
     (m, w)
 }
 /// Rows of w times x.
-fn times(w: &[f32], x: &[f64]) -> Vec<f64> { let k = x.len(); each(w.len() / k, |r| w[r * k..(r + 1) * k].iter().zip(x).map(|(w, x)| *w as f64 * x).sum()) }
+pub fn times(w: &[f32], x: &[f64]) -> Vec<f64> { let k = x.len(); each(w.len() / k, |r| w[r * k..(r + 1) * k].iter().zip(x).map(|(w, x)| *w as f64 * x).sum()) }
 
 fn streams(l: &mut Lab) {
     println!("The four streams");

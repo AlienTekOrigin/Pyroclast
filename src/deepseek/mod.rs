@@ -9,6 +9,7 @@ pub mod plain;
 pub mod raw;
 pub mod table;
 pub mod test;
+pub mod whole;
 pub mod engine {
     include!("../engine.rs");
     include!("graph.rs");

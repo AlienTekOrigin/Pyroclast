@@ -420,10 +420,15 @@ impl Engine {
                 let slots = |c: usize, ctx: usize| (arena_len.saturating_sub(sc.size(c) + kv_vram(ctx.min(opt.ctx).div_ceil(KV_POS))) / size).saturating_sub(LOOSE).min(MOE * EXPERTS);
                 let alone_at = |c: usize| crate::store::alone(m.all(), size, ram.saturating_sub(rest(c, opt.checkpoints, opt.park)));
                 let sizes = |least: usize| std::iter::successors(Some(opt.chunk), |c| Some(c / 2)).take_while(move |&c| c >= least);
-                let wishes = if opt.ssd == Some(true) { &WISHES[..1] } else { &WISHES[..] };
+                // Try the context the user asked for first; WISHES only goes up to 65536.
+                // In SSD mode this trades some VRAM-only expert slots for the bigger KV.
+                let mut want: Vec<(usize, usize)> = Vec::with_capacity(WISHES.len() + 1);
+                if opt.ctx > WISHES[0].0 { want.push((opt.ctx.min(1 << 19), WISHES[0].1)); }
+                want.extend_from_slice(if opt.ssd == Some(true) { &WISHES[..1] } else { &WISHES[..] });
+                let wishes: &[(usize, usize)] = &want;
                 let fits = wishes.iter().find_map(|&(ctx, least)| sizes(least).find(|&c| alone_at(c) <= slots(c, ctx)));
                 // otherwise the rarest experts stay on the SSD
-                let ssd = || if opt.ssd == Some(false) { None } else { WISHES.iter().find_map(|&(ctx, least)| sizes(least).filter(|&c| c <= 4 * SUB).find_map(|c| {
+                let ssd = || if opt.ssd == Some(false) { None } else { wishes.iter().find_map(|&(ctx, least)| sizes(least).filter(|&c| c <= 4 * SUB).find_map(|c| {
                     let (vram, places) = (slots(c, ctx), ram.saturating_sub(rest(c, opt.checkpoints, opt.park)) / size / 64 * 64);
                     let held = vram + places.saturating_sub(crate::store::SPARE);
                     (places > crate::store::SPARE + EXPERTS && held as f64 >= HELD * m.all() as f64).then_some((c, vram, held.min(m.all())))

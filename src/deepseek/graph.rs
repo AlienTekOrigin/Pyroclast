@@ -113,11 +113,12 @@ struct Near {
     soon: Vec<(Words, Arc<Fetched>)>,  // tokens that may come
     now: Vec<u32>,                     // the tokens of the next pass
     big: usize,                        // page-locked: the rows of a prompt chunk, first those of the first layer for all tokens
+    text: usize,                       // page-locked: whether a token of the chunk is text and not part of a picture
     more: Option<usize>,               // how many tokens follow the chunk before the state must be complete; None: every layer sees every token
     after: usize,                      // how many tokens of the chunk the layer after the present one sees
     holes: bool,                       // the last layers have not seen the newest tokens
 }
-impl Near { fn new(_: &Model, chunk: usize) -> Near { Near { ring: hip::host_alloc(NEAR * VT * NEAR_BYTES, true) as usize, big: hip::host_alloc(chunk * NEAR_BYTES, true) as usize, ..Near::default() } } }
+impl Near { fn new(_: &Model, chunk: usize) -> Near { Near { ring: hip::host_alloc(NEAR * VT * NEAR_BYTES, true) as usize, big: hip::host_alloc(chunk * NEAR_BYTES, true) as usize, text: hip::host_alloc(chunk * 4, true) as usize, ..Near::default() } } }
 impl Engine {
     fn share_test(&self) -> Result<String, String> { Err("this model has no kernels that read experts from RAM".into()) }
     /// The word of the token at position `i` of the sequence, or of `more` behind it.
@@ -304,6 +305,18 @@ impl Engine {
         s.launch(self.k.p_wide, ((H / 256) as u32, groups(n, 16)), 256, &WideArgs { st: sc.st + (o * 4 * H * 4) as Ptr, u: sc.u + (o * H * 4) as Ptr, mix, func: h.func, x: sc.xr, part: sc.sums, how, t: n as i32 });
         s.launch(fin, (n as u32, 1), 256, &FinArgs { part: sc.sums, scale: h.scale, base: h.base, mix, x: sc.xr, norm: h.norm, y });
     }
+    /// Puts what the picture reader saw where the words of the pictures' tokens would be, in a chunk from `pos` on. Returns which tokens are text,
+    /// or 0 if all are: pictures take nothing from the word table, and choose their experts with a bias of their own.
+    fn place_pictures(&self, ids: &[u32], pos: usize) -> Ptr {
+        if !ids.iter().any(|t| t >> 31 == 1) { return 0; }
+        for (i, t) in ids.iter().enumerate() { unsafe { *(self.near.text as *mut u32).add(i) = (t >> 31 == 0) as u32 }; }
+        for (at, p) in &self.pictures {
+            let (from, to) = (pos.max(*at), (pos + ids.len()).min(at + p.tokens()));
+            if from < to { self.main.copy_h2d(self.sc.u + ((from - pos) * H * 4) as Ptr, p.seen().expect("read before the prompt")[(from - at) * H..].as_ptr() as _, (to - from) * H * 4); }
+        }
+        self.main.sync();
+        self.near.text as Ptr
+    }
     /// Reads a chunk. A layer from 21 on hands on nothing but the keys of its window, 128 positions; so all that the tokens after a chunk need
     /// of the last layers is a short piece of its end, the shorter the later the layer. The rest is not computed: nobody would ever see it.
     fn chunk(&mut self, ids: &[u32]) {
@@ -316,6 +329,7 @@ impl Engine {
         let rows = self.near_chunk(ids);
         for (i, &id) in ids.iter().enumerate() { unsafe { *self.h_ids.add(i) = word(id) }; }
         s.launch(k.d_embed, (t as u32, 1), 160, &EmbedArgs { table: m.embed_dev, ids: p(self.h_ids), u: self.sc.u });
+        let text = self.place_pictures(ids, pos);
         self.flush();
         let mut how = 1;
         for (b, blk) in m.blocks.iter().enumerate() {
@@ -329,7 +343,7 @@ impl Engine {
                 if let Some(((w, gate), at)) = near {
                     s.launch(k.p_near, (n as u32, 1), 192, &NearArgs { rows: at + (o * NEAR_BYTES / 2) as Ptr, y: sc.near });
                     self.gemm(k.p_mul_k, w.w, (w.k, w.n), sc.near, sc.nkv, n, w.n);
-                    s.launch(k.d_engram, (n as u32, 1), 256, &EngramArgs { st: sc.st + (o * 4 * H * 4) as Ptr, u: sc.u + (o * H * 4) as Ptr, mix: sc.mix + (o * 24 * 4) as Ptr, kv: sc.nkv, gate, on: 0, how, pad: 0 });
+                    s.launch(k.d_engram, (n as u32, 1), 256, &EngramArgs { st: sc.st + (o * 4 * H * 4) as Ptr, u: sc.u + (o * H * 4) as Ptr, mix: sc.mix + (o * 24 * 4) as Ptr, kv: sc.nkv, gate, on: if text == 0 { 0 } else { text + (o * 4) as Ptr }, how, pad: 0 });
                     how = 2;
                 }
                 self.half_many(how, o, n, &blk.attn, k.p_fin, sc.xs);
@@ -345,8 +359,12 @@ impl Engine {
             self.stamp("streams");
             let sc = &self.sc;
             self.gemm(k.p_mul_b, blk.gate, (H, EXPERTS), sc.lat, sc.logits, n, EXPERTS);
-            s.launch(k.p_route, (n as u32, 1), 32, &PRouteArgs { logits: sc.logits, bias: blk.bias, ids: p(self.h_route), wts: p(self.h_wts) });
-            self.lat_to_ram(n);
+            let mut o = 0;
+            for run in ids[full..].chunk_by(|a, b| a >> 31 == b >> 31) {
+                let (bias, at) = (if run[0] >> 31 == 1 { blk.bias_pictures } else { blk.bias }, (o * KX * 4) as Ptr);
+                s.launch(k.p_route, (run.len() as u32, 1), 32, &PRouteArgs { logits: sc.logits + (o * EXPERTS * 4) as Ptr, bias, ids: p(self.h_route) + at, wts: p(self.h_wts) + at });
+                o += run.len();
+            }            self.lat_to_ram(n);
             self.stamp("router, route");
             let seq = self.signal();
             self.flush();

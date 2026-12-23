@@ -1034,3 +1034,6 @@ KERNEL WG(256) void p_merge(PMergeArgs a) {
 #pragma unroll
     for (int i = 0; i < PARTS; ++i) a.u[(i64)t * H + i * 256 + l] += v[i];
 }
+
+// ================================================================ picture reader
+#include "deepeyes.h"

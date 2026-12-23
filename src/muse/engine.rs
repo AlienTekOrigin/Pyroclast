@@ -372,7 +372,7 @@ impl Engine {
         for from in (0..n).step_by(batch) {
             let t = (n - from).min(batch);
             let a = Attn { y: a.y + (from * QKGV * 4) as Ptr, q: a.q + (from * ATT * 4) as Ptr, x: a.x + (from * ATT * 2) as Ptr, pos: a.pos + from as i32, t: t as i32, ..*a };
-            if self.win > 0 && full(layer) {
+            if self.win > 0 && full(layer) && self.first > 0 {
                 let sa = AttnS { a, old, first_pos: (self.first * KV_POS) as u32, pad: 0 };
                 if prompt { self.main.launch(self.k.p_attn_s, ((HEADS / 8 * parts) as u32, groups(t, 4)), 128, &sa); } else { self.main.launch(self.k.a_flash_s, ((HEADS / 8 * parts) as u32, t as u32), 64, &sa); }
             } else if prompt { self.main.launch(self.k.p_attn, ((HEADS / 8 * parts) as u32, groups(t, 4)), 128, &a); } else { self.main.launch(self.k.a_flash, ((HEADS / 8 * parts) as u32, t as u32), 64, &a); }

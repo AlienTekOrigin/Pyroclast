@@ -388,7 +388,8 @@ impl Engine {
             for t in 0..VT { main.copy_h2d(sc.vocab + (t * LOGITS * 4) as Ptr, none.as_ptr() as _, LOGITS * 4); main.sync(); }
         }
         let states = if hip::mem_info().1.min(opt.card) < ROOMY { FEW_STATES } else { RING };
-        let state: [Ptr; RING] = std::array::from_fn(|i| if i < states { v.get(STATE) } else { 0 });
+        let one = if ONE_STATE { v.get(STATE) } else { 0 };
+        let state: [Ptr; RING] = std::array::from_fn(|i| if ONE_STATE { one } else if i < states { v.get(STATE) } else { 0 });
         for &s in &state[..states] { main.zero(s, STATE); }
         let table = v.get(ALL * 4);
         main.sync();
@@ -1393,11 +1394,15 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
                     }
                     pool.run(nu * per, &|j| unsafe {
                         let (o, q) = (&of[j / per], j % per);
-                        for &e in &o.1[..o.2] { maths::layer1(m.weights(o.0), lat[cold[e].2].as_ptr(), q * XM / per, (q + 1) * XM / per, (ip as *mut f32).add(e * XM)); }
+                        let (mut x, mut y) = ([std::ptr::null(); VT], [std::ptr::null_mut(); VT]);
+                        for (i, &e) in o.1[..o.2].iter().enumerate() { (x[i], y[i]) = (lat[cold[e].2].as_ptr(), (ip as *mut f32).add(e * XM)); }
+                        maths::first(m.weights(o.0), &x[..o.2], q * XM / per, (q + 1) * XM / per, &y[..o.2]);
                     });
                     pool.run(nu * pieces, &|j| unsafe {
                         let (o, q) = (&of[j / pieces], j % pieces);
-                        for &e in &o.1[..o.2] { maths::layer2(m.weights(o.0), (ip as *const f32).add(e * XM), q, (pp as *mut f32).add(e * XO)); }
+                        let (mut x, mut y) = ([std::ptr::null(); VT], [std::ptr::null_mut(); VT]);
+                        for (i, &e) in o.1[..o.2].iter().enumerate() { (x[i], y[i]) = ((ip as *const f32).add(e * XM), (pp as *mut f32).add(e * XO)); }
+                        maths::second(m.weights(o.0), &x[..o.2], q, &y[..o.2]);
                     });
                     }
                     for t in 0..batch {

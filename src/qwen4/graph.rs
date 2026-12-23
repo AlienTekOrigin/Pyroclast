@@ -51,6 +51,7 @@ const SHORT: usize = 32768; // the draft head only proposes the most common toke
 const RING: usize = VT + 1; // recurrent states: one before and one after every token of a pass; kernels know this number too
 const FEW_STATES: usize = 5; // on cards under ROOMY: four tokens per pass, for 130 MB more of experts and context
 const ROOMY: usize = 22 << 30;
+const ONE_STATE: bool = false;
 const GDNS: usize = BLOCKS - ATTN;
 const PREP: usize = 4160; // floats per token from p_gdn_prep; kernels know this number too
 const BLOCK: usize = 200704 * 2; // bytes per 16 tokens from p_gdn_blocks; kernels know this number too

@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub enum Kind { Nemo, Qwen, Muse }
 impl Kind {
     pub fn of(g: &Gguf) -> Option<Kind> { match g.meta.get("clip.projector_type").or(g.meta.get("clip.vision.projector_type")) { Some(gguf::Value::Str(s)) if s == b"pixtral" => Some(Kind::Nemo), Some(gguf::Value::Str(s)) if s == b"qwen3vl_merger" => Some(Kind::Qwen), Some(gguf::Value::Str(s)) if s == b"muse-glimmer-1.5" => Some(Kind::Muse), _ => None } }
-    pub fn for_model(f: crate::tok::Family) -> Kind { match f { crate::tok::Family::Tekken => Kind::Nemo, crate::tok::Family::Qwen => Kind::Qwen, crate::tok::Family::Muse => Kind::Muse } }
+    pub fn for_model(f: crate::tok::Family) -> Kind { match f { crate::tok::Family::Tekken => Kind::Nemo, crate::tok::Family::Qwen => Kind::Qwen, crate::tok::Family::Muse => Kind::Muse, crate::tok::Family::DeepSeek => Kind::Qwen /* no pictures yet */ } }
 }
 /// A model's picture reader. Each stays in page-locked RAM and borrows VRAM only while it reads.
 pub trait Reader: Sized {

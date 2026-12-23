@@ -173,7 +173,7 @@ pub fn table_near(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Files that lie beside a model without being part of it: draft models and picture readers.
-pub fn is_draft(name: &str) -> bool { let n = name.to_lowercase(); n.starts_with("mtp") || n.starts_with("dflash") || n.ends_with("-dflash.gguf") }
+pub fn is_draft(name: &str) -> bool { let n = name.to_lowercase(); n.starts_with("mtp") || n.starts_with("dspark") || n.starts_with("dflash") || n.ends_with("-dflash.gguf") }
 pub fn is_companion(name: &str) -> bool { is_draft(name) || name.to_lowercase().contains("mmproj") }
 fn name_of(p: &Path) -> String { p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() }
 

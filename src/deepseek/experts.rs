@@ -61,6 +61,11 @@ pub unsafe fn layer2(e: E, mid: &[*const f32], q: usize, out: &[*mut f32]) {
     if let ([m], [o]) = (mid, out) { raw::rows(e.kind.down, down, M, r0, r1, *m, o.add(r0)); }
     else { raw::gemm(e.kind.down, down, M, r0, r1, mid, &out.iter().map(|o| o.add(r0)).collect::<Vec<_>>()); }
 }
+/// The names the engine has for them: tokens that share an expert are calculated together.
+pub use layer1 as first;
+pub use layer2 as second;
+/// Microseconds a thread pool needs for one expert from RAM, and for one token of one expert (32 tokens: 1450).
+pub const COST: (f64, f64) = (125.0, 45.0);
 /// One whole expert for up to 32 inputs.
 pub unsafe fn expert(e: E, x: &[*const f32], out: &[*mut f32], tmp: &mut Vec<f32>) {
     tmp.resize(x.len() * M, 0.0);

@@ -38,6 +38,7 @@ const VT: usize = 8; // most tokens in one decode pass: one real token and the g
 const DRAFTS: usize = 3; // guesses in a row from the draft head; text that was seen before may fill the whole pass
 const RING: usize = 9; // recurrent states: one before and one after every token of a pass; kernels know this number too
 const FEW_STATES: usize = RING; // the same on every card
+const ONE_STATE: bool = false;
 const ROOMY: usize = 0;
 const CONV: usize = 16896 * 3 * 4;
 const SSM: usize = 24 * 64 * 128 * 4;

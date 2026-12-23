@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 fn model(sh: &Shared) -> (&str, &'static str) {
     (&sh.name, KINDS[sh.kind.load(SeqCst)].1)
 }
-const KINDS: [(Family, &str); 3] = [(Family::Tekken, "nemochonk"), (Family::Qwen, "qwen4"), (Family::Muse, "muse")];
+const KINDS: [(Family, &str); 4] = [(Family::Tekken, "nemochonk"), (Family::Qwen, "qwen4"), (Family::Muse, "muse"), (Family::DeepSeek, "deepseek")];
 fn kind(f: Family) -> usize { KINDS.iter().position(|k| k.0 == f).unwrap() }
 const MAX_BODY: usize = 256 << 20;
 const MAX_CONNECTIONS: usize = 64;
@@ -123,6 +123,7 @@ impl Server {
             let mut a = match tk.family {
                 Family::Qwen => Answer::qwen(&job.start, job.stops, job.one_call, job.tools, job.schemas, job.ids.last() == Some(&tk.c.think)),
                 Family::Muse => Answer::muse(&job.start, job.stops, job.one_call, job.tools, job.schemas, crate::muse::chat::within(&job.ids)),
+                Family::DeepSeek => Answer::deepseek(&job.start, job.stops, job.one_call, job.tools, job.schemas, job.ids.last() == Some(&tk.c.think)),
                 Family::Tekken => Answer::new(&job.start, job.stops, job.one_call, job.tools),
             };
             let (mut n, mut over, mut first) = (0usize, false, Instant::now());
@@ -338,9 +339,9 @@ fn plan(b: &J, tk: &Arc<Tokenizer>, ctx: usize, sh: &Shared) -> Result<Plan, (&'
     };
     let fresh = now().to_bits() ^ 0x5DEE_CE66_D1CE_4E5B;
     // what the makers of the model recommend
-    let (temp, min_p, top_k) = match tk.family { Family::Qwen => (1.0, 0.0, 20.0), Family::Muse => (1.0, 0.0, 64.0), Family::Tekken => (0.7, 0.005, 0.0) };
+    let (temp, top_p, min_p, top_k) = match tk.family { Family::Qwen => (1.0, 0.95, 0.0, 20.0), Family::Muse => (1.0, 0.95, 0.0, 64.0), Family::DeepSeek => (1.0, 1.0, 0.0, 0.0), Family::Tekken => (0.7, 0.95, 0.005, 0.0) };
     let sp = Sampling {
-        temp: number(b, "temperature", temp, 0.0, 10.0).map_err(bad)? as f32, top_p: number(b, "top_p", 0.95, 0.0, 1.0).map_err(bad)?.max(1e-6) as f32,
+        temp: number(b, "temperature", temp, 0.0, 10.0).map_err(bad)? as f32, top_p: number(b, "top_p", top_p, 0.0, 1.0).map_err(bad)?.max(1e-6) as f32,
         min_p: number(b, "min_p", min_p, 0.0, 1.0).map_err(bad)? as f32, top_k: number(b, "top_k", top_k, -1.0, 1e9).map_err(bad)?.max(0.0) as i32,
         seed: b.get("seed").and_then(|s| s.num()).map_or(fresh, |s| s as i64 as u64), penalty,
     };

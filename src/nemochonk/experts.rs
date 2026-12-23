@@ -31,6 +31,9 @@ pub const COST: (f64, f64) = (35.0, 1.6);
 pub const TIMED: (f64, f64) = (38.2, 133.0);
 /// Piece `q` of the second layer: rows q * 128 .. + 128. Reads only the columns whose input is not zero.
 pub unsafe fn layer2(e: *const u8, inter: *const f32, q: usize, out: *mut f32) { if wide() { avx512::layer2(e, inter, q, out) } else { avx2::layer2(e, inter, q, out) } }
+/// The same for the tokens that share an expert while writing, one after the other.
+pub unsafe fn first(e: *const u8, x: &[*const f32], r0: usize, r1: usize, mid: &[*mut f32]) { for (x, m) in x.iter().zip(mid) { layer1(e, *x, r0, r1, *m); } }
+pub unsafe fn second(e: *const u8, mid: &[*const f32], q: usize, out: &[*mut f32]) { for (m, o) in mid.iter().zip(out) { layer2(e, *m, q, *o); } }
 /// Brings W2 from the order of the file (rows of blocks: one scale, then 16 bytes for 32 columns) into the one above.
 /// Only the pieces `qs`; `src` begins with the first of them, `dst` is all of W2.
 pub unsafe fn pack2(src: *const u8, dst: *mut u8, qs: std::ops::Range<usize>) {

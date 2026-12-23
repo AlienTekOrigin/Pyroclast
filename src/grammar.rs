@@ -719,24 +719,25 @@ impl Words {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Phase { /// nothing written yet
-    Open, Thinking, Json, /// a tool call instead of an answer
+    Open, Thinking, Json, Text, /// Json is schema-constrained, Text is free-form
     Call, /// Muse: who the message is for, and between two messages
     Head, Next }
 /// What the answer may look like: thoughts first if it likes, then JSON (or a tool call, if there are tools).
 pub struct Rules { m: Machine, at: u32, phase: Phase, tools: bool, words: Arc<Words>, /// Muse: what stands in the head so far, and what may stand there
-    head: Vec<u8>, heads: Vec<Vec<u8>>, called: bool, pub redrawn: usize }
+    head: Vec<u8>, heads: Vec<Vec<u8>>, called: bool, pub redrawn: usize,
+    thinking_budget: Option<usize>, thought: usize, free_text: bool }
 impl Rules {
     /// `schema`: None for any JSON object. `think`: whether the answer may begin with thoughts.
     pub fn new(schema: Option<&J>, words: Arc<Words>, think: bool, tools: bool) -> Result<Rules, String> {
         let m = machine(schema)?;
-        Ok(Rules { at: m.start, m, phase: if think { Phase::Open } else { Phase::Json }, tools, words, head: vec![], heads: vec![], called: false, redrawn: 0 })
+        Ok(Rules { at: m.start, m, phase: if think { Phase::Open } else { Phase::Json }, tools, words, head: vec![], heads: vec![], called: false, redrawn: 0, thinking_budget: None, thought: 0, free_text: false })
     }
     /// For Muse Glimmer: thoughts, comments and calls of `tools` as it likes, but what it says to the user has to be JSON. Without a
     /// `schema` it has to call a tool. `within`: the answer begins within the message to the user.
     pub fn muse(schema: Option<Option<&J>>, words: Arc<Words>, tools: &[String], within: bool) -> Result<Rules, String> {
         let m = machine(schema.flatten())?;
         let heads = ["self", "commentary"].into_iter().chain(schema.map(|_| "user")).chain(tools.iter().map(|t| t.as_str())).map(|t| format!("assistant to={t}").into_bytes()).collect();
-        Ok(Rules { at: m.start, m, phase: if within { Phase::Json } else { Phase::Head }, tools: !tools.is_empty(), words, head: b"assistant".to_vec(), heads, called: false, redrawn: 0 })
+        Ok(Rules { at: m.start, m, phase: if within { Phase::Json } else { Phase::Head }, tools: !tools.is_empty(), words, head: b"assistant".to_vec(), heads, called: false, redrawn: 0, thinking_budget: None, thought: 0, free_text: false })
     }
     fn muse_allows(&mut self, id: u32) -> bool {
         use crate::tok::muse::*;
@@ -774,26 +775,69 @@ impl Rules {
     }
     /// The answer begins in the middle of a thought.
     pub fn thinking(mut self) -> Rules { self.phase = Phase::Thinking; self }
+    /// A free-form answer with a hard cap on tokens generated while thinking.
+    pub fn text_budget(words: Arc<Words>, think: bool, tools: bool, budget: usize) -> Result<Rules, String> {
+        let mut r = Rules::new(None, words, think, tools)?;
+        r.free_text = true;
+        r.thinking_budget = Some(budget);
+        if !think { r.phase = Phase::Text; }
+        Ok(r)
+    }
+    /// Cap the thinking phase of a schema-constrained answer too.
+    pub fn with_thinking_budget(mut self, budget: usize) -> Rules { self.thinking_budget = Some(budget); self }
+    fn budget_reached(&self) -> bool { self.thinking_budget.is_some_and(|b| self.thought >= b) }
     pub fn allows(&mut self, id: u32) -> bool {
         if !self.heads.is_empty() { return self.muse_allows(id); }
+        if self.free_text { return self.text_allows(id); }
         let c = self.words.tk.c;
         match self.phase {
             Phase::Call => true,
-            Phase::Thinking => id == c.think_end || !self.words.tk.is_special(id),
+            Phase::Thinking => if self.budget_reached() { id == c.think_end } else { id == c.think_end || !self.words.tk.is_special(id) },
             _ if self.words.tk.is_special(id) => if id == c.think { self.phase == Phase::Open }
                 else if id == c.calls { self.tools && self.at == self.m.start }
                 else if id == c.eos { self.m.states[self.at as usize].end } else { false },
             _ => { let w = self.words.clone(); let b = w.tk.bytes(id); !b.is_empty() && self.m.run(self.at, b) != DEAD }
         }
     }
+    fn text_allows(&mut self, id: u32) -> bool {
+        let c = self.words.tk.c;
+        let special = self.words.tk.is_special(id);
+        match self.phase {
+            Phase::Open => id == c.think || id == c.eos || id == c.calls && self.tools || !special,
+            Phase::Thinking => if self.budget_reached() { id == c.think_end } else { id == c.think_end || id == c.eos || !special },
+            Phase::Text => id == c.eos || id == c.calls && self.tools || !special,
+            Phase::Call => true,
+            _ => false,
+        }
+    }
+    fn text_take(&mut self, id: u32) {
+        let c = self.words.tk.c;
+        match self.phase {
+            Phase::Open => {
+                if id == c.think { self.phase = Phase::Thinking; }
+                else if id == c.calls { self.phase = Phase::Call; }
+                else if !self.words.tk.is_special(id) { self.phase = Phase::Text; }
+            }
+            Phase::Thinking => {
+                if id == c.think_end { self.phase = Phase::Text; }
+                else if !self.words.tk.is_special(id) { self.thought = self.thought.saturating_add(1); }
+            }
+            Phase::Text => if id == c.calls { self.phase = Phase::Call; },
+            _ => {}
+        }
+    }
     /// Takes in a token that is allowed.
     pub fn take(&mut self, id: u32) {
         if !self.heads.is_empty() { return self.muse_take(id); }
+        if self.free_text { return self.text_take(id); }
         let c = self.words.tk.c;
         match (self.phase, id) {
             (Phase::Call, _) => {}
             (Phase::Open, _) if id == c.think => self.phase = Phase::Thinking,
-            (Phase::Thinking, _) => if id == c.think_end { self.phase = Phase::Json; },
+            (Phase::Thinking, _) => {
+                if id == c.think_end { self.phase = Phase::Json; }
+                else if !self.words.tk.is_special(id) { self.thought = self.thought.saturating_add(1); }
+            },
             _ if id == c.calls => self.phase = Phase::Call,
             _ if id == c.eos => {}
             _ => {
@@ -805,12 +849,18 @@ impl Rules {
     /// Takes every forbidden token out of the running.
     pub fn mask(&mut self, logits: &mut [f32]) {
         self.redrawn += 1;
+        if self.free_text {
+            for (id, l) in logits.iter_mut().enumerate() {
+                if !self.allows(id as u32) { *l = f32::NEG_INFINITY; }
+            }
+            return;
+        }
         let mut ok = vec![false; logits.len()];
         let usual = self.words.tk.usual();
         for id in (0..usual.start).chain(usual.end..self.words.tk.len() as u32) { ok[id as usize] = self.allows(id); }
         let w = self.words.clone();
         if matches!(self.phase, Phase::Head | Phase::Next) { for x in &w.list { ok[x.0 as usize] = self.allows(x.0); } }
-        else if self.phase == Phase::Call || self.phase == Phase::Thinking { for x in &w.list { ok[x.0 as usize] = true; } }
+        else if self.phase == Phase::Call || self.phase == Phase::Thinking { for x in &w.list { ok[x.0 as usize] = self.allows(x.0); } }
         else {
             let mut path = vec![self.at]; // the states after 0, 1, 2 ... bytes of the present token
             let mut dead = u32::MAX; // the first so many bytes of it are forbidden

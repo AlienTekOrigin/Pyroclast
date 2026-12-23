@@ -159,7 +159,7 @@ impl Server {
             println!("{} read {} of {} tokens in {:.2} s{} | wrote {n} at {:.1} tok/s, {:.2} per pass{}{}{} | {}", clock(), r.prompt - cached, r.prompt, read_ms / 1000.0,
                 if swapped { " (conversation restored)" } else { "" }, n.saturating_sub(1) as f64 / (r.write_ms / 1000.0).max(1e-9), n as f64 / (s.passes - before.passes).max(1) as f64,
                 if e.all_experts() == 0 { String::new() } else { format!(", {:.0}% of experts in VRAM", 100.0 * (1.0 - (s.cold - before.cold) as f64 / (s.lookups - before.lookups).max(1) as f64)) },
-                if seen > 0 { format!(" | {seen} picture(s)") } else { String::new() }, job.rules.as_ref().map_or(String::new(), |r| format!(" | JSON, {} tokens redrawn", r.redrawn)), if job.cancel.load(SeqCst) { "cancelled" } else { finish });
+                if seen > 0 { format!(" | {seen} picture(s)") } else { String::new() }, job.rules.as_ref().map_or(String::new(), |r| format!(" | {} tokens redrawn", r.redrawn)), if job.cancel.load(SeqCst) { "cancelled" } else { finish });
             let _ = job.to.send(Event::Done(r));
         }
     }
@@ -347,6 +347,14 @@ fn plan(b: &J, tk: &Arc<Tokenizer>, ctx: usize, sh: &Shared) -> Result<Plan, (&'
     let stops: Vec<String> = match b.get("stop") { Some(J::Str(s)) => vec![s.clone()], Some(J::Arr(a)) => a.iter().filter_map(|s| s.str()).map(|s| s.to_string()).collect(), _ => vec![] };
     let look = |url: &str| sh.album.get(Kind::for_model(tk.family), url);
     let p = prompt::build(b, tk, &sh.memory.lock().unwrap(), if sh.sees.load(SeqCst) { Some(&look) } else { None }).map_err(bad)?;
+    let reasoning_budget = match b.get("reasoning_budget_tokens").or_else(|| b.get("thinking_budget_tokens")) {
+        None => None,
+        Some(v) => {
+            let n = v.num().filter(|n| n.is_finite() && n.fract() == 0.0).ok_or_else(|| bad("reasoning_budget_tokens must be a whole number".into()))?;
+            if n <= 0.0 { None } else if n > usize::MAX as f64 { return Err(bad("reasoning_budget_tokens is too large".into())); } else { Some(n as usize) }
+        }
+    };
+    if reasoning_budget.is_some() && tk.family == Family::Muse { return Err(bad("reasoning_budget_tokens is not supported for Muse".into())); }
     let rules = match form {
         form if tk.family == Family::Muse && (form.is_some() && p.start == prompt::Start::Text || p.start == prompt::Start::ToolName) => {
             let within = crate::muse::chat::within(&p.ids);
@@ -363,6 +371,16 @@ fn plan(b: &J, tk: &Arc<Tokenizer>, ctx: usize, sh: &Shared) -> Result<Plan, (&'
             Some(if p.ids.last() == Some(&tk.c.think) { r.thinking() } else { r })
         }
         _ => None,
+    };
+    let rules = match (rules, reasoning_budget) {
+        (Some(r), Some(b)) => Some(r.with_thinking_budget(b)),
+        (None, Some(b)) => {
+            let words = sh.words.get_or_init(|| Arc::new(Words::new(tk.clone()))).clone();
+            let think = !p.ids.ends_with(&[tk.c.think, tk.c.think_end]);
+            let r = Rules::text_budget(words, think, !p.tools.is_empty(), b).map_err(|e| bad(format!("reasoning_budget_tokens: {e}")))?;
+            Some(if p.ids.last() == Some(&tk.c.think) { r.thinking() } else { r })
+        }
+        (r, None) => r,
     };
     // room for at least a short answer; the wording is the one clients know from llama.cpp
     if p.ids.len() + 64 > ctx { return Err(("exceed_context_size_error", format!("request ({} tokens) exceeds the available context size ({ctx} tokens), try increasing it", p.ids.len()))); }

@@ -232,6 +232,12 @@ impl Gguf {
     pub fn int(&self, k: &str) -> Option<i64> { match self.meta.get(k) { Some(Value::Int(i)) => Some(*i), _ => None } }
     pub fn tensor(&self, name: &str) -> Result<&Tensor, String> { self.tensors.get(name).ok_or_else(|| format!("the model has no tensor {name}")) }
 
+    /// The same files opened once more, for a thread of its own: Windows does the reads through one open file one after another.
+    pub fn twin(&self) -> Result<Gguf, String> {
+        let files = self.paths.iter().map(|p| open_raw(p).map_err(|e| format!("{}: {e}", p.display()))).collect::<Result<Vec<_>, _>>()?;
+        Ok(Gguf { meta: HashMap::new(), tensors: self.tensors.clone(), files, paths: self.paths.clone(), dir: self.dir.clone() })
+    }
+
     /// Reads elements [first, first + n) of a tensor; the returned slice lives in `buf`.
     pub fn read<'a>(&self, t: &Tensor, first: usize, n: usize, buf: &'a mut Aligned) -> Result<&'a [u8], String> {
         let (off, len) = (t.off + t.bytes_of(first) as u64, t.bytes_of(n));

@@ -11,7 +11,8 @@
 
 | Version | In short | Speed on this PC |
 | --- | --- | --- |
-| **0.5.2** | [Qwen4 35B-A3B Unbound](../MODELS.md#qwen4-35b-a3b-unbound) | the same |
+| **0.5.3** | [NemoChonk and 8-bit Qwen4 with 32 GB of RAM](../bench-results/2026-12-23-experts-on-ssd/README.md) | the same |
+| 0.5.2 | [Qwen4 35B-A3B Unbound](../MODELS.md#qwen4-35b-a3b-unbound) | the same |
 | 0.5.1 | the [live display](../USAGE.md#live-display) on Linux | the same |
 | 0.5.0 | settings page in the live display; [old parts of a chat in RAM](../bench-results/2026-12-23-kv-spill/README.md), for small cards | the same |
 | 0.4.2 | [INT4 files of Muse Glimmer](../MODELS.md#the-int4-files) | the same |
@@ -27,7 +28,7 @@ Everything in detail: [changelog](../../CHANGELOG.md). `pyroclast --version` tel
 ## Measurements
 
 Tokens per second, in brackets the change against the measured version before. Versions 0.4.0 to 0.5.1 run the same code on the graphics card as 0.3.0
-for the models that were there before, so they were not measured.
+for the models that were there before, so they were not measured. 0.5.3 runs the same as 0.5.2; NemoChonk and 4-bit Qwen4 were compared side by side and are as fast.
 
 <!-- versions: filled in by tools/readme_art.py -->
 

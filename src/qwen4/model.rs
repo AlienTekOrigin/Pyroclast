@@ -78,6 +78,8 @@ pub struct Model {
     pub head: Mat,
     pub rot: Ptr,             // rotations by 0..1023 positions, then by 0..1023 times 1024, 32 pairs of cos and sin each
     pub store: Store,         // the experts in RAM, by block * 256 + e
+    names: Vec<String>,       // of the experts' tensors, by block and part: for those that stay on the SSD
+    pub source: Option<Gguf>, // the model file, if there are any
     later: [Vec<Job>; 2],     // what loads them, for the model and for the draft head
     pub host: usize,          // bytes of RAM the rest takes
     pub four: bool,           // a 3- or 4-bit file: experts as in kq.rs, shared experts and most dense weights 8 bits, tables 4
@@ -627,25 +629,61 @@ impl Model {
         ple.table = grams_dev;
         let apart: usize = if mixed { kinds.iter().map(|&k| EXPERTS * kq::apart(k as usize)).sum() } else { 0 };
         let eps = match g.meta.get("qwen4exp.attention.layer_norm_rms_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-6 };
-        Ok(Model { blocks, ple, head_mix, head, rot, store: Store::none(), later, host: n + table + apart, four, s: l.s, sort, nv, iq, kinds, embed_dev, eps, ctx: (g.int("qwen4exp.context_length").unwrap_or(1 << 20) as usize).min(1 << 20), vram, draft, rows })
+        Ok(Model { blocks, ple, head_mix, head, rot, store: Store::none(), names: vec![], source: None, later, host: n + table + apart, four, s: l.s, sort, nv, iq, kinds, embed_dev, eps, ctx: (g.int("qwen4exp.context_length").unwrap_or(1 << 20) as usize).min(1 << 20), vram, draft, rows })
     }
     /// Loads the experts into `places` places in RAM; the ones with an address in `direct` end up there, in VRAM, and only there.
-    pub fn load_experts(&mut self, g: &Gguf, draft: Option<&Gguf>, threads: usize, places: usize, direct: Vec<Ptr>) -> Result<(), String> {
+    /// Those in `skip` stay on the SSD.
+    pub fn load_experts(&mut self, g: &Gguf, draft: Option<&Gguf>, threads: usize, places: usize, direct: Vec<Ptr>, skip: &[bool]) -> Result<(), String> {
         let (t, all, size) = (std::time::Instant::now(), direct.len(), self.slot());
-        self.store = Store::new(size, places, if places < all { 64 } else { EXPERTS }, 3, direct)?;
+        self.store = Store::new(size, places, if places < all { 64 } else { EXPERTS }, 3, direct, skip.contains(&true))?;
         mem::told(self.store.locked * size, self.store.places - self.store.locked, t);
         if self.mixed() {
             for &k in &self.kinds { let each = kq::apart(k as usize); self.store.apart.push((if each > 0 { mem::big_host(each * EXPERTS)? } else { std::ptr::null_mut() }, each)); }
         }
-        let [main, more] = std::mem::take(&mut self.later);
+        let [mut main, more] = std::mem::take(&mut self.later);
+        if self.store.on_ssd {
+            self.source = Some(g.twin()?);
+            self.names = vec![String::new(); MOE * 3];
+            for j in &main { if let Job::Experts { name, b, which, .. } = j { self.names[b * 3 + which] = name.clone(); } }
+            main = main.into_iter().flat_map(|j| match j {
+                Job::Experts { name, b, e0, e1, which } => (e0..e1).filter(|e| !skip[b * EXPERTS + e]).map(|e| Job::Experts { name: name.clone(), b, e0: e, e1: e + 1, which }).collect(),
+                j => vec![j],
+            }).collect();
+        }
         for (g, jobs) in [(Some(g), main), (draft, more)] {
             if let Some(g) = g { run_all(g, jobs, threads, &self.store, [std::ptr::null_mut(); 2], 0, (self.four, self.nv, self.iq), &self.kinds, places < all)?; }
+        }
+        // Of an expert that stays on the SSD, what lies apart is needed all the same: it is read once, into a spare place.
+        let miss: Vec<usize> = (0..MOE * EXPERTS).filter(|&e| skip[e] && self.store.apart.get(e / EXPERTS).is_some_and(|a| a.1 > 0)).collect();
+        if !miss.is_empty() {
+            let (next, err) = (std::sync::atomic::AtomicUsize::new(0), Mutex::new(None));
+            let me = &*self;
+            std::thread::scope(|sc| for _ in 0..threads {
+                sc.spawn(|| {
+                    let work = || -> Result<(), String> {
+                        let (g, mut buf) = (me.source.as_ref().unwrap().twin()?, Aligned::new());
+                        while let Some(&e) = miss.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                            me.store.begin(e, me.store.take().ok_or("no spare place in RAM")?.0, 3);
+                            for which in 0..3 { me.load_part(&g, e, which, &mut buf, &Stream::nowhere())?; }
+                            me.store.release(e);
+                        }
+                        Ok(())
+                    };
+                    if let Err(e) = work() { *err.lock().unwrap() = Some(e); }
+                });
+            });
+            if let Some(e) = err.into_inner().unwrap() { return Err(e); }
         }
         // what lies apart goes to VRAM, behind the shared expert's second matrix
         let s = self.s;
         let moes = self.blocks.iter().map(|b| &b.moe).chain(self.draft.iter().map(|d| &d.moe));
         for (q, &(p, each)) in moes.zip(&self.store.apart) { if each > 0 { s.copy_h2d(q.s2.w + (H * M / 32 * 34) as Ptr, p, each * EXPERTS); s.sync(); } }
         Ok(())
+    }
+    /// Loads part `which` of expert `id` into its place in RAM, by itself.
+    pub fn load_part(&self, g: &Gguf, id: usize, which: usize, buf: &mut Aligned, s: &Stream) -> Result<(), String> {
+        let j = Job::Experts { name: self.names[id / EXPERTS * 3 + which].clone(), b: id / EXPERTS, e0: id % EXPERTS, e1: id % EXPERTS + 1, which };
+        run(g, &j, buf, std::ptr::null_mut(), s, &self.store, [0; 3], &Mutex::new(vec![]), (self.four, self.nv, self.iq), &self.kinds)
     }
     /// How many experts there are, the draft head's included.
     pub fn all(&self) -> usize { (MOE + self.draft.is_some() as usize) * EXPERTS }

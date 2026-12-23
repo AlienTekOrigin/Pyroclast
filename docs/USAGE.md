@@ -83,7 +83,7 @@ If you start Pyroclast yourself (`pyroclast.exe`, `run.sh`), `python tools/monit
 
 <img src="img/live-settings.png" width="720" alt="The settings page of the live display: 16 settings for Qwen4, the chosen one explained below">
 
-Press **S** in the live display to change how a model starts: longest chat, graphics memory left for other programs, old chat parts in RAM and 13 more (7 in all for Muse Glimmer). Every one has a sentence that says
+Press **S** in the live display to change how a model starts: longest chat, graphics memory left for other programs, old chat parts in RAM and 14 more (7 in all for Muse Glimmer). Every one has a sentence that says
 what it does. **Enter** saves them for this model and restarts it, which takes 10 to 30 seconds; if it does not start, the settings before come back. They also count when opencode starts the model.
 **R** sets everything back to automatic.
 
@@ -103,7 +103,8 @@ are left out on purpose: they are only for the command line.
 | `--simd` | the best there is | `avx2` or `avx512`: instructions for the experts on the processor |
 | `--card` | all there is | use no more graphics memory than a card with this many GiB has |
 | `--park` | 8 | GiB of RAM for keeping other chats ready (0 = off) |
-| `--ram` | what is free | GiB of RAM Pyroclast may use. If the experts do not fit, some are kept in graphics memory only |
+| `--ram` | what is free | GiB of RAM Pyroclast may use. If the experts do not fit, some are kept in graphics memory only, and the rarest on the SSD |
+| `--ssd` | auto | whether the experts that are needed least may stay on the SSD (NemoChonk and Qwen4). `auto`: only if the model would not start otherwise. `on`: also if the longest chat would be under 65,536 tokens otherwise. `off`: never. The answers are as good either way, but prompts are read slower. [More](HARDWARE.md#nemochonk-and-8-bit-qwen4-with-32-gb-of-ram) |
 | `--table` | auto | Qwen4 only: where its word table for the layers is (4-bit file 10.7 GiB, 8-bit 20.3). `ram`, or `disk`: it stays on the SSD, and only the rows that are needed get read. The answers are the same. `auto` takes the SSD if RAM is so short that Pyroclast would not start or the longest chat would be under 65,536 tokens. [More](HARDWARE.md#qwen4-with-32-gb-of-ram) |
 | `--belt` | auto | how many batches of experts move between RAM and the graphics card at once. More than 1 also lets the card calculate some experts straight from RAM (Qwen4 only). `auto` is 4 where few experts fit on the card, otherwise 1. The answers are as good either way |
 | `--port` | 8083,8082 | ports to listen on |

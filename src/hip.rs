@@ -311,6 +311,8 @@ impl Relay {
 }
 
 impl Stream {
+    /// For code that takes a stream and will not use it.
+    pub fn nowhere() -> Stream { Stream(std::ptr::null_mut()) }
     pub fn new() -> Stream {
         let mut s = null_mut();
         ck(unsafe { (api().hipStreamCreateWithFlags)(&mut s, 1) }, "hipStreamCreate");

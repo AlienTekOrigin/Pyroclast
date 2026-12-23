@@ -2,6 +2,18 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.5.3 - 2026-12-23
+
+**New**
+- Models that do not fit into graphics memory and RAM together: the experts that are needed least stay in the model file on the SSD and are read when one is needed. NemoChonk now starts
+  on PCs with 32 GB of RAM, and so does 8-bit Qwen4 with cards under 24 GB. The answers are as good as before, and nothing is ever written to the drive. Asked for by FasterFall (#42).
+  On a PC limited to a 24 GB card and 32 GB of RAM, NemoChonk writes 110 to 150 tokens per second; prompts are read much slower than with enough RAM. Not yet tried on a real PC of that size.
+  [Measurements](docs/bench-results/2026-12-23-experts-on-ssd/README.md).
+- `--ssd on` does the same for longer chats: 8-bit Qwen4 with a 24 GB card and 32 GB of RAM gets 65,536 tokens instead of 36,864. `--ssd off` never uses the SSD.
+  Also on the settings page of the live display ("Rarest experts"). For NemoChonk and Qwen4; Muse Glimmer has no experts.
+
+Nothing changes on PCs where the model fits: the same texts at the same speed, and the graphics card runs the same instructions as in 0.5.2.
+
 ## 0.5.2 - 2026-12-23
 
 **New**

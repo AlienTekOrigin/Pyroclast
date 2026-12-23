@@ -19,7 +19,7 @@ function Say($m) { $line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') [$Model] $
 
 # The options from settings.json for this model. Only known names and plain values get through.
 function Chosen {
-  $file = "$PSScriptRoot\settings.json"; $known = 'ctx', 'kv-spill', 'kv-window', 'kv', 'reserve', 'card', 'ram', 'table', 'park', 'eyes', 'guess', 'swaps', 'belt', 'chunk', 'prefill-cpu-cost', 'threads'
+  $file = "$PSScriptRoot\settings.json"; $known = 'ctx', 'kv-spill', 'kv-window', 'kv', 'reserve', 'card', 'ram', 'table', 'ssd', 'park', 'eyes', 'guess', 'swaps', 'belt', 'chunk', 'prefill-cpu-cost', 'threads'
   if (-not (Test-Path -LiteralPath $file)) { return '' }
   try { $mine = (Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json).$Model } catch { $null = Say 'settings.json cannot be read and is ignored'; return '' }
   if (-not $mine) { return '' }

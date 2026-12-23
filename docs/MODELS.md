@@ -10,10 +10,10 @@ One model runs at a time. Every model needs its own GPU code, so models and file
 
 | | Longest chat | Tested with | Memory it needs | Option |
 | --- | --- | ---: | --- | --- |
-| **NemoChonk Nano 95B** | 524,288 tokens | 249,554 | 47 GiB of RAM | `--model nemochonk` |
+| **NemoChonk Nano 95B** | 524,288 tokens | 249,554 | 47 GiB of RAM, or [32 GB and an SSD](HARDWARE.md#nemochonk-and-8-bit-qwen4-with-32-gb-of-ram) | `--model nemochonk` |
 | **Qwen4 35B-A3B, 3-bit** | 524,288 tokens | 32,000 | 29 GiB of RAM | `--model qwen4-3bit` |
 | **Qwen4 35B-A3B, 4-bit** | 524,288 tokens | 32,000 | 34 GiB of RAM | `--model qwen4-4bit` |
-| **Qwen4 35B-A3B, 8-bit** | 524,288 tokens | 32,000 | 53 GiB of RAM | `--model qwen4` |
+| **Qwen4 35B-A3B, 8-bit** | 524,288 tokens | 32,000 | 53 GiB of RAM, or [32 GB and an SSD](HARDWARE.md#nemochonk-and-8-bit-qwen4-with-32-gb-of-ram) | `--model qwen4` |
 | **Qwen4 35B-A3B Unbound** | 524,288 tokens | 32,000 | 31 GiB of RAM | `--model qwen4-unbound` |
 | **Muse Glimmer 1.5 30B** | 80,000 to 100,000 tokens on a 24 GB card | 32,000 | a 24 GB graphics card | `--model muse` |
 | **Muse Glimmer 1.5 30B, INT4** | 378,880 tokens on a 24 GB card, about 56,000 with 20 GB | 32,000 | a 20 GB graphics card (simulated) | `--model muse-int4` |

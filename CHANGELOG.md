@@ -5,7 +5,7 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
 ## Unreleased
 
 **New**
-- `--kv-spill` and `--kv-window` work for Muse Glimmer too. Only the 13 full-context blocks are streamed, in 52 MiB f16 blocks; the 39 sliding-window blocks stay in VRAM. On the INT4 files at 262K tokens on a 24 GB card, reading stays close to resident speed (582 to 593 tok/s with and without streaming), but writing falls from 197.5 to 6.5 tok/s. `check` stays identical. [Measurements](docs/bench-results/2026-12-23-muse-kv-spill/README.md).
+- `--kv-spill` and `--kv-window` work for Muse Glimmer too. Only the 13 full-context blocks are streamed, in 52 MiB f16 blocks; the 39 sliding-window blocks stay in VRAM. Writing stages each spilled full-context layer through the same double buffers, so at 262K tokens on a 24 GB INT4 card reading stays close to resident speed (582 to 604 tok/s with and without streaming) and writing is 123.3 tok/s against 197.5 without spill, up from 6.5 tok/s with direct reads. `check` stays identical. [Measurements](docs/bench-results/2026-12-23-muse-kv-spill/README.md).
 
 ## 0.5.2 - 2026-12-23
 

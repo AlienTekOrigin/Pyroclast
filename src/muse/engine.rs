@@ -114,7 +114,6 @@ pub struct Engine {
     win_mask: u32,
     first: usize,        // streamed: oldest full-context block in the window (0..first are in the spill)
     spill_host: *mut u8,
-    spill_dev: Ptr,
     spill_blocks: usize,
     spill_per_layer: usize,
     spill_copy: Stream,
@@ -192,7 +191,6 @@ impl Engine {
         let mut spill_blocks = 0usize;
         let mut spill_per_layer = 0usize;
         let mut spill_host: *mut u8 = std::ptr::null_mut();
-        let mut spill_dev: Ptr = 0;
         let mut stage_bufs = [0 as Ptr; 2];
         let ctx: usize;
         let desk: (Ptr, usize);
@@ -227,8 +225,8 @@ impl Engine {
             let max_spill = (win + spill_blocks).saturating_mul(KV_POS);
             ctx = opt.ctx.min(m.ctx).min(max_vram).min(max_spill) / 1024 * 1024;
             if ctx < 8192 { return Err(format!("not enough VRAM: the model takes {:.1} GiB, and with {:.1} GiB left for other programs there is room for {ctx} tokens only (8192 are needed). Close other programs or use a smaller --reserve", gib(own.get()), opt.reserve)); }
-            let (sh, sd) = mem::gpu_host(spill_bytes).map_err(|e| format!("--kv-spill {:.2} GiB (--kv f16): {e}", gib(spill_bytes)))?;
-            spill_host = sh; spill_dev = sd; spill_per_layer = spill_blocks * FULL_BLOCK_LAYER;
+            let (sh, _) = mem::gpu_host(spill_bytes).map_err(|e| format!("--kv-spill {:.2} GiB (--kv f16): {e}", gib(spill_bytes)))?;
+            spill_host = sh; spill_per_layer = spill_blocks * FULL_BLOCK_LAYER;
             let spilled = ctx.div_ceil(KV_POS).saturating_sub(win);
             let stage_bytes = spilled * FULL_BLOCK_LAYER;
             let window_base = get(window_bytes)?;
@@ -259,7 +257,7 @@ impl Engine {
         let spare = (0..opt.checkpoints.clamp(2, 8)).map(|_| hip::try_host_alloc(HELD + if flash.is_some() { DHELD } else { 0 }, false)).collect::<Result<_, _>>()?;
         Ok(Engine {
             flash,
-            k, _module: module, main, sc, kv, ctx, ring, win, win_mask, first: 0, spill_host, spill_dev, spill_blocks, spill_per_layer, spill_copy, spill_src: Relay::new(), spill_dst: Relay::new(), stage_bufs, stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], tree: LINE, kept: (kept_at, kept.len() as u32), held: (0, 0), tokens: vec![], marks: vec![], spare, parked: vec![], clock: 0, pictures: vec![], eyes: None, spared, desk, splits: vec![],
+            k, _module: module, main, sc, kv, ctx, ring, win, win_mask, first: 0, spill_host, spill_blocks, spill_per_layer, spill_copy, spill_src: Relay::new(), spill_dst: Relay::new(), stage_bufs, stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], tree: LINE, kept: (kept_at, kept.len() as u32), held: (0, 0), tokens: vec![], marks: vec![], spare, parked: vec![], clock: 0, pictures: vec![], eyes: None, spared, desk, splits: vec![],
             h_ids: hip::try_host_alloc((ctx + WIDEST) * 4, true)? as _, outs: hip::try_host_alloc(WIDEST * 64, true)? as _, h_adjust: std::ptr::null_mut(),
             step: 0, ev: std::array::from_fn(|_| Event::new()), look: Lookup::default(), usual: 0..VOCAB as u32, cancel: Arc::default(),
             opt: Options { chunk, park: opt.park.min(opt.ram.map_or(usize::MAX, |r| r / 2)), ..opt }, own: own.get(), m, stats: Stats::default(), times: [0.0; 6],
@@ -301,7 +299,7 @@ impl Engine {
         let turn = |y: Ptr, wy: Ptr, wx: Ptr, sums: bool, parts: usize, tap: Ptr| s.launch(if prompt { k.p_turn } else { k.m_turn }, (t, 1), if prompt { 224 } else { 256 }, &Turn { y, wy, h: sc.h, wx, x: sc.x, sx: if sums && !prompt { sc.sx } else { 0 }, tap, parts: if prompt { 1 } else { parts as i32 } });
         self.embed(ids, sc.h, 0, n);
         self.place_pictures(pos, n);
-        if prompt && self.win > 0 && self.first > 0 && self.stage_bufs[0] != 0 { self.prefetch_layer(3, 0); }
+        if self.win > 0 && self.first > 0 && self.stage_bufs[0] != 0 { self.prefetch_layer(3, 0); }
         turn(0, 0, m.blocks[0].norm, !prompt && m.blocks[0].qkgv.ty == Q4_K, 1, 0);
         for (i, b) in m.blocks.iter().enumerate() {
             // Queued work reaches the GPU only when it is handed over: the first blocks go at once.
@@ -311,17 +309,13 @@ impl Engine {
             let mut old = 0;
             if full(i) && self.win > 0 {
                 let fi = full_index(i);
-                if prompt {
-                    let cur = fi & 1;
-                    if self.first > 0 && self.stage_bufs[0] != 0 {
-                        self.main.wait_event(self.stage_ready[cur].last());
-                        old = self.stage_bufs[cur];
-                    }
-                    let next = (fi + 1) * 4 + 3;
-                    if next < LAYERS { self.prefetch_layer(next, (fi + 1) & 1); }
-                } else {
-                    old = self.spill_dev + (fi * self.spill_per_layer) as Ptr;
+                let cur = fi & 1;
+                if self.first > 0 && self.stage_bufs[0] != 0 {
+                    self.main.wait_event(self.stage_ready[cur].last());
+                    old = self.stage_bufs[cur];
                 }
+                let next = (fi + 1) * 4 + 3;
+                if next < LAYERS { self.prefetch_layer(next, (fi + 1) & 1); }
             }
             let window = if full(i) { 1 << 30 } else { WINDOW };
             let ring = if full(i) { if self.win > 0 { self.win * KV_POS } else { self.ctx } } else { self.ring };

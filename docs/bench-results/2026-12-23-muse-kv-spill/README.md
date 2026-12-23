@@ -9,9 +9,9 @@ Measured on Windows 11 with an RX 7900 XTX, a Ryzen 9 9950X3D, 24 GB of VRAM and
 | Case | VRAM in all | Reading | Writing |
 | --- | ---: | ---: | ---: |
 | Spill off | 19.56 GiB | 582 tok/s (450.083 s) | 197.5 tok/s |
-| Spill on (`--kv-spill 3 --kv-window 8`) | 17.13 GiB | 593 tok/s (442.015 s) | 6.5 tok/s |
+| Spill on (`--kv-spill 3 --kv-window 8`) | 17.13 GiB | 604 tok/s (434.131 s) | 123.3 tok/s |
 
-Streaming reduced VRAM at startup by 2.43 GiB. Reading stayed close to resident speed; single runs varied in both directions. Writing read the spilled blocks over PCIe and fell about 30 times, from 197.5 to 6.5 tok/s. The 3 GiB spill holds 59 blocks of 52 MiB; with the 8-block window that covers 274,432 tokens.
+Streaming reduced VRAM at startup by 2.43 GiB. Reading stayed close to resident speed; single runs varied in both directions. During writing, each spilled full-context layer is copied once per pass into the two VRAM staging buffers and reused by all token rows, instead of being read over PCIe by each row. Writing is 1.6 times slower than without spill (197.5 to 123.3 tok/s), against 6.5 tok/s with the earlier direct-read path. The 3 GiB spill holds 59 blocks of 52 MiB; with the 8-block window that covers 274,432 tokens.
 
 ## Correctness
 
@@ -23,7 +23,7 @@ Streaming reduced VRAM at startup by 2.43 GiB. Reading stayed close to resident 
 
 - `cargo test --release`: 88 passed, 5 ignored.
 - `same --ctx 262144 --kv-spill 4 --kv-window 2 --at 9000 --n 150`: 150/150 identical at temperatures 0, 0.7 and 1, with and without guesses.
-- `PYROCLAST_SPILL_SUMS=1 check --ctx 32768 --at 20000 --n 4 --kv-spill 1 --kv-window 2 --chunk 1024`: mean/worst KL 0.000000, identical tokens per pass and branched guesses, with several spilled blocks verified.
+- `PYROCLAST_SPILL_SUMS=1 check --ctx 32768 --at 20000 --n 4 --kv-spill 1 --kv-window 2 --chunk 1024`: mean/worst KL 0.000000, identical tokens per pass and branched guesses, with several spilled blocks verified after decode staging.
 - `tools/server_test.py` against a server with `--ctx 262144 --kv-spill 4 --kv-window 2`: 39 of 40 checks pass. The only failure is the known `context grows while writing` check of the Muse INT4 files documented in `2026-12-22-muse-int4`; its picture checks use the temporary-VRAM branch.
 - Picture window branch: `logits --picture docs/img/live-settings.png --from 1070` with `--kv-spill 1 --kv-window 16` matches the non-streamed decode and prefill logits bit-for-bit.
 - `--features as-rdna2`: `spill-test`, `check` at 9000, `same` 150/150 at three temperatures, and `server_test.py` 39/40 with the same known failure.

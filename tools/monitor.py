@@ -490,7 +490,7 @@ OPTIONS = [
     ("ctx", "Longest chat", "nqm", [(None, "automatic")] + [(str(k * 1024), f"{k}K tokens") for k in (16, 32, 64, 96, 128, 192, 256, 384, 512)],
      "How long one chat can get. Shorter leaves more room on the card for experts. Your chat program has a limit of its own: it must not be higher than this one."),
     ("kv-spill", "Old chat parts in RAM", "nqm", [(None, "off")] + gib(1, 2, 4, 6, 8, 12, 16),
-     "Moves the older part of a long chat from the card to RAM, with the same answers. Worth it for very long chats on small cards: they get longer, and reading stays close to resident speed. Writing at long contexts is slower, especially for Muse Glimmer."),
+     "Moves the older part of a long chat from the card to RAM, with the same answers. Worth it for very long chats on small cards: they get longer, and reading stays close to resident speed. Writing at long contexts can be slower."),
     ("kv-window", "Chat part on the card", "nqm", [(None, "automatic")] + [(str(n), f"newest {n * 4}K tokens") for n in (2, 4, 8, 16, 32)],
      "Only with old chat parts in RAM: how much of the chat stays on the card. Automatic keeps at most the newest 32K tokens there. More takes room from the experts, which was slower in every test."),
     ("kv", "Chat memory", "q", [(None, "16-bit, exact"), ("int8", "8-bit, not exact"), ("nvfp4", "4-bit NVFP4, not exact"), ("q4_0", "4-bit Q4_0, not exact")],

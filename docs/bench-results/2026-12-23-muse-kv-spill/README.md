@@ -19,9 +19,19 @@ Streaming cost about 1.1% time and 1.0% throughput at 256K while reducing VRAM a
 
 `spill-test` passed for Muse as well as NemoChonk and all four Qwen4 formats.
 
+## Other checks
+
+- `cargo test --release`: 88 passed, 5 ignored.
+- `same --ctx 262144 --kv-spill 4 --kv-window 2 --at 9000 --n 150`: 150/150 identical at temperatures 0, 0.7 and 1, with and without guesses.
+- `PYROCLAST_SPILL_SUMS=1 check --ctx 32768 --at 20000 --n 4 --kv-spill 1 --kv-window 2 --chunk 1024`: mean/worst KL 0.000000, identical tokens per pass and branched guesses, with several spilled blocks verified.
+- `tools/server_test.py` against a server with `--ctx 262144 --kv-spill 4 --kv-window 2`: 39 of 40 checks pass. The only failure is the known `context grows while writing` check of the Muse INT4 files documented in `2026-12-22-muse-int4`.
+- `--features as-rdna2`: `spill-test`, `check` at 9000, `same` 150/150 at three temperatures, and `server_test.py` 39/40 with the same known failure.
+- `--features as-rdna4`: `spill-test` and `check` at 9000 pass; streamed and non-streamed logits are bit-identical within that build. Against the normal build, logits differ by mean KL 4.9e-6 (known RDNA 4 emulation difference, identical with and without spill).
+- `--features as-linux`: `spill-test`, `check` at 9000 and `same` 150/150 at three temperatures pass.
+- `llvm-readelf --notes`: `a_flash_s` and `p_attn_s` have `.vgpr_spill_count: 0` on gfx1030, gfx1100 and gfx1200; existing Muse kernels have the same gfx1100 disassembly as main.
+
 ## Not tried
 
 - Writing/decode throughput at long contexts.
-- Parked-chat and picture server tests with streaming enabled.
-- RDNA 2, RDNA 4 and Linux builds.
+- RDNA 2, RDNA 4 and Linux on real hardware; only the test builds ran on this RX 7900 XTX.
 - The Unbound Q4_K_M Muse file.

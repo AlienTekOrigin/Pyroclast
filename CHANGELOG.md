@@ -2,6 +2,11 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## Unreleased
+
+**New**
+- `--kv-spill` and `--kv-window` work for Muse Glimmer too. Only the 13 full-context blocks are streamed, in 52 MiB f16 blocks; the 39 sliding-window blocks stay in VRAM. On the INT4 files at 256K tokens on a 24 GB card, reading is 585 tok/s with streaming against 591 without, and `check` stays identical.
+
 ## 0.5.2 - 2026-12-23
 
 **New**

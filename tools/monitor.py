@@ -489,9 +489,9 @@ def plain(*n): return [(str(x), str(x)) for x in n]
 OPTIONS = [
     ("ctx", "Longest chat", "nqm", [(None, "automatic")] + [(str(k * 1024), f"{k}K tokens") for k in (16, 32, 64, 96, 128, 192, 256, 384, 512)],
      "How long one chat can get. Shorter leaves more room on the card for experts. Your chat program has a limit of its own: it must not be higher than this one."),
-    ("kv-spill", "Old chat parts in RAM", "nq", [(None, "off")] + gib(1, 2, 4, 6, 8, 12, 16),
+    ("kv-spill", "Old chat parts in RAM", "nqm", [(None, "off")] + gib(1, 2, 4, 6, 8, 12, 16),
      "Moves the older part of a long chat from the card to RAM, with the same answers. Worth it for very long chats on small cards: they get longer and are written faster. Short chats gain nothing, and with 24 GB writing gets a little slower."),
-    ("kv-window", "Chat part on the card", "nq", [(None, "automatic")] + [(str(n), f"newest {n * 4}K tokens") for n in (2, 4, 8, 16, 32)],
+    ("kv-window", "Chat part on the card", "nqm", [(None, "automatic")] + [(str(n), f"newest {n * 4}K tokens") for n in (2, 4, 8, 16, 32)],
      "Only with old chat parts in RAM: how much of the chat stays on the card. Automatic keeps at most the newest 32K tokens there. More takes room from the experts, which was slower in every test."),
     ("kv", "Chat memory", "q", [(None, "16-bit, exact"), ("int8", "8-bit, not exact"), ("nvfp4", "4-bit NVFP4, not exact"), ("q4_0", "4-bit Q4_0, not exact")],
      "Fewer bits make room for 1.7 (8-bit) or 2.6 times (4-bit) as long chats, but they round: answers can differ from the exact ones. All other settings here keep the answers as good as they are."),

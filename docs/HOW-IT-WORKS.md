@@ -25,7 +25,7 @@ graphics memory that is about a third of NemoChonk's 14,336 experts, about half 
 
 With `--kv-spill GIB`, old KV blocks move to page-locked RAM and the newest blocks stay in a VRAM window set by `--kv-window N`. The model reads the same KV bytes bit for bit, using separate streamed kernels so the normal kernels stay unchanged.
 During prompt reading, each attention layer fetches the spilled K/V rows of every spilled block into two VRAM staging buffers ahead of time, the next layer while the current one computes, so attention over spilled history stays close to resident speed.
-Writing (decode) still reads spilled blocks directly over PCIe. For Muse Glimmer this applies to the 13 full-context blocks; its 39 sliding-window blocks keep their fixed ring in VRAM.
+Writing (decode) still reads spilled blocks directly over PCIe, and is much slower at long contexts: on Muse Glimmer INT4 at 262K tokens it fell from 197.5 to 6.5 tok/s while reading stayed at 582 to 593 tok/s ([measurements](bench-results/2026-12-23-muse-kv-spill/README.md)). For Muse Glimmer this applies to the 13 full-context blocks; its 39 sliding-window blocks keep their fixed ring in VRAM.
 
 ## Muse Glimmer: a dense model in graphics memory
 

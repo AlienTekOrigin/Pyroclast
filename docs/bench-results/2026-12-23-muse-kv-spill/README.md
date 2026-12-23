@@ -1,17 +1,17 @@
-# Muse Glimmer KV spill at 256K tokens
+# Muse Glimmer KV spill at 262K tokens
 
 Measured on Windows 11 with an RX 7900 XTX, a Ryzen 9 9950X3D, 24 GB of VRAM and 96 GB of RAM, using Muse Glimmer 1.5 30B INT4 (`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`) with its draft model.
 
-## Reading speed
+## Reading and writing speed
 
-`bench --pp 262144 --tg 0 --rounds 1 --chunk 1024 --ctx 262144`, one read-only run each:
+`bench --ctx 264192 --pp 262144 --tg 256 --rounds 1 --chunk 1024`, one run each. The 264,192-token context leaves room for the 262,144-token prompt and the 256 written tokens:
 
-| Case | VRAM in all | Time | Reading |
+| Case | VRAM in all | Reading | Writing |
 | --- | ---: | ---: | ---: |
-| Spill off | 19.53 GiB | 443.232 s | 591 tok/s |
-| Spill on (`--kv-spill 3 --kv-window 8`) | 17.13 GiB | 448.005 s | 585 tok/s |
+| Spill off | 19.56 GiB | 582 tok/s (450.083 s) | 197.5 tok/s |
+| Spill on (`--kv-spill 3 --kv-window 8`) | 17.13 GiB | 593 tok/s (442.015 s) | 6.5 tok/s |
 
-Streaming cost about 1.1% time and 1.0% throughput at 256K while reducing VRAM at startup by 2.40 GiB. The 3 GiB spill holds 59 blocks of 52 MiB; with the 8-block window that covers 274,432 tokens.
+Streaming reduced VRAM at startup by 2.43 GiB. Reading stayed close to resident speed; single runs varied in both directions. Writing read the spilled blocks over PCIe and fell about 30 times, from 197.5 to 6.5 tok/s. The 3 GiB spill holds 59 blocks of 52 MiB; with the 8-block window that covers 274,432 tokens.
 
 ## Correctness
 
@@ -33,6 +33,5 @@ Streaming cost about 1.1% time and 1.0% throughput at 256K while reducing VRAM a
 
 ## Not tried
 
-- Writing/decode throughput at long contexts.
 - RDNA 2, RDNA 4 and Linux on real hardware; only the test builds ran on this RX 7900 XTX.
 - The Unbound Q4_K_M Muse file.

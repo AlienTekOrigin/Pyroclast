@@ -63,7 +63,8 @@ pub struct Block {
 pub struct Draft;
 
 pub struct Model {
-    pub draft: Option<Draft>,
+    pub draft: Option<Draft>, /// the class of each layer's experts, and the sizes
+    classes: (Vec<u8>, crate::store::Sizes),
     pub blocks: Vec<Block>,
     pub head: Mat,
     pub norm: Ptr,
@@ -298,15 +299,18 @@ impl Model {
         let (later, now) = std::mem::take(&mut l.jobs).into_iter().partition(|j| matches!(j, Job::Experts { .. }));
         run_all(g, now, threads, &Store::none(), &[], embed, false)?;
         let ctx = g.int("deepseek41.context_length").unwrap_or(1 << 20) as usize;
-        Ok(Model { draft: None, blocks, head, norm, turns, table, rows, store: Store::none(), names: vec![], source: None, later, host: n + crate::rows::CACHE, embed_dev, ctx, vram: l.v.total })
+        let classes = crate::store::Sizes::of(&blocks.iter().map(|b| b.kind.size()).collect::<Vec<_>>());
+        Ok(Model { draft: None, classes, blocks, head, norm, turns, table, rows, store: Store::none(), names: vec![], source: None, later, host: n + crate::rows::CACHE, embed_dev, ctx, vram: l.v.total })
     }
     fn kinds(&self) -> Vec<Kind> { self.blocks.iter().map(|b| b.kind).collect() }
     /// Loads the experts into `places` places in RAM; the ones with an address in `direct` end up there, in VRAM, and only there.
     /// Those in `skip` stay on the SSD.
     pub fn load_experts(&mut self, g: &Gguf, threads: usize, places: usize, direct: Vec<Ptr>, skip: &[bool]) -> Result<(), String> {
         let (t, all) = (std::time::Instant::now(), direct.len());
-        self.store = Store::new(SLOT, places, if places < all { 64 } else { EXPERTS }, 3, direct, skip.contains(&true))?;
-        mem::told(self.store.locked * SLOT, self.store.places - self.store.locked, t);
+        let (sizes, class) = (self.places(), (0..all).map(|e| self.class(e)).collect());
+        let group = sizes.group() * if places < all { 1 } else { 8 };
+        self.store = Store::sized(sizes, class, places, group, 3, direct, skip.contains(&true))?;
+        mem::told(self.store.sizes.at(self.store.locked), self.store.places - self.store.locked, t);
         let mut jobs = std::mem::take(&mut self.later);
         if self.store.on_ssd {
             self.source = Some(g.twin()?);
@@ -334,6 +338,9 @@ impl Model {
     pub fn moe_blocks(&self) -> Vec<usize> { (0..BLOCKS).collect() }
     pub fn code(&self) -> &'static [u8] { hip::gpu().deepseek() }
     pub fn slot(&self) -> usize { SLOT }
+    /// The layers differ by a third: places come in classes.
+    pub fn places(&self) -> crate::store::Sizes { self.classes.1.clone() }
+    pub fn class(&self, id: usize) -> u8 { self.classes.0[id / EXPERTS] }
     pub fn size(&self, id: usize) -> usize { self.blocks[id / EXPERTS].kind.size() }
     /// See `Lists`: the kernels need no expert's number.
     pub fn mark(&self) -> u32 { 0 }

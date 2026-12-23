@@ -16,6 +16,7 @@ use crate::hip::{self, Event, Ferry, Kernel, Module, Ptr, Relay, Stream};
 use super::eyes::Eyes;
 use crate::picture::{Picture, Reader};
 use crate::run::{Kv, Options, Penalty, Sampling, Stats};
+use crate::store::Sizes;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
 use std::sync::{Arc, Mutex};
@@ -40,6 +41,7 @@ const SAVES: usize = 16; // experts per batch that are copied to RAM before they
 const BELT: usize = 4; // batches of swaps on their way at once where many experts are missing
 const REFILL: usize = 64; // experts per batch that go back to VRAM after a prompt
 const CPU_TASKS: usize = 24576; // routed pairs the CPU may take per layer pass
+const LENT: usize = 1 << 24; // slot numbers from here on lie in the buffers of a prompt, see `lent`
 
 // ---------------------------------------------------------------- kernel arguments (same layout as in kernels/)
 #[repr(C)] #[derive(Clone, Copy)] struct Table { table: Ptr, n: u32, pad: u32, idx: [u32; 32], val: [i32; 32] }
@@ -95,6 +97,16 @@ impl Cache {
     fn resident(&self) -> impl Iterator<Item = (usize, f32)> + '_ {
         self.slots.iter().enumerate().filter(|x| *x.1 != -2 && *x.1 < (MOE * EXPERTS) as i32 && !self.lone.contains(&x.0)).map(|(s, &e)| (s, if e < 0 { -1.0 } else { self.score(e as usize) }))
     }
+}
+
+/// If slots have classes, a prompt's staging ring cannot borrow any slot: the ones beyond `PARTS` get so many bytes beside the buffers
+/// of a chunk of `t` tokens.
+fn lent(sizes: &Sizes, t: usize) -> usize { if sizes.classes() == 1 { 0 } else { ((t / 128).clamp(PARTS, MAX_PARTS) - PARTS) * STAGE * sizes.large() } }
+/// Who moves in for whom: the hottest of `want` for the coldest of `have` of the same class. Both are sorted.
+fn pairs(want: Vec<(f32, usize)>, have: Vec<(f32, usize)>, sizes: &Sizes, class: impl Fn(usize) -> u8) -> Vec<((f32, usize), (f32, usize))> {
+    let mut of: Vec<VecDeque<(f32, usize)>> = vec![VecDeque::new(); sizes.classes()];
+    for h in have { of[sizes.class(h.1) as usize].push_back(h); }
+    want.into_iter().filter_map(|w| of[class(w.1) as usize].pop_front().map(|h| (w, h))).collect()
 }
 
 /// Shared with the service thread that computes cold experts for decode.
@@ -212,7 +224,8 @@ pub struct Engine {
     stage_ready: [Relay; 2],
     stage_free: [Relay; 2],
     table: Ptr,
-    n_slots: usize,
+    n_slots: usize, sizes: Sizes, /// where the slots from `LENT` on are
+    lent: Ptr,
     state: [Ptr; RING],
     states: usize, // how many of them there are: FEW_STATES on cards under ROOMY, where every slot counts
     ring: usize, // the state after `tokens`
@@ -406,41 +419,44 @@ impl Engine {
         let kv_idxb = KV_IDX_BLOCK;
         let kv_name = opt.kv.name();
         // Big chunks read fastest, but their buffers push experts out of VRAM while a prompt is read: small cards take small ones.
-        while opt.chunk > 256 && sc.size(opt.chunk) > arena_len / 3 { opt.chunk = (opt.chunk / 2).next_multiple_of(128); }
+        let sizes = m.places().after(PARTS * STAGE);
+        let buffers = |c: usize| sc.size(c) + lent(&sizes, c);
+        while opt.chunk > 256 && buffers(opt.chunk) > arena_len / 3 { opt.chunk = (opt.chunk / 2).next_multiple_of(128); }
         // Experts take most of the RAM. If it is short, some live in VRAM alone; the smaller the buffers of a prompt, the more can.
         let g = (1u64 << 30) as f64;
         let size = m.slot();
-        let (plan, chunk) = kv_plan(opt.ctx, opt.chunk, opt.kv_spill, opt.kv_window, |c| sc.size(c), arena_len, size, kvkvb, kv_idxb, kv_name)?;
+        let (plan, chunk) = kv_plan(opt.ctx, opt.chunk, opt.kv_spill, opt.kv_window, |c| buffers(c), arena_len, size, kvkvb, kv_idxb, kv_name)?;
         opt.chunk = chunk;
         let sk = if plan.win > 0 { Some(SpillKernels::new(&module)) } else { None };
         std::mem::forget(module);
         let kv_ram = opt.kv_spill;
         let kv_vram = |blocks: usize| if plan.win > 0 { plan.win * kvkvb + blocks * kv_idxb + 2 * blocks.saturating_sub(plan.win) * kv_stage } else { blocks * kvb };
-        let (mut alone, mut held) = (0, m.all()); // experts in VRAM only; those that have a place in VRAM or RAM
+        let (mut alone, mut held, mut places) = (0, m.all(), 0); // experts in VRAM only; those that have a place in VRAM or RAM
         if let Some(ram) = opt.ram {
             let rest = |c: usize, marks: usize, park: usize| besides(c, marks) + park + kv_ram;
-            if ram < rest(opt.chunk, opt.checkpoints, 0) + m.all() * size {
+            if ram < rest(opt.chunk, opt.checkpoints, 0) + m.places().at(m.all()) {
                 (opt.checkpoints, opt.park) = (opt.checkpoints.min(8), opt.park.min(1 << 30));
-                let slots = |c: usize, ctx: usize| (arena_len.saturating_sub(sc.size(c) + kv_vram(ctx.min(opt.ctx).div_ceil(KV_POS))) / size).saturating_sub(LOOSE).min(MOE * EXPERTS);
-                let alone_at = |c: usize| crate::store::alone(m.all(), size, ram.saturating_sub(rest(c, opt.checkpoints, opt.park)));
-                let sizes = |least: usize| std::iter::successors(Some(opt.chunk), |c| Some(c / 2)).take_while(move |&c| c >= least);
+                let slots = |c: usize, ctx: usize| sizes.fit(arena_len.saturating_sub(buffers(c) + kv_vram(ctx.min(opt.ctx).div_ceil(KV_POS)))).saturating_sub(LOOSE).min(MOE * EXPERTS);
+                let fit = |c: usize| m.places().fit(ram.saturating_sub(rest(c, opt.checkpoints, opt.park)));
+                let alone_at = |c: usize| m.places().alone(m.all(), ram.saturating_sub(rest(c, opt.checkpoints, opt.park)));
+                let cuts = |least: usize| std::iter::successors(Some(opt.chunk), |c| Some(c / 2)).take_while(move |&c| c >= least);
                 let wishes = if opt.ssd == Some(true) { &WISHES[..1] } else { &WISHES[..] };
-                let fits = wishes.iter().find_map(|&(ctx, least)| sizes(least).find(|&c| alone_at(c) <= slots(c, ctx)));
+                let fits = wishes.iter().find_map(|&(ctx, least)| cuts(least).find(|&c| alone_at(c) <= slots(c, ctx)));
                 // otherwise the rarest experts stay on the SSD
-                let ssd = || if opt.ssd == Some(false) { None } else { WISHES.iter().find_map(|&(ctx, least)| sizes(least).filter(|&c| c <= 4 * SUB).find_map(|c| {
-                    let (vram, places) = (slots(c, ctx), ram.saturating_sub(rest(c, opt.checkpoints, opt.park)) / size / 64 * 64);
-                    let held = vram + places.saturating_sub(crate::store::SPARE);
-                    (places > crate::store::SPARE + EXPERTS && held as f64 >= HELD * m.all() as f64).then_some((c, vram, held.min(m.all())))
+                let ssd = || if opt.ssd == Some(false) { None } else { WISHES.iter().find_map(|&(ctx, least)| cuts(least).filter(|&c| c <= 4 * SUB).find_map(|c| {
+                    let (vram, places) = (slots(c, ctx), sizes.whole(fit(c)));
+                    let held = vram + places.saturating_sub(sizes.spare());
+                    (places > sizes.spare() + EXPERTS && held as f64 >= HELD * m.all() as f64).then_some((c, vram, held.min(m.all())))
                 })) };
                 let Some((c, n, h)) = fits.map(|c| (c, alone_at(c), m.all())).or_else(ssd) else {
                     let more = alone_at(SUB).saturating_sub(slots(SUB, 8192)) * size;
                     return Err(format!("not enough RAM: {:.1} GiB is free, and with the VRAM this graphics card has left {:.1} more is needed.\nClose other programs, or use a smaller model file.", ram as f64 / g, more as f64 / g + 0.1));
                 };
-                (opt.chunk, alone, held) = (c, n, h);
-            } else { opt.park = opt.park.min(ram - rest(opt.chunk, opt.checkpoints, 0) - m.all() * size); } // chats set aside take only what is left
+                (opt.chunk, alone, held, places) = (c, n, h, sizes.whole(fit(c).min(m.all())));
+            } else { opt.park = opt.park.min(ram - rest(opt.chunk, opt.checkpoints, 0) - m.places().at(m.all())); } // chats set aside take only what is left
         }
         let c = opt.chunk;
-        let (least, g) = (sc.size(c) + FEWEST * m.slot() + if plan.win > 0 { plan.win * kvkvb + kv_idxb } else { 2 * kvb }, g);
+        let (least, g) = (buffers(c) + FEWEST * m.slot() + if plan.win > 0 { plan.win * kvkvb + kv_idxb } else { 2 * kvb }, g);
         if arena_len < least {
             return Err(format!("{:.2} GiB of VRAM is left for experts and context, at least {:.2} is needed: the card has {:.1}, the model's other weights take {:.2}, working memory {:.2}, and {:.2} stay free for Windows and other programs.\nClose programs that use the graphics card, or lower --reserve at your own risk.",
                 room as f64 / g, least as f64 / g, total as f64 / g, m.vram as f64 / g, v.total as f64 / g, opt.reserve));
@@ -459,22 +475,31 @@ impl Engine {
         let co = |n: usize| hip::host_alloc(n, true);
         let mut prior = opt.profile.as_deref().and_then(read_profile).unwrap_or(vec![0.0; MOE * EXPERTS]);
         prior.resize(ALL, if m.draft.is_some() { 0.1 } else { -1.0 });
-        let n_slots = (arena_len - if plan.win > 0 { plan.win * kvkvb + kv_idxb } else { kvb }) / m.slot();
+        let n_slots = sizes.fit(arena_len - if plan.win > 0 { plan.win * kvkvb + kv_idxb } else { kvb });
         // the busiest live in VRAM alone, in the order `fill` has
         let lone = PARTS * STAGE..PARTS * STAGE + alone;
         let mut direct = vec![0 as Ptr; m.all()];
-        let mut best: Vec<usize> = (0..MOE * EXPERTS).collect();
+        let mut best: Vec<usize> = (0..MOE * EXPERTS).collect(); // the busiest first
         best.sort_by(|&a, &b| prior[b].total_cmp(&prior[a]).then((a % EXPERTS).cmp(&(b % EXPERTS))));
         let mut skip = vec![false; m.all()];
-        for &e in &best[(held - (m.all() - MOE * EXPERTS)).min(MOE * EXPERTS)..] { skip[e] = true; } // never the draft head's
-        best.truncate(alone);
-        for (&e, s) in best.iter().zip(lone.clone()) { direct[e] = arena + (s * size) as Ptr; }
-        let places = if alone == 0 { m.all() } else { held - alone + crate::store::SPARE };
+        if alone == 0 { places = m.all(); } else if sizes.classes() == 1 { places = held - alone + sizes.spare(); }
+        let mut first: Vec<(usize, usize)> = vec![]; // who begins in which of those slots
+        for class in 0..sizes.classes() as u8 {
+            let mine: Vec<usize> = best.iter().copied().filter(|&e| m.class(e) == class).collect();
+            let at: Vec<usize> = lone.clone().filter(|&s| sizes.class(s) == class).collect();
+            first.extend(mine.iter().copied().zip(at.iter().copied()));
+            if held == m.all() { continue; }
+            // never the draft head's
+            let hold = at.len() + m.places().count(class, places) - sizes.spare_of() - if class == 0 { m.all() - MOE * EXPERTS } else { 0 };
+            for &e in mine.iter().skip(hold) { skip[e] = true; }
+        }
+        held = m.all() - skip.iter().filter(|&&s| s).count();
+        for &(e, s) in &first { direct[e] = arena + sizes.at(s) as Ptr; }
         load(&mut m, places, direct, &skip)?;
         if held < m.all() { eprintln!("  the {} rarest of {} experts stay on the SSD", m.all() - held, m.all()); }
-        if alone > 0 { eprintln!("  RAM is short: {alone} experts stay in VRAM only, {} others take {:.1} GiB of RAM", held - alone, (places * size) as f64 / g); }
+        if alone > 0 { eprintln!("  RAM is short: {alone} experts stay in VRAM only, {} others take {:.1} GiB of RAM", held - alone, m.places().at(places) as f64 / g); }
         let mut cache = Cache { table: vec![-1; ALL], slots: vec![-1; n_slots], heat: vec![0.0; ALL], prior, stage: vec![vec![]; PARTS], staged: vec![vec![-1; STAGE]; PARTS], ahead: vec![], lone: lone.clone() };
-        for (&e, s) in best.iter().zip(lone.clone()) { cache.slots[s] = e as i32; cache.table[e] = s as i32; }
+        for &(e, s) in &first { cache.slots[s] = e as i32; cache.table[e] = s as i32; }
         for i in 0..PARTS * STAGE { cache.slots[i] = -2; cache.stage[i / STAGE].push(i as u32); }
         let svc = Arc::new(Service {
             fetch: Arc::default(), lost: AtomicBool::new(false),
@@ -483,7 +508,7 @@ impl Engine {
             cache: Mutex::new((cache, Stats::default())),
         });
         let mut e = Engine {
-            own, k, kt, sk, states, small: sc, look: Lookup::default(), pace: [(1.0, 8.5), (1.6, 10.5)], rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, kvkvb, kv_layer, kv_stage, kv_idxb, stage: 0, win_base: if plan.win > 0 { arena + arena_len as Ptr - (plan.win * kvkvb) as Ptr } else { 0 }, win: plan.win, win_mask: plan.win_mask, first: 0, spill_host, spill_dev, spill_blocks: plan.spill_blocks, spill_src: Relay::new(), spill_dst: Relay::new(), spill_copy: Stream::new(), stage_bufs: [0; 2], stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], passing: 0, lead: None, splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)),
+            own, sizes, lent: 0, k, kt, sk, states, small: sc, look: Lookup::default(), pace: [(1.0, 8.5), (1.6, 10.5)], rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, kvkvb, kv_layer, kv_stage, kv_idxb, stage: 0, win_base: if plan.win > 0 { arena + arena_len as Ptr - (plan.win * kvkvb) as Ptr } else { 0 }, win: plan.win, win_mask: plan.win_mask, first: 0, spill_host, spill_dev, spill_blocks: plan.spill_blocks, spill_src: Relay::new(), spill_dst: Relay::new(), spill_copy: Stream::new(), stage_bufs: [0; 2], stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], passing: 0, lead: None, splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)),
             svc, pool: Pool::new(opt.threads), mails: co((MOE + 1) * VT * MAIL) as _, share: None, replies: co(MOE * VT * XO * 4) as _, reply_flags: co(MOE * 64) as _, outs: co(8192) as _,
             step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS).map(|_| Relay::new()).collect(), belt: vec![], lanes: vec![], leaving: VecDeque::new(), refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS).map(|_| Relay::new()).collect(), from_ssd: FromSsd { read: vec![0; ALL], ..Default::default() }, coming: vec![], ahead_ready: Relay::new(), ahead_done: Relay::new(), back: Stream::new(), lat_ready: Event::new(), lat_copied: Event::new(),
             h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
@@ -531,7 +556,7 @@ impl Engine {
         let st = &self.m.store;
         let mut ms = vec![];
         for e in (0..MOE * EXPERTS).filter(|&e| !st.has(e) && self.svc.cache.lock().unwrap().0.table[e] < 0).step_by(37).take(16) {
-            let Some((place, _, _)) = st.take() else { break };
+            let Some((place, _, _)) = st.take(st.class(e)) else { break };
             let t = Instant::now();
             st.begin(e, place, st.pieces[0]);
             self.svc.fetch.ask(e, 0..st.pieces[0], true);
@@ -547,6 +572,10 @@ impl Engine {
         let any: Vec<usize> = (0..MOE * EXPERTS).filter(|&e| self.m.store.has(e)).take(PARTS * STAGE).collect();
         let run = || { let t = Instant::now(); for (i, &e) in any.iter().enumerate() { self.bring(e, self.slot(i)); } self.copy.sync(); t.elapsed().as_secs_f64() * 1e6 / any.len() as f64 };
         let us = (0..4).map(|_| run()).fold(f64::MAX, f64::min); // the staging slots: nothing is kept there
+        if self.sizes.classes() > 1 { // the time for an expert of average size
+            let (mean, had) = (self.sizes.mean() as f64, any.iter().map(|&e| self.m.size(e)).sum::<usize>() as f64 / any.len() as f64);
+            return if (PCIE * had * 0.7..PCIE * had * 1.4).contains(&us) { PCIE * mean } else { us * 1.1 * mean / had };
+        }
         let usual = PCIE * self.m.slot() as f64;
         if (usual * 0.7..usual * 1.4).contains(&us) { usual } else { us * 1.1 }
     }
@@ -599,10 +628,11 @@ impl Engine {
         let mut want: Vec<usize> = (0..ALL).filter(|&e| c.table[e] < 0 && c.prior[e] >= 0.0 && self.m.store.has(e)).collect();
         // prior 0 everywhere (no profile): interleave the layers
         want.sort_by(|&a, &b| c.score(b).total_cmp(&c.score(a)).then((a % EXPERTS).cmp(&(b % EXPERTS))));
-        let mut w = want.into_iter();
+        let mut w: Vec<VecDeque<usize>> = vec![VecDeque::new(); self.sizes.classes()];
+        for e in want { w[self.m.class(e) as usize].push_back(e); }
         for s in 0..c.slots.len() {
             if c.slots[s] != -1 { continue; }
-            let Some(e) = w.next() else { break };
+            let Some(e) = w[self.sizes.class(s) as usize].pop_front() else { continue };
             self.bring(e, self.slot(s));
             c.slots[s] = e as i32;
             c.table[e] = s as i32;
@@ -623,8 +653,8 @@ impl Engine {
         let mut have: Vec<(f32, usize)> = c.slots.iter().enumerate().filter(|x| *x.1 > -2 && !c.lone.contains(&x.0)).map(|(s, &e)| (if e < 0 { -1.0 } else { c.score(e as usize) }, s)).collect();
         want.sort_by(|a, b| b.0.total_cmp(&a.0));
         have.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for ((hot, e), (low, s)) in want.into_iter().zip(have).take(n) {
-            if hot < low * 1.1 + 0.002 { break; }
+        for ((hot, e), (low, s)) in pairs(want, have, &self.sizes, |e| self.m.class(e)).into_iter().filter(|p| p.0.0 >= p.1.0 * 1.1 + 0.002).take(n) {
+            debug_assert!(hot >= low);
             if c.slots[s] >= 0 { let old = c.slots[s] as usize; c.table[old] = -1; }
             c.slots[s] = -3;
             c.table[e] = -2;
@@ -651,6 +681,7 @@ impl Engine {
     /// gets there late: with two parts the copies, and then the GPU, spent their time waiting for each other. The parts are the
     /// slots of the idlest experts, and are given back with the expert they held last. Streams must be idle.
     fn ring_of(&mut self, parts: usize) {
+        if self.sizes.classes() > 1 { return self.lent_ring(parts); }
         self.finish_swap();
         let svc = self.svc.clone();
         let mut g = svc.cache.lock().unwrap();
@@ -674,12 +705,28 @@ impl Engine {
             c.staged.push(vec![-1; STAGE]);
         }
     }
+    /// The same if slots have classes: the parts beyond `PARTS` lie beside the prompt's buffers, where no expert lives.
+    fn lent_ring(&mut self, parts: usize) {
+        self.finish_swap();
+        let svc = self.svc.clone();
+        let mut g = svc.cache.lock().unwrap();
+        let c = &mut g.0;
+        c.stage.truncate(parts);
+        c.staged.truncate(parts);
+        while c.stage.len() < parts {
+            let at = LENT + (c.stage.len() - PARTS) * STAGE;
+            c.stage.push((at as u32..(at + STAGE) as u32).collect());
+            c.staged.push(vec![-1; STAGE]);
+        }
+    }
     fn push_table(&self, c: &Cache) {
-        for (i, &s) in c.table.iter().enumerate() { unsafe { *self.h_table.add(i) = if s >= 0 { s } else { self.outside(i) } }; } // the GPU knows a slot or none
+        for (i, &s) in c.table.iter().enumerate() { unsafe { *self.h_table.add(i) = if s >= 0 { self.sizes.number(s as usize) } else { self.outside(i) } }; } // the GPU knows a slot or none
         self.main.copy_h2d(self.table, self.h_table as *const u8, c.table.len() * 4);
         self.main.sync();
     }
-    fn slot(&self, s: usize) -> Ptr { self.arena + (s * self.m.slot()) as Ptr }
+    fn slot(&self, s: usize) -> Ptr { if s >= LENT { self.lent + ((s - LENT) * self.sizes.large()) as Ptr } else { self.arena + self.sizes.at(s) as Ptr } }
+    /// Bytes of the places where an expert like `e` may be.
+    fn place(&self, e: usize) -> usize { self.sizes.of_class(self.m.class(e)) }
     /// Queues the copy of an expert from RAM into VRAM.
     fn bring(&self, e: usize, to: Ptr) {
         if self.m.store.is_locked(e) { self.copy.copy_h2d(to, self.m.expert(e), self.m.size(e)); } else { self.ferry.copy_h2d(&self.copy, to, self.m.expert(e), self.m.size(e)); }
@@ -696,7 +743,7 @@ impl Engine {
     /// The same with `extra` bytes between the experts and the KV for the buffers of a prompt.
     fn room(&mut self, pos: usize, extra: usize) {
         let blocks = pos.div_ceil(KV_POS).max(1);
-        let n = (self.arena_len - (self.kv_bytes(blocks) + extra).min(self.arena_len)) / self.m.slot();
+        let n = self.sizes.fit(self.arena_len - (self.kv_bytes(blocks) + extra).min(self.arena_len));
         if n == self.n_slots { return; }
         self.n_slots = n;
         self.finish_swap();
@@ -773,13 +820,13 @@ impl Engine {
     /// Room for experts if the context grew to `pos`; used to refuse contexts that cannot fit.
     pub fn max_ctx(&self) -> usize {
         let (fit, cap) = if self.win > 0 {
-            let avail = self.arena_len.saturating_sub(self.fewest() * self.m.slot() + self.small.size(self.opt.chunk) + self.win * self.kvkvb);
+            let avail = self.arena_len.saturating_sub(self.sizes.at(self.fewest()) + self.small.size(self.opt.chunk) + lent(&self.sizes, self.opt.chunk) + self.win * self.kvkvb);
             let idx = self.kv_idxb.max(1);
             let layer = 2 * self.kv_stage;
             let blocks = if layer == 0 || avail <= self.win * idx { avail / idx } else { (avail + self.win * layer) / (idx + layer) };
             (blocks * KV_POS, (self.win + self.spill_blocks) * KV_POS)
         } else {
-            (((self.arena_len - self.fewest() * self.m.slot() - self.small.size(self.opt.chunk)) / self.kvb) * KV_POS, usize::MAX)
+            (((self.arena_len - self.sizes.at(self.fewest()) - self.small.size(self.opt.chunk) - lent(&self.sizes, self.opt.chunk)) / self.kvb) * KV_POS, usize::MAX)
         };
         fit.min(cap).min(self.opt.ctx).min(self.m.ctx)
     }
@@ -820,20 +867,20 @@ impl Engine {
             let mut want: Vec<(f32, usize)> = (0..c.table.len()).filter(|&e| c.table[e] == -1).map(|e| (c.score(e), e)).filter(|x| x.0 > 0.02 && !coming.contains(&x.1) && (!self.m.store.on_ssd || self.m.store.has(x.1))).collect();
             let mut have: Vec<(f32, usize)> = c.slots.iter().enumerate().filter(|x| *x.1 > -2 && !going.contains(&x.0) && !(keep && *x.1 >= (MOE * EXPERTS) as i32)).map(|(s, &e)| (if e < 0 { -1.0 } else { c.score(e as usize) }, s)).collect();
             if want.len() > n { want.select_nth_unstable_by(n, |a, b| b.0.total_cmp(&a.0)); want.truncate(n); }
-            if have.len() > n { have.select_nth_unstable_by(n, |a, b| a.0.total_cmp(&b.0)); have.truncate(n); }
+            if have.len() > n && self.sizes.classes() == 1 { have.select_nth_unstable_by(n, |a, b| a.0.total_cmp(&b.0)); have.truncate(n); }
             want.sort_by(|a, b| b.0.total_cmp(&a.0));
             have.sort_by(|a, b| a.0.total_cmp(&b.0));
-            for ((hot, e), (cold, s)) in want.into_iter().zip(have) {
-                if hot < cold * 1.25 + 0.008 { break; }
+            for ((hot, e), (cold, s)) in pairs(want, have, &self.sizes, |e| self.m.class(e)) {
+                if hot < cold * 1.25 + 0.008 { continue; }
                 // with experts on the SSD, no slot's expert has a copy for long
                 if c.lone.contains(&s) || self.m.store.on_ssd && c.slots[s] >= 0 {
                     let old = c.slots[s] as usize;
                     if self.m.store.has(old) { self.leaving.retain(|x| x.1 != old); } // it came in just now: its copy is still there
                     else {
                         if b.saving.len() == SAVES { break; }
-                        let Some((place, to, direct)) = self.m.store.take() else { break };
+                        let Some((place, to, direct)) = self.m.store.take(self.m.class(old)) else { break };
                         let to = if direct { to } else { unsafe { b.bounce.add(b.saving.len() * self.m.slot()) } };
-                        self.copy.copy_d2h(to, self.slot(s), self.m.slot());
+                        self.copy.copy_d2h(to, self.slot(s), self.place(old));
                         b.saving.push((old, place, to));
                     }
                 }
@@ -853,7 +900,7 @@ impl Engine {
         for (old, place, at) in b.saving.drain(..) {
             self.m.store.put(old, place);
             let to = self.m.store.at(old) as *mut u8;
-            if to != at { unsafe { std::ptr::copy_nonoverlapping(at, to, self.m.slot()) }; }
+            if to != at { unsafe { std::ptr::copy_nonoverlapping(at, to, self.place(old)) }; }
         }
         let svc = self.svc.clone();
         let mut g = svc.cache.lock().unwrap();
@@ -880,7 +927,7 @@ impl Engine {
             for (i, &(e, s)) in part.iter().enumerate() {
                 g.0.slots[s] = e as i32;
                 g.0.table[e] = s as i32;
-                (t.idx[i], t.val[i]) = (e as u32, s as i32);
+                (t.idx[i], t.val[i]) = (e as u32, self.sizes.number(s));
             }
             self.main.launch(self.k.d_table, (1, 1), 32, &t);
         }
@@ -923,7 +970,7 @@ impl Engine {
             let (s, has) = (g.0.table[e], m.store.has(e));
             if s >= 0 {
                 if g.0.slots[s as usize] != e as i32 { return Err(format!("expert {e} and slot {s} disagree")); }
-                self.copy.copy_d2h(bin, self.slot(s as usize), n);
+                self.copy.copy_d2h(bin, self.slot(s as usize), n.min(self.place(e)));
                 self.copy.sync();
                 if !m.store.right(e, unsafe { std::slice::from_raw_parts(bin, m.size(e)) }) { return Err(format!("expert {e} has other bytes in VRAM slot {s}")); }
                 vram += 1;
@@ -1281,7 +1328,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
         self.prepare(&ids);
         self.finish_swap();
         let swaps = std::mem::replace(&mut self.opt.swaps, 0);
-        let live: Vec<i32> = { let g = self.svc.cache.lock().unwrap(); (0..g.0.slots.len()).filter(|&s| g.0.slots[s] >= 0).map(|s| s as i32).collect() };
+        let live: Vec<i32> = { let g = self.svc.cache.lock().unwrap(); (0..g.0.slots.len()).filter(|&s| g.0.slots[s] >= 0).map(|s| self.sizes.number(s)).collect() };
         let t: Vec<i32> = (0..ALL).map(|e| live[e % live.len()]).collect();
         for n in 1..=self.widest() {
             self.reset(); // a growing context would bring the real table back
@@ -1495,7 +1542,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
         for (at, p) in pictures {
             let blocks = at.div_ceil(KV_POS).max(1);
             let kv = if self.win > 0 { self.win * self.kvkvb + blocks * self.kv_idxb + 2 * blocks.saturating_sub(self.win) * self.kv_stage } else { blocks * self.kvb };
-            if Eyes::room(p) + kv + self.fewest() * self.m.slot() > self.arena_len { return Err("this picture needs more VRAM than this graphics card can spare: send a smaller one".into()); }
+            if Eyes::room(p) + kv + self.sizes.at(self.fewest()) > self.arena_len { return Err("this picture needs more VRAM than this graphics card can spare: send a smaller one".into()); }
         }
         if self.eyes.is_none() { self.eyes = Some(Eyes::load(file.ok_or("there is no picture reader")?)?); }
         Ok(())
@@ -1667,7 +1714,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
             // a prompt needs all spare places; copies of the draft head's experts may have taken some
             self.finish_swap();
             let g = self.svc.cache.lock().unwrap();
-            for (_, e) in coldest(&g.0, &self.m.store, self.m.store.short(), &|_| false) { self.m.store.release(e); }
+            for class in 0..self.sizes.classes() as u8 { for (_, e) in coldest(&g.0, &self.m.store, self.m.store.short(class), class, &|_| false) { self.m.store.release(e); } }
         }
         let t0 = Instant::now();
         let mut at = 0;
@@ -1680,7 +1727,8 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
             self.prompt_room(t);
             // at most an eighth of the experts in VRAM, and no more than a layer streams
             let streamed = self.missing().saturating_sub(self.svc.cache.lock().unwrap().0.ahead.len());
-            self.ring_of((t / 128).min(self.loose() / (8 * STAGE)).min(streamed.div_ceil(STAGE)).clamp(PARTS, MAX_PARTS));
+            let most = if self.sizes.classes() == 1 { self.loose() / (8 * STAGE) } else { MAX_PARTS };
+            self.ring_of((t / 128).min(most).min(streamed.div_ceil(STAGE)).clamp(PARTS, MAX_PARTS));
             if self.svc.cache.lock().unwrap().0.slots.contains(&-1) { self.fill(); }
             self.last_chunk = at + t == ids.len();
             { let svc = self.svc.clone(); let g = svc.cache.lock().unwrap(); self.fetch_ahead(&g.0, 0); self.read_ahead(&g.0, 0, t); }
@@ -1710,6 +1758,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
         if !self.complete() { self.go_back(self.tokens.len()); } // stopped in the middle
         self.ssd_over();
         self.sc = self.small;
+        if self.sizes.classes() > 1 { self.ring_of(PARTS); }
         self.set_ahead(0);
         self.stage = 0;
         self.stage_bufs = [0, 0];
@@ -1728,7 +1777,8 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
         let spilled = if self.win > 0 { self.first.max(blocks.saturating_sub(self.win)) } else { 0 };
         let stage_bytes = spilled * self.kv_stage;
         let stage_slots = 2 * stage_bytes;
-        self.room(pos, size + stage_slots);
+        let lent = lent(&self.sizes, t);
+        self.room(pos, size + stage_slots + lent);
         self.advance_kv(pos);
         let mut at = if self.win > 0 {
             let below_idx = self.win_base - (blocks * self.kv_idxb) as Ptr;
@@ -1740,6 +1790,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
             self.stage_bufs = [0, 0];
             self.kv_end - (blocks * self.kvb + size) as Ptr
         };
+        self.lent = at - lent as Ptr;
         self.sc = self.small.sized(&mut |n| { let p = at; at += n.next_multiple_of(4096) as Ptr; p }, c, 0);
         self.set_ahead((t / AHEAD_TOKENS).min(self.missing() * 4 / 3).min(self.loose() / 8));
     }
@@ -1785,7 +1836,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
         let mut want: Vec<usize> = (lay..lay + EXPERTS).filter(|&e| c.table[e] == -1 && !st.has(e) && !st.coming(e) && t as f32 * c.score(e).max(5e-4) > 1.2).collect();
         want.sort_by(|&a, &b| c.score(b).total_cmp(&c.score(a)));
         for e in want {
-            let Some((place, _, _)) = st.take() else { break };
+            let Some((place, _, _)) = st.take(st.class(e)) else { break };
             let few = st.few();
             st.begin(e, place, few.len() as u8);
             self.svc.fetch.ask(e, few, false);
@@ -1903,7 +1954,8 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
         }
         // Missing experts: the CPU takes the least used ones, PCIe the rest, so that both finish together.
         cold.sort_by_key(|&e| count(e));
-        let (pcie, (read, per)) = (self.pcie, self.m.cost()); // microseconds: one transfer; one expert from RAM; one token of one expert
+        let pcie = if self.sizes.classes() == 1 { self.pcie } else { self.pcie * self.m.size(lay) as f64 / self.sizes.mean() as f64 };
+        let (read, per) = self.m.cost(); // microseconds: one transfer; one expert from RAM; one token of one expert
         let pace = self.opt.cpu_pace.unwrap_or((1.0, 1.0));
         let (read, per) = (read * pace.0, per * pace.1);
         let cpu_cost = crate::run::prefill_cost(self.opt.prefill_cpu_cost, self.opt.prefill_cpu_cost_1k, t);
@@ -1975,12 +2027,13 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
         self.stamp("experts streamed, with waiting for PCIe");
         // Streamed experts are in VRAM now. A busy one stays: it takes over its stage slot, and the slot of the idlest
         // resident expert becomes the new stage slot. Only the last round of the ring is still there.
-        let mut idle: Vec<(f32, usize)> = c.resident().map(|(s, v)| (v, s)).collect();
+        let classes = self.sizes.classes() > 1;
+        let mut idle: Vec<(f32, usize)> = c.resident().filter(|x| !classes || self.sizes.class(x.0) == self.m.class(lay)).map(|(s, v)| (v, s)).collect();
+        let mut main_copied = 0u32;
         let n_last = parts.len().saturating_sub(ring);
         let cand: usize = parts[n_last..].iter().map(|x| x.len()).sum::<usize>() + coming.len();
-        if cand > 0 && idle.len() > cand {
-            idle.select_nth_unstable_by(cand, |a, b| a.0.total_cmp(&b.0));
-            idle.truncate(cand);
+        if cand > 0 && (idle.len() > cand || classes) {
+            if idle.len() > cand { idle.select_nth_unstable_by(cand, |a, b| a.0.total_cmp(&b.0)); idle.truncate(cand); }
             idle.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut cs: Vec<(f32, usize, usize, usize)> = vec![];
             for (i, part) in parts.iter().enumerate().skip(n_last) { for (j, &e) in part.iter().enumerate() { cs.push((c.score(lay + e), lay + e, i % ring, j)); } }
@@ -1989,6 +2042,15 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
             for ((score, e, h, j), (low, s)) in cs.into_iter().zip(idle) {
                 if score < low * 1.1 + 0.002 { break; }
                 if c.slots[s] >= 0 { let old = c.slots[s] as usize; c.table[old] = -1; }
+                if classes { // the stage slot is not of this class: the GPU copies the expert
+                    main.launch(k.d_copy, (groups(self.place(e), 4096), 1), 256, &Cp { dst: self.slot(s), src: self.slot(c.stage[h][j] as usize) });
+                    main_copied |= 1 << h;
+                    c.staged[h][j] = -1;
+                    c.slots[s] = e as i32;
+                    c.table[e] = s as i32;
+                    st.swaps += 1;
+                    continue;
+                }
                 let place = if h == ring { &mut c.ahead[j] } else { c.staged[h][j] = -1; &mut c.stage[h][j] };
                 let mine = std::mem::replace(place, s as u32) as usize;
                 c.slots[mine] = e as i32;
@@ -1997,6 +2059,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
                 st.swaps += 1;
             }
         }
+        for h in 0..ring { if main_copied >> h & 1 != 0 { self.part_done[h].record(&main); } } // only then may the next layer's experts overwrite them
         self.ahead_done.record(&main);
         ssd.coldest.clear();
         self.from_ssd = ssd;
@@ -2050,14 +2113,14 @@ impl crate::run::Engine for Engine {
     fn share_test(&mut self) -> Result<String, String> { Engine::share_test(self) }
 }
 
-/// The `n` experts whose places in RAM are missed least, the first one least of all: those that VRAM has as well, then by use. None of `busy`.
-fn coldest(c: &Cache, st: &crate::store::Store, n: usize, busy: &dyn Fn(usize) -> bool) -> Vec<(f32, usize)> {
+/// The `n` experts of a class whose places in RAM are missed least, the first one least of all: those that VRAM has as well, then by use. None of `busy`.
+fn coldest(c: &Cache, st: &crate::store::Store, n: usize, class: u8, busy: &dyn Fn(usize) -> bool) -> Vec<(f32, usize)> {
     let mut out: Vec<(f32, usize)> = Vec::with_capacity(n + 1);
     if n == 0 { return out; }
     for e in 0..MOE * EXPERTS {
         let v = match c.table[e] { -1 => c.score(e), -2 => continue, _ => -1.0 };
         if out.len() == n && out.last().is_none_or(|x| v >= x.0) { continue; }
-        if st.pinned(e) || !st.has(e) || busy(e) { continue; }
+        if st.class(e) != class || st.pinned(e) || !st.has(e) || busy(e) { continue; }
         out.insert(out.partition_point(|x| x.0 <= v), (v, e));
         out.truncate(n);
     }
@@ -2066,15 +2129,17 @@ fn coldest(c: &Cache, st: &crate::store::Store, n: usize, busy: &dyn Fn(usize) -
 /// Starts to read the experts `want` from the SSD, each into the place of the one in RAM that was needed least lately, but none of `busy`.
 /// `c` is locked: the engine's thread chooses what moves to VRAM under the same lock, and pins it.
 fn read_in(c: &Cache, st: &crate::store::Store, fetch: &crate::fetch::Fetch, want: &[usize], busy: &dyn Fn(usize) -> bool) {
-    let n = want.iter().filter(|&&e| !st.coming(e) && !st.has(e)).count();
-    let mut out = coldest(c, st, n, &|e| busy(e) || want.contains(&e)).into_iter();
-    let mut room = st.room();
-    for &e in want {
-        if st.coming(e) || st.has(e) { continue; }
-        let free = if room > 0 { room -= 1; st.take().map(|t| t.0) } else { None };
-        let place = free.or_else(|| out.next().map(|x| st.evict(x.1))).or_else(|| st.take().map(|t| t.0)).expect("no place in RAM for an expert from the SSD");
-        st.begin(e, place, st.pieces[0]);
-        fetch.ask(e, 0..st.pieces[0], true);
+    for class in 0..st.sizes.classes() as u8 {
+        let mine: Vec<usize> = want.iter().copied().filter(|&e| st.class(e) == class && !st.coming(e) && !st.has(e)).collect();
+        if mine.is_empty() { continue; }
+        let mut out = coldest(c, st, mine.len(), class, &|e| busy(e) || want.contains(&e)).into_iter();
+        let mut room = st.room(class);
+        for e in mine {
+            let free = if room > 0 { room -= 1; st.take(class).map(|t| t.0) } else { None };
+            let place = free.or_else(|| out.next().map(|x| st.evict(x.1))).or_else(|| st.take(class).map(|t| t.0)).expect("no place in RAM for an expert from the SSD");
+            st.begin(e, place, st.pieces[0]);
+            fetch.ask(e, 0..st.pieces[0], true);
+        }
     }
 }
 /// Experts of a prompt that come from the SSD: those of layer `lay` / EXPERTS that are on their way or there, those that wait for a place,
@@ -2091,7 +2156,7 @@ impl FromSsd {
             while let Some(e) = v.pop() { self.leave(c, st, e, &v, pass, end); }
         }
         while let Some(&e) = self.wait.front() {
-            let Some((place, _, _)) = st.take() else { break };
+            let Some((place, _, _)) = st.take(st.class(e)) else { break };
             let few = st.few();
             st.begin(e, place, few.len() as u8);
             fetch.ask(e, few, false);
@@ -2100,8 +2165,9 @@ impl FromSsd {
     }
     /// The copy of `e` was queued in layer `pass` and is made, and so are all that were queued before it; those of `others` follow.
     fn leave(&mut self, c: &Cache, st: &crate::store::Store, e: usize, others: &[usize], pass: u32, end: usize) {
+        if self.coldest.first().is_some_and(|x| st.class(x.1) != st.class(e)) { self.coldest.clear(); }
         if self.coldest.is_empty() {
-            let mut v: Vec<(f32, usize)> = (0..MOE * EXPERTS).filter(|&x| (c.table[x] == -1 && x < end || c.table[x] >= 0) && st.has(x) && !st.pinned(x) && self.read[x] <= pass && x != e && !others.contains(&x) && !self.held.iter().any(|h| h.2.contains(&x)))
+            let mut v: Vec<(f32, usize)> = (0..MOE * EXPERTS).filter(|&x| (c.table[x] == -1 && x < end || c.table[x] >= 0) && st.class(x) == st.class(e) && st.has(x) && !st.pinned(x) && self.read[x] <= pass && x != e && !others.contains(&x) && !self.held.iter().any(|h| h.2.contains(&x)))
                 .map(|x| (if c.table[x] >= 0 { -1.0 } else { c.score(x) }, x)).collect();
             if v.len() > 256 { v.select_nth_unstable_by(256, |a, b| a.0.total_cmp(&b.0)); v.truncate(256); }
             v.sort_by(|a, b| b.0.total_cmp(&a.0)); // the least needed is the last
@@ -2262,6 +2328,22 @@ mod tests {
         l.start(&[5, 6, 7, 40, 41, 42, 5, 6], 7);
         l.sources(vec![vec![5, 6, 7, 8]]);
         assert_eq!(l.guess(1), [40]);
+    }
+    #[test]
+    fn experts_change_places_within_their_class() {
+        let one = Sizes::one(10);
+        let (want, have) = (vec![(0.9, 7), (0.8, 5), (0.7, 6)], vec![(0.1, 3), (0.2, 0)]);
+        assert_eq!(pairs(want.clone(), have, &one, |_| 0), [((0.9, 7), (0.1, 3)), ((0.8, 5), (0.2, 0))]);
+        assert_eq!(lent(&one, 8192), 0);
+        // two classes; slots 0 and 1 have room for any expert, the pattern begins after them
+        let (class, s) = Sizes::of(&[4096, 8192, 4096, 8192, 4096, 8192, 4096, 8192]);
+        let s = s.after(2);
+        let have: Vec<(f32, usize)> = (2..8).map(|i| (i as f32 / 100.0, i)).collect();
+        let p = pairs(want, have, &s, |e| class[e]);
+        assert_eq!(p.len(), 3);
+        for (w, h) in &p { assert_eq!(class[w.1], s.class(h.1)); }
+        assert!(p[0].1.1 < p[1].1.1); // the hottest gets the coldest
+        assert_eq!((lent(&s, 100), lent(&s, 1 << 20)), (0, (MAX_PARTS - PARTS) * STAGE * 8192));
     }
     #[test] fn draft_experts_give_way_last() {
         let main = MOE * EXPERTS;

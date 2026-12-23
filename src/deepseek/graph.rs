@@ -234,7 +234,7 @@ impl Engine {
             s.launch(kt.d_gates[i], ((EXPERTS / 4 + XM / 2) as u32, 1), 160, &GateArgs { gate: blk.gate, w: blk.shared[0].w, x: sc.xa, logits: sc.logits, mid: sc.mid });
             let seq = seq_of(step, b);
             s.launch(k.d_route, (tn, 1), 32, &RouteArgs { logits: sc.logits, bias: blk.bias, x: sc.xa, table: self.table + (b * EXPERTS * 4) as Ptr, route: sc.route, mail: p(self.mails) + (b * VT * MAIL) as Ptr, seq, batch: tn });
-            let f = FfnArgs { arena: self.arena, route: sc.route, x: sc.xa, y: sc.y1, w: blk.shared[1].w, mid: sc.mid, u: sc.u, slot: SLOT as i64, kind: blk.kind.number(), t: n as i32 };
+            let f = FfnArgs { arena: self.arena, route: sc.route, x: sc.xa, y: sc.y1, w: blk.shared[1].w, mid: sc.mid, u: sc.u, slot: 4096, kind: blk.kind.number(), t: n as i32 };
             s.launch(k.d_ffn1, (tn * (KX * XM / 2) as u32, 1), 160, &f);
             s.launch(k.d_ffn2, (tn * ((KX + 1) * H / 16) as u32, 1), 288, &FfnArgs { x: sc.y1, y: sc.part, ..f });
             s.launch(k.d_merge, (tn, 1), 256, &MergeArgs { route: sc.route, part: sc.part, flag: p(self.reply_flags) + (b * 64) as Ptr, cpu: p(self.replies) + (b * VT * XO * 4) as Ptr, u: sc.u, seq, pad: 0 });

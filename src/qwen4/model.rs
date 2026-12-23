@@ -106,6 +106,8 @@ impl Model {
     pub fn mark(&self) -> u32 { (self.mixed() as u32) << 16 }
     /// Bytes per expert.
     pub fn slot(&self) -> usize { slot(self.four, self.sort, self.nv, self.iq) }
+    pub fn places(&self) -> crate::store::Sizes { crate::store::Sizes::one(self.slot()) }
+    pub fn class(&self, _id: usize) -> u8 { 0 }
     /// Microseconds a thread pool needs for one expert from RAM, and for one token of one expert.
     pub fn cost(&self) -> (f64, f64) { if self.iq { iq::COST } else if self.nv { nv::COST } else if self.four { kq::COST } else { experts::COST } }
     /// Nobody has timed NVFP4 experts or experts in i-quants on that PC yet.
@@ -663,7 +665,7 @@ impl Model {
                     let work = || -> Result<(), String> {
                         let (g, mut buf) = (me.source.as_ref().unwrap().twin()?, Aligned::new());
                         while let Some(&e) = miss.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                            me.store.begin(e, me.store.take().ok_or("no spare place in RAM")?.0, 3);
+                            me.store.begin(e, me.store.take(0).ok_or("no spare place in RAM")?.0, 3);
                             for which in 0..3 { me.load_part(&g, e, which, &mut buf, &Stream::nowhere())?; }
                             me.store.release(e);
                         }

@@ -44,7 +44,6 @@ const FULL_LAYERS: usize = LAYERS - SLIDING;
 const KV_K_BYTES: usize = KV_POS * SLOT;
 const FULL_BLOCK_LAYER: usize = 2 * KV_K_BYTES; // K then V of one full layer in one block
 const FULL_BLOCK: usize = FULL_LAYERS * FULL_BLOCK_LAYER; // all full layers in one block
-const AUTO_WIN: usize = 8;
 fn pow2_le(n: usize) -> usize { if n == 0 { 0 } else { 1 << (usize::BITS - 1 - n.leading_zeros()) } }
 fn full_index(layer: usize) -> usize { layer / 4 }
 
@@ -209,14 +208,27 @@ impl Engine {
             let want = if opt.kv_window > 0 { pow2_le(opt.kv_window).max(1) } else { 0 };
             let min_win = 1 + chunk.div_ceil(KV_POS);
             let ctx_blocks = opt.ctx.min(m.ctx).div_ceil(KV_POS).max(1);
-            let need = ctx_blocks.max(min_win).checked_next_power_of_two().unwrap_or(usize::MAX);
             let afford = room / FULL_BLOCK;
-            let auto = pow2_le(afford.min(need)).min(AUTO_WIN.max(min_win.next_power_of_two()));
-            win = if want > 0 { want } else { auto };
-            if want > 0 && win > afford { return Err(format!("--kv-window {}: at most {afford} blocks of {:.2} MiB fit in VRAM for the window with --kv f16", opt.kv_window, mib(FULL_BLOCK))); }
-            if win < min_win {
-                if want > 0 { return Err(format!("--kv-window {}: {win} blocks (a power of two) is fewer than --chunk {chunk} needs in the window ({min_win} blocks)", opt.kv_window)); }
-                return Err(format!("not enough VRAM for a streamed KV window: {afford} blocks of {:.2} MiB fit, at least {min_win} are needed with --chunk {chunk} (--kv f16)", mib(FULL_BLOCK)));
+            if want > 0 {
+                win = want;
+                if win > afford { return Err(format!("--kv-window {}: at most {afford} blocks of {:.2} MiB fit in VRAM for the window with --kv f16", opt.kv_window, mib(FULL_BLOCK))); }
+                if win < min_win { return Err(format!("--kv-window {}: {win} blocks (a power of two) is fewer than --chunk {chunk} needs in the window ({min_win} blocks)", opt.kv_window)); }
+            } else {
+                // Keep the most context, then the largest window that fits its two staging buffers.
+                let mut best = (0usize, 0usize);
+                let mut w = pow2_le(ctx_blocks.max(min_win.next_power_of_two()));
+                while w >= min_win {
+                    if let Some(bytes) = w.checked_mul(FULL_BLOCK).filter(|&bytes| bytes <= room) {
+                        let stage_each = (room - bytes) / (2 * FULL_BLOCK_LAYER);
+                        let max_vram = (w + stage_each).saturating_mul(KV_POS);
+                        let max_spill = (w + spill_blocks).saturating_mul(KV_POS);
+                        let c = opt.ctx.min(m.ctx).min(max_vram).min(max_spill) / 1024 * 1024;
+                        if c >= 8192 && (c, w) > best { best = (c, w); }
+                    }
+                    w >>= 1;
+                }
+                if best.1 == 0 { return Err(format!("not enough VRAM for a streamed KV window: {afford} blocks of {:.2} MiB fit, at least {min_win} are needed with --chunk {chunk} (--kv f16)", mib(FULL_BLOCK))); }
+                win = best.1;
             }
             win_mask = (win - 1) as u32;
             let window_bytes = win.checked_mul(FULL_BLOCK).ok_or("--kv-window is too large")?;

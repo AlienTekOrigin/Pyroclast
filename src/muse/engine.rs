@@ -911,6 +911,7 @@ impl crate::run::Engine for Engine {
     fn set_cancel(&mut self, c: Arc<AtomicBool>) { self.cancel = c; }
     fn set_usual(&mut self, usual: std::ops::Range<u32>) { self.usual = usual; }
     fn set_memory(&mut self, _tokens: f32) {}
+    fn sources(&mut self, all: Vec<Vec<u32>>) { self.look.sources(all) }
     fn tokens(&self) -> &[u32] { &self.tokens }
     fn opt(&mut self) -> &mut Options { &mut self.opt }
     fn times(&mut self) -> &mut [f64; 6] { &mut self.times }

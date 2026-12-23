@@ -103,6 +103,7 @@ impl Server {
         self.shared.vram_experts.store(e.vram_experts(), SeqCst);
         self.shared.all_experts.store(e.all_experts(), SeqCst);
         let _ = self.shared.ready.set((tk.clone(), e.max_ctx()));
+        let mut sources = crate::source::Sources::default();
         for mut job in self.jobs {
             if job.cancel.load(SeqCst) { continue; }
             e.set_cancel(job.cancel.clone());
@@ -114,7 +115,9 @@ impl Server {
             // NemoChonk without thoughts: the empty thought that starts this answer is not part of the chat afterwards
             e.passing(if tk.family == Family::Tekken && job.ids.ends_with(&[tk.c.think, tk.c.think_end]) { 2 } else { 0 });
             let swapped = e.switch_to(&job.ids);
-            let (cached, _) = e.prepare(&job.ids);
+            // what the answer may copy is made ready meanwhile, so that it does not hold up the first word
+            let ((cached, _), texts) = std::thread::scope(|s| { let texts = s.spawn(|| sources.of(&tk, &job.ids)); (e.prepare(&job.ids), texts.join().unwrap_or_default()) });
+            e.sources(texts);
             let read_ms = t.elapsed().as_secs_f64() * 1000.0;
             if job.cancel.load(SeqCst) { println!("{} request cancelled while reading ({} tokens)", clock(), job.ids.len()); continue; }
             let mut a = match tk.family {

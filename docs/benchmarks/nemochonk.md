@@ -19,26 +19,26 @@ Against [Avalon-TP](https://github.com/chaples55/Avalon-TP) on the same PC, in t
 
 | Task | Pyroclast | Avalon-TP<br>DFlash2 drafts | Avalon-TP<br>MTP drafts | Speedup<br>over the faster one |
 | --- | ---: | ---: | ---: | ---: |
-| File edit | 216.7 | 125.1 | 113.3 | 1.73x |
-| Math | 214.2 | 126.7 | 115.7 | 1.69x |
-| JSON | 214.0 | 118.1 | 111.3 | 1.81x |
-| Code | 208.1 | 111.9 | 108.1 | 1.86x |
-| Summary | 188.6 | 116.6 | 112.4 | 1.62x |
-| Reasoning | 172.8 | 94.6 | 104.5 | 1.65x |
-| Prose | 161.6 | 104.2 | 98.9 | 1.55x |
-| Chat | 154.5 | 82.8 | 85.3 | 1.81x |
-| **Weighted average** | **193.8** | **110.0** | **107.4** | **1.76x** |
+| File edit | 223.1 | 125.1 | 113.3 | 1.78x |
+| JSON | 211.2 | 118.1 | 111.3 | 1.79x |
+| Math | 205.8 | 126.7 | 115.7 | 1.62x |
+| Code | 198.9 | 111.9 | 108.1 | 1.78x |
+| Summary | 179.1 | 116.6 | 112.4 | 1.54x |
+| Reasoning | 168.8 | 94.6 | 104.5 | 1.61x |
+| Chat | 165.6 | 82.8 | 85.3 | 1.94x |
+| Prose | 159.2 | 104.2 | 98.9 | 1.53x |
+| **Weighted average** | **189.2** | **110.0** | **107.4** | **1.72x** |
 
 **Reading** (prompt tokens per second, median of 8, nothing reused from earlier chats)
 
 | Prompt | Pyroclast | Avalon-TP<br>16,384-token blocks | Avalon-TP<br>4,096-token blocks | Speedup<br>over the faster one |
 | --- | ---: | ---: | ---: | ---: |
-| 2K tokens | 4,398 | 721 | 818 | 5.38x |
-| 8K tokens | 5,149 | 1,477 | 1,176 | 3.49x |
-| 16K tokens | 5,311 | 1,814 | 1,330 | 2.93x |
-| 32K tokens | 5,247 | 1,783 | 1,311 | 2.94x |
+| 2K tokens | 4,189 | 721 | 818 | 5.12x |
+| 8K tokens | 5,092 | 1,477 | 1,176 | 3.45x |
+| 16K tokens | 5,258 | 1,814 | 1,330 | 2.90x |
+| 32K tokens | 5,232 | 1,783 | 1,311 | 2.93x |
 
-**Time to the first token:** 163 ms against 867 ms (weighted median).
+**Time to the first token:** 173 ms against 867 ms (weighted median).
 
 <!-- end of nemochonk -->
 

@@ -214,6 +214,7 @@ pub struct Engine {
     table: Ptr,
     n_slots: usize,
     state: [Ptr; RING],
+    states: usize, // how many of them there are: FEW_STATES on cards under ROOMY, where every slot counts
     ring: usize, // the state after `tokens`
     tokens: Vec<u32>,
     marks: Vec<Checkpoint>,
@@ -385,8 +386,9 @@ impl Engine {
             let none = vec![f32::NEG_INFINITY; LOGITS];
             for t in 0..VT { main.copy_h2d(sc.vocab + (t * LOGITS * 4) as Ptr, none.as_ptr() as _, LOGITS * 4); main.sync(); }
         }
-        let state: [Ptr; RING] = std::array::from_fn(|_| v.get(STATE));
-        for s in state { main.zero(s, STATE); }
+        let states = if hip::mem_info().1.min(opt.card) < ROOMY { FEW_STATES } else { RING };
+        let state: [Ptr; RING] = std::array::from_fn(|i| if i < states { v.get(STATE) } else { 0 });
+        for &s in &state[..states] { main.zero(s, STATE); }
         let table = v.get(ALL * 4);
         main.sync();
 
@@ -479,7 +481,7 @@ impl Engine {
             cache: Mutex::new((cache, Stats::default())),
         });
         let mut e = Engine {
-            own, k, kt, sk, small: sc, look: Lookup::default(), pace: [(1.0, 8.5), (1.6, 10.5)], rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, kvkvb, kv_layer, kv_stage, kv_idxb, stage: 0, win_base: if plan.win > 0 { arena + arena_len as Ptr - (plan.win * kvkvb) as Ptr } else { 0 }, win: plan.win, win_mask: plan.win_mask, first: 0, spill_host, spill_dev, spill_blocks: plan.spill_blocks, spill_src: Relay::new(), spill_dst: Relay::new(), spill_copy: Stream::new(), stage_bufs: [0; 2], stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], passing: 0, lead: None, splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)),
+            own, k, kt, sk, states, small: sc, look: Lookup::default(), pace: [(1.0, 8.5), (1.6, 10.5)], rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, kvkvb, kv_layer, kv_stage, kv_idxb, stage: 0, win_base: if plan.win > 0 { arena + arena_len as Ptr - (plan.win * kvkvb) as Ptr } else { 0 }, win: plan.win, win_mask: plan.win_mask, first: 0, spill_host, spill_dev, spill_blocks: plan.spill_blocks, spill_src: Relay::new(), spill_dst: Relay::new(), spill_copy: Stream::new(), stage_bufs: [0; 2], stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], passing: 0, lead: None, splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)),
             svc, pool: Pool::new(opt.threads), mails: co((MOE + 1) * VT * MAIL) as _, share: None, replies: co(MOE * VT * XO * 4) as _, reply_flags: co(MOE * 64) as _, outs: co(8192) as _,
             step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS).map(|_| Relay::new()).collect(), belt: vec![], lanes: vec![], leaving: VecDeque::new(), refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS).map(|_| Relay::new()).collect(), from_ssd: FromSsd { read: vec![0; ALL], ..Default::default() }, coming: vec![], ahead_ready: Relay::new(), ahead_done: Relay::new(), back: Stream::new(), lat_ready: Event::new(), lat_copied: Event::new(),
             h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
@@ -948,7 +950,9 @@ impl Engine {
     }
     fn guess_at(&self, i: usize) -> *mut u32 { unsafe { (self.outs as *mut u32).add(1024 + i * 16) } }
     // ------------------------------------------------------------ decode
-    /// Queues one pass over `n` consecutive tokens (1 to VT), whose ids are at `ids` (GPU or page-locked memory), from
+    /// Most tokens in one pass: one state is the one before it.
+    fn widest(&self) -> usize { self.states - 1 }
+    /// Queues one pass over `n` consecutive tokens (1 to `widest`), whose ids are at `ids` (GPU or page-locked memory), from
     /// position `pos` on. The weights are read once for all of them. With `sample`, draws the successor of every token.
     fn pass(&mut self, ids: Ptr, pos: usize, n: usize, sample: Option<(&Sampling, &[f32])>, want_logits: bool) {
         let (m, s, sc, step) = (self.m.clone(), self.main, &self.sc, self.step);
@@ -957,7 +961,7 @@ impl Engine {
         let lg = self.logits_at(step, n, 0);
         if want_logits || sample.is_some() { self.gemv(&m.head, sc.xa, lg, n); }
         if let Some((sp, us)) = sample { self.draw(lg, step, n, sp, us); }
-        self.ring = (self.ring + n) % RING;
+        self.ring = (self.ring + n) % self.states;
         (self.last_h, self.last_n) = (self.for_draft(), n);
         self.step += 1;
         s.record(self.ev[(step % 8) as usize]); // hands the pass to the GPU
@@ -1054,7 +1058,7 @@ impl Engine {
         self.adjust = [0; VT];
         let mut repeats = Repeats::new(sp.penalty, self.usual.clone(), self.tokens.iter().copied().chain(lead).chain([first]).collect());
         if repeats.is_some() && self.h_adjust.is_null() { self.h_adjust = hip::host_alloc(VT * PENALIZED * 8, true) as _; }
-        let most = if self.opt.guess == 0 { 0 } else { self.opt.copy.clamp(self.opt.guess.min(DRAFTS), VT - 1) };
+        let most = if self.opt.guess == 0 { 0 } else { self.opt.copy.clamp(self.opt.guess.min(DRAFTS), self.widest() - 1) };
         if most > 0 { self.look.start(&self.tokens, lead.unwrap_or(first)); if lead.is_some() { self.look.push(first); } }
         self.service(true);
         let m_draft = self.m.draft.is_some() && most > 0;
@@ -1151,7 +1155,7 @@ let ms = (t0.elapsed().as_secs_f32() * 1000.0).min(40.0);
                     self.last_n = used;
                     { let mut g = self.svc.cache.lock().unwrap(); g.1.passes += 1; g.1.guesses += guess.len() as u64; g.1.right += used as u64 - 1;
                         for i in 0..drafted { let ids = unsafe { std::ptr::read_volatile(&(*(self.mails as *const u8).add((MOE * VT + i) * MAIL).cast::<Mail>()).ids) }; for e in ids { g.0.heat[MOE * EXPERTS + e as usize % EXPERTS] += DRAFT_WORTH / self.opt.memory; } } }
-                    self.ring = (self.ring + RING - (n - used)) % RING;
+                    self.ring = (self.ring + self.states - (n - used)) % self.states;
                     on_gpu = false;
                     hold = false;
                     if stop { self.main.sync(); break; }
@@ -1184,7 +1188,7 @@ let ms = (t0.elapsed().as_secs_f32() * 1000.0).min(40.0);
             input = drawn.filter(|&x| rules.as_mut().is_none_or(|r| r.allows(x))).unwrap_or_else(|| {
                 // Finish the queue, drop the run-ahead and draw on the CPU.
                 let t = self.redraw(self.logits_at(step, 1, 0), sp, rules.as_deref_mut(), if drawn.is_some() { again(pos) } else { uniform(pos) });
-                self.ring = (self.ring + RING - ahead) % RING;
+                self.ring = (self.ring + self.states - ahead) % self.states;
                 self.wait_service();
                 self.finish_swap();
                 if ahead > 0 { self.last_n = 0; }
@@ -1209,7 +1213,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
                 let keep = (ahead > 0) as usize;
                 if keep > 0 { self.tokens.push(input); }
                 if ahead > keep { self.last_n = 0; } // the hidden state at hand belongs to a dropped token
-                self.ring = (self.ring + RING - (ahead - keep)) % RING;
+                self.ring = (self.ring + self.states - (ahead - keep)) % self.states;
                 break;
             }
         }
@@ -1277,7 +1281,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
         let swaps = std::mem::replace(&mut self.opt.swaps, 0);
         let live: Vec<i32> = { let g = self.svc.cache.lock().unwrap(); (0..g.0.slots.len()).filter(|&s| g.0.slots[s] >= 0).map(|s| s as i32).collect() };
         let t: Vec<i32> = (0..ALL).map(|e| live[e % live.len()]).collect();
-        for n in 1..=VT {
+        for n in 1..=self.widest() {
             self.reset(); // a growing context would bring the real table back
             self.prepare(&ids);
             self.main.sync();
@@ -2014,6 +2018,7 @@ impl crate::run::Engine for Engine {
     fn set_cancel(&mut self, c: Arc<AtomicBool>) { self.cancel = c; }
     fn set_usual(&mut self, usual: std::ops::Range<u32>) { self.usual = usual; }
     fn set_memory(&mut self, tokens: f32) { Engine::set_memory(self, tokens) }
+    fn sources(&mut self, all: Vec<Vec<u32>>) { self.look.sources(all) }
     fn tokens(&self) -> &[u32] { &self.tokens }
     fn opt(&mut self) -> &mut Options { &mut self.opt }
     fn times(&mut self) -> &mut [f64; 6] { &mut self.times }
@@ -2025,7 +2030,7 @@ impl crate::run::Engine for Engine {
     fn vram_experts(&self) -> usize { Engine::vram_experts(self) }
     fn all_experts(&self) -> usize { MOE * EXPERTS }
     fn lookups(&self) -> usize { MOE * KX }
-    fn widest(&self) -> usize { VT }
+    fn widest(&self) -> usize { Engine::widest(self) }
     fn verify_indexer(&mut self) -> Result<String, String> { Engine::verify_indexer(self) }
     fn verify_sampler(&mut self) -> Result<String, String> { Engine::verify_sampler(self) }
     fn verify_experts(&mut self) -> Result<String, String> { Engine::verify_experts(self) }
@@ -2154,48 +2159,67 @@ pub(crate) fn pick(lg: &[f32], sp: &Sampling, u: f32) -> u32 {
 }
 
 // ---------------------------------------------------------------- guesses from earlier text
-/// Finds where the last few tokens occurred before and proposes what followed. Free to ask, often right in code, quotes,
-/// edits and tables. Keeps track of how often guesses come true, by length of the match, and only proposes those that pay.
+/// Text, and where every run of three tokens in it occurred last.
 #[derive(Default)]
-pub(crate) struct Lookup { hist: Vec<u32>, head: std::collections::HashMap<[u32; 3], u32>, prev: Vec<u32>, pub(crate) rate: [f32; 4], pub(crate) class: usize }
-impl Lookup {
-    pub(crate) fn start(&mut self, tokens: &[u32], next: u32) {
-        let same = self.hist.iter().zip(tokens).take_while(|(a, b)| a == b).count();
-        if same < self.hist.len() { self.hist.clear(); self.prev.clear(); self.head.clear(); }
-        if self.rate[3] == 0.0 { self.rate = [0.35, 0.5, 0.7, 0.85]; }
-        for i in self.hist.len()..tokens.len() { self.push(tokens[i]); }
-        self.push(next);
-    }
-    pub(crate) fn push(&mut self, t: u32) {
-        self.hist.push(t);
-        let n = self.hist.len();
-        let link = if n >= 3 { self.head.insert([self.hist[n - 3], self.hist[n - 2], t], n as u32).unwrap_or(0) } else { 0 };
+struct Runs { text: Vec<u32>, head: std::collections::HashMap<[u32; 3], u32>, prev: Vec<u32> }
+impl Runs {
+    fn push(&mut self, t: u32) {
+        self.text.push(t);
+        let n = self.text.len();
+        let link = if n >= 3 { self.head.insert([self.text[n - 3], self.text[n - 2], t], n as u32).unwrap_or(0) } else { 0 };
         self.prev.push(link); // end of the previous occurrence of the last three tokens
     }
-    /// (end of the best earlier match, its length); the longest, then the latest.
-    fn find(&self) -> Option<(usize, usize)> {
-        let h = &self.hist;
-        let n = h.len();
-        let mut at = *self.prev.last()? as usize;
+    /// (end of the place that matches the end of `h` best, its length), beginning at `at`; the longest, then the latest.
+    fn best(&self, mut at: usize, h: &[u32]) -> Option<(usize, usize)> {
         let mut best = None;
         for _ in 0..24 {
             if at == 0 { break; }
-            let len = (0..at.min(40)).take_while(|&i| h[at - 1 - i] == h[n - 1 - i]).count();
+            let len = (0..at.min(40).min(h.len())).take_while(|&i| self.text[at - 1 - i] == h[h.len() - 1 - i]).count();
             if best.is_none_or(|b: (usize, usize)| len > b.1) { best = Some((at, len)); }
             at = self.prev[at - 1] as usize;
         }
         best
     }
-    fn class_of(len: usize) -> usize { match len { 0..=4 => 0, 5..=8 => 1, 9..=20 => 2, _ => 3 } }
-    fn promising(&self) -> bool { self.find().is_some_and(|(_, len)| self.rate[Self::class_of(len)] > 0.4) }
+}
+/// Finds where the last few tokens occurred before and proposes what followed. Free to ask, often right in code, quotes,
+/// edits and tables. Keeps track of how often guesses come true, by length of the match, and only proposes those that pay.
+/// `said` is the chat, `ready` its files the way the model would write them (source.rs); each has four rates of its own.
+#[derive(Default)]
+pub(crate) struct Lookup { said: Runs, ready: Runs, pub(crate) rate: [f32; 8], pub(crate) class: usize }
+impl Lookup {
+    pub(crate) fn start(&mut self, tokens: &[u32], next: u32) {
+        let same = self.said.text.iter().zip(tokens).take_while(|(a, b)| a == b).count();
+        if same < self.said.text.len() { self.said = Runs::default(); }
+        if self.rate[3] == 0.0 { self.rate = [0.35, 0.5, 0.7, 0.85, 0.35, 0.5, 0.7, 0.85]; }
+        for i in self.said.text.len()..tokens.len() { self.said.push(tokens[i]); }
+        self.said.push(next);
+    }
+    /// The texts to copy from in the next answer besides the chat itself. No guess goes past the end of one: u32::MAX is no word.
+    pub(crate) fn sources(&mut self, all: Vec<Vec<u32>>) {
+        let all: Vec<u32> = all.into_iter().flat_map(|s| s.into_iter().chain([u32::MAX])).collect();
+        if !all.starts_with(&self.ready.text) { self.ready = Runs::default(); }
+        for i in self.ready.text.len()..all.len() { self.ready.push(all[i]); }
+    }
+    pub(crate) fn push(&mut self, t: u32) { self.said.push(t); }
+    /// (whether in the prepared text, end of the best earlier match, its length).
+    fn find(&self) -> Option<(bool, usize, usize)> {
+        let h = &self.said.text;
+        let a = self.said.best(*self.said.prev.last()? as usize, h);
+        let n = h.len();
+        let b = if n >= 3 { self.ready.head.get(&h[n - 3..]).and_then(|&at| self.ready.best(at as usize, h)) } else { None };
+        match (a, b) { (Some(a), Some(b)) if a.1 >= b.1 => Some((false, a.0, a.1)), (_, Some(b)) => Some((true, b.0, b.1)), (a, None) => a.map(|a| (false, a.0, a.1)) }
+    }
+    fn class_of(ready: bool, len: usize) -> usize { ready as usize * 4 + match len { 0..=4 => 0, 5..=8 => 1, 9..=20 => 2, _ => 3 } }
+    fn promising(&self) -> bool { self.find().is_some_and(|(r, _, len)| self.rate[Self::class_of(r, len)] > 0.4) }
     /// Up to `most` tokens that followed the best earlier match. `class` says which rate applies.
     pub(crate) fn guess(&mut self, most: usize) -> Vec<u32> {
-        let Some((at, len)) = self.find() else { return vec![] };
-        self.class = Self::class_of(len);
+        let Some((ready, at, len)) = self.find() else { return vec![] };
+        self.class = Self::class_of(ready, len);
         // each further token only as long as the chance that all before it are right pays for its work
         let (mut n, mut all) = (0, self.rate[self.class]);
         while n < most && (n < DRAFTS || all > 0.35) { n += 1; all *= self.rate[self.class]; }
-        self.hist[at..(at + n).min(self.hist.len())].iter().copied().take_while(|&t| word(t) == t).collect()
+        let from = if ready { &self.ready.text } else { &self.said.text };
+        from[at..(at + n).min(from.len())].iter().copied().take_while(|&t| word(t) == t).collect()
     }
     /// `news`: the tokens that really came next.
     pub(crate) fn learn(&mut self, guess: &[u32], news: &[u32]) {
@@ -2208,6 +2232,26 @@ impl Lookup {
 mod tests {
     use super::*;
     fn lists(r: &Repeats) -> Vec<[u32; 2]> { let mut v = vec![[0; 2]; 100]; let n = r.list(&mut v); v.truncate(n); v.sort(); v }
+    #[test] fn copies_from_prepared_text() {
+        let mut l = Lookup::default();
+        l.sources(vec![vec![5, 6, 7, 8, 9, 10], vec![20, 21, 22, 23]]);
+        l.start(&[1, 2, 5, 6], 7);
+        assert_eq!(l.guess(3), [8, 9, 10]);
+        assert_eq!(l.class, 4);
+        l.push(8); l.push(9);
+        assert_eq!(l.guess(3), [10]); // not into the next text
+        // the same texts and one more: what is there stays, and is found as before
+        l.sources(vec![vec![5, 6, 7, 8, 9, 10], vec![20, 21, 22, 23], vec![30, 31, 32, 33]]);
+        assert_eq!(l.ready.text.len(), 7 + 5 + 5);
+        for t in [30, 31, 32] { l.push(t); }
+        assert_eq!(l.guess(3), [33]);
+        l.sources(vec![]);
+        assert!(l.guess(3).is_empty() && l.ready.text.is_empty());
+        // the chat itself wins if it matches as well
+        l.start(&[5, 6, 7, 40, 41, 42, 5, 6], 7);
+        l.sources(vec![vec![5, 6, 7, 8]]);
+        assert_eq!(l.guess(1), [40]);
+    }
     #[test] fn draft_experts_give_way_last() {
         let main = MOE * EXPERTS;
         let mut c = Cache { table: vec![-1; ALL], slots: vec![-2, 0, 1, main as i32, main as i32 + 1], heat: vec![0.0; ALL], prior: vec![0.0; ALL], stage: vec![], staged: vec![], ahead: vec![], lone: 1..2 };

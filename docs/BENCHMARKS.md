@@ -14,11 +14,11 @@ a run behind it does not go in this file or in the README.
 
 | Model | Against | Writes | Speedup | Reads up to | Speedup, 2K to 32K prompts | First token |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| [NemoChonk Nano 95B](benchmarks/nemochonk.md) | Avalon-TP | 194 tok/s | 1.76x | 5,311 tok/s | 2.93x to 5.38x | 163 ms, instead of 867 |
-| [Qwen4 35B-A3B, 4-bit](benchmarks/qwen4.md) | Avalon | 282 tok/s | 1.80x | 7,238 tok/s | 1.35x to 3.37x | 122 ms, instead of 171 |
-| [Qwen4 35B-A3B, 8-bit](benchmarks/qwen4.md) | Avalon | 192 tok/s | 1.57x | 6,850 tok/s | 1.06x to 5.11x | 165 ms, instead of 468 |
-| [Qwen4 35B-A3B, 3-bit](benchmarks/qwen4.md) | Avalon | 302 tok/s | 1.78x | 7,252 tok/s | 1.10x to 1.96x | 132 ms, instead of 154 |
-| [Muse Glimmer 1.5 30B](benchmarks/muse.md) | Avalon | 171 tok/s | 2.03x | 1,499 tok/s | 1.27x to 1.48x | 159 ms, instead of 349 |
+| [NemoChonk Nano 95B](benchmarks/nemochonk.md) | Avalon-TP | 189 tok/s | 1.72x | 5,258 tok/s | 2.90x to 5.12x | 173 ms, instead of 867 |
+| [Qwen4 35B-A3B, 4-bit](benchmarks/qwen4.md) | Avalon | 284 tok/s | 1.81x | 7,154 tok/s | 1.33x to 3.32x | 137 ms, instead of 171 |
+| [Qwen4 35B-A3B, 8-bit](benchmarks/qwen4.md) | Avalon | 192 tok/s | 1.57x | 6,808 tok/s | 1.05x to 5.13x | 179 ms, instead of 468 |
+| [Qwen4 35B-A3B, 3-bit](benchmarks/qwen4.md) | Avalon | 291 tok/s | 1.72x | 7,176 tok/s | 1.10x to 1.90x | 130 ms, instead of 154 |
+| [Muse Glimmer 1.5 30B](benchmarks/muse.md) | Avalon | 171 tok/s | 2.03x | 1,500 tok/s | 1.27x to 1.46x | 162 ms, instead of 349 |
 
 <!-- end of summary -->
 

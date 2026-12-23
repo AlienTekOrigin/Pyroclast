@@ -73,6 +73,8 @@ pub trait Engine: Send {
     /// Ordinary tokens, the ones repetition penalties apply to.
     fn set_usual(&mut self, usual: std::ops::Range<u32>);
     fn set_memory(&mut self, tokens: f32);
+    /// Text the next answer may copy, besides the chat itself (source.rs): only for guesses.
+    fn sources(&mut self, all: Vec<Vec<u32>>);
     fn tokens(&self) -> &[u32];
     fn opt(&mut self) -> &mut Options;
     /// Seconds of reading: waiting for routing, planning, CPU, -, the end, in all.

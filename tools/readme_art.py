@@ -27,6 +27,7 @@ MODELS = {
 # models that were not compared with another engine: only in the tables of the versions page
 ALSO = {"qwen4-unbound": "Qwen4 35B-A3B Unbound", "muse-int4": "Muse Glimmer 30B, INT4"}
 number = lambda d: d.name[1:]
+CODING = RESULTS / "2026-12-23-copies"  # MODEL-VERSION.json: six requests of a coding tool (coding.py), for versions that change how fast code is written
 OUT = ROOT / "docs/img"
 FONT = "font-family=\"'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif\""
 TASKS = {"json": "JSON", "file_edit": "File edit", "math": "Math", "code": "Code", "summarization": "Summary", "prose": "Prose", "reasoning": "Reasoning", "chat": "Chat"}
@@ -171,6 +172,17 @@ def overview(done):
         b.save(f"models-{mode}", H, label)
 
 
+def coding(new):
+    """The version before that was measured too, and per model the speed of all six coding answers together: new, old. Nothing if `new` was not measured."""
+    def speed(f):
+        a = json.loads(f.read_text(encoding="utf8"))
+        return sum(r["usage"]["completion_tokens"] for r in a) / sum(r["usage"]["completion_tokens"] / r["timings"]["predicted_per_second"] for r in a)
+    names = {m: d["name"] for m, d in MODELS.items()} | {m: n.replace(" 30B,", "") for m, n in ALSO.items()}
+    old = max((f.stem.split("-")[-1] for f in CODING.glob("*-*.json") if f.stem.split("-")[-1] != number(new)), key=lambda v: [int(x) for x in v.split(".")], default=None)
+    files = {m: [CODING / f"{m}-{v}.json" for v in (number(new), old)] for m in names}
+    return old, [(names[m], *map(speed, f)) for m, f in files.items() if all(x.exists() for x in f)]
+
+
 def progress(old, new, cells):
     """The newest version against the one before it: `cells[version][model]` = writing speeds, average, first token; reading speeds."""
     pair = lambda m, d: (cells[new][m][1][d], cells[old][m][1][d])
@@ -180,17 +192,25 @@ def progress(old, new, cells):
     write = [(NAMES[m], cells[new][m][0][1], cells[old][m][0][1]) for m in NAMES]
     gain = lambda m: statistics.mean(a / b for a, b in (pair(m, d) for d in depths))
     first = lambda m: (cells[new][m][0][2], cells[old][m][0][2])
-    label = f"Pyroclast {number(new)} against {number(old)}. Reading, average of four prompt lengths: " + ", ".join(f"{NAMES[m]} {change(gain(m), 1)}" for m in NAMES) + ". Writing: " + ", ".join(f"{n} {change(a, b)}" for n, a, b in write) + "."
+    before, code = coding(new)
+    label = f"Pyroclast {number(new)} against {number(old)}. " + (f"Coding answers, against {before}: " + ", ".join(f"{n} {change(a, b)}" for n, a, b in code) + ". " if code else "") + "Reading, average of four prompt lengths: " + ", ".join(f"{NAMES[m]} {change(gain(m), 1)}" for m in NAMES) + ". Writing: " + ", ".join(f"{n} {change(a, b)}" for n, a, b in write) + "."
     top = lambda rows, step: int(-(-max(max(r[1:]) for r in rows) * 1.02 // step) * step)
     for mode in BOARD:
         b, x, w = Board(880, mode), 20, 840
-        b.head(x + 4, f"How fast is version {number(new)}?", f"Pyroclast {number(new)} vs {number(old)} \u00b7 same RX 7900 XTX, same model files \u00b7 results from BetterBench")
-        cw, down = (w - 28) / 3, 116 * ((len(NAMES) - 1) // 3)
-        for i, m in enumerate(NAMES): b.stat(x + i % 3 * (cw + 14), 100 + i // 3 * 116, cw, 102, f"{NAMES[m]}: reading", change(gain(m), 1), "First token after {:.0f} ms, before {:.0f} ms".format(*first(m)), False)
+        against = f"{before} when writing code, vs {number(old)} otherwise" if code else number(old)
+        b.head(x + 4, f"How fast is version {number(new)}?", f"Pyroclast {number(new)} vs {against} \u00b7 same RX 7900 XTX, same model files" + ("" if code else " \u00b7 results from BetterBench"))
+        cw, down = (w - 28) / 3, 0 if code else 116 * ((len(NAMES) - 1) // 3)
+        if code:
+            cw = (w - 14 * (len(code) - 1)) / len(code)
+            for i, (n, a, c) in enumerate(code): b.stat(x + i * (cw + 14), 100, cw, 102, f"{n}: code", change(a, c), f"{a:.0f} tokens/s, before {c:.0f}", False)
+            down = 16 + b.panel(x, 218, w, "Writing code", "Tokens per second \u00b7 six requests of a coding tool that shows files with line numbers \u00b7 one run each \u00b7 higher is better",
+                                [f"Version {number(new)}", f"Version {before}"], code, top(code, 50), 50, 158, 84, versions=len(code))
+        else:
+            for i, m in enumerate(NAMES): b.stat(x + i % 3 * (cw + 14), 100 + i // 3 * 116, cw, 102, f"{NAMES[m]}: reading", change(gain(m), 1), "First token after {:.0f} ms, before {:.0f} ms".format(*first(m)), False)
         names = [f"Version {number(new)}", f"Version {number(old)}"]
-        y = 218 + down + b.panel(x, 218 + down, w, "Reading", "Prompt tokens per second, by length of the prompt \u00b7 median of 8 prompts \u00b7 higher is better", names, read, top(read, 1000), 1000, 158, 84, versions=len(depths))
-        y += 16 + b.panel(x, y + 16, w, "Writing", "Tokens per second \u00b7 weighted average of 8 tasks, 5 passes each \u00b7 higher is better", names, write, top(write, 50), 50, 158, 84, versions=len(write))
-        b.foot(x + 4, y + 26, 0, True, "One quick run per version. The texts written differ from run to run, so a few percent in writing mean nothing.")
+        y = 218 + down + b.panel(x, 218 + down, w, "Reading", "Prompt tokens per second, by length of the prompt \u00b7 BetterBench, median of 8 prompts \u00b7 higher is better", names, read, top(read, 1000), 1000, 158, 84, versions=len(depths))
+        y += 16 + b.panel(x, y + 16, w, "Writing", "Tokens per second \u00b7 BetterBench, weighted average of 8 tasks, 5 passes each \u00b7 higher is better", names, write, top(write, 50), 50, 158, 84, versions=len(write))
+        b.foot(x + 4, y + 26, 0, True, "One quick run per version. The texts written differ from run to run, so a few percent mean nothing.")
         b.save(f"versions-{mode}", y + 62, label)
     return label
 

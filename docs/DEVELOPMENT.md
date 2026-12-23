@@ -6,6 +6,7 @@
 | --- | --- |
 | `src/engine.rs` | the engine of NemoChonk and Qwen4: reading, writing, expert cache, guessing |
 | `src/nemochonk/`, `src/qwen4/` | each model's weights, its layers and its experts on the processor (`avx512.rs`, `avx2.rs`) |
+| `src/source.rs` | files from the chat the way the model would write them, for guesses |
 | `src/muse/` | Muse Glimmer: its own engine, draft model, chat layout and picture reader |
 | `kernels/` | the GPU code (C++/HIP), compiled by `build.rs` |
 | `src/picture.rs`, `src/qwen4/eyes.rs` | opening pictures; the picture readers |

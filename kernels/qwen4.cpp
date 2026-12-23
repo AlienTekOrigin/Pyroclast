@@ -1,6 +1,6 @@
 // Pyroclast GPU kernels for Qwen4 35B-A3B on RDNA 2, 3 and 4 (wave32).
 //
-// Decode kernels (d_*) run 1 to 4 tokens, FP32 throughout, and are queued whole tokens ahead of the GPU.
+// Decode kernels (d_*) run 1 to 6 tokens, FP32 throughout, and are queued whole tokens ahead of the GPU.
 // Prompt kernels (p_*) run many tokens with f16 activations on the matrix units, FP32 sums.
 //
 // The weights the file stores as bf16 are f16 here, multiplied by one power of two per matrix (`scale` takes it back out):
@@ -16,7 +16,7 @@ static constexpr int AH = 16, AK = 2, AD = 256, IH = 4, ID = 128;               
 static constexpr int PK = 8192, PV = 8704, PIQ = 9216, PIK = 9728, ADIM = 9856;            // its projection: 16 x (query 256 | gate 256) | k | v | indexer query | indexer key
 static constexpr int TOPB = 512, KEYS = 2304;              // blocks of 4 positions a token attends to; room for their positions and the open block
 static constexpr int EXPERTS = 256, KX = 8, XM = 512;
-#define RING 5
+#define RING 7
 TOP(b, 512, 4)
 
 // Rows come in groups, so that what belongs together is computed by the same wave (model.rs lays the weights out like this):
@@ -418,7 +418,7 @@ template <int FORM, int K, int NW, i64 N, class Fin> DEV void tileq(const u8* w,
 }
 #endif
 
-#define PER_T(M) M(1) M(2) M(3) M(4)
+#define PER_T(M) M(1) M(2) M(3) M(4) M(5) M(6)
 struct MulArgs { const u8* w; const u8* s; const f32* x; f32* y; i32 rows; f32 scale; };
 template <int FMT, int T, int NW, int RW> DEV void mul(const MulArgs& a) {
     constexpr int K = NW * 1024;

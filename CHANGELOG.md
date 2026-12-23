@@ -2,6 +2,16 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.5.4 - 2026-12-23
+
+**Faster**
+- Coding answers that repeat code: on six typical requests of a coding tool, 4-bit Qwen4 writes 20% faster (312 to 376 tokens per second), 8-bit Qwen4 16%, Muse Glimmer INT4 14% and
+  NemoChonk 8%. Whole files gain most, up to 39%. Coding tools show files with line numbers, which the model leaves out when it writes the code back; Pyroclast now guesses from the files
+  without the numbers. [Measurements](docs/bench-results/2026-12-23-copies/README.md).
+- Qwen4 checks up to six tokens per pass instead of four, on cards with 22 GB or more. This takes about 130 MB of graphics memory. Smaller cards keep four, and their memory.
+
+Ordinary chats and reading are as fast as before, and the first token comes as soon as before. Guesses still never change an answer.
+
 ## 0.5.3 - 2026-12-23
 
 **New**

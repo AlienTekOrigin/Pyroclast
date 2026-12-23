@@ -44,11 +44,13 @@ fn kv_kv_layer(kv: Kv) -> usize { KV_POS * (kvq::per_position(kv) - 64) }
 fn kv_kv_block(kv: Kv) -> usize { ATTN * kv_kv_layer(kv) }
 /// Bytes of keys and values of one layer in one block, without the raw indexer keys that staging does not carry.
 fn kv_stage_layer(kv: Kv) -> usize { KV_POS * (kvq::per_position(kv) - 64 - 256) }
-const VT: usize = 4; // most tokens in one decode pass: one real token and the guesses
+const VT: usize = 6; // most tokens in one decode pass: one real token and the guesses; more would not fit into the registers
 const DRAFTS: usize = 3; // guesses in a row from the draft head
 const SEEN: usize = 2048; // pairs the draft head attends to; kernels know this number too
 const SHORT: usize = 32768; // the draft head only proposes the most common tokens: the first rows of the output head
-const RING: usize = 5; // recurrent states: one before and one after every token of a pass; kernels know this number too
+const RING: usize = VT + 1; // recurrent states: one before and one after every token of a pass; kernels know this number too
+const FEW_STATES: usize = 5; // on cards under ROOMY: four tokens per pass, for 130 MB more of experts and context
+const ROOMY: usize = 22 << 30;
 const GDNS: usize = BLOCKS - ATTN;
 const PREP: usize = 4160; // floats per token from p_gdn_prep; kernels know this number too
 const BLOCK: usize = 200704 * 2; // bytes per 16 tokens from p_gdn_blocks; kernels know this number too
@@ -227,7 +229,7 @@ pub fn table_test(g: &crate::gguf::Gguf) -> Result<(), String> {
         let bytes = T * H * wide;
         let y = [hip::malloc(bytes), hip::malloc(bytes)];
         for pos in (0..T).step_by(n) {
-            let o = pos * H * wide;
+            let (o, n) = (pos * H * wide, n.min(T - pos));
             s.launch(module.get(a), (16, n as u32), 32, &PleRow { table, past, y: y[0] + o as Ptr, pos: pos as i32, scale: 0.37 });
             s.launch(module.get(b), (16, n as u32), 32, &PleRow { table: near as Ptr + (pos * 16 * rows.row()) as Ptr, past, y: y[1] + o as Ptr, pos: pos as i32, scale: 0.37 });
         }
@@ -1801,7 +1803,7 @@ impl Engine {
             match &blk.mixer {
                 Mixer::Gdn(g) => {
                     self.lin(g, n);
-                    s.launch(k.d_gdn, (32, 1), 256, &GdnA { x: sc.proj, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, out: sc.o, st: self.state, c: (gi * CONV) as u64, s: (GDNS * CONV + gi * SSM) as u64, ring: self.ring as i32, t: n as i32, eps });
+                    s.launch(k.d_gdn, (32, 1), 256, &GdnA { x: sc.proj, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, out: sc.o, st: self.states_from_here(), c: (gi * CONV) as u64, s: (GDNS * CONV + gi * SSM) as u64, ring: 0, t: n as i32, eps });
                     self.gemv(&g.out, sc.o, sc.um, n);
                     gi += 1;
                 }
@@ -1844,7 +1846,7 @@ impl Engine {
                 let table = if self.near.on { self.flush(); self.near_pass(n) } else { m.ple.table };
                 s.launch(d_ple_rows, (16, tn), 32, &PleRow { table, past: sc.past, y: sc.emb, pos: pos as i32, scale: m.ple.scale });
                 self.gemv(&m.ple.kv, sc.emb, sc.proj, n);
-                s.launch(k.d_ple, (4, 1), 256, &PleStep { p: self.ple_args(n), st: self.state, off: PAST as u64, ring: self.ring as i32 });
+                s.launch(k.d_ple, (4, 1), 256, &PleStep { p: self.ple_args(n), st: self.states_from_here(), off: PAST as u64, ring: 0 });
                 self.enter(k.d_enter, 0, n, Some(next), EnterA::default());
             } else { self.enter(k.d_enter_moe, 0, n, Some(next), e); }
         }
@@ -2173,7 +2175,7 @@ impl Engine {
             let sc = &self.sc;
             self.stamp("enter");
             for (j, &(o, n)) in subs.iter().enumerate() {
-                let (from, to) = (self.state[(ring0 + j) % RING], self.state[(ring0 + j + 1) % RING]);
+                let (from, to) = (self.state[(ring0 + j) % self.states], self.state[(ring0 + j + 1) % self.states]);
                 if b == 1 {
                     let table = if self.near.on { table + (o * 16 * m.rows.as_ref().unwrap().row()) as Ptr } else { table };
                     s.launch(p_ple_rows, (16, n as u32), 32, &PleRow { table, past: sc.past, y: sc.emb, pos: (pos + o) as i32, scale: m.ple.scale });
@@ -2230,7 +2232,7 @@ impl Engine {
             self.stamp("enter after experts");
             if b % 8 == 7 { self.flush(); }
         }
-        self.ring = (ring0 + subs.len()) % RING;
+        self.ring = (ring0 + subs.len()) % self.states;
         (self.placed.0, self.placed.1) = (0, 0); // what follows is text
         let t1 = Instant::now();
         s.sync();
@@ -2278,6 +2280,8 @@ impl Engine {
         }
         self.gemm(&a.out, sc.o, um, n, H);
     }
+    /// The states with the current one first: kernels count round RING of them, the engine may have fewer.
+    fn states_from_here(&self) -> [Ptr; RING] { std::array::from_fn(|j| self.state[(self.ring + j) % self.states]) }
     /// After a chunk of the prompt: the final hidden states of all its tokens go to sc.xa.
     fn hidden(&self, t: usize) {
         for o in (0..t).step_by(VT) {

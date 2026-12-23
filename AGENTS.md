@@ -14,6 +14,10 @@ Layout:
   `src/nemochonk/mod.rs` and `src/qwen4/mod.rs`. Each of these folders holds what is the model's own: `model.rs` shapes and weight
   loading, `graph.rs` what a pass launches on the GPU, `experts.rs` the experts on the CPU, their maths
   twice: `avx512.rs` and `avx2.rs`, chosen at the start (`src/cpu.rs`)
+- `src/source.rs` texts to guess from besides the chat (`Lookup::ready` in `engine.rs`): files with numbered lines without the numbers, for NemoChonk also as a
+  JSON string. They are made while the prompt is read, and only for the parts that are new, so that they do not hold up the first token
+- Tokens per pass: `VT` in each `graph.rs`. Qwen4 has 6, on cards under `ROOMY` 4 (`FEW_STATES`): two more recurrent states take 130 MB, which halved the chunk of a 12 GB card.
+  With 7 or 8 its kernels spill registers, and a pass costs more per token than with 6. Tests must not assume that `VT` divides anything
 - `src/muse/` Muse Glimmer: a dense model that lies in VRAM as a whole, so it has an engine of its own (`engine.rs`), its draft model
   (`draft.rs`), chat layout (`chat.rs`) and picture reader (`eyes.rs`). Kernels: `kernels/muse.cpp`, `kernels/museeyes.h`
 - `src/qwen4/nv.rs` Qwen4 files with NVFP4 experts (made for the Ember engine: experts NVFP4, word table FP8, the rest Q8_0). Their word
@@ -132,6 +136,7 @@ number rises when something gets faster, new or different, the third for correct
 1. Raise `version` in `Cargo.toml`, build, run the checks (unit tests, `check`, `same`, `tools/server_test.py` with both models).
 2. `python tools/version_bench.py --models DIR`: BetterBench `--quick` with all four model files, about 15 minutes, to `docs/bench-results/vX.Y.Z`.
    Same PC, same power limit, same settings as the version before, or say so on the page.
+   If writing got faster where text is repeated, also `docs/bench-results/2026-12-23-copies/coding.py` with this version and the one before: `MODEL-VERSION.json` in that folder is drawn too.
 3. `python tools/readme_art.py` draws every chart with the newest version, compares it with the one before and fills in the tables in `docs`. Adapt the badge
    and the texts of `README.md` by hand. The start page stays short: details belong in `docs`, a new model is one more row (see `MODELS` in the script).
 4. A section in `CHANGELOG.md`. A slowdown is named there like a gain.

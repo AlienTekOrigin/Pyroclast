@@ -15,6 +15,7 @@ mod qwen4;
 mod rows;
 mod run;
 mod server;
+mod source;
 mod store;
 mod tok;
 mod unicode;

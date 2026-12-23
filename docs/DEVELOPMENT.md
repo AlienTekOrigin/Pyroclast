@@ -32,4 +32,4 @@ Stop the server before `same` and `check`: only one engine fits on the graphics 
 text unless you pass `--text FILE`; compare two versions with the same file. The rules for changes are in [AGENTS.md](../AGENTS.md).
 
 `pyroclast.ps1` starts and stops the server on the author's PC, together with other engines that are not part of this repository.
-On Linux `run.sh` and `tools/run.sh` take the place of the PowerShell scripts.
+On Linux `pyroclast.sh`, `run.sh` and `tools/run.sh` take the place of the PowerShell scripts.

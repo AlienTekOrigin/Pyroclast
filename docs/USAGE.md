@@ -66,10 +66,18 @@ The `context` of Muse Glimmer depends on what else uses the graphics card. Pyroc
 
 <img src="img/live-display.png" width="720" alt="The live display while Pyroclast writes: speed, the last minute, what limits the speed right now, the PC, the model and graphics memory">
 
-On Windows, `pyroclast.ps1` opens a window that shows what Pyroclast is doing: the speed, what limits it right now, how busy the PC is and what fills the graphics memory. It needs Python with
-`psutil` (`pip install psutil`) and costs no measurable speed. Closing it does not stop Pyroclast. `PYROCLAST_MONITOR=0` switches it off.
+`pyroclast.ps1` (Windows) and `pyroclast.sh` (Linux) open a window that shows what Pyroclast is doing: the speed, what limits it right now, how busy the PC is and what fills the graphics
+memory. It needs Python with `psutil` (`pip install psutil`, or your distribution's `python3-psutil`) and costs no measurable speed. Closing it does not stop Pyroclast. `PYROCLAST_MONITOR=0`
+switches it off.
 
-If you start `pyroclast.exe` yourself, `python tools\monitor.py` opens it. The last speeds and the share of experts on the card are missing then: they come from the logs that the script writes.
+```sh
+./pyroclast.sh start qwen4-4bit     # Linux; the other names: nemochonk, qwen4, qwen4-3bit, muse, muse-int4
+./pyroclast.sh stop                 # also: status, restart
+```
+
+On Linux the window is a terminal of 108 x 39 characters with true colour. Without a desktop, for example over SSH, run `python3 tools/monitor.py` in a second terminal. The Linux version has not been tried with a real graphics card yet.
+
+If you start Pyroclast yourself (`pyroclast.exe`, `run.sh`), `python tools/monitor.py` opens it. The last speeds and the share of experts on the card are missing then: they come from the logs that the script writes.
 
 ### Settings
 
@@ -79,7 +87,7 @@ Press **S** in the live display to change how a model starts: longest chat, grap
 what it does. **Enter** saves them for this model and restarts it, which takes 10 to 30 seconds; if it does not start, the settings before come back. They also count when opencode starts the model.
 **R** sets everything back to automatic.
 
-They are kept in `settings.json` beside `pyroclast.ps1`, which passes them on as the options below. Pyroclast must have been started by that script. Options that open Pyroclast to a network
+They are kept in `settings.json` beside `pyroclast.ps1` and `pyroclast.sh`, which pass them on as the options below. Pyroclast must have been started by one of these scripts. Options that open Pyroclast to a network
 are left out on purpose: they are only for the command line.
 
 ## Start options

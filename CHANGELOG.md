@@ -2,6 +2,14 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.5.1 - 2026-12-23
+
+**New**
+- The live display and its settings page also run on Linux. `./pyroclast.sh start qwen4-4bit` starts a model in the background and opens the window; `stop`, `status` and `restart` do what they
+  say. Tried on Ubuntu 22.04 and 24.04 in seven terminal programs, but not yet with a real graphics card: if a number looks wrong, please open an issue. [More](docs/USAGE.md#live-display).
+
+Only scripts have changed: the engine is the same as in 0.5.0.
+
 ## 0.5.0 - 2026-12-23
 
 **New**

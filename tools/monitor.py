@@ -1,13 +1,16 @@
 """Pyroclast's live display: what the engine is doing, what holds it back, and good-to-know numbers.
 
-Opened by pyroclast.ps1 when Pyroclast starts (PYROCLAST_MONITOR=0 switches that off). It only reads: the server's /health, /stats and /metrics (port 8083),
-the logs, and the sensors of Windows and the graphics driver. Closing it (or Q) does not stop Pyroclast; when Pyroclast stops, it closes by itself.
-Only the settings page (S) changes something: it writes settings.json, which pyroclast.ps1 reads, and restarts the model when told to.
+Opened by pyroclast.ps1 (Windows) or pyroclast.sh (Linux) when Pyroclast starts (PYROCLAST_MONITOR=0 switches that off). It only reads: the server's /health, /stats
+and /metrics (port 8083), the logs, and the sensors of the system and the graphics driver. Closing it (or Q) does not stop Pyroclast; when Pyroclast stops, it closes by itself.
+Only the settings page (S) changes something: it writes settings.json, which those scripts read, and restarts the model when told to.
 Needs Python with psutil.
 """
-import ctypes as C, json, math, msvcrt, os, random, re, subprocess, sys, textwrap, threading, time, urllib.error, urllib.request
+import ctypes as C, glob, json, math, os, random, re, shutil, signal, subprocess, sys, textwrap, threading, time, urllib.error, urllib.request
 from collections import deque
 import psutil
+WIN = os.name == "nt"
+if WIN: import msvcrt
+else: import fcntl, select, termios, tty
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOGS = os.path.join(HERE, "..", "logs")
@@ -15,6 +18,7 @@ PORT = 8083
 URL = f"http://127.0.0.1:{PORT}"
 W, H = 108, 39
 GIB = 2 ** 30
+MOVER = "Windows" if WIN else "the driver"  # who moves graphics memory to RAM when the card is full
 
 # ---------------------------------------------------------------- colours and text
 # the colours of the banner on GitHub (tools/readme_art.py)
@@ -22,6 +26,7 @@ PAPER, ASH, RUST, EMBER, FLAME = (23, 17, 14), (46, 35, 29), (138, 59, 22), (217
 NAME, TITLE, TEXT, DIM, LINE = (255, 244, 236), (255, 184, 122), (226, 205, 191), (160, 140, 128), (74, 56, 46)
 GOOD, WARN, BAD = FLAME, (255, 214, 90), (255, 86, 70)
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
+PLAIN = "\x1b[0m" if WIN else f"\x1b[0;48;2;{PAPER[0]};{PAPER[1]};{PAPER[2]}m"  # not every terminal on Linux lets us change its background
 
 
 def c(rgb, s, bold=False): return f"\x1b[{'1;' if bold else ''}38;2;{rgb[0]};{rgb[1]};{rgb[2]}m{s}\x1b[0m"
@@ -94,7 +99,7 @@ def get(path, timeout=5):
 def find_server():
     """The Pyroclast that serves on our port (benchmarks run others)."""
     for p in psutil.process_iter(["name"]):
-        if (p.info["name"] or "").lower() != "pyroclast.exe": continue
+        if (p.info["name"] or "").lower() not in ("pyroclast.exe", "pyroclast"): continue
         try: line = p.cmdline()
         except psutil.Error: continue
         port = line[line.index("--port") + 1] if "--port" in line[:-1] else str(PORT)
@@ -135,10 +140,13 @@ def watch_engine():
 
 def read_shared(path, at):
     """New text of a log file, opened so that others may still rename or delete it."""
-    k = C.WinDLL("kernel32", use_last_error=True); k.CreateFileW.restype = C.c_void_p
-    h = k.CreateFileW(C.c_wchar_p(path), 0x80000000, 7, None, 3, 0, None)
-    if h in (None, C.c_void_p(-1).value): raise OSError("no log")
-    with os.fdopen(msvcrt.open_osfhandle(h, os.O_RDONLY), "rb") as f:
+    if WIN:
+        k = C.WinDLL("kernel32", use_last_error=True); k.CreateFileW.restype = C.c_void_p
+        h = k.CreateFileW(C.c_wchar_p(path), 0x80000000, 7, None, 3, 0, None)
+        if h in (None, C.c_void_p(-1).value): raise OSError("no log")
+        h = msvcrt.open_osfhandle(h, os.O_RDONLY)
+    else: h = os.open(path, os.O_RDONLY)
+    with os.fdopen(h, "rb") as f:
         size = f.seek(0, 2)
         f.seek(at if at <= size else 0); b = f.read()
     cut = b.rfind(b"\n") + 1
@@ -230,11 +238,58 @@ class GraphicsMemory:
         return out
 
 
+class LinuxCard:
+    """The same from the amdgpu driver's files: the card that Pyroclast uses, otherwise the one with the most memory (many processors have a small one of their own)."""
+    SYS = "/sys"
+
+    def __init__(s): s.card = None
+
+    def text(s, *path):
+        try:
+            with open(os.path.join(*path)) as f: return f.read().strip()
+        except OSError: return ""
+
+    def number(s, *path): x = s.text(*path); return int(x) if x.isdigit() else None
+
+    def used_by(s, pid):
+        """(PCI address, bytes) of the card on which the process has most, or None."""
+        best = None
+        for node in glob.glob(f"{s.SYS}/class/kfd/kfd/topology/nodes/*"):
+            card = s.number(node, "gpu_id"); have = s.number(f"{s.SYS}/class/kfd/kfd/proc/{pid}", f"vram_{card}") if card else None
+            if have is None or best and have <= best[1]: continue
+            p = dict(l.split(None, 1) for l in s.text(node, "properties").splitlines() if " " in l); at = int(p.get("location_id", 0))
+            best = f"{int(p.get('domain', 0)):04x}:{at >> 8 & 255:02x}:{at >> 3 & 31:02x}.{at & 7}", have
+        return best
+
+    def find(s, address=None):
+        cards = [d for d in glob.glob(f"{s.SYS}/class/drm/card*/device") if s.number(d, "mem_info_vram_total")]
+        s.card = next((d for d in cards if address and os.path.basename(os.path.realpath(d)) == address), None) or max(cards, key=lambda d: s.number(d, "mem_info_vram_total"), default=None)
+
+    def sensors(s):
+        if not s.card: s.find()
+        if not s.card: return {}
+        S.card = s.number(s.card, "mem_info_vram_total") / GIB; h = next(iter(glob.glob(f"{s.card}/hwmon/hwmon*")), ""); out = {"load": s.number(s.card, "gpu_busy_percent")}
+        temps = {s.text(f): s.number(f.replace("_label", "_input")) for f in glob.glob(f"{h}/temp*_label")}
+        if t := temps.get("junction") or temps.get("edge") or s.number(h, "temp1_input"): out["hot"] = t // 1000
+        if p := s.number(h, "power1_average") or s.number(h, "power1_input"): out["power"] = p // 1000000
+        if f := s.number(h, "freq1_input"): out["clock"] = f // 1000000
+        return {k: v for k, v in out.items() if v is not None}
+
+    def read(s, pid):
+        """[Pyroclast's memory on the card, its share in RAM, all memory in use on the card], as GraphicsMemory gives it. When the driver has to move memory
+        to RAM, it still counts it for the process, but the card and the count of borrowed RAM show it."""
+        if not (own := s.used_by(pid)): return None
+        s.find(own[0]); used = s.number(s.card, "mem_info_vram_used") if s.card else None
+        return None if used is None else [min(own[1], used), s.number(s.card, "mem_info_gtt_used") or 0, used]
+
+
 def watch_pc():
-    a, m, cores, last, n = Sensors(), GraphicsMemory(), psutil.cpu_count(), time.time(), 0
+    if WIN: a, m = Sensors(), GraphicsMemory(); sense = a.read
+    else: m = LinuxCard(); sense = m.sensors
+    cores, last, n = psutil.cpu_count(), time.time(), 0
     while True:
         try:
-            now = time.time(); S.gpu = a.read(); S.cpu = psutil.cpu_percent(); S.ram = psutil.virtual_memory()
+            now = time.time(); S.gpu = sense(); S.cpu = psutil.cpu_percent(); S.ram = psutil.virtual_memory()
             if S.pid: S.wh += (S.gpu.get("power") or S.gpu.get("asic") or 0) * min(5, now - last) / 3600
             last = now
             if S.proc is not None:
@@ -254,7 +309,7 @@ def verdict(d):
     out = min(d.get("dedicated_top", 0) - (d.get("dedicated") or 0), (d.get("shared") or 0) - (d.get("shared_low") or 0)) / GIB  # left the card and turned up in RAM
     if st == "stopped": return DIM, "Pyroclast has stopped", "This window closes by itself in a moment."
     if st == "loading": return TITLE, "Loading the model", d.get("stage", "")
-    if out > 1: return BAD, "Graphics memory is full", f"Windows moved {out:.1f} GiB of Pyroclast's graphics memory to the much slower RAM. Close games and videos. If it stays slow, restart Pyroclast."
+    if out > 1: return BAD, "Graphics memory is full", f"{MOVER.capitalize()} moved {out:.1f} GiB of Pyroclast's graphics memory to the much slower RAM. Close games and videos. If it stays slow, restart Pyroclast."
     if (d.get("hot") or 0) >= 108: return BAD, "The graphics card is too hot", f"Its hottest spot has {d['hot']} °C, close to the limit of 110. The card slows itself down to cool off."
     if d.get("ram_free") is not None and d["ram_free"] < 1.5: return BAD, "RAM is almost full", f"Only {d['ram_free']:.1f} GiB are left, which can slow down the whole PC. Close other programs."
     if st == "idle": return GOOD, "Nothing, Pyroclast is waiting for you", "Send a message, and this shows what limits the speed while it works."
@@ -420,12 +475,13 @@ class Screen:
         return [fit(x, W) for x in out[:H]] + [" " * W] * max(0, H - len(out))
 
     def paint(s, lines):
-        o = [f"\x1b[{i + 1};1H{l}" for i, l in enumerate(lines) if i >= len(s.lines) or s.lines[i] != l]; s.lines = lines
+        o = [f"\x1b[{i + 1};1H" + (l if WIN else PLAIN + l.replace("\x1b[0m", PLAIN)) for i, l in enumerate(lines) if i >= len(s.lines) or s.lines[i] != l]; s.lines = lines
         if o: sys.stdout.buffer.write(("\x1b[?2026h" + "".join(o) + "\x1b[?2026l").encode("utf8")); sys.stdout.buffer.flush()
 
 
 # ---------------------------------------------------------------- the settings
-SCRIPT, SAVED, EXE = (os.path.normpath(os.path.join(HERE, "..", *p)) for p in (("pyroclast.ps1",), ("settings.json",), ("target", "release", "pyroclast.exe")))
+SCRIPT, SAVED, EXE = (os.path.normpath(os.path.join(HERE if WIN else os.path.realpath(HERE), "..", *p)) for p in
+                      (("pyroclast.ps1" if WIN else "pyroclast.sh",), ("settings.json",), ("target", "release", "pyroclast.exe" if WIN else "pyroclast")))
 NAMES = {"nemochonk": "NemoChonk Nano 95B", "qwen4": "Qwen4 35B-A3B, 8-bit", "qwen4-4bit": "Qwen4 35B-A3B, 4-bit", "qwen4-3bit": "Qwen4 35B-A3B, 3-bit", "muse": "Muse Glimmer 1.5 30B", "muse-int4": "Muse Glimmer 1.5 30B, INT4"}
 def gib(*n): return [(str(x), f"{x} GiB") for x in n]
 def plain(*n): return [(str(x), str(x)) for x in n]
@@ -440,7 +496,7 @@ OPTIONS = [
     ("kv", "Chat memory", "q", [(None, "16-bit, exact"), ("int8", "8-bit, not exact"), ("nvfp4", "4-bit NVFP4, not exact"), ("q4_0", "4-bit Q4_0, not exact")],
      "Fewer bits make room for 1.7 (8-bit) or 2.6 times (4-bit) as long chats, but they round: answers can differ from the exact ones. All other settings here keep the answers as good as they are."),
     ("reserve", "Left for other programs", "nqm", [(None, "automatic")] + gib(2, 3, 4, 5, 6, 8, 10),
-     "Graphics memory that Pyroclast leaves alone. More helps if you play or watch videos meanwhile. Too little, and Windows moves Pyroclast's memory to RAM, which makes everything very slow."),
+     f"Graphics memory that Pyroclast leaves alone. More helps if you play or watch videos meanwhile. Too little, and {MOVER} moves Pyroclast's memory to RAM, which makes everything very slow."),
     ("card", "Graphics memory at most", "nqm", [(None, "the whole card")] + gib(8, 10, 12, 16, 20),
      "Uses no more than a card of this size has. For trying out how Pyroclast runs on a smaller card, or for keeping a lot free."),
     ("ram", "RAM at most", "nq", [(None, "what is free")] + gib(16, 24, 32, 48, 64),
@@ -481,17 +537,21 @@ def save_settings(key, chosen):
 
 
 def what_runs():
-    """The name with which pyroclast.ps1 started the model that runs, or None."""
+    """The name with which our script started the model that runs, or None."""
     try:
+        if not WIN:  # many start it themselves here, with options that a restart would lose: only what pyroclast.sh started counts
+            with open(os.path.join(LOGS, "start.json"), encoding="utf8") as f:
+                if json.load(f)["pid"] != S.pid: return None
         line = S.proc.cmdline(); key = line[line.index("--model") + 1]
-        return key if key in NAMES and os.path.normcase(S.proc.exe()) == os.path.normcase(EXE) else None
-    except (AttributeError, ValueError, IndexError, psutil.Error): return None
+        return key if key in NAMES and os.path.normcase(S.proc.exe().replace(" (deleted)", "")) == os.path.normcase(EXE) else None
+    except (AttributeError, ValueError, IndexError, KeyError, TypeError, OSError, psutil.Error): return None
 
 
 def restart(key):
-    """Restarts the model through pyroclast.ps1, which reads settings.json. Returns why it did not start, or None."""
-    p = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", SCRIPT, "-Do", "restart", "-Model", key], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, creationflags=0x08000000, env={**os.environ, "PYROCLAST_MONITOR": "0"})
+    """Restarts the model through our script, which reads settings.json. Returns why it did not start, or None."""
+    how = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", SCRIPT, "-Do", "restart", "-Model", key] if WIN else [sys.executable, os.path.join(HERE, "start.py"), "restart", key]
+    p = subprocess.run(how, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**os.environ, "PYROCLAST_MONITOR": "0"},
+                       **(dict(creationflags=0x08000000) if WIN else dict(start_new_session=True)))
     if p.returncode == 0: return None
     try:
         with open(os.path.join(LOGS, "engine.log"), encoding="utf8", errors="replace") as f: said = [l.strip() for l in f if l.strip()]
@@ -535,7 +595,7 @@ class Settings:
         key, old, new = s.key, dict(s.old), dict(s.new)
         try:
             s.said = (TITLE, "Restarting with the new settings"); save_settings(key, new); why = restart(key)
-            if why is None: s.old = new; s.said = (GOOD, "Done. They are kept for this model, also when opencode starts it.")
+            if why is None: s.old = new; s.said = (GOOD, "Done. They are kept for this model" + (", also when opencode starts it." if WIN else "."))
             else:
                 s.said = (WARN, "That did not start. Going back to the settings before"); save_settings(key, old); again = restart(key)
                 s.said = (BAD, ("The settings before are back. " if again is None else "The settings before are back, but Pyroclast does not start with them either. ") + "Reason: " + re.sub(r"\x1b\[[0-9;]*m", "", why))
@@ -545,7 +605,7 @@ class Settings:
     def frame(s, t):
         out = banner(t, S.gpu.get("load", 0) / 100, s.working) + [""]
         if not s.rows:
-            out += panel("Settings", [c(TEXT, "Settings can be changed here when pyroclast.ps1 or opencode has started the model."), c(DIM, "Now nothing runs, or Pyroclast was started in another way.")], W)
+            out += panel("Settings", [c(TEXT, f"Settings can be changed here when {os.path.basename(SCRIPT)}{' or opencode' if WIN else ''} has started the model."), c(DIM, "Now nothing runs, or Pyroclast was started in another way.")], W)
         else:
             lines = []
             for i, (o, name, vals, _) in enumerate(s.rows):
@@ -565,13 +625,87 @@ class Settings:
 
 def pressed():
     """The key that was pressed, by name, or None."""
+    if not WIN: return pressed_linux()
     if not msvcrt.kbhit(): return None
     k = msvcrt.getwch()
     if k in ("\x00", "\xe0"): return {"H": "up", "P": "down", "K": "left", "M": "right"}.get(msvcrt.getwch(), "")
     return {"\r": "enter", "\x1b": "esc"}.get(k, k.lower())
 
 
+TYPED = bytearray()
+
+
+def pressed_linux():
+    """The terminal sends arrows as several bytes that begin with Esc."""
+    def more(wait):
+        if not select.select([0], [], [], wait)[0]: return False
+        b = os.read(0, 256)
+        if not b: raise SystemExit  # the terminal is gone
+        TYPED.extend(b); return True
+    if not TYPED and not more(0): return None
+    if TYPED[0] == 27:
+        while len(TYPED) < 3 and more(.03): pass  # the rest may still be on its way
+        if x := re.match(rb"\x1b(?:\[[0-9;?]*|O)([@-~])", bytes(TYPED)):
+            del TYPED[:x.end()]; return {b"A": "up", b"B": "down", b"C": "right", b"D": "left"}.get(x[1], "")
+        del TYPED[:1]; return "esc"
+    n = next((n for lead, n in ((0xF0, 4), (0xE0, 3), (0xC0, 2)) if TYPED[0] >= lead), 1); k = bytes(TYPED[:n]).decode("utf8", "replace"); del TYPED[:n]
+    return "enter" if k in "\r\n" else k.lower()
+
+
 # ---------------------------------------------------------------- the window
+def only_one():
+    """Something that lasts as long as this window, or None if one is open already."""
+    if WIN:
+        k = C.WinDLL("kernel32", use_last_error=True); k.CreateMutexW(None, False, "Local\\PyroclastMonitor")
+        return C.get_last_error() != 183 or None
+    os.makedirs(LOGS, exist_ok=True); f = open(os.path.join(LOGS, "monitor.lock"), "w")
+    try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB); return f
+    except OSError: f.close()
+
+
+# Terminals and how they open W x H characters and run a command in them. The last two do not say how large they get.
+TERMINALS = {"konsole": ["-p", f"TerminalColumns={W}", "-p", f"TerminalRows={H}", "-e"], "gnome-terminal": [f"--geometry={W}x{H}", "--"], "xfce4-terminal": [f"--geometry={W}x{H}", "-x"],
+             "mate-terminal": [f"--geometry={W}x{H}", "-x"], "kitty": ["-o", "remember_window_size=no", "-o", f"initial_window_width={W}c", "-o", f"initial_window_height={H}c"],
+             "alacritty": ["-o", f"window.dimensions.columns={W}", "-o", f"window.dimensions.lines={H}", "-e"], "foot": [f"--window-size-chars={W}x{H}"],
+             "wezterm": ["--config", f"initial_cols={W}", "--config", f"initial_rows={H}", "start", "--"], "xterm": ["-geometry", f"{W}x{H}", "-fa", "Monospace", "-fs", "11", "-e"],
+             "ptyxis": ["--new-window", "--"], "x-terminal-emulator": ["-e"]}
+
+
+def open_terminal():
+    """Linux has no console of its own to open: the first terminal that is there and works."""
+    if not (f := only_one()): return
+    f.close(); mine = os.path.basename(os.environ.get("TERMINAL", ""))
+    for name in sorted(TERMINALS, key=lambda n: n != mine):
+        if not shutil.which(name): continue
+        p = subprocess.Popen([name, *TERMINALS[name], sys.executable, os.path.abspath(__file__)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, cwd=HERE)
+        try:
+            if p.wait(2) == 0: return  # some hand the window over to a program that runs already
+        except subprocess.TimeoutExpired: return
+    print("Pyroclast's live display found no terminal to open. In one of your own: python3 tools/monitor.py")
+
+
+class Terminal:
+    """A terminal on Linux: prepared for the picture, and left as it was."""
+    def __enter__(s):
+        s.before = termios.tcgetattr(0); s.size = None; tty.setcbreak(0); signal.signal(signal.SIGTERM, lambda *_: sys.exit())
+        s.send(f"\x1b]0;Pyroclast\x07\x1b[?1049h\x1b[?25l\x1b]11;rgb:17/11/0e\x1b\\\x1b[8;{H};{W}t\x1b[2J"); return s
+
+    def __exit__(s, *_):
+        try: termios.tcsetattr(0, termios.TCSADRAIN, s.before); s.send("\x1b[0m\x1b]111\x1b\\\x1b[?25h\x1b[?1049l")
+        except (OSError, termios.error): pass  # it was closed
+
+    def send(s, text): sys.stdout.buffer.write(text.encode("utf8")); sys.stdout.buffer.flush()
+
+    def fits(s, screen):
+        """Whether the picture fits. After a change of size everything is painted again."""
+        size = os.get_terminal_size(1)
+        if size != s.size:
+            s.size = size; screen.lines = []; s.send(PLAIN + "\x1b[2J")
+            if size.columns < W or size.lines < H:
+                for i, l in enumerate(("Pyroclast's live display does not fit.", f"It needs {W} x {H} characters, here are {size.columns} x {size.lines}.", "Make the window larger or the letters smaller. Q closes it.")): s.send(f"\x1b[{i + 1};1H{l[:size.columns]}")
+        return size.columns >= W and size.lines >= H
+
+
 def set_up_window():
     k = C.WinDLL("kernel32"); k.GetStdHandle.restype = C.c_void_p; k.SetConsoleTitleW("Pyroclast")
     out, inp = C.c_void_p(k.GetStdHandle(-11)), C.c_void_p(k.GetStdHandle(-10)); mode = C.c_uint32()
@@ -606,15 +740,23 @@ def open_window():
 
 
 def main():
-    if "--open" in sys.argv: return open_window()
-    k = C.WinDLL("kernel32", use_last_error=True); k.CreateMutexW(None, False, "Local\\PyroclastMonitor")
-    if C.get_last_error() == 183: return  # one is open already, it picks up the new Pyroclast
-    set_up_window(); place_window(int(sys.argv[1]) if len(sys.argv) > 1 else 0); psutil.Process().nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+    if "--open" in sys.argv: return open_window() if WIN else open_terminal()
+    if not (one := only_one()): return None if WIN else print("The live display is open already.")  # it picks up the new Pyroclast
+    psutil.Process().nice(psutil.BELOW_NORMAL_PRIORITY_CLASS if WIN else 5)
+    if WIN: set_up_window(); place_window(int(sys.argv[1]) if len(sys.argv) > 1 else 0); return watch()
+    if not (os.isatty(0) and os.isatty(1)): return print("The live display needs a terminal.")
+    with Terminal() as t: watch(t)
+
+
+def watch(terminal=None):
     for f in (watch_server, watch_engine, watch_logs, watch_pc): threading.Thread(target=f, daemon=True).start()
     s, page, shown, t0, bad = Screen(), Settings(), False, time.time(), 0
     while True:
         a = time.time()
-        try: s.paint(page.frame(a - t0) if shown else s.frame(a - t0)); bad = 0
+        try:
+            picture = page.frame(a - t0) if shown else s.frame(a - t0)
+            if not terminal or terminal.fits(s): s.paint(picture)
+            bad = 0
         except (TypeError, ValueError, ZeroDivisionError, AttributeError):  # the engine changed while the picture was made: the next one is right
             bad += 1
             if bad > 20: raise

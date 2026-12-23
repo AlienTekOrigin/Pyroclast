@@ -1,6 +1,9 @@
 // Matrix times matrix on the matrix units, for prompts.
 #pragma once
 #include "gemv.h"
+#ifdef RAW
+#include "raw.h"
+#endif
 
 // ================================================================ prefill GEMM on the WMMA units
 // Each wave computes P*16 tokens x Q*16 weight rows in registers; TW x NW waves share one staged tile of KS columns in LDS.
@@ -12,9 +15,10 @@ template <int P, int Q> struct Acc { f32x8 c[P][Q]; };
 
 // Two of four bytes as f16: a byte b below the high byte 0x64 is the number 1024 + b. Exact, two weights at a time.
 DEV f16x2 i8_pair(u32 b, u32 which) { return __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, b, which)) - (f16)1152; }
-// `len`: columns to multiply, if not all K.
-template <int FMT, int TW, int NW, int P, int Q, int KS, class XRow>
-DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, int K, int row0, int rows, int cnt, XRow xrow, Acc<P, Q>& acc, int len = 0) {
+// `len`: columns to multiply, if not all K. `at_row`: which row, counted from row0, is number r of the tile (formats that lie row by row).
+struct SameRow { __attribute__((device, always_inline)) int operator()(int r) const { return r; } };
+template <int FMT, int TW, int NW, int P, int Q, int KS, class XRow, class RowAt = SameRow>
+DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, int K, int row0, int rows, int cnt, XRow xrow, Acc<P, Q>& acc, int len = 0, RowAt at_row = {}) {
     constexpr int NT = TW * NW * 32, TT = TW * P * 16, NN = NW * Q * 16;
     const int l = tid(), wave = l >> 5, n = l & 15;
     const int t0 = (wave % TW) * P * 16, n0 = (wave / TW) * Q * 16;
@@ -94,7 +98,7 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
             const KParts p = kq_parts(w, (i64)rows * K);
 #pragma unroll
             for (int q = l; q < NN * (KS / 32); q += NT) {
-                const int r = q / (KS / 32), off = (q % (KS / 32)) * 32, row = row0 + r;
+                const int r = q / (KS / 32), off = (q % (KS / 32)) * 32, row = row0 + at_row(r);
                 f16x8 e[4];
 #pragma unroll
                 for (int i = 0; i < 4; ++i) e[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
@@ -150,6 +154,44 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                 for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
             }
 #endif
+#ifdef RAW
+        } else if constexpr (FMT == RAW0 || FMT == RAW1 || FMT == RAW2) { // as in the file, row after row: see raw.h
+            constexpr int FORM = FMT - RAW0;
+#pragma unroll
+            for (int q = l; q < NN * (KS / 32); q += NT) {
+                const int r = q / (KS / 32), off = (q % (KS / 32)) * 32, row = row0 + at_row(r), c = (k0 + off) >> 5;
+                f16x8 e[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) e[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
+                if (row < rows) {
+                    const Raw g = raw_block<FORM>(w + ((i64)row * (K / 256) + (c >> 3)) * raw_bytes(FORM), c & 7);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        // the byte weight + 128 below 0x64 is the f16 number 1152 + weight; one multiply-add then gives the weight, rounded to f16 once
+                        const u32 b = g.g.w[j] ^ 0x80808080u;
+                        const f16x2 x = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, b, 0x04010400u)), y = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, b, 0x04030402u));
+                        const f32 a = g.s[j >> 2], o = -1152.0f * a;
+                        f16x8& d = e[j >> 1];
+                        const int at = (j & 1) * 4;
+                        d[at] = (f16)((f32)x.x * a + o); d[at + 1] = (f16)((f32)x.y * a + o); d[at + 2] = (f16)((f32)y.x * a + o); d[at + 3] = (f16)((f32)y.y * a + o);
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
+            }
+#endif
+        } else if constexpr (FMT == BFW) {                 // bf16 weights, times 16: f16 then holds all but the tiniest exactly
+#pragma unroll
+            for (int q = l; q < NN * (KS / 8); q += NT) {
+                const int r = q / (KS / 8), off = (q % (KS / 8)) * 8, row = row0 + at_row(r);
+                f16x8 v = {0, 0, 0, 0, 0, 0, 0, 0};
+                if (row < rows) {
+                    const u32x4 b = *(const u32x4*)((const u16*)w + (i64)row * K + k0 + off);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) { const u32 x = b[i]; v[i * 2] = (f16)(as_f32(x << 16) * 16.0f); v[i * 2 + 1] = (f16)(as_f32(x & 0xFFFF0000u) * 16.0f); }
+                }
+                m.w[off / 8][r] = v;
+            }
         } else if constexpr (FMT == MX4) {
 #pragma unroll
             for (int q = l; q < NN * (KS / 32); q += NT) {

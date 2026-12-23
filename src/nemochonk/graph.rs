@@ -565,7 +565,9 @@ impl Engine {
     fn soon(&mut self, _: &[u32]) {}
     fn now(&mut self, _: &[u32]) {}
     fn near_over(&mut self) {}
-    fn near_next(&mut self, _: &[u32]) {}
+    fn near_next(&mut self, _: &[u32], _: Option<usize>) {}
+    fn complete(&self) -> bool { true }
+    fn tokens_after(&self, t: usize) -> usize { t }
 }
 impl Engine {
     fn spill_args(&self, a: AttnA) -> AttnAS { AttnAS { x: a.x, kv: a.kv, q: a.q, iw: a.iw, nw: a.nw, nb: a.nb, y: a.y, score: a.score, list: a.list, dots: a.dots, part: a.part, layer: a.layer, pos: a.pos, t: a.t, chunk: a.chunk, stride: a.stride, eps: a.eps, win_base: self.win_base, spill: self.spill_dev, win_mask: self.win_mask, first: self.first as u32, stage: self.stage } }

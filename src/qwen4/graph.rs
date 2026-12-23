@@ -164,7 +164,9 @@ impl Engine {
     /// After a pass: what was asked for and did not come true is forgotten (the cache keeps the rows).
     fn near_over(&mut self) { let n = self.near.soon.len(); if n > 24 { self.near.soon.drain(..n - 12); } }
     /// The tokens after the chunk that is read next.
-    fn near_next(&mut self, ids: &[u32]) { if self.near.on { self.near.next = ids[..ids.len().min(self.opt.chunk)].to_vec(); } }
+    fn complete(&self) -> bool { true }
+    fn tokens_after(&self, t: usize) -> usize { t }
+    fn near_next(&mut self, ids: &[u32], _: Option<usize>) { if self.near.on { self.near.next = ids[..ids.len().min(self.opt.chunk)].to_vec(); } }
     /// Begins to fetch the rows of the tokens `more`, `skip` of them left out. The other buffer keeps what the GPU reads now.
     fn near_ask(&mut self, more: &[u32], skip: usize) {
         self.near.turn ^= 1;

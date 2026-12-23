@@ -31,6 +31,13 @@ const LAYERS: usize = BLOCKS + 3; // with the guesser's
 const WINDOW: usize = WRING * HD * 2; // bytes per layer
 const PAIRS: usize = PRING * 2 * HD * 4; // bytes per layer whose keys are made of pairs
 const STATE: usize = LAYERS * WINDOW + 3 * PAIRS;
+/// Prompt tokens that go through a half layer together, and the rings they use meanwhile: with room for them and the window before them.
+const PSUB: usize = 512;
+const PWIN: usize = 1024; // positions
+const WINDOW_KEYS: usize = 128; // positions in the window
+/// Routed experts of a prompt: tokens per group and its threads, then the groups for the rows of the first and of the second layer.
+const XT: (usize, u32) = (128, 256);
+const XG: (u32, u32) = ((XM / 128) as u32, (H / 256) as u32);
 /// Numbers per token that the query's matrices give: attention's, then the search's.
 const QS: usize = 64 * HD + 32 * 128;
 /// Bytes of a block of 4096 positions of context. The model itself keeps its keys in 4 bits: there is nothing to choose.
@@ -45,6 +52,7 @@ impl SpillKernels { fn new(_: &Module) -> SpillKernels { SpillKernels } }
 kernels! {
     d_table d_token d_copy d_flag d_stamp s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit m_sum m_pick
     d_embed d_wide d_fin d_engram d_near d_prep d_latent d_find_q d_score d_blocks k_row b_row d_attn d_route d_ffn1 d_ffn2 d_merge
+    p_wide p_fin p_near p_prep p_ring p_attn p_mul_q8 p_mul_b p_mul_k p_outa p_route p_shared1 p_expert1 p_expert2 p_merge
 }
 batch_kernels! { d_in d_qb d_outa d_mul_8192 d_mul_5120 d_mul_6144 d_gates }
 
@@ -52,11 +60,12 @@ batch_kernels! { d_in d_qb d_outa d_mul_8192 d_mul_5120 d_mul_6144 d_gates }
 /// some experts (see `room`).
 #[derive(Clone, Copy, Default)]
 struct Scratch {
-    st: Ptr, u: Ptr, mix: Ptr, sums: Ptr, xr: Ptr, xa: Ptr, // the streams; a half layer's result; how streams mix; sums on the way to that; its input, normalized
+    st: Ptr, u: Ptr, mix: Ptr, sums: Ptr, xr: Ptr, xa: Ptr, xs: Ptr, // the streams; a half layer's result; how streams mix; sums on the way to that; its input, normalized
     near: Ptr, nkv: Ptr, // the word table
     y: Ptr, qr: Ptr, q: Ptr, o: Ptr, oa: Ptr, // attention
     fq: Ptr, score: Ptr, bscore: Ptr, picks: Ptr, blocks: Ptr, // the search
     logits: Ptr, mid: Ptr, route: Ptr, y1: Ptr, part: Ptr, lat: Ptr, groups: Ptr, tasks: Ptr, // experts
+    win: Ptr, pairs: Ptr, inter: Ptr, score_len: usize, // prompts: the rings, the experts' middle, room for scores
     list: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr, red: Ptr, vocab: Ptr, token: Ptr, // drawing a token
 }
 impl Scratch {
@@ -66,7 +75,23 @@ impl Scratch {
     }
     /// The same scratch with the buffers whose size depends on the number of tokens `c` in a chunk taken from `get`.
     fn sized(self, get: &mut dyn FnMut(usize) -> Ptr, c: usize, ctx: usize) -> Scratch {
-        if c > VT { return Scratch { xa: get(c * H * 4), lat: get(c * H * 2), part: get(4096), groups: get(1 << 20), tasks: get(c * KX * 4 + 4096), ..self }; }
+        if c > VT {
+            // Attention and experts take turns in the same memory. Their inputs are f16.
+            let (sub, up) = (c.min(PSUB), |n: usize| n.next_multiple_of(4096));
+            let ffn = [c * H * 2, c * EXPERTS * 4, c * XM * 2, TASKS.min(c * KX) * XM * 2, c * KX * H * 2].map(up);
+            let att = [sub * H * 2, sub * 2848 * 4, sub * QR * 2, sub * QS * 4, sub * 64 * HD * 2, sub * 8192 * 2, sub * FIND_Q].map(up);
+            let (a, f) = (att.iter().sum::<usize>(), ffn.iter().sum::<usize>());
+            let (score, len) = (a, f.saturating_sub(a).max(80 << 20) / 36 * 8); // floats for the scores, and an eighth as many for those of blocks
+            let work = get(f.max(a + (len + len / 8 + 4096) * 4));
+            let place = |v: &[usize], i: usize| work + v[..i].iter().sum::<usize>() as Ptr;
+            return Scratch {
+                st: get(c * 4 * H * 4), u: get(c * H * 4), mix: get(c * 24 * 4), sums: get(sub * H / 256 * 32 * 4), xr: get(sub * H * 4), win: get(PWIN * HD * 2), pairs: get(PWIN * 2 * HD * 4),
+                picks: get(c * PICKS * 4), blocks: get(c * 2048 * 4), groups: get(1 << 20), tasks: get(c * KX * 4 + 4096),
+                lat: place(&ffn, 0), logits: place(&ffn, 1), mid: place(&ffn, 2), inter: place(&ffn, 3), part: place(&ffn, 4), xa: place(&ffn, 4),
+                xs: place(&att, 0), y: place(&att, 1), qr: place(&att, 2), q: place(&att, 3), nkv: place(&att, 3), o: place(&att, 4), near: place(&att, 4), oa: place(&att, 5), fq: place(&att, 6),
+                score: work + score as Ptr, bscore: work + (score + len * 4) as Ptr, score_len: len, ..self
+            };
+        }
         Scratch {
             st: get(c * 4 * H * 4), u: get(c * H * 4), mix: get(c * 24 * 4), sums: get(c * H / 256 * 32 * 4), xr: get(c * H * 4), xa: get(c * H * 4),
             near: get(c * 6144 * 4), nkv: get(c * 5 * H * 4),
@@ -87,8 +112,12 @@ struct Near {
     ring: usize,                       // page-locked: rows of the last NEAR passes
     soon: Vec<(Words, Arc<Fetched>)>,  // tokens that may come
     now: Vec<u32>,                     // the tokens of the next pass
+    big: usize,                        // page-locked: the rows of a prompt chunk, first those of the first layer for all tokens
+    more: Option<usize>,               // how many tokens follow the chunk before the state must be complete; None: every layer sees every token
+    after: usize,                      // how many tokens of the chunk the layer after the present one sees
+    holes: bool,                       // the last layers have not seen the newest tokens
 }
-impl Near { fn new(_: &Model, _: usize) -> Near { Near { ring: hip::host_alloc(NEAR * VT * NEAR_BYTES, true) as usize, ..Near::default() } } }
+impl Near { fn new(_: &Model, chunk: usize) -> Near { Near { ring: hip::host_alloc(NEAR * VT * NEAR_BYTES, true) as usize, big: hip::host_alloc(chunk * NEAR_BYTES, true) as usize, ..Near::default() } } }
 impl Engine {
     fn share_test(&self) -> Result<String, String> { Err("this model has no kernels that read experts from RAM".into()) }
     /// The word of the token at position `i` of the sequence, or of `more` behind it.
@@ -126,12 +155,33 @@ impl Engine {
     }
     /// After a pass: what was asked for and did not come true is forgotten (the cache keeps the rows).
     fn near_over(&mut self) { let n = self.near.soon.len(); if n > 24 { self.near.soon.drain(..n - 12); } }
-    fn near_next(&mut self, _: &[u32]) {}
+    fn near_next(&mut self, _: &[u32], more: Option<usize>) { self.near.more = more; }
+    /// Whether the state has all that the next tokens need.
+    fn complete(&self) -> bool { !self.near.holes }
+    fn tokens_after(&self, _: usize) -> usize { self.near.after }
+    /// Begins to fetch the rows of a chunk: those of the first layer, those of the second.
+    fn near_chunk(&self, ids: &[u32]) -> [(Ptr, Arc<Fetched>); 2] {
+        let (n, at) = (ids.len(), self.tokens.len());
+        let mut rows: [Vec<u32>; 2] = [Vec::with_capacity(n * TABLE_ROWS), Vec::with_capacity(n * TABLE_ROWS)];
+        for i in 0..n { let r = self.m.table.rows_of(self.words(ids, at + i)); for l in 0..2 { rows[l].extend_from_slice(&r[l]); } }
+        std::array::from_fn(|l| { let to = self.near.big + l * n * NEAR_BYTES / 2; (to as Ptr, self.m.rows.fetch(&rows[l], Some(to as *mut u8))) })
+    }
 }
 
 impl Engine {
-    fn run_experts(&self, _: usize, _: &Batch, _: (usize, u32, Kernel, Kernel)) { unreachable!() }
-    fn expert_shape(&self, _: usize) -> (usize, u32, Kernel, Kernel) { unreachable!() }
+    fn run_experts(&self, layer: usize, b: &Batch, (_, th, first, second): (usize, u32, Kernel, Kernel)) {
+        let (sc, n) = (&self.sc, (b.g1 - b.g0) as u32);
+        let x = ExpertArgs { groups: sc.groups + (b.g0 * 16) as Ptr, tasks: sc.tasks + (b.t0 * 4) as Ptr, x: sc.lat, inter: sc.inter, part: sc.part, kind: self.m.blocks[layer].kind.number(), pad: 0 };
+        self.main.launch(first, (XG.0, n), th, &x);
+        self.main.launch(second, (XG.1, n), th, &x);
+    }
+    fn expert_shape(&self, _: usize) -> (usize, u32, Kernel, Kernel) { (XT.0, XT.1, self.k.p_expert1, self.k.p_expert2) }
+    /// `n` rows of a matrix times the f16 inputs of `t` tokens; results are FP32, except those of p_outa.
+    fn gemm(&self, kernel: Kernel, w: Ptr, (k, n): (usize, usize), x: Ptr, y: Ptr, t: usize, stride: usize) {
+        if n == 0 { return; }
+        let (g, rows) = hip::tiles(t, n);
+        self.main.launch(kernel, g, 128, &PMulArgs { w, x, y, t: t as i32, k: k as i32, n: n as i32, stride: stride as i32, rows: rows as i32, pad: 0 });
+    }
     fn gemv(&self, m: &Mat, x: Ptr, y: Ptr, t: usize) {
         let (k, th, stride) = match m.k { 5120 => (self.kt.d_mul_5120, 160, if m.n == VOCAB { LOGITS } else { m.n }), 6144 => (self.kt.d_mul_6144, 192, m.n), 8192 => (self.kt.d_mul_8192, 256, m.n), _ => unreachable!() };
         self.main.launch(k[t - 1], (groups(m.n, 4), 1), th, &MulArgs { w: m.w, x, y, n: m.n as i32, stride: stride as i32 });
@@ -155,7 +205,7 @@ impl Engine {
     /// Gives the last half layer's result to the streams, and leaves the next one's input in sc.xa. `how`: see WideArgs.
     fn half(&self, how: i32, n: usize, h: &Half) {
         let (s, sc, tn) = (self.main, &self.sc, n as u32);
-        s.launch(self.k.d_wide, ((H / 256) as u32, tn), 256, &WideArgs { st: sc.st, u: sc.u, mix: sc.mix, func: h.func, x: sc.xr, part: sc.sums, how, pad: 0 });
+        s.launch(self.k.d_wide, ((H / 256) as u32, tn), 256, &WideArgs { st: sc.st, u: sc.u, mix: sc.mix, func: h.func, x: sc.xr, part: sc.sums, how, t: n as i32 });
         s.launch(self.k.d_fin, (tn, 1), 256, &FinArgs { part: sc.sums, scale: h.scale, base: h.base, mix: sc.mix, x: sc.xr, norm: h.norm, y: sc.xa });
     }
     /// The 40 layers for `n` tokens; their final hidden states land in sc.xa.
@@ -202,10 +252,10 @@ impl Engine {
         let own = blk.source.map(|x| (x, blk.keys.unwrap()));
         let div = blk.keys.map_or(1, |i| SOURCES[i].1);
         let win = self.window(b);
-        s.launch(k.d_prep, (tn, 1), 256, &PrepArgs { y: sc.y, qn: blk.qn, kn: blk.kn, turns, qr: sc.qr, win, pairs: own.filter(|_| div == 2).map_or(0, |o| self.pairs_of(o.1)), pos: pos as i32, stride, ratio: div as i32, pad: 0 });
+        s.launch(k.d_prep, (tn, 1), 256, &PrepArgs { y: sc.y, qn: blk.qn, kn: blk.kn, turns, qr: sc.qr, win, pairs: own.filter(|_| div == 2).map_or(0, |o| self.pairs_of(o.1)), pos: pos as i32, stride, ring: WRING as i32 - 1, pring: PRING as i32 - 1 });
         if let Some((x, src)) = own {
             let first = pos / div; // the keys that these tokens complete
-            if end / div > first { s.launch(k.d_latent, ((end / div - first) as u32, 1), 256, &LatentArgs { y: sc.y, pairs: self.pairs_of(src.min(2)), norm: x.norm, find: x.find, fnorm: x.fnorm, turns, end: self.kv_end, src: src as i32, first: first as i32, pos: pos as i32, stride }); }
+            if end / div > first { s.launch(k.d_latent, ((end / div - first) as u32, 1), 256, &LatentArgs { y: sc.y, pairs: self.pairs_of(src.min(2)), norm: x.norm, find: x.find, fnorm: x.fnorm, turns, end: self.kv_end, src: src as i32, first: first as i32, pos: pos as i32, stride, pring: PRING as i32 - 1, pad: 0 }); }
         }
         let [a, more] = blk.query;
         s.launch(kt.d_qb[i], (groups(a.n as usize, 16) + groups(more.n as usize, 16), 1), 160, &InArgs { a, b: more, x: sc.qr, y: sc.q, stride: QS as i32, pad: 0 });
@@ -231,7 +281,7 @@ impl Engine {
                 }
             }
         }
-        s.launch(k.d_attn, (16, tn), 160, &AttnArgs { q: sc.q, win, end: self.kv_end, list: if src < 0 { 0 } else { chosen.0 }, blocks: if src < 0 { 0 } else { chosen.1 }, sink: blk.sinks, turns, o: sc.o, src, pos: pos as i32, n0: pos as i32 + 1, div: div as i32, stride: QS as i32, pad: 0 });
+        s.launch(k.d_attn, (16, tn), 160, &AttnArgs { q: sc.q, win, end: self.kv_end, list: if src < 0 { 0 } else { chosen.0 }, blocks: if src < 0 { 0 } else { chosen.1 }, sink: blk.sinks, turns, o: sc.o, src, pos: pos as i32, n0: pos as i32 + 1, div: div as i32, stride: QS as i32, ring: WRING as i32 - 1 });
         s.launch(kt.d_outa[i], (groups(blk.outa.n, 4), 1), 128, &MulArgs { w: blk.outa.w, x: sc.o, y: sc.oa, n: blk.outa.n as i32, stride: blk.outa.n as i32 });
         self.gemv(&blk.outb, sc.oa, sc.u, n);
     }
@@ -243,25 +293,147 @@ impl Engine {
     pub fn verify_indexer(&self) -> Result<String, String> { Ok("see deepseek-test".into()) }
     fn restored(&self) {}
     fn turned(&mut self) {}
-    fn hidden(&self, _: usize) {}
-    /// For now a prompt goes the way of the tokens that are written.
+    /// After a chunk that every layer saw: the final hidden states of all its tokens go to sc.xa.
+    fn hidden(&self, t: usize) {
+        for o in (0..t).step_by(PSUB) { self.half_many(0, o, PSUB.min(t - o), &Half { func: 0, scale: 0, base: 0, norm: self.m.norm }, self.k.d_fin, self.sc.xa + (o * H * 4) as Ptr); }
+    }
+    /// `half` for the `n` tokens of a chunk from `o` on.
+    fn half_many(&self, how: i32, o: usize, n: usize, h: &Half, fin: Kernel, y: Ptr) {
+        let (s, sc) = (self.main, &self.sc);
+        let mix = sc.mix + (o * 24 * 4) as Ptr;
+        s.launch(self.k.p_wide, ((H / 256) as u32, groups(n, 16)), 256, &WideArgs { st: sc.st + (o * 4 * H * 4) as Ptr, u: sc.u + (o * H * 4) as Ptr, mix, func: h.func, x: sc.xr, part: sc.sums, how, t: n as i32 });
+        s.launch(fin, (n as u32, 1), 256, &FinArgs { part: sc.sums, scale: h.scale, base: h.base, mix, x: sc.xr, norm: h.norm, y });
+    }
+    /// Reads a chunk. A layer from 21 on hands on nothing but the keys of its window, 128 positions; so all that the tokens after a chunk need
+    /// of the last layers is a short piece of its end, the shorter the later the layer. The rest is not computed: nobody would ever see it.
     fn chunk(&mut self, ids: &[u32]) {
-        let (big, at) = (std::mem::replace(&mut self.sc, self.small), self.tokens.len());
-        #[repr(C)] #[derive(Clone, Copy)] struct Cp { dst: Ptr, src: Ptr }
-        self.service(true);
-        for c in ids.chunks(VT * 8) {
-            for (i, &t) in c.iter().enumerate() { unsafe { *self.h_ids.add(i) = word(t) }; }
-            for (i, g) in c.chunks(VT).enumerate() {
-                self.now(g);
-                self.pass(p(self.h_ids) + (i * VT * 4) as Ptr, self.tokens.len(), g.len(), None, false);
-                self.main.launch(self.k.d_copy, (groups(g.len() * H * 4, 4096), 1), 256, &Cp { dst: big.xa + ((self.tokens.len() - at) * H * 4) as Ptr, src: self.small.xa });
-                self.tokens.extend_from_slice(g);
+        let m = self.m.clone();
+        let (t, pos, k, s) = (ids.len(), self.tokens.len(), self.k, self.main);
+        // the first token that goes all the way through layer b; the layer after it sees the same ones
+        let more = self.near.more;
+        let whole = move |b: usize| match more { Some(r) if b >= OFFERS => (t + r).saturating_sub(WINDOW_KEYS * (BLOCKS - 1 - b)).min(t), _ => 0 };
+        self.near.holes = more.is_some_and(|r| r > 0);
+        let rows = self.near_chunk(ids);
+        for (i, &id) in ids.iter().enumerate() { unsafe { *self.h_ids.add(i) = word(id) }; }
+        s.launch(k.d_embed, (t as u32, 1), 160, &EmbedArgs { table: m.embed_dev, ids: p(self.h_ids), u: self.sc.u });
+        self.flush();
+        let mut how = 1;
+        for (b, blk) in m.blocks.iter().enumerate() {
+            let (from, full) = (if b == 0 { 0 } else { whole(b - 1) }, whole(b));
+            if from >= t { break; }
+            self.rings(b, blk, pos + from, true);
+            let near = blk.table.map(|x| { let (at, f) = &rows[TABLES.iter().position(|&l| l == b).unwrap()]; f.wait(); (x, *at) });
+            for o in (from..t).step_by(PSUB) {
+                let (n, sc) = (PSUB.min(t - o), &self.sc);
+                let mut how = how;
+                if let Some(((w, gate), at)) = near {
+                    s.launch(k.p_near, (n as u32, 1), 192, &NearArgs { rows: at + (o * NEAR_BYTES / 2) as Ptr, y: sc.near });
+                    self.gemm(k.p_mul_k, w.w, (w.k, w.n), sc.near, sc.nkv, n, w.n);
+                    s.launch(k.d_engram, (n as u32, 1), 256, &EngramArgs { st: sc.st + (o * 4 * H * 4) as Ptr, u: sc.u + (o * H * 4) as Ptr, mix: sc.mix + (o * 24 * 4) as Ptr, kv: sc.nkv, gate, on: 0, how, pad: 0 });
+                    how = 2;
+                }
+                self.half_many(how, o, n, &blk.attn, k.p_fin, sc.xs);
+                self.stamp("streams");
+                self.look(blk, b, pos, o, n, full.saturating_sub(o).min(n));
             }
-            self.main.sync();
+            self.rings(b, blk, pos + t, false);
+            self.flush();
+            how = 0;
+            if full >= t { break; }
+            let n = t - full;
+            for o in (full..t).step_by(PSUB) { self.half_many(0, o, PSUB.min(t - o), &blk.ffn, k.p_fin, self.sc.lat + ((o - full) * H * 2) as Ptr); }
+            self.stamp("streams");
+            let sc = &self.sc;
+            self.gemm(k.p_mul_b, blk.gate, (H, EXPERTS), sc.lat, sc.logits, n, EXPERTS);
+            s.launch(k.p_route, (n as u32, 1), 32, &PRouteArgs { logits: sc.logits, bias: blk.bias, ids: p(self.h_route), wts: p(self.h_wts) });
+            self.lat_to_ram(n);
+            self.stamp("router, route");
+            let seq = self.signal();
+            self.flush();
+            let (sc, u) = (&self.sc, self.sc.u + (full * H * 4) as Ptr);
+            s.launch(k.p_shared1, ((XM / 64) as u32, groups(n, 128)), 128, &PSharedArgs { w: blk.shared[0].w, x: sc.lat, y: sc.mid, t: n as i32, pad: 0 });
+            self.gemm(k.p_mul_k, blk.shared[1].w, (XM, H), sc.mid, u, n, H);
+            self.stamp("shared expert");
+            self.flush();
+            self.near.after = t - whole(b);
+            if b + 1 < BLOCKS { self.near.after = t - whole(b + 1); }
+            let cpu = self.experts(b, n, seq);
+            self.stamp("waiting for the CPU's experts");
+            s.launch(k.p_merge, (n as u32, 1), 256, &PMergeArgs { wts: p(self.h_wts), on: p(self.h_on), part: self.sc.part, cpu: if cpu { p(self.h_cpu) } else { 0 }, u });
+            self.stamp("sum of the experts");
         }
-        self.wait_service();
-        self.service(false);
-        self.tokens.truncate(at);
-        self.sc = big;
+        s.sync();
+        let svc = self.svc.clone();
+        let g = svc.cache.lock().unwrap();
+        self.push_table(&g.0);
+    }
+    /// Before a chunk the end of a layer's rings goes into larger ones, and after it theirs comes back.
+    fn rings(&self, b: usize, blk: &Block, pos: usize, there: bool) {
+        let own = blk.source.and(blk.keys).filter(|&i| SOURCES[i].1 == 2);
+        for (small, big, len, bytes) in [(Some(self.window(b)), self.sc.win, WRING, HD * 2), (own.map(|i| self.pairs_of(i)), self.sc.pairs, PRING, 2 * HD * 4)] {
+            let Some(small) = small else { continue };
+            let n = len.min(pos);
+            if n == 0 { continue; }
+            let (from, to, fring, tring) = if there { (small, big, len, PWIN) } else { (big, small, PWIN, len) };
+            self.main.launch(self.k.p_ring, (n as u32, (bytes / 1024) as u32), 256, &RingArgs { from, to, fring: fring as i32 - 1, tring: tring as i32 - 1, pos: (pos - n) as i32, words: (bytes / 4) as i32 });
+        }
+    }
+    /// Attention for the `n` tokens of a chunk from `o` on, whose inputs are in sc.xs; the chunk begins at `pos`. The first `skip` only leave
+    /// their keys, the results of the others go to sc.u.
+    fn look(&self, blk: &Block, b: usize, pos: usize, o: usize, n: usize, skip: usize) {
+        let (k, s, sc) = (self.k, self.main, &self.sc);
+        let (at, end) = (pos + o, pos + o + n);
+        let (turns, stride) = (self.m.turns[(b >= SOURCES[0].0) as usize], blk.stride);
+        let ring = PWIN as i32 - 1;
+        let [a, more] = blk.first;
+        self.gemm(k.p_mul_q8, a.w, (H, a.n as usize), sc.xs, sc.y, n, stride);
+        self.gemm(k.p_mul_b, more.w, (H, more.n as usize), sc.xs, sc.y + (more.at * 4) as Ptr, n, stride);
+        let own = blk.source.map(|x| (x, blk.keys.unwrap()));
+        let div = blk.keys.map_or(1, |i| SOURCES[i].1);
+        s.launch(k.p_prep, (n as u32, 1), 256, &PrepArgs { y: sc.y, qn: blk.qn, kn: blk.kn, turns, qr: sc.qr, win: sc.win, pairs: if own.is_some() && div == 2 { sc.pairs } else { 0 }, pos: at as i32, stride: stride as i32, ring, pring: ring });
+        if let Some((x, src)) = own {
+            let first = at / div;
+            if end / div > first { s.launch(k.d_latent, ((end / div - first) as u32, 1), 256, &LatentArgs { y: sc.y, pairs: sc.pairs, norm: x.norm, find: x.find, fnorm: x.fnorm, turns, end: self.kv_end, src: src as i32, first: first as i32, pos: at as i32, stride: stride as i32, pring: ring, pad: 0 }); }
+        }
+        self.stamp("attention, first matrices and keys");
+        if skip >= n { return; }
+        // from here on only the tokens that need a result
+        let (t, o, at, y) = (n - skip, o + skip, at + skip, sc.y + (skip * stride * 4) as Ptr);
+        let [a, more] = blk.query;
+        let qr = sc.qr + (skip * QR * 2) as Ptr;
+        self.gemm(k.p_mul_k, a.w, (QR, a.n as usize), qr, sc.q, t, QS);
+        self.gemm(k.p_mul_b, more.w, (QR, more.n as usize), qr, sc.q + (more.at * 4) as Ptr, t, QS);
+        self.stamp("attention, queries");
+        let src = blk.keys.map_or(-1, |i| i as i32);
+        let (picks, blocks) = (sc.picks + (o * PICKS * 4) as Ptr, sc.blocks + (o * 2048 * 4) as Ptr);
+        let later = b >= FINDERS[4]; // chooses, or has what was chosen, among the blocks that layer 20 offers
+        let search = src >= 0 && end / div > PICKS;
+        if blk.finds && search {
+            s.launch(k.d_find_q, (t as u32, 1), 256, &FindArgs { q: sc.q + (64 * HD * 4) as Ptr, w: y + ((stride - 32) * 4) as Ptr, turns, out: sc.fq, pos: at as i32, stride: QS as i32, wstride: stride as i32, pad: 0 });
+            // tokens that see no more keys than they may use need no search
+            let mut j = ((PICKS + 1) * div - 1).saturating_sub(at).min(t);
+            while j < t {
+                let most = |n: usize| { let keys = (at + j + n) / div; if later { keys.min(OFFER) } else { keys }.next_multiple_of(8) };
+                let c = ABATCH.min(t - j).min((sc.score_len / most(ABATCH.min(t - j))).max(1));
+                let (row, n0) = (most(c), at + j);
+                let a = ScoreArgs { end: self.kv_end, q: sc.fq + (j * FIND_Q) as Ptr, blocks: if later { blocks + (j * 2048 * 4) as Ptr } else { 0 }, score: sc.score, src, n0: n0 as i32 + 1, div: div as i32, stride: row as i32 };
+                s.launch(k.d_score, (groups(row, 256), c as u32), 64, &a);
+                let (first, inc, level) = if later && (n0 + c) / div > OFFER { (OFFER, 0, 1) } else { (n0 + 1, 1, div) };
+                let top = Top { v: sc.score, hist: 0, meta: 0, cnt: 0, out: picks + (j * PICKS * 4) as Ptr, stride: row as i32, n0: first as i32, inc, level: level as i32 };
+                s.launch(k.k_row, (c as u32, 1), 256, &top);
+                if b == OFFERS {
+                    let nb = row / 8;
+                    s.launch(k.d_blocks, (groups(nb, 256), c as u32), 256, &ScoreArgs { blocks: sc.bscore, ..a });
+                    s.launch(k.b_row, (c as u32, 1), 256, &Top { v: sc.bscore, out: blocks + (j * 2048 * 4) as Ptr, stride: nb as i32, n0: n0 as i32 + 8, inc: 1, level: 8, ..top });
+                }
+                j += c;
+            }
+            self.stamp("attention, search");
+        }
+        s.launch(k.p_attn, (16, t as u32), 160, &AttnArgs { q: sc.q, win: sc.win, end: self.kv_end, list: if search { picks } else { 0 }, blocks: if search && later { blocks } else { 0 }, sink: blk.sinks, turns, o: sc.o, src, pos: at as i32, n0: at as i32 + 1, div: div as i32, stride: QS as i32, ring });
+        self.stamp("attention");
+        self.gemm(k.p_outa, blk.outa.w, (4096, blk.outa.n), sc.o, sc.oa, t, blk.outa.n);
+        self.gemm(k.p_mul_k, blk.outb.w, (blk.outb.k, blk.outb.n), sc.oa, sc.u + (o * H * 4) as Ptr, t, H);
+        self.stamp("attention, last matrices");
     }
 }

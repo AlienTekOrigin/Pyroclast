@@ -1447,35 +1447,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
     pub fn prepare(&mut self, ids: &[u32]) -> (usize, usize) {
         let want = ids.len() - 1;
         let same = self.tokens.iter().zip(ids).take_while(|(a, b)| a == b).count().min(want);
-        if self.tokens.len() > same {
-            // back to the newest checkpoint on the shared part
-            while self.marks.last().is_some_and(|m| m.pos > same) { let m = self.marks.pop().unwrap(); self.spare.push(m.buf); }
-            let pos = self.marks.last().map_or(0, |m| m.pos);
-            self.main.sync();
-            match self.marks.last() {
-                Some(m) => self.main.copy_h2d(self.state[self.ring], m.buf, STATE),
-                None => self.main.zero(self.state[self.ring], STATE),
-            }
-            self.main.sync();
-            self.pairs = self.pairs.saturating_sub(self.tokens.len() - pos);
-            self.last_n = 0;
-            self.tokens.truncate(pos);
-            if self.win > 0 {
-                let blocks = self.tokens.len().div_ceil(KV_POS);
-                let target = blocks.saturating_sub(self.win);
-                if target < self.first {
-                    for b in target..self.first.min(blocks) {
-                        let src = unsafe { self.spill_host.add(b * self.kvkvb) };
-                        let slot = self.win_base + ((b & self.win_mask as usize) * self.kvkvb) as Ptr;
-                        self.main.copy_h2d(slot, src, self.kvkvb);
-                    }
-                    self.first = target;
-                    self.stage = 0;
-                    self.stage_bufs = [0, 0];
-                    self.main.sync();
-                }
-            }
-        }
+        if self.tokens.len() > same { self.go_back(same); }
         self.turned();
         let reused = self.tokens.len();
         let rest = &ids[reused..want];
@@ -1488,6 +1460,35 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
         debug_assert!(passes.len() < 2);
         self.lead = passes.first().copied();
         (reused, rest.len())
+    }
+    /// Back to the newest checkpoint that is not after `same`.
+    fn go_back(&mut self, same: usize) {
+        while self.marks.last().is_some_and(|m| m.pos > same) { let m = self.marks.pop().unwrap(); self.spare.push(m.buf); }
+        let pos = self.marks.last().map_or(0, |m| m.pos);
+        self.main.sync();
+        match self.marks.last() {
+            Some(m) => self.main.copy_h2d(self.state[self.ring], m.buf, STATE),
+            None => self.main.zero(self.state[self.ring], STATE),
+        }
+        self.main.sync();
+        self.pairs = self.pairs.saturating_sub(self.tokens.len() - pos);
+        self.last_n = 0;
+        self.tokens.truncate(pos);
+        if self.win > 0 {
+            let blocks = self.tokens.len().div_ceil(KV_POS);
+            let target = blocks.saturating_sub(self.win);
+            if target < self.first {
+                for b in target..self.first.min(blocks) {
+                    let src = unsafe { self.spill_host.add(b * self.kvkvb) };
+                    let slot = self.win_base + ((b & self.win_mask as usize) * self.kvkvb) as Ptr;
+                    self.main.copy_h2d(slot, src, self.kvkvb);
+                }
+                self.first = target;
+                self.stage = 0;
+                self.stage_bufs = [0, 0];
+                self.main.sync();
+            }
+        }
     }
     /// Loads the picture reader into RAM if it is not there yet. Needed before a prompt with these pictures (and their places).
     pub fn open_eyes(&mut self, file: Option<&std::path::Path>, pictures: &[(usize, Arc<Picture>)]) -> Result<(), String> {
@@ -1683,7 +1684,9 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
             if self.svc.cache.lock().unwrap().0.slots.contains(&-1) { self.fill(); }
             self.last_chunk = at + t == ids.len();
             { let svc = self.svc.clone(); let g = svc.cache.lock().unwrap(); self.fetch_ahead(&g.0, 0); self.read_ahead(&g.0, 0, t); }
-            self.near_next(&ids[at + t..]);
+            // what follows this chunk before the state must be complete: up to a checkpoint that is wanted, or the end
+            let more = self.splits.iter().filter(|&&s| s >= now + t).map(|s| s - now - t).min().unwrap_or(usize::MAX).min(ids.len() - at - t);
+            self.near_next(&ids[at + t..], if logits.is_some() { None } else { Some(more) });
             self.chunk(&ids[at..at + t]);
             if let Some((from, f)) = logits.as_mut().filter(|l| l.0 < at + t) {
                 // FP32 head reads of all tokens, then the decode head one token at a time
@@ -1699,11 +1702,12 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
             self.prompt_pairs(ids, at, t);
             self.tokens.extend_from_slice(&ids[at..at + t]);
             at += t;
-            if at < ids.len() { self.mark(split == Some(t)); }
+            if at < ids.len() && self.complete() { self.mark(split == Some(t)); }
         }
         self.main.sync();
         self.copy.sync();
         self.back.sync();
+        if !self.complete() { self.go_back(self.tokens.len()); } // stopped in the middle
         self.ssd_over();
         self.sc = self.small;
         self.set_ahead(0);
@@ -1996,8 +2000,9 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(40.0) - 
         self.ahead_done.record(&main);
         ssd.coldest.clear();
         self.from_ssd = ssd;
-        if mi + 1 < MOE { self.fetch_ahead(c, mi + 1); }
-        if mi + 1 < MOE { self.read_ahead(c, mi + 1, t); }
+        let next = self.tokens_after(t);
+        if mi + 1 < MOE && next > 0 { self.fetch_ahead(c, mi + 1); }
+        if mi + 1 < MOE && next > 0 { self.read_ahead(c, mi + 1, next); }
 
         let t2 = Instant::now();
 

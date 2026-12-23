@@ -1,4 +1,4 @@
-// `pyroclast deepseek-test`: every decode kernel alone, on made-up numbers, against plain.rs. No model needed.
+// `pyroclast deepseek-test`: every kernel alone, on made-up numbers, against plain.rs. No model needed.
 use super::args::*;
 use super::experts::{self, Kind, M};
 use super::plain::{self, *};
@@ -88,7 +88,7 @@ fn streams(l: &mut Lab) {
     let mut m: Vec<Mix> = vec![Mix { pre: [1.0, 0.0, 0.0, 0.0], post: [0.0; S], comb: [[0.0; S]; S] }; T];
     for (step, how) in [(0, 1), (1, 0), (2, 0), (3, 2)] {
         if how == 0 { for t in 0..T { h[t] = spread(&h[t], &m[t], &wide(&u[t * H..(t + 1) * H])); } }
-        l.run("d_wide", (20, T), 256, &WideArgs { st, u: pu, mix, func: pf, x, part, how, pad: 0 });
+        l.run("d_wide", (20, T), 256, &WideArgs { st, u: pu, mix, func: pf, x, part, how, t: T as i32 });
         l.run("d_fin", (T, 1), 256, &FinArgs { part, scale: ps, base: pb, mix, x, norm: pn, y });
         let want: Vec<f64> = (0..T).flat_map(|t| plain::norm(&gather(&h[t], &m[t].pre), &nw)).collect();
         let got = l.get::<f32>(y, T * H);
@@ -219,10 +219,10 @@ fn attention(l: &mut Lab) {
             let t = (step % 6 + 1).min(N - at); step += 1;
             let pos = first + at;
             let yy = py + (at * STRIDE * 4) as u64;
-            l.run("d_prep", (t, 1), 256, &PrepArgs { y: yy, qn: pqn, kn: pkn, turns: pt, qr, win, pairs: if src < 3 { pairs } else { 0 }, pos: pos as i32, stride: STRIDE as i32, ratio: ratio as i32, pad: 0 });
+            l.run("d_prep", (t, 1), 256, &PrepArgs { y: yy, qn: pqn, kn: pkn, turns: pt, qr, win, pairs: if src < 3 { pairs } else { 0 }, pos: pos as i32, stride: STRIDE as i32, ring: 255, pring: 15 });
             squeezed.extend(l.get::<f32>(qr, t * QR));
             let (j0, j1) = (pos / ratio, (pos + t) / ratio);
-            l.run("d_latent", (j1 - j0, 1), 256, &LatentArgs { y: yy, pairs, norm: pcn, find: pfind, fnorm: pfn, turns: pt, end, src: src as i32, first: j0 as i32, pos: pos as i32, stride: STRIDE as i32 });
+            l.run("d_latent", (j1 - j0, 1), 256, &LatentArgs { y: yy, pairs, norm: pcn, find: pfind, fnorm: pfn, turns: pt, end, src: src as i32, first: j0 as i32, pos: pos as i32, stride: STRIDE as i32, pring: 15, pad: 0 });
             at += t;
         }
         let of = |p: usize, a: usize, n: usize| wide(&y[(p - first) * STRIDE + a..(p - first) * STRIDE + a + n]);
@@ -294,7 +294,7 @@ fn attention(l: &mut Lab) {
             }
             hip::free(score);
         }
-        l.run("d_attn", (16, T), 160, &AttnArgs { q: dq, win, end, list: if search { lists } else { 0 }, blocks: if later { blocks } else { 0 }, sink: ds, turns: pt, o, src: if src > 3 { -1 } else { src as i32 }, pos: pos as i32, n0: pos as i32 + 1, div: div as i32, stride: (HEADS * HD) as i32, pad: 0 });
+        l.run("d_attn", (16, T), 160, &AttnArgs { q: dq, win, end, list: if search { lists } else { 0 }, blocks: if later { blocks } else { 0 }, sink: ds, turns: pt, o, src: if src > 3 { -1 } else { src as i32 }, pos: pos as i32, n0: pos as i32 + 1, div: div as i32, stride: (HEADS * HD) as i32, ring: 255 });
         let got: Vec<f64> = l.get::<f32>(o, T * HEADS * HD).iter().map(|v| *v as f64).collect();
         let want: Vec<f64> = each(T, |t| {
             let p = pos + t;
@@ -303,6 +303,12 @@ fn attention(l: &mut Lab) {
             attend(&wide(&q[t * HEADS * HD..(t + 1) * HEADS * HD]), &keys.iter().map(|k| &k[..]).collect::<Vec<_>>(), &sink, &t2, p)
         }).concat();
         l.few(&format!("{what}: attention"), &got, &want, 5e-4);
+        // for prompts: the same with f16 results
+        let half = l.room(T * HEADS * HD * 2);
+        l.run("p_attn", (16, T), 160, &AttnArgs { q: dq, win, end, list: if search { lists } else { 0 }, blocks: if later { blocks } else { 0 }, sink: ds, turns: pt, o: half, src: if src > 3 { -1 } else { src as i32 }, pos: pos as i32, n0: pos as i32 + 1, div: div as i32, stride: (HEADS * HD) as i32, ring: 255 });
+        let same = l.get::<u16>(half, T * HEADS * HD).iter().zip(&got).all(|(h, g)| *h == f32_to_f16(*g as f32));
+        l.told(&format!("{what}: attention for prompts"), same, String::new());
+        hip::free(half);
     }
     for p in [pqn, pkn, pcn, pfn, pfind, pt, pm, win, pairs, qr, py, pq, pw, fq, dq, ds, o, lists, blocks] { hip::free(p); }
 }
@@ -366,6 +372,114 @@ fn mixture(l: &mut Lab) {
     }
 }
 
+fn halves(v: &[f32]) -> (Vec<u16>, Vec<f64>) { let h: Vec<u16> = v.iter().map(|x| f32_to_f16(*x)).collect(); let w = h.iter().map(|x| f16_to_f32(*x) as f64).collect(); (h, w) }
+fn from_half(v: &[u16]) -> Vec<f32> { v.iter().map(|x| f16_to_f32(*x)).collect() }
+fn prompts(l: &mut Lab) {
+    println!("Prompts");
+    const T: usize = 130; // one tile of 128 tokens and a bit of the next
+    {
+        const T: usize = 19;
+        let (f, base, scale, nw, u) = (l.nums(24 * S * H, 0.02), l.nums(24, 1.0), vec![0.9f32, 1.1, 1.3], l.nums(H, 1.0), l.nums(T * H, 1.0));
+        let (h0, m0) = (l.nums(T * S * H, 1.0), l.nums(T * 24, 0.4));
+        let (pf, pb, ps, pn, pu, st, mix) = (l.up(&f), l.up(&base), l.up(&scale), l.up(&nw), l.up(&u), l.up(&h0), l.up(&m0));
+        let (x, part, y) = (l.room(T * H * 4), l.room(T * 20 * 32 * 4), l.room(T * H * 2));
+        l.run("p_wide", (20, T.div_ceil(16)), 256, &WideArgs { st, u: pu, mix, func: pf, x, part, how: 0, t: T as i32 });
+        l.run("p_fin", (T, 1), 256, &FinArgs { part, scale: ps, base: pb, mix, x, norm: pn, y });
+        let (mut a, mut b, mut c) = (vec![], vec![], vec![]);
+        for t in 0..T {
+            let m = |i: usize| m0[t * 24 + i] as f64;
+            let old = Mix { pre: std::array::from_fn(&m), post: std::array::from_fn(|k| m(4 + k)), comb: std::array::from_fn(|j| std::array::from_fn(|k| m(8 + 4 * j + k))) };
+            let h = spread(&wide(&h0[t * S * H..(t + 1) * S * H]), &old, &wide(&u[t * H..(t + 1) * H]));
+            a.extend(plain::norm(&gather(&h, &old.pre), &wide(&nw)));
+            let m = mixes(&h, &wide(&f), &wide(&base), &wide(&scale));
+            b.extend(m.pre.iter().chain(&m.post).chain(m.comb.iter().flatten()).cloned());
+            c.extend(h);
+        }
+        let got = from_half(&l.get::<u16>(y, T * H)); l.near("p_wide, p_fin: the next half's input", &got, &a, 3e-4);
+        let got = l.get::<f32>(mix, T * 24); l.near("p_wide, p_fin: how the streams mix", &got, &b, 3e-6);
+        let got = l.get::<f32>(st, T * S * H); l.near("p_wide: the streams", &got, &c, 3e-6);
+        // rings of different sizes
+        let (small, big) = (l.up(&(0..256 * 256u32).collect::<Vec<_>>()), l.room(1024 * 1024));
+        l.run("p_ring", (200, 1), 256, &RingArgs { from: small, to: big, fring: 255, tring: 1023, pos: 5000, words: 256 });
+        let got = l.get::<u32>(big, 1024 * 256);
+        l.told("p_ring", (5000..5200usize).all(|p| (0..256).all(|i| got[(p % 1024) * 256 + i] == ((p % 256) * 256 + i) as u32)), String::new());
+        for p in [pf, pb, ps, pn, pu, st, mix, x, part, y, small, big] { hip::free(p); }
+    }
+    for (name, k, n, form) in [("p_mul_q8", H, 300usize, '8'), ("p_mul_b", H, 384, 'b'), ("p_mul_b", QR, 200, 'b'), ("p_mul_k", QR, 256, '5'), ("p_mul_k", M, 256, '5'), ("p_mul_k", 6144, 256, '5'), ("p_mul_k", 8192, 128, '5'), ("p_outa", 4096, 8192, '5')] {
+        let (w, v) = match form { '8' => eight(l, n, k), 'b' => brain(l, n, k), _ => five(l, n, k) };
+        let width = if name == "p_outa" { HEADS * HD } else { k };
+        let (x, xw) = halves(&l.nums(T * width, 1.0));
+        let (pw, px, y) = (l.up(&w), l.up(&x), l.room(T * n * 4));
+        let want: Vec<f64> = (0..T).flat_map(|t| { let x = &xw[t * width..(t + 1) * width]; if width > k { (0..8).flat_map(|g| times(&v[g * 1024 * k..(g + 1) * 1024 * k], &x[g * k..(g + 1) * k])).collect() } else { times(&v, x) } }).collect();
+        let mut worst = 0f64;
+        for rows in [0, 1] {
+            let (a, b) = (T.div_ceil(128), n.div_ceil(128));
+            l.run(name, if rows == 1 { (b, a) } else { (a, b) }, 128, &PMulArgs { w: pw, x: px, y, t: T as i32, k: k as i32, n: n as i32, stride: n as i32, rows, pad: 0 });
+            let got = if width > k { from_half(&l.get::<u16>(y, T * n)) } else { l.get::<f32>(y, T * n) };
+            let e = off(&got, &want);
+            worst = if e < worst { worst } else { e };
+        }
+        l.told(&format!("{name}, {k} columns"), worst < 4e-4, format!("off by {worst:.1e}"));
+        for p in [pw, px, y] { hip::free(p); }
+    }
+    for kind in [Kind { up: IQ1_M, down: IQ2_XXS }, Kind { up: IQ2_XXS, down: IQ2_XS }, Kind { up: IQ2_XS, down: IQ1_M }] {
+        let name = format!("kind {}", kind.number());
+        const N: usize = 3; // experts: one with a full group and two more tokens, one with 5 tokens, one with 1
+        let slot = experts::LARGEST.next_multiple_of(4096) + 32;
+        let mut arena = vec![0u8; N * slot];
+        let mut made = vec![];
+        for e in 0..N {
+            let mut next = || l.next();
+            let (mut b, mut w): (Vec<u8>, Vec<Vec<f32>>) = (vec![], vec![]);
+            for ty in [kind.up, kind.up, kind.down] { let mut v = Vec::with_capacity(experts::N); for _ in 0..experts::N / 256 { let q = iq::made_up(ty, &mut next); v.extend(iq::values(ty, &q)); b.extend(q); } w.push(v); }
+            arena[e * slot..e * slot + b.len()].copy_from_slice(&b);
+            made.push(w);
+        }
+        // task = token * 6 + rank; rank 0 is expert 0 for all tokens, rank 3 is expert 1 or 2 for a few; the rest is the CPU's
+        let (x, xw) = halves(&l.nums(T * H, 1.0));
+        let of: Vec<(usize, u32, usize)> = (0..T).map(|t| (0, (t * KX) as u32, t)).chain((0..5).map(|t| (1, (t * 7 * KX + 3) as u32, t * 7))).chain([(2, (129 * KX + 3) as u32, 129)]).collect();
+        #[repr(C)] #[derive(Clone, Copy)] struct Group { at: Ptr, off: u32, cnt: u32 }
+        let pa = l.up(&arena);
+        let groups = [Group { at: pa, off: 0, cnt: 128 }, Group { at: pa, off: 128, cnt: 2 }, Group { at: pa + slot as u64, off: 130, cnt: 5 }, Group { at: pa + 2 * slot as u64, off: 135, cnt: 1 }];
+        let (pg, pt, px) = (l.up(&groups), l.up(&of.iter().map(|o| o.1).collect::<Vec<_>>()), l.up(&x));
+        let (inter, part) = (l.room(of.len() * M * 2), l.room(T * KX * H * 2));
+        let a = ExpertArgs { groups: pg, tasks: pt, x: px, inter, part, kind: kind.number(), pad: 0 };
+        l.run("p_expert1", (M / 128, 4), 256, &a);
+        l.run("p_expert2", (H / 256, 4), 256, &a);
+        let one = |e: usize, x: &[f64]| { let w: &Vec<Vec<f32>> = &made[e]; let mid: Vec<f64> = times(&w[0], x).iter().zip(&times(&w[1], x)).map(|(g, u)| silu(g.min(10.0)) * u.clamp(-10.0, 10.0)).collect(); times(&w[2], &mid) };
+        let out: Vec<Vec<f64>> = of.iter().map(|o| one(o.0, &xw[o.2 * H..(o.2 + 1) * H])).collect();
+        let got = l.get::<u16>(part, T * KX * H);
+        let g: Vec<f32> = of.iter().flat_map(|o| from_half(&got[o.1 as usize * H..(o.1 as usize + 1) * H])).collect();
+        l.near(&format!("{name}: experts"), &g, &out.concat(), 6e-4);
+        // the shared expert, then the sum
+        let ((w1, v1), (w2, v2)) = (five(l, 2 * M, H), five(l, H, M));
+        let (p1, p2, mid, u) = (l.up(&w1), l.up(&w2), l.room(T * M * 2), l.room(T * H * 4));
+        l.run("p_shared1", (M / 64, T.div_ceil(128)), 128, &PSharedArgs { w: p1, x: px, y: mid, t: T as i32, pad: 0 });
+        l.run("p_mul_k", (T.div_ceil(128), H / 128), 128, &PMulArgs { w: p2, x: mid, y: u, t: T as i32, k: M as i32, n: H as i32, stride: H as i32, rows: 0, pad: 0 });
+        let (wts, cpu) = (l.nums(T * KX, 0.5), l.nums(T * H, 1.0));
+        let mut on = vec![0u8; T * KX];
+        for o in &of { on[o.1 as usize] = 1; }
+        for t in 40..T { for k in 1..KX { on[t * KX + k] = 1; } } // those tokens have nothing from the CPU; what is not there counts as zero
+        let mut want: Vec<f64> = (0..T).flat_map(|t| { let x = &xw[t * H..(t + 1) * H]; let mid: Vec<f64> = times(&v1[..M * H], x).iter().zip(&times(&v1[M * H..], x)).map(|(g, u)| silu(g.min(10.0)) * u.clamp(-10.0, 10.0)).collect(); times(&v2, &mid) }).collect();
+        let got = l.get::<f32>(u, T * H);
+        l.near(&format!("{name}: the shared expert"), &got, &want, 6e-4);
+        for (o, v) in of.iter().zip(&out) { for i in 0..H { want[o.2 * H + i] += wts[o.1 as usize] as f64 * v[i]; } }
+        for t in 0..40 { for i in 0..H { want[t * H + i] += cpu[t * H + i] as f64; } }
+        let (pw, po, pc) = (l.up(&wts), l.up(&on), l.up(&cpu));
+        l.run("p_merge", (T, 1), 256, &PMergeArgs { wts: pw, on: po, part, cpu: pc, u });
+        let got = l.get::<f32>(u, T * H);
+        l.near(&format!("{name}: all together"), &got, &want, 6e-4);
+        for p in [pa, pg, pt, px, inter, part, p1, p2, mid, u, pw, po, pc] { hip::free(p); }
+    }
+    let (logits, bias) = (l.nums(T * EXPERTS, 2.0), l.nums(EXPERTS, 0.3));
+    let (pl, pb, ids, wts) = (l.up(&logits), l.up(&bias), l.room(T * KX * 4), l.room(T * KX * 4));
+    l.run("p_route", (T, 1), 32, &PRouteArgs { logits: pl, bias: pb, ids, wts });
+    let (i, w) = (l.get::<u32>(ids, T * KX), l.get::<f32>(wts, T * KX));
+    let good = (0..T).all(|t| choose(&wide(&logits[t * EXPERTS..(t + 1) * EXPERTS]), &wide(&bias)).iter().enumerate().all(|(k, c)| i[t * KX + k] == c.0 as u32 && (w[t * KX + k] as f64 - c.1).abs() < 1e-6));
+    l.told("p_route", good, String::new());
+    for p in [pl, pb, ids, wts] { hip::free(p); }
+}
+
 pub fn run() -> Result<(), String> {
     let t0 = Instant::now();
     let mut l = Lab { s: Stream::new(), m: Module::load(hip::gpu().deepseek())?, seed: 0x9E37_79B9_7F4A_7C15, fail: false };
@@ -373,6 +487,7 @@ pub fn run() -> Result<(), String> {
     matrices(&mut l);
     attention(&mut l);
     mixture(&mut l);
+    prompts(&mut l);
     println!("{} s", t0.elapsed().as_secs());
     if l.fail { Err("a kernel does not compute what it should".into()) } else { println!("all good"); Ok(()) }
 }

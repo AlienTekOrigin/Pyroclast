@@ -329,12 +329,13 @@ fn kv_plan(ctx: usize, chunk: usize, kv_spill: usize, kv_window: usize, scratch:
     }
 }
 fn bin(p: f32) -> usize { ((p * 10.0) as usize).min(9) }
-/// Spins until `f` turns true; gives the core away if it takes long.
+/// Spins until `f` turns true; gives the core away only if it takes very long (a tenth of a second or so). Asleep, the host would see
+/// the words of a step about 0.3 ms late, and a step with guesses takes only about 9 ms.
 fn spin(f: impl Fn() -> bool) {
     let mut n = 0u32;
     while !f() {
         n += 1;
-        if n > 200_000 { std::thread::sleep(std::time::Duration::from_micros(200)); } else { std::hint::spin_loop(); }
+        if n > 4_000_000 { std::thread::sleep(std::time::Duration::from_micros(200)); } else { std::hint::spin_loop(); }
     }
 }
 

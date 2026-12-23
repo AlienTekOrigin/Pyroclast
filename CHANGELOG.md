@@ -2,6 +2,16 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.5.5 - 2026-12-23
+
+**Faster**
+- NemoChonk and Qwen4 write 2 to 6% faster than with 0.5.4. In BetterBench, 4-bit Qwen4 goes from 284 to 298 tokens per second, 8-bit from 192 to 203, 3-bit from 292 to 305,
+  Unbound from 286 to 292 and NemoChonk from 189 to 196. While it waited for the graphics card, the processor used to take short naps, and so saw the words of a step about 0.3 ms late;
+  a step takes about 9 ms. Now it stays awake, for about 2% more processor time. [Measurements](docs/bench-results/v0.5.5/README.md).
+
+The texts are the same as before. Reading and the six [coding tasks](docs/bench-results/2026-12-23-copies/README.md#with-version-055) are about as fast as with 0.5.4 (NemoChonk's coding tasks 1% slower, within what one
+run can tell). Nothing changes for Muse Glimmer, which already waited this way.
+
 ## 0.5.4 - 2026-12-23
 
 **Faster**

@@ -134,10 +134,11 @@ Rules of the road:
 number rises when something gets faster, new or different, the third for corrections. For a new version, in this order:
 
 1. Raise `version` in `Cargo.toml`, build, run the checks (unit tests, `check`, `same`, `tools/server_test.py` with both models).
-2. `python tools/version_bench.py --models DIR`: BetterBench `--quick` with all four model files, about 15 minutes, to `docs/bench-results/vX.Y.Z`.
+2. `python tools/version_bench.py --models DIR`: BetterBench `--quick` with every model file, two to seven minutes each, to `docs/bench-results/vX.Y.Z`.
+   `--only NAME,NAME` if a change cannot touch the others: the charts then keep their last run.
    Same PC, same power limit, same settings as the version before, or say so on the page.
    If writing got faster where text is repeated, also `docs/bench-results/2026-12-23-copies/coding.py` with this version and the one before: `MODEL-VERSION.json` in that folder is drawn too.
-3. `python tools/readme_art.py` draws every chart with the newest version, compares it with the one before and fills in the tables in `docs`. Adapt the badge
+3. `python tools/readme_art.py` draws every chart with the newest version, compares it with the one before (or the one named in `AGAINST`) and fills in the tables in `docs`. Adapt the badge
    and the texts of `README.md` by hand. The start page stays short: details belong in `docs`, a new model is one more row (see `MODELS` in the script).
 4. A section in `CHANGELOG.md`. A slowdown is named there like a gain.
 5. After the merge, a tag `vX.Y.Z` on `main`.

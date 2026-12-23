@@ -24,6 +24,22 @@ Tokens per second while writing, one run each, on 2026-12-23. Six requests the w
 - The answers differ a little between the versions (temperature 0.6), so a few percent mean nothing, least of all in the short ones.
 - The files with 3 bits, Unbound and the other Muse Glimmer were checked for identical texts, but not timed on these tasks.
 
+## With version 0.5.5
+
+0.5.5 [writes a little faster in general](../v0.5.5/README.md). The same six tasks, 0.5.3 against 0.5.5, one run each on the same day:
+
+| Task | Qwen4 4-bit | Qwen4 8-bit | NemoChonk |
+| --- | ---: | ---: | ---: |
+| one small edit | 275 → 314 (+14%) | 175 → 186 (+6%) | 184 → 195 (+6%) |
+| several edits in one file | 318 → 358 (+13%) | 209 → 217 (+4%) | 159 → 173 (+9%) |
+| a whole file through the write tool | 326 → 444 (+36%) | 213 → 267 (+25%) | 226 → 258 (+14%) |
+| a whole file in the chat | 335 → 462 (+38%) | 217 → 288 (+32%) | 266 → 292 (+9%) |
+| asks for files first (20 to 70 tokens) | 277 → 229 (−18%) | 121 → 132 (+9%) | 164 → 156 (−4%) |
+| explains code in words | 247 → 246 (0%) | 168 → 175 (+4%) | 156 → 160 (+3%) |
+| **all six together** | **312 → 379 (+21%)** | **205 → 243 (+19%)** | **220 → 236 (+7%)** |
+
+Against 0.5.4 the six together are +1%, +2% and −1%. The answers are not the same texts as before, so differences this small mean nothing. Muse Glimmer was not run again: nothing changed for it.
+
 ## Checks
 
 - `same` (200 tokens, Muse Glimmer 100, at temperature 0, 0.7 and 1): identical with and without guesses for all seven model files, on an imitated

@@ -852,7 +852,7 @@ KERNEL WG(128) void p_sum(AttnArgs a) { join<PA_SPLIT>(a); }
 
 // ================================================================ streamed full-context KV
 // Separate twins of a_flash and p_attn: the window ring holds the newest blocks, `old` holds the older blocks
-// (a staging buffer for prompts, page-locked host spill for writing). Existing kernels and AttnArgs stay untouched.
+// (a staging buffer for prompts and writing). Existing kernels and AttnArgs stay untouched.
 #define M_KV_POS 4096u
 #define M_KV_K_BYTES (M_KV_POS * KEYH * HD * 2u)
 #define M_KV_BLOCK_BYTES (2u * M_KV_K_BYTES)

@@ -1,5 +1,7 @@
 // Pyroclast: a from-scratch inference engine for NemoChonk Nano 95B, Qwen4 35B-A3B and Muse Glimmer 1.5 30B on one Radeon (RDNA 2, 3 or 4) and a Ryzen.
 mod cpu;
+#[allow(dead_code)] // not wired in yet
+mod deepseek;
 mod fetch;
 mod gguf;
 mod grammar;

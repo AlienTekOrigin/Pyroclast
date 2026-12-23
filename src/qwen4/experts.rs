@@ -23,7 +23,7 @@ unsafe fn rows32<const KB: usize>(w: *const u8, s: *const u8, q: usize, x: *cons
 /// Y[t][r] = W[r] . X[t] for up to 32 tokens.
 unsafe fn gemm<const KB: usize>(w: *const u8, s: *const u8, x: &[*const f32], rows: usize, y: &[*mut f32]) { if wide() { avx512::gemm::<KB>(w, s, x, rows, y) } else { avx2::gemm::<KB>(w, s, x, rows, y) } }
 /// out = silu(g) * u for `n` values, a multiple of 16.
-pub(super) unsafe fn glu(g: *const f32, u: *const f32, out: *mut f32, n: usize) { if wide() { avx512::glu(g, u, out, n) } else { avx2::glu(g, u, out, n) } }
+pub(crate) unsafe fn glu(g: *const f32, u: *const f32, out: *mut f32, n: usize) { if wide() { avx512::glu(g, u, out, n) } else { avx2::glu(g, u, out, n) } }
 /// Values r0..r1 of silu(gate x) * (up x); both bounds are multiples of 32.
 pub unsafe fn layer1(e: *const u8, x: *const f32, r0: usize, r1: usize, mid: *mut f32) {
     let s = e.add(W1);

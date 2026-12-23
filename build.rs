@@ -70,7 +70,7 @@ fn main() {
                 None => Command::new(&clang),
             };
             let st = cmd
-                .args(["-x", "hip", "--offload-device-only", "--no-gpu-bundle-output"])
+                .args(["-c", "-x", "hip", "--offload-device-only", "--no-gpu-bundle-output"])
                 .arg(format!("--offload-arch={chip}"))
                 .args(["-nogpuinc", "-nostdinc", "-O3", "-std=c++20", "-ffp-contract=fast", "-fno-math-errno"])
                 .args(["-mno-wavefrontsize64", "-Wall", "-Wno-unused-function"])

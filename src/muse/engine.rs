@@ -33,6 +33,7 @@ const SLOT: usize = KEYS * 2; // bytes of the keys, and of the values, of one po
 const SLIDING: usize = LAYERS / 4 * 3;
 const HELD: usize = (WINDOW + 32) * 2 * SLOT * SLIDING; // bytes of a checkpoint; the draft model needs DHELD more
 const LEAST: f32 = 0.02; // chance that a guess and all before it are right
+const NO_PREFETCH: usize = usize::MAX;
 const FLAT: f32 = 0.7; // the draft model is surer than it is right: its scores are taken this much flatter
 const DSLOT: usize = DKEYS * 2;
 const DHELD: usize = (WINDOW + 32) * 2 * DSLOT * TAPS.len();
@@ -121,6 +122,8 @@ pub struct Engine {
     stage_bufs: [Ptr; 2],
     stage_ready: [Relay; 2],
     stage_free: [Relay; 2],
+    stage_parity: usize,       // buffer of full layer 0 in the next graph
+    stage_prefetched: usize,   // spilled blocks already copied for the next graph's layer 0, or NO_PREFETCH
     tree: Tree,          // how the tokens of the pass follow each other
     kept: (Ptr, u32),    // for m_move: what belongs to the keys of every block, and the draft model's
     held: (usize, usize), // from .. to: the positions their rings hold now
@@ -269,7 +272,7 @@ impl Engine {
         let spare = (0..opt.checkpoints.clamp(2, 8)).map(|_| hip::try_host_alloc(HELD + if flash.is_some() { DHELD } else { 0 }, false)).collect::<Result<_, _>>()?;
         Ok(Engine {
             flash,
-            k, _module: module, main, sc, kv, ctx, ring, win, win_mask, first: 0, spill_host, spill_blocks, spill_per_layer, spill_copy, spill_src: Relay::new(), spill_dst: Relay::new(), stage_bufs, stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], tree: LINE, kept: (kept_at, kept.len() as u32), held: (0, 0), tokens: vec![], marks: vec![], spare, parked: vec![], clock: 0, pictures: vec![], eyes: None, spared, desk, splits: vec![],
+            k, _module: module, main, sc, kv, ctx, ring, win, win_mask, first: 0, spill_host, spill_blocks, spill_per_layer, spill_copy, spill_src: Relay::new(), spill_dst: Relay::new(), stage_bufs, stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], stage_parity: 0, stage_prefetched: NO_PREFETCH, tree: LINE, kept: (kept_at, kept.len() as u32), held: (0, 0), tokens: vec![], marks: vec![], spare, parked: vec![], clock: 0, pictures: vec![], eyes: None, spared, desk, splits: vec![],
             h_ids: hip::try_host_alloc((ctx + WIDEST) * 4, true)? as _, outs: hip::try_host_alloc(WIDEST * 64, true)? as _, h_adjust: std::ptr::null_mut(),
             step: 0, ev: std::array::from_fn(|_| Event::new()), look: Lookup::default(), usual: 0..VOCAB as u32, cancel: Arc::default(),
             opt: Options { chunk, park: opt.park.min(opt.ram.map_or(usize::MAX, |r| r / 2)), ..opt }, own: own.get(), m, stats: Stats::default(), times: [0.0; 6],
@@ -304,14 +307,16 @@ impl Engine {
     }
     /// One pass over the `n` tokens whose ids are at `ids`, from position `pos` on. Afterwards sc.x has the input of the output
     /// head, unless `blind`: then only the caches are of interest.
-    fn graph(&self, ids: Ptr, pos: usize, n: usize, prompt: bool, blind: bool) {
+    fn graph(&mut self, ids: Ptr, pos: usize, n: usize, prompt: bool, blind: bool) {
         use crate::gguf::Q4_K;
+        let parity = self.stage_parity & 1;
         let (m, s, k, sc) = (&self.m, &self.main, &self.k, &self.sc);
         let t = n as u32;
         let turn = |y: Ptr, wy: Ptr, wx: Ptr, sums: bool, parts: usize, tap: Ptr| s.launch(if prompt { k.p_turn } else { k.m_turn }, (t, 1), if prompt { 224 } else { 256 }, &Turn { y, wy, h: sc.h, wx, x: sc.x, sx: if sums && !prompt { sc.sx } else { 0 }, tap, parts: if prompt { 1 } else { parts as i32 } });
         self.embed(ids, sc.h, 0, n);
         self.place_pictures(pos, n);
-        if self.win > 0 && self.first > 0 && self.stage_bufs[0] != 0 { self.prefetch_layer(3, 0); }
+        if self.win > 0 && self.first > 0 && self.stage_bufs[0] != 0 && self.stage_prefetched != self.first { self.prefetch_layer(3, parity); }
+        self.stage_prefetched = NO_PREFETCH;
         turn(0, 0, m.blocks[0].norm, !prompt && m.blocks[0].qkgv.ty == Q4_K, 1, 0);
         for (i, b) in m.blocks.iter().enumerate() {
             // Queued work reaches the GPU only when it is handed over: the first blocks go at once.
@@ -321,13 +326,17 @@ impl Engine {
             let mut old = 0;
             if full(i) && self.win > 0 {
                 let fi = full_index(i);
-                let cur = fi & 1;
+                let cur = (fi + parity) & 1;
                 if self.first > 0 && self.stage_bufs[0] != 0 {
                     self.main.wait_event(self.stage_ready[cur].last());
                     old = self.stage_bufs[cur];
                 }
                 let next = (fi + 1) * 4 + 3;
-                if next < LAYERS { self.prefetch_layer(next, (fi + 1) & 1); }
+                if next < LAYERS { self.prefetch_layer(next, (fi + 1 + parity) & 1); }
+                else if self.first > 0 && self.stage_bufs[0] != 0 {
+                    self.prefetch_layer(3, parity ^ 1);
+                    self.stage_prefetched = self.first;
+                }
             }
             let window = if full(i) { 1 << 30 } else { WINDOW };
             let ring = if full(i) { if self.win > 0 { self.win * KV_POS } else { self.ctx } } else { self.ring };
@@ -496,6 +505,7 @@ impl Engine {
             fi += 1;
         }
         self.first = first;
+        self.stage_prefetched = NO_PREFETCH;
         self.main.sync();
     }
     /// Truncates the streamed full-layer state to `pos` tokens, restoring any blocks that become resident again.
@@ -788,6 +798,7 @@ impl Engine {
         let at = unsafe { self.h_ids.add(self.ctx) };
         for (i, &id) in ids.iter().enumerate() { unsafe { *at.add(i) = word(id) }; }
         self.graph(p(at), pos, n, false, false);
+        self.stage_parity ^= 1;
         if logits || sample.is_some() { self.head_ready(self.sc.x, n); }
         self.step = self.step.wrapping_add(1).max(1);
         if let Some((sp, us, adjust)) = sample { self.draw(n, sp, us, adjust); }
@@ -1042,7 +1053,7 @@ impl Engine {
         self.parked.push(Parked { tokens: std::mem::take(&mut self.tokens), kv, size, marks, used: self.clock });
         // nothing of it is left here
         self.held = (0, 0);
-        if self.win > 0 { self.first = 0; }
+        if self.win > 0 { self.first = 0; self.stage_prefetched = NO_PREFETCH; }
         if let Some(f) = &mut self.flash { f.seen = (0, 0); f.top = 0; }
     }
     /// Goes on from the first `keep` tokens of `p`, where it has a checkpoint. A copy stays in RAM if most of it lies beyond.
@@ -1127,6 +1138,7 @@ impl Engine {
             let place = unsafe { self.h_ids.add(now) };
             for (i, &id) in ids[at..at + t].iter().enumerate() { unsafe { *place.add(i) = word(id) }; }
             self.graph(p(place), now, t, true, logits.is_none());
+            self.stage_parity ^= 1;
             // the draft model needs the last WINDOW tokens before the end, or before a checkpoint
             if logits.is_none() { let from = split.map_or(end, |s| now + s).saturating_sub(WINDOW).clamp(now, now + t); self.remember(from - now, from, now + t - from); }
             self.main.record(self.ev[sent % 2]);
@@ -1158,7 +1170,7 @@ impl crate::run::Engine for Engine {
     fn feed(&mut self, ids: &[u32], n: usize, logits: Option<&mut dyn FnMut(&[f32])>) { Engine::feed(self, ids, n, logits) }
     fn prefill(&mut self, ids: &[u32]) { Engine::prefill(self, ids, None) }
     fn prefill_logits(&mut self, ids: &[u32], from: usize, f: &mut dyn FnMut(&[f32])) { Engine::prefill(self, ids, Some((from, f))) }
-    fn reset(&mut self) { self.main.sync(); if self.win > 0 { self.spill_copy.sync(); self.first = 0; } if let Some(f) = &mut self.flash { f.seen = (0, 0); f.top = 0; } self.tokens.clear(); self.held = (0, 0); while let Some(m) = self.marks.pop() { self.spare.push(m.buf); } }
+    fn reset(&mut self) { self.main.sync(); if self.win > 0 { self.spill_copy.sync(); self.first = 0; self.stage_parity = 0; self.stage_prefetched = NO_PREFETCH; } if let Some(f) = &mut self.flash { f.seen = (0, 0); f.top = 0; } self.tokens.clear(); self.held = (0, 0); while let Some(m) = self.marks.pop() { self.spare.push(m.buf); } }
     fn switch_to(&mut self, ids: &[u32]) -> bool { Engine::switch_to(self, ids) }
     fn split_at(&mut self, pos: usize) { if pos >= 1024 { self.splits.push(pos); } }
     fn open_eyes(&mut self, file: Option<&std::path::Path>, pictures: &[(usize, Arc<Picture>)]) -> Result<(), String> { Engine::open_eyes(self, file, pictures) }

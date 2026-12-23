@@ -9,10 +9,10 @@ Measured on Windows 11 with an RX 7900 XTX, a Ryzen 9 9950X3D, 24 GB of VRAM and
 | Case | VRAM in all | Reading | Writing |
 | --- | ---: | ---: | ---: |
 | Spill off | 19.56 GiB | 582 tok/s (450.083 s) | 197.5 tok/s |
-| Spill on (`--kv-spill 3 --kv-window 8`) | 17.13 GiB | 604 tok/s (434.131 s) | 123.3 tok/s |
+| Spill on (`--kv-spill 3 --kv-window 8`) | 17.13 GiB | 599 tok/s (437.778 s) | 128.2 tok/s |
 | Spill on, automatic window (64 blocks) | 19.54 GiB | 599 tok/s (437.966 s) | 199.9 tok/s |
 
-Streaming reduced VRAM at startup by 2.43 GiB with the explicit 8-block window. Reading stayed close to resident speed; single runs varied in both directions. During writing, each spilled full-context layer is copied once per pass into the two VRAM staging buffers and reused by all token rows, instead of being read over PCIe by each row. With the 8-block window writing is 1.6 times slower than without spill (197.5 to 123.3 tok/s), against 6.5 tok/s with the earlier direct-read path. The automatic window chose 64 blocks at this context and wrote 199.9 tok/s, close to non-spill speed, using 19.54 GiB of VRAM. The 3 GiB spill holds 59 blocks of 52 MiB; with the 8-block window that covers 274,432 tokens.
+Streaming reduced VRAM at startup by 2.43 GiB with the explicit 8-block window. Reading stayed close to resident speed; single runs varied in both directions. During writing, each spilled full-context layer is copied once per pass into the two VRAM staging buffers and reused by all token rows, instead of being read over PCIe by each row; the first layer of the next pass is prefetched during the last layer and sampling of the current pass. With the 8-block window writing is 1.5 times slower than without spill (197.5 to 128.2 tok/s), against 6.5 tok/s with the earlier direct-read path. The automatic window chose 64 blocks at this context and wrote 199.9 tok/s, close to non-spill speed, using 19.54 GiB of VRAM. The 3 GiB spill holds 59 blocks of 52 MiB; with the 8-block window that covers 274,432 tokens.
 
 ## Correctness
 

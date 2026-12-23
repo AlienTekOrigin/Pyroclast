@@ -866,7 +866,7 @@ DEV const f16* streamed_k(const AttnArgsS& a, u32 pos, int keyhead) {
         const u32 blk = pos / M_KV_POS, off = pos % M_KV_POS;
         return (const f16*)(a.old + (u64)blk * M_KV_BLOCK_BYTES) + ((u64)off * KEYH + keyhead) * HD;
     }
-    const u32 slot = pos % (u32)a.ring;
+    const u32 slot = pos & ((u32)a.ring - 1);
     return a.k + ((u64)slot * KEYH + keyhead) * HD;
 }
 DEV const f16* streamed_v(const AttnArgsS& a, u32 pos, int keyhead, int d) {
@@ -874,7 +874,7 @@ DEV const f16* streamed_v(const AttnArgsS& a, u32 pos, int keyhead, int d) {
         const u32 blk = pos / M_KV_POS, off = pos % M_KV_POS;
         return (const f16*)(a.old + (u64)blk * M_KV_BLOCK_BYTES + M_KV_K_BYTES) + (((u64)(off >> 2) * KEYH + keyhead) * HD + d) * 4;
     }
-    const u32 slot = pos % (u32)a.ring;
+    const u32 slot = pos & ((u32)a.ring - 1);
     return a.v + (((u64)(slot >> 2) * KEYH + keyhead) * HD + d) * 4;
 }
 
@@ -953,7 +953,7 @@ KERNEL WG(32 * FA_W) void a_flash_s(AttnArgsS a) {
                 for (int k = 0; k < 4; ++k) {
                     const int i = i0 + fa_col(n, q4 * 4) + k;
                     if (i <= a.pos || i >= nk) continue;
-                    const u32 z = (u32)(a.pos + (int)(way >> ((i - a.pos) * 4) & 15)) % (u32)a.ring;
+                    const u32 z = (u32)(a.pos + (int)(way >> ((i - a.pos) * 4) & 15)) & ((u32)a.ring - 1);
                     const f16* one = a.v + (((i64)(z >> 2) * KEYH + (g >> 1)) * HD + d0 + r) * 4 + (z & 3);
 #pragma unroll
                     for (int s2 = 0; s2 < FA_S; ++s2) v4[s2][q4][k] = one[s2 * 16 * 4];
@@ -1105,7 +1105,7 @@ KERNEL WG(32 * PA) void p_attn_s(AttnArgsS a) {
             kb = (const f16*)(a.old + off);
             vb = (const f16*)(a.old + off + M_KV_K_BYTES);
         } else {
-            slot0 = (u32)i0 % (u32)a.ring;
+            slot0 = (u32)i0 & ((u32)a.ring - 1);
             kb = a.k;
             vb = a.v;
         }

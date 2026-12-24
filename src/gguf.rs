@@ -30,6 +30,7 @@ pub const F32: u32 = 0;
 pub const F16: u32 = 1;
 pub const Q4_0: u32 = 2;
 pub const Q4_1: u32 = 3;
+pub const Q5_1: u32 = 7; // 32 weights: an f16 scale, an f16 to add, the fifth bits, then 4 bits each
 pub const Q8_0: u32 = 8;
 pub const Q4_K: u32 = 12;
 pub const Q5_K: u32 = 13;
@@ -51,7 +52,7 @@ impl Tensor {
     pub fn count(&self) -> usize { self.dims.iter().product() }
     /// Bytes of `n` consecutive elements (a multiple of the block size).
     pub fn try_bytes_of(&self, n: usize) -> Option<usize> {
-        Some(match self.ty { F32 => n * 4, F16 | BF16 => n * 2, Q8_0 => n / 32 * 34, Q4_1 => n / 32 * 20, MXFP4 => n / 32 * 17, NVFP4 => n / 64 * 36, F8 => n, Q4_K => n / 256 * 144, Q5_K => n / 256 * 176, Q6_K => n / 256 * 210, Q4_0 | IQ4_NL => n / 32 * 18,
+        Some(match self.ty { F32 => n * 4, F16 | BF16 => n * 2, Q8_0 => n / 32 * 34, Q4_1 => n / 32 * 20, Q5_1 => n / 32 * 24, MXFP4 => n / 32 * 17, NVFP4 => n / 64 * 36, F8 => n, Q4_K => n / 256 * 144, Q5_K => n / 256 * 176, Q6_K => n / 256 * 210, Q4_0 | IQ4_NL => n / 32 * 18,
             IQ1_M => n / 256 * 56, IQ2_XXS => n / 256 * 66, IQ2_XS => n / 256 * 74, IQ2_S => n / 256 * 82, IQ3_XXS => n / 256 * 98, IQ3_S => n / 256 * 110, IQ4_XS => n / 256 * 136, _ => return None })
     }
     pub fn bytes_of(&self, n: usize) -> usize {
@@ -173,7 +174,7 @@ pub fn table_near(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Files that lie beside a model without being part of it: draft models and picture readers.
-pub fn is_draft(name: &str) -> bool { let n = name.to_lowercase(); n.starts_with("mtp") || n.starts_with("dflash") || n.ends_with("-dflash.gguf") }
+pub fn is_draft(name: &str) -> bool { let n = name.to_lowercase(); n.starts_with("mtp") || n.starts_with("dspark") || n.starts_with("dflash") || n.ends_with("-dflash.gguf") }
 pub fn is_companion(name: &str) -> bool { is_draft(name) || name.to_lowercase().contains("mmproj") }
 fn name_of(p: &Path) -> String { p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() }
 
@@ -231,6 +232,12 @@ impl Gguf {
     }
     pub fn int(&self, k: &str) -> Option<i64> { match self.meta.get(k) { Some(Value::Int(i)) => Some(*i), _ => None } }
     pub fn tensor(&self, name: &str) -> Result<&Tensor, String> { self.tensors.get(name).ok_or_else(|| format!("the model has no tensor {name}")) }
+
+    /// The same files opened once more, for a thread of its own: Windows does the reads through one open file one after another.
+    pub fn twin(&self) -> Result<Gguf, String> {
+        let files = self.paths.iter().map(|p| open_raw(p).map_err(|e| format!("{}: {e}", p.display()))).collect::<Result<Vec<_>, _>>()?;
+        Ok(Gguf { meta: HashMap::new(), tensors: self.tensors.clone(), files, paths: self.paths.clone(), dir: self.dir.clone() })
+    }
 
     /// Reads elements [first, first + n) of a tensor; the returned slice lives in `buf`.
     pub fn read<'a>(&self, t: &Tensor, first: usize, n: usize, buf: &'a mut Aligned) -> Result<&'a [u8], String> {

@@ -47,6 +47,20 @@ Add this to `opencode.json` (tested with opencode 2.5.1), then pick the model th
           "capabilities": { "tools": true, "input": ["text", "image"], "output": ["text"] },
           "limit": { "context": 81920, "input": 65536, "output": 16384 }
         },
+        "qwen3.8-flash-next": {
+          "modelID": "Qwen3.8-Flash-Next-UD-Q4_K_XL",
+          "name": "Qwen3.8-Flash-Next",
+          "compatibility": { "reasoningField": "reasoning_content" },
+          "capabilities": { "tools": true, "input": ["text", "image"], "output": ["text"] },
+          "limit": { "context": 262144, "input": 196608, "output": 65536 }
+        },
+        "deepseek-v4.1-flash": {
+          "modelID": "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS",
+          "name": "DeepSeek V4.1 Flash",
+          "compatibility": { "reasoningField": "reasoning_content" },
+          "capabilities": { "tools": true, "input": ["text", "image"], "output": ["text"] },
+          "limit": { "context": 1048576, "input": 983040, "output": 65536 }
+        },
         "qwen4-35b-4bit": {
           "modelID": "Qwen4-35B-A3B-UD-Q4_K_XL",
           "name": "Qwen4 35B-A3B, 4-bit",
@@ -71,7 +85,7 @@ memory. It needs Python with `psutil` (`pip install psutil`, or your distributio
 switches it off.
 
 ```sh
-./pyroclast.sh start qwen4-4bit     # Linux; the other names: nemochonk, qwen4, qwen4-3bit, qwen4-unbound, muse, muse-int4
+./pyroclast.sh start qwen4-4bit     # Linux; the other names: nemochonk, qwen4, qwen4-3bit, qwen4-unbound, flash-next, deepseek, muse, muse-int4
 ./pyroclast.sh stop                 # also: status, restart
 ```
 
@@ -83,7 +97,7 @@ If you start Pyroclast yourself (`pyroclast.exe`, `run.sh`), `python tools/monit
 
 <img src="img/live-settings.png" width="720" alt="The settings page of the live display: 16 settings for Qwen4, the chosen one explained below">
 
-Press **S** in the live display to change how a model starts: longest chat, graphics memory left for other programs, old chat parts in RAM and 13 more (7 in all for Muse Glimmer). Every one has a sentence that says
+Press **S** in the live display to change how a model starts: longest chat, graphics memory left for other programs, old chat parts in RAM and 14 more (7 in all for Muse Glimmer). Every one has a sentence that says
 what it does. **Enter** saves them for this model and restarts it, which takes 10 to 30 seconds; if it does not start, the settings before come back. They also count when opencode starts the model.
 **R** sets everything back to automatic.
 
@@ -94,7 +108,7 @@ are left out on purpose: they are only for the command line.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--ctx` | 524288 | longest chat, in tokens. Muse: at most what fits on the card |
+| `--ctx` | the model's own limit | longest chat, in tokens. Without it a chat can grow to what the model was made for, or to what fits on the card; the start says how far. If RAM is short, some experts live in graphics memory alone, which leaves less room; a number given here comes first, and more experts go to the SSD instead |
 | `--reserve` | 4 or more; Muse 3 or more; less on cards under 20 GB | GiB of graphics memory left for Windows and other programs |
 | `--gpu` | the largest supported card | which graphics card to use, by number |
 | `--prefill-cpu-cost` | measured | how expensive the processor's part of reading a prompt is taken to be. Higher: the graphics card fetches more of the missing experts instead. Without this option Pyroclast [times the processor at the start](bench-results/2026-12-22-processor-timing/README.md), which is usually best. A number switches that off: 1 stands for a Ryzen 9 9950X3D. Not for Muse; Qwen4 files with NVFP4 experts always count as 1 |
@@ -103,7 +117,8 @@ are left out on purpose: they are only for the command line.
 | `--simd` | the best there is | `avx2` or `avx512`: instructions for the experts on the processor |
 | `--card` | all there is | use no more graphics memory than a card with this many GiB has |
 | `--park` | 8 | GiB of RAM for keeping other chats ready (0 = off) |
-| `--ram` | what is free | GiB of RAM Pyroclast may use. If the experts do not fit, some are kept in graphics memory only |
+| `--ram` | what is free | GiB of RAM Pyroclast may use. If the experts do not fit, some are kept in graphics memory only, and the rarest on the SSD |
+| `--ssd` | auto | whether the experts that are needed least may stay on the SSD (NemoChonk and Qwen4). `auto`: only if the model would not start otherwise. `on`: also if the longest chat would be under 65,536 tokens otherwise. `off`: never. The answers are as good either way, but prompts are read slower. [More](HARDWARE.md#nemochonk-and-8-bit-qwen4-with-32-gb-of-ram) |
 | `--table` | auto | Qwen4 only: where its word table for the layers is (4-bit file 10.7 GiB, 8-bit 20.3). `ram`, or `disk`: it stays on the SSD, and only the rows that are needed get read. The answers are the same. `auto` takes the SSD if RAM is so short that Pyroclast would not start or the longest chat would be under 65,536 tokens. [More](HARDWARE.md#qwen4-with-32-gb-of-ram) |
 | `--belt` | auto | how many batches of experts move between RAM and the graphics card at once. More than 1 also lets the card calculate some experts straight from RAM (Qwen4 only). `auto` is 4 where few experts fit on the card, otherwise 1. The answers are as good either way |
 | `--port` | 8083,8082 | ports to listen on |
@@ -111,7 +126,7 @@ are left out on purpose: they are only for the command line.
 | `--tailscale` | off | `on`: learn this PC's name from Tailscale at the start, so that `tailscale serve --bg 8083`, which you run yourself, can pass requests on. Everyone your tailnet lets in can then use the model |
 | `--hosts` | none | names under which a proxy on this PC, such as llama-swap, is reached, separated by commas. Not needed for `localhost` and plain addresses, except if a web page served by the proxy is to use Pyroclast |
 | `--kv` | f16 | Qwen4 only. `int8` keeps the context's keys and values in 8 bits instead of 16, `nvfp4` or `q4_0` in 4, so that 1.7 or 2.6 times as many tokens fit on the card. **Not exact:** [answers can differ](MODELS.md#qwen4-files-with-nvfp4-experts) from those without it |
-| `--model` | nemochonk | `nemochonk`, `qwen4` (8-bit), `qwen4-4bit`, `qwen4-3bit`, `qwen4-unbound`, `muse`, `muse-int4`, or a model folder or file |
+| `--model` | nemochonk | `nemochonk`, `qwen4` (8-bit), `qwen4-4bit`, `qwen4-3bit`, `qwen4-unbound`, `flash-next`, `deepseek`, `muse`, `muse-int4`, or a model folder or file |
 | `--kv-spill` | 0 (off) | GiB of page-locked RAM for streaming old KV blocks out of VRAM. Rounded down to whole blocks of the selected `--kv` format: 32 MiB for NemoChonk, 52 MiB for Muse Glimmer (`f16` only), and 90, 51.25 or 32.5 MiB for Qwen4 `f16`, `int8` or 4-bit. Prompt reading stages spilled rows ahead in VRAM; Muse also stages them during writing, while NemoChonk and Qwen4 writing reads them directly over PCIe. Muse writing at 262K tokens is slower than without spill with an 8-block window (INT4: 197.5 tok/s off, 128.2 on; the automatic window reaches 199.9; [measurements](bench-results/2026-12-23-muse-kv-spill/README.md)) |
 | `--kv-window` | automatic | blocks of 4,096 positions kept in VRAM for streamed KV; a power of two. Automatic keeps at most 8 blocks for NemoChonk and Qwen4; Muse Glimmer chooses the largest power of two that preserves the most context and fits its two staging buffers. Requires `--kv-spill`; must hold the prompt chunk and at least one open block |
 | `--ple` | off | Qwen4 only: the word table for the layers from a file of its own, instead of the one in the model file. [More](MODELS.md#a-word-table-from-another-file) |

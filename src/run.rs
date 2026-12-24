@@ -5,7 +5,8 @@ use std::path::Path;
 use std::sync::{atomic::AtomicBool, Arc};
 
 #[derive(Default, Clone, Copy)]
-pub struct Stats { pub lookups: u64, pub cold: u64, pub reads: u64, pub swaps: u64, pub cpu_us: u64, pub passes: u64, pub guesses: u64, pub right: u64 }
+pub struct Stats { pub lookups: u64, pub cold: u64, pub reads: u64, pub swaps: u64, pub cpu_us: u64, pub passes: u64, pub guesses: u64, pub right: u64, /// experts read from the SSD while writing, and how long the GPU waited for them
+    pub ssd: u64, pub ssd_us: u64 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Sampling { pub temp: f32, pub top_p: f32, pub min_p: f32, pub top_k: i32, pub seed: u64, pub penalty: Penalty }
@@ -28,9 +29,11 @@ impl Kv {
     pub fn name(self) -> &'static str { match self { Kv::F16 => "f16", Kv::Nvfp4 => "nvfp4", Kv::Q4 => "q4_0", Kv::Int8 => "int8" } }
 }
 /// `ram`: bytes of RAM the engine may still take, if known.
+/// `ssd`: whether the rarest experts may stay on the SSD: only if there is no other way (None), rather than a short context, or never.
 /// `cpu_pace`: how much longer than on the PC of the estimates (`COST`) the processor takes to read an expert, and to calculate with it;
 /// None: the engine measures it.
-pub struct Options { pub cpu_pace: Option<(f64, f64)>, pub prefill_cpu_cost: f64, pub prefill_cpu_cost_1k: Option<f64>, pub ram: Option<usize>, pub chunk: usize, pub reserve: f64, pub card: usize, pub threads: usize, pub ctx: usize, pub swaps: usize, pub belt: Option<usize>, pub checkpoints: usize, pub park: usize, pub kv: Kv, pub guess: usize, pub copy: usize, pub bar: f32, pub memory: f32, pub profile: Option<std::path::PathBuf>, pub kv_spill: usize, pub kv_window: usize }
+pub struct Options { pub ssd: Option<bool>, pub cpu_pace: Option<(f64, f64)>, pub prefill_cpu_cost: f64, pub prefill_cpu_cost_1k: Option<f64>, pub ram: Option<usize>, pub chunk: usize, pub reserve: f64, pub card: usize, pub threads: usize, pub ctx: usize, /// whether --ctx was given
+    pub ctx_asked: bool, pub swaps: usize, pub belt: Option<usize>, pub checkpoints: usize, pub park: usize, pub kv: Kv, pub guess: usize, pub copy: usize, pub bar: f32, pub memory: f32, pub profile: Option<std::path::PathBuf>, pub kv_spill: usize, pub kv_window: usize }
 
 /// With short chunks, CPU computation can overlap transfers of missing experts.
 /// Scale the estimate by the number of new tokens, capped at the fixed cost.
@@ -65,12 +68,16 @@ pub trait Engine: Send {
     fn split_at(&mut self, pos: usize);
     /// The next prompt's last `n` tokens will be missing when the chat goes on: `prepare` keeps its checkpoint before them.
     fn passing(&mut self, _n: usize) {}
+    /// Values per token between the layers: what a picture reader has to put out.
+    fn width(&self) -> usize;
     fn open_eyes(&mut self, file: Option<&Path>, pictures: &[(usize, Arc<Picture>)]) -> Result<(), String>;
     fn set_pictures(&mut self, p: Vec<(usize, Arc<Picture>)>);
     fn set_cancel(&mut self, c: Arc<AtomicBool>);
     /// Ordinary tokens, the ones repetition penalties apply to.
     fn set_usual(&mut self, usual: std::ops::Range<u32>);
     fn set_memory(&mut self, tokens: f32);
+    /// Text the next answer may copy, besides the chat itself (source.rs): only for guesses.
+    fn sources(&mut self, all: Vec<Vec<u32>>);
     fn tokens(&self) -> &[u32];
     fn opt(&mut self) -> &mut Options;
     /// Seconds of reading: waiting for routing, planning, CPU, -, the end, in all.

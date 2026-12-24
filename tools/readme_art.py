@@ -1,5 +1,5 @@
 """Draws the charts of README.md and docs/ from the saved BetterBench runs and fills in the tables between the "filled in by" marks:
-python tools/readme_art.py. Pyroclast's numbers are those of the newest version in docs/bench-results/vX.Y.Z (tools/version_bench.py).
+python tools/readme_art.py. Pyroclast's numbers are those of the newest version in docs/bench-results/vX.Y.Z that was measured with the model (tools/version_bench.py).
 A new model is one more entry in MODELS, a page in docs/benchmarks and a row in the tables of README.md and docs/MODELS.md."""
 import json, random, re, statistics
 from pathlib import Path
@@ -7,7 +7,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 RESULTS = ROOT / "docs/bench-results"
 VERSIONS = sorted((d for d in RESULTS.iterdir() if re.fullmatch(r"v\d+\.\d+\.\d+", d.name)), key=lambda d: [int(x) for x in d.name[1:].split(".")])
-NEW = VERSIONS[-1]
 SAME_PC, QWEN, QWEN3, MUSE = (RESULTS / d for d in ("2026-12-20-betterbench-same-pc", "2026-12-21-betterbench-qwen4-4bit-8bit", "2026-12-22-qwen4-3bit", "2026-12-22-betterbench-muse"))
 # name: as short as possible; image and page: docs/img/IMAGE-*.svg, docs/benchmarks/PAGE.md; writing, reading: the other engine's setups, name and saved
 # run; tops: where the axes of the two charts end; banner: what the banner says, or None; first: Pyroclast's runs until a version has its own
@@ -26,7 +25,14 @@ MODELS = {
 }
 # models that were not compared with another engine: only in the tables of the versions page
 ALSO = {"qwen4-unbound": "Qwen4 35B-A3B Unbound", "muse-int4": "Muse Glimmer 30B, INT4"}
+# models without a comparison with another engine on this PC: a page of their own, and a row in the charts without a speedup
+SOLO = {"flash-next": dict(name="Qwen3.8-Flash-Next", title="Qwen3.8-Flash-Next, 4-bit", page="flash-next", banner="Qwen3.8-Flash-Next"),
+        "deepseek": dict(name="DeepSeek V4.1 Flash", title="DeepSeek V4.1 Flash, 2-bit", page="deepseek", banner="DeepSeek V4.1 Flash")}
+NEW = max((v for v in VERSIONS if (v / "nemochonk-reading.json").exists()), key=VERSIONS.index)  # the newest that ran with the older models; one that only adds models has no such runs
 number = lambda d: d.name[1:]
+CODING = RESULTS / "2026-12-23-copies"  # MODEL-VERSION.json: six requests of a coding tool (coding.py), for versions that change how fast code is written
+AGAINST = {"0.5.5": "0.5.3"}  # the version the newest one is compared with, if not the measured one before it
+STANDS_IN = {"0.5.3": "0.5.2"}  # versions without a BetterBench run, and the version as fast as them whose run is shown instead; chart and tables say so
 OUT = ROOT / "docs/img"
 FONT = "font-family=\"'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif\""
 TASKS = {"json": "JSON", "file_edit": "File edit", "math": "Math", "code": "Code", "summarization": "Summary", "prose": "Prose", "reasoning": "Reasoning", "chat": "Chat"}
@@ -110,10 +116,10 @@ class Board:
         s.o.append(f'<path d="M{x + .5} {y0 - 4}V{y0 + len(rows) * ROW - 18}" stroke="{s.m["line"]}"/>')
         for r, vals in enumerate(rows):
             for i, v in enumerate(vals):
-                yb, l = y0 + r * ROW + i * 17, v * scale
+                yb, l = y0 + r * ROW + (i * 17 if len(vals) > 1 else 8), v * scale
                 s.o.append(f'<path d="M{x:.1f} {yb}h{l - 4:.1f}a4 4 0 0 1 4 4v7a4 4 0 0 1 -4 4h-{l - 4:.1f}z" fill="{s.m["old"] if i else s.m["c"][0]}"/>')
                 s.text(x + l + 7, yb + 12, f"{v:,.0f}", 13, i > 0, 400 if i else 600)
-            s.text(x + w, y0 + r * ROW + 22, f"{vals[0] / vals[1]:.2f}x", 18, weight=600, end=True)
+            if len(vals) > 1: s.text(x + w, y0 + r * ROW + 22, f"{vals[0] / vals[1]:.2f}x", 18, weight=600, end=True)
 
     def foot(s, x, y, right, split, note):
         s.text(x, y, note, 12.5, True)
@@ -151,7 +157,7 @@ def board(name, head, stats, write, read, foot, label):
 def overview(done):
     """Every model in one row, against the fastest setup of the other engine."""
     H = 156 + len(done) * ROW
-    label = "Pyroclast against another engine. " + " ".join(f"{MODELS[m]['title']} against {MODELS[m]['rival']}: writes {d['write'][0]:.0f} instead of {d['write'][1]:.0f} tokens per second, reads {d['read'][0]:,.0f} instead of {d['read'][1]:,.0f}." for m, d in done.items())
+    label = "Pyroclast against another engine. " + " ".join(f"{MODELS[m]['title']} against {MODELS[m]['rival']}: writes {d['write'][0]:.0f} instead of {d['write'][1]:.0f} tokens per second, reads {d['read'][0]:,.0f} instead of {d['read'][1]:,.0f}." for m, d in done.items() if m in MODELS) + "".join(f" {SOLO[m]['title']}, not compared: writes {d['write'][0]:.0f} tokens per second, reads {d['read'][0]:,.0f}." for m, d in done.items() if m in SOLO)
     for mode in BOARD:
         b = Board(880, mode)
         b.box(0, 0, 880, H)
@@ -163,42 +169,80 @@ def overview(done):
         for r, m in enumerate(done):
             y = 118 + r * ROW
             if r: b.o.append(f'<path d="M24 {y - 11.5}H856" stroke="{b.m["line"]}"/>')
-            b.text(24, y + 13, MODELS[m]["name"], 15, weight=600)
-            b.text(24, y + 32, "against " + MODELS[m]["rival"], 12.5, True)
+            b.text(24, y + 13, (MODELS | SOLO)[m]["name"], 15, weight=600)
+            b.text(24, y + 32, "against " + MODELS[m]["rival"] if m in MODELS else "not compared yet", 12.5, True)
         for x, w, title, note, key in ((186, 316, "Writing", "tokens per second, average of 8 tasks", "write"), (540, 316, "Reading", "tokens per second, average of 2K to 32K prompts", "read")):
             b.pairs(x, 76, w, title, note, [d[key] for d in done.values()], max(max(d[key]) for d in done.values()))
         b.text(24, H - 18, "Same PC and same model file for both engines \u00b7 Radeon RX 7900 XTX \u00b7 measured with BetterBench \u00b7 longer is better", 12.5, True)
         b.save(f"models-{mode}", H, label)
 
 
-def progress(old, new, cells):
-    """The newest version against the one before it: `cells[version][model]` = writing speeds, average, first token; reading speeds."""
+def coding(new):
+    """The version before that was measured too, and per model the speed of all six coding answers together: new, old. Nothing if `new` was not measured."""
+    def speed(f):
+        a = json.loads(f.read_text(encoding="utf8"))
+        return sum(r["usage"]["completion_tokens"] for r in a) / sum(r["usage"]["completion_tokens"] / r["timings"]["predicted_per_second"] for r in a)
+    names = {m: d["name"] for m, d in MODELS.items()} | {m: n.replace(" 30B,", "") for m, n in ALSO.items()}
+    old = AGAINST.get(number(new)) or max((f.stem.split("-")[-1] for f in CODING.glob("*-*.json") if f.stem.split("-")[-1] != number(new)), key=lambda v: [int(x) for x in v.split(".")], default=None)
+    files = {m: [CODING / f"{m}-{v}.json" for v in (number(new), old)] for m in names}
+    return old, [(names[m], *map(speed, f)) for m, f in files.items() if all(x.exists() for x in f)]
+
+
+def rival(new):
+    """The version `new` is compared with, and the folder with the BetterBench run that is shown for it."""
+    old = AGAINST.get(number(new)) or number(VERSIONS[VERSIONS.index(new) - 1])
+    return old, RESULTS / f"v{STANDS_IN.get(old, old)}"
+
+
+def progress(new, cells):
+    """The newest version against an older one: `cells[version][model]` = writing speeds, average, first token; reading speeds."""
+    told, old = rival(new)
+    lent = told != number(old)
     pair = lambda m, d: (cells[new][m][1][d], cells[old][m][1][d])
     NAMES = {m: d["name"] for m, d in MODELS.items() if m in cells[new] and m in cells[old]}
     depths = sorted(cells[new]["nemochonk"][1])
     read = [(f"{NAMES[m]} \u00b7 {d // 1000}K", *map(round, pair(m, d))) for m in NAMES for d in depths]
     write = [(NAMES[m], cells[new][m][0][1], cells[old][m][0][1]) for m in NAMES]
-    gain = lambda m: statistics.mean(a / b for a, b in (pair(m, d) for d in depths))
+    gain = lambda m: statistics.mean(pair(m, d)[0] for d in depths) / statistics.mean(pair(m, d)[1] for d in depths)
     first = lambda m: (cells[new][m][0][2], cells[old][m][0][2])
-    label = f"Pyroclast {number(new)} against {number(old)}. Reading, average of four prompt lengths: " + ", ".join(f"{NAMES[m]} {change(gain(m), 1)}" for m in NAMES) + ". Writing: " + ", ".join(f"{n} {change(a, b)}" for n, a, b in write) + "."
+    before, code = coding(new)
+    label = f"Pyroclast {number(new)} against {told}. " + (f"Coding answers, against {before}: " + ", ".join(f"{n} {change(a, b)}" for n, a, b in code) + ". " if code else "") + (f"Reading and writing in BetterBench, against the run of {number(old)}, which is as fast as {told}. " if lent else "") + "Reading, average of four prompt lengths: " + ", ".join(f"{NAMES[m]} {change(gain(m), 1)}" for m in NAMES) + ". Writing: " + ", ".join(f"{n} {change(a, b)}" for n, a, b in write) + "."
     top = lambda rows, step: int(-(-max(max(r[1:]) for r in rows) * 1.02 // step) * step)
     for mode in BOARD:
         b, x, w = Board(880, mode), 20, 840
-        b.head(x + 4, f"How fast is version {number(new)}?", f"Pyroclast {number(new)} vs {number(old)} \u00b7 same RX 7900 XTX, same model files \u00b7 results from BetterBench")
-        cw, down = (w - 28) / 3, 116 * ((len(NAMES) - 1) // 3)
-        for i, m in enumerate(NAMES): b.stat(x + i % 3 * (cw + 14), 100 + i // 3 * 116, cw, 102, f"{NAMES[m]}: reading", change(gain(m), 1), "First token after {:.0f} ms, before {:.0f} ms".format(*first(m)), False)
-        names = [f"Version {number(new)}", f"Version {number(old)}"]
-        y = 218 + down + b.panel(x, 218 + down, w, "Reading", "Prompt tokens per second, by length of the prompt \u00b7 median of 8 prompts \u00b7 higher is better", names, read, top(read, 1000), 1000, 158, 84, versions=len(depths))
-        y += 16 + b.panel(x, y + 16, w, "Writing", "Tokens per second \u00b7 weighted average of 8 tasks, 5 passes each \u00b7 higher is better", names, write, top(write, 50), 50, 158, 84, versions=len(write))
-        b.foot(x + 4, y + 26, 0, True, "One quick run per version. The texts written differ from run to run, so a few percent in writing mean nothing.")
-        b.save(f"versions-{mode}", y + 62, label)
+        against = f"{before} when writing code, vs {told} otherwise" if code and before != told else told
+        b.head(x + 4, f"How fast is version {number(new)}?", f"Pyroclast {number(new)} vs {against} \u00b7 same RX 7900 XTX, same model files" + ("" if code else " \u00b7 results from BetterBench"))
+        cw, down = (w - 28) / 3, 0 if code else 116 * ((len(NAMES) - 1) // 3)
+        if code:
+            cw = (w - 14 * (len(code) - 1)) / len(code)
+            for i, (n, a, c) in enumerate(code): b.stat(x + i * (cw + 14), 100, cw, 102, f"{n}: code", change(a, c), f"{a:.0f} tokens/s, before {c:.0f}", False)
+            down = 16 + b.panel(x, 218, w, "Writing code", "Tokens per second \u00b7 six requests of a coding tool that shows files with line numbers \u00b7 one run each \u00b7 higher is better",
+                                [f"Version {number(new)}", f"Version {before}"], code, top(code, 50), 50, 158, 84, versions=len(code))
+        else:
+            for i, m in enumerate(NAMES): b.stat(x + i % 3 * (cw + 14), 100 + i // 3 * 116, cw, 102, f"{NAMES[m]}: reading", change(gain(m), 1), "First token after {:.0f} ms, before {:.0f} ms".format(*first(m)), False)
+        names = [f"Version {number(new)}", f"Version {told}" + (f" (run of {number(old)})" if lent else "")]
+        y = 218 + down + b.panel(x, 218 + down, w, "Reading", "Prompt tokens per second, by length of the prompt \u00b7 BetterBench, median of 8 prompts \u00b7 higher is better", names, read, top(read, 1000), 1000, 158, 84, versions=len(depths))
+        y += 16 + b.panel(x, y + 16, w, "Writing", "Tokens per second \u00b7 BetterBench, weighted average of 8 tasks, 5 passes each \u00b7 higher is better", names, write, top(write, 50), 50, 158, 84, versions=len(write))
+        if lent: b.text(x + 4, y + 26, f"BetterBench was not run with {told}. The run of {number(old)}, which is as fast, is shown for it.", 12.5, True)
+        b.foot(x + 4, y + (45 if lent else 26), 0, True, "One quick run per version. The texts written differ from run to run, so a few percent mean nothing.")
+        b.save(f"versions-{mode}", y + (81 if lent else 62), label)
     return label
 
 
 def version_tables(cells):
-    """Every version, newest first, with its change against the one before."""
+    """The newest version against the one it is compared with, then every version, newest first, with its change against the one before."""
     o = []
-    for m, name in [(m, d["name"]) for m, d in MODELS.items()] + list(ALSO.items()):
+    if number(NEW) in AGAINST:
+        (told, old), code = rival(NEW), {n: v for n, *v in coding(NEW)[1]}
+        step = lambda a, b, f: f"{b:{f}} \u2192 {a:{f}} ({change(a, b)})"
+        o += [f"**{number(NEW)} against {told}**", "", "| Model | Six coding tasks | Writes | Reads, average of 2K to 32K | First token |", "| --- | ---: | ---: | ---: | ---: |"]
+        for m, name in [(m, d["name"]) for m, d in MODELS.items()] + list(ALSO.items()):
+            if m not in cells[NEW] or m not in cells[old]: continue
+            (_, w, f), r = cells[NEW][m]
+            (_, w0, f0), r0 = cells[old][m]
+            o.append(f"| {name} | {step(*code[name], '.0f') if name in code else 'not measured'} | {step(w, w0, '.1f')} | {step(statistics.mean(r.values()), statistics.mean(r0.values()), ',.0f')} | {f0:.0f} \u2192 {f:.0f} ms |")
+        o += ["", f"BetterBench was not run with {told}: writing, reading and first token are those of {number(old)}, which is as fast." if told != number(old) else "", ""]
+    for m, name in [(m, d["name"]) for m, d in (MODELS | SOLO).items()] + list(ALSO.items()):
         if not any(m in c for c in cells.values()): continue
         o += [f"**{name}**", "", "| Version | Writes | Reads 2K | Reads 8K | Reads 16K | Reads 32K | First token |", "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
         for i, v in reversed(list(enumerate(VERSIONS))):
@@ -207,7 +251,7 @@ def version_tables(cells):
             old = cells[VERSIONS[i - 1]].get(m) if i else None
             was = [old[0][1], *(old[1][d] for d in sorted(old[1]))] if old else [None] * len(now)
             shown = [(f"{a:.1f}" if j == 0 else f"{a:,.0f}") + (f" ({change(a, b)})" if b else "") for j, (a, b) in enumerate(zip(now, was))]
-            o.append(f"| {'**' + number(v) + '**' if v == NEW else number(v)} | " + " | ".join(shown) + f" | {cells[v][m][0][2]:.0f} ms |")
+            o.append(f"| {'**' + number(v) + '**' if v == max((x for x in VERSIONS if m in cells[x]), key=VERSIONS.index) else number(v)} | " + " | ".join(shown) + f" | {cells[v][m][0][2]:.0f} ms |")
         o.append("")
     return "\n".join(o)
 
@@ -232,7 +276,7 @@ def hero(models):
         y = 224 + r * 44
         o += [f'<line x1="36" x2="{W - 36}" y1="{y}" y2="{y}" stroke="#4a382e"/>', f'<text x="37" y="{y + 29}" font-size="19" font-weight="600" fill="#ffb87a">{name}</text>']
         for x, v in ((520, w), (690, read), (843, t + " ms")): o.append(f'<text x="{x}" y="{y + 30}" font-size="22" font-weight="600" fill="#ffffff" text-anchor="end">{v}</text>')
-    o.append(f'<text x="37" y="{H - 13}" font-size="12" fill="#a08c80">4-bit models \u00b7 measured with BetterBench on a Radeon RX 7900 XTX with a Ryzen 9 9950X3D</text>')
+    o.append(f'<text x="37" y="{H - 13}" font-size="12" fill="#a08c80">4-bit models, DeepSeek in 2 bits \u00b7 measured with BetterBench on a Radeon RX 7900 XTX with a Ryzen 9 9950X3D</text>')
     (OUT / "hero.svg").write_text("\n".join(o + ["</svg>\n"]), encoding="utf8", newline="\n")
 
 
@@ -391,6 +435,17 @@ def reading(files):
 rate = lambda r: r[1] / max(r[2:])
 
 
+def alone(key, w, r):
+    """The tables of a model that was not compared with another engine. Returns what the overviews need."""
+    m = SOLO[key]
+    fill(f"docs/benchmarks/{m['page']}.md", key, "\n".join([
+        "**Writing** (tokens per second, median of 5 passes, temperature 0.7)", "", "| Task | Pyroclast |", "| --- | ---: |", *(f"| {TASKS[k]} | {v:.1f} |" for k, v in sorted(w[0].items(), key=lambda x: -x[1])), f"| **Weighted average** | **{w[1]:.1f}** |", "",
+        "**Reading** (prompt tokens per second, median of 8, nothing reused from earlier chats)", "", "| Prompt | Pyroclast |", "| --- | ---: |", *(f"| {d // 1000}K tokens | {v:,.0f} |" for d, v in sorted(r.items())), "",
+        f"**Time to the first token:** {w[2]:.0f} ms (weighted median)."]))
+    print(f"{m['title']}: writes {w[1]:.1f}, reads up to {max(r.values()):,.0f}, average {statistics.mean(r.values()):,.0f}; first token {w[2]:.0f} ms")
+    return dict(write=(w[1],), read=(statistics.mean(r.values()),), peak=max(r.values()), first=(w[2],))
+
+
 def fill(page, key, text):
     """Puts text between the marks of a page."""
     p = ROOT / page
@@ -428,17 +483,21 @@ def compare(key, W, R):
 
 
 # every version's own runs
-cells = {v: {m: (writing([v / f"{m}-writing.json"]), reading([v / f"{m}-reading.json"])) for m in [*MODELS, *ALSO] if (v / f"{m}-reading.json").exists()} for v in VERSIONS}
+cells = {v: {m: (writing([v / f"{m}-writing.json"]), reading([v / f"{m}-reading.json"])) for m in [*MODELS, *ALSO, *SOLO] if (v / f"{m}-reading.json").exists()} for v in VERSIONS}
 done = {}
 for key, m in MODELS.items():
-    mine = cells[NEW].get(key) or (writing([f"{m['first']}-writing.json"]), reading([f"{m['first']}-reading.json"]))
+    mine = next((cells[v][key] for v in reversed(VERSIONS) if key in cells[v]), None) or (writing([f"{m['first']}-writing.json"]), reading([f"{m['first']}-reading.json"]))
     done[key] = compare(key, [mine[0], *(writing([f]) for _, f in m["writing"])], [mine[1], *(reading([f]) for _, f in m["reading"])])
+for key in SOLO:
+    mine = next((cells[v][key] for v in reversed(VERSIONS) if key in cells[v]), None)
+    if mine: done[key] = alone(key, *mine)
 overview(done)
 small()
 quality()
-hero([(m["banner"], f"{done[k]['write'][0]:.0f}", f"{done[k]['peak']:,.0f}", f"{done[k]['first'][0]:.0f}") for k, m in MODELS.items() if m["banner"]])
+hero([(m["banner"], f"{done[k]['write'][0]:.0f}", f"{done[k]['peak']:,.0f}", f"{done[k]['first'][0]:.0f}") for k, m in (MODELS | SOLO).items() if m["banner"] and k in done])
 fill("docs/BENCHMARKS.md", "summary", "\n".join(["| Model | Against | Writes | Speedup | Reads up to | Speedup, 2K to 32K prompts | First token |", "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
-     + [f"| [{m['title']}](benchmarks/{m['page']}.md) | {m['rival']} | {d['write'][0]:.0f} tok/s | {d['write'][0] / d['write'][1]:.2f}x | {d['peak']:,.0f} tok/s | {d['span']} | {d['first'][0]:.0f} ms, instead of {d['first'][1]:.0f} |" for (k, m), d in zip(MODELS.items(), done.values())]))
+     + [f"| [{m['title']}](benchmarks/{m['page']}.md) | {m['rival']} | {d['write'][0]:.0f} tok/s | {d['write'][0] / d['write'][1]:.2f}x | {d['peak']:,.0f} tok/s | {d['span']} | {d['first'][0]:.0f} ms, instead of {d['first'][1]:.0f} |" for (k, m), d in ((x, done[x[0]]) for x in MODELS.items())]
+     + [f"| [{m['title']}](benchmarks/{m['page']}.md) | not compared yet | {d['write'][0]:.0f} tok/s | | {d['peak']:,.0f} tok/s | | {d['first'][0]:.0f} ms |" for m, d in ((SOLO[k], done[k]) for k in SOLO if k in done)]))
 if len(VERSIONS) > 1:
-    print(progress(VERSIONS[-2], NEW, cells))
+    print(progress(NEW, cells))
     fill("docs/benchmarks/versions.md", "versions", version_tables(cells))

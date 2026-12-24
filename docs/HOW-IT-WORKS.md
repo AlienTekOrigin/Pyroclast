@@ -17,6 +17,8 @@ graphics memory that is about a third of NemoChonk's 14,336 experts, about half 
 2. **Writing.** The graphics card and the processor work on the same layer at the same time, each on the experts it holds.
 3. **Guessing ahead.** A small draft model suggests the next tokens, and repeated text is suggested from earlier on. The big
    model checks several at once. A guess counts only if it is the very token the model picks itself.
+   Files that a coding tool shows with line numbers are also kept without them, the way the model writes them back:
+   [this makes long pieces of code up to 39% faster](bench-results/2026-12-23-copies/README.md).
 4. **JSON.** If a token would break the required form, it is drawn again among the allowed ones.
 
 5. **Pictures.** A separate network (30 layers for NemoChonk, 27 for Qwen4, 50 for Muse Glimmer) turns a picture into tokens. It borrows graphics memory only while it works.

@@ -14,6 +14,10 @@ Layout:
   `src/nemochonk/mod.rs` and `src/qwen4/mod.rs`. Each of these folders holds what is the model's own: `model.rs` shapes and weight
   loading, `graph.rs` what a pass launches on the GPU, `experts.rs` the experts on the CPU, their maths
   twice: `avx512.rs` and `avx2.rs`, chosen at the start (`src/cpu.rs`)
+- `src/source.rs` texts to guess from besides the chat (`Lookup::ready` in `engine.rs`): files with numbered lines without the numbers, for NemoChonk also as a
+  JSON string. They are made while the prompt is read, and only for the parts that are new, so that they do not hold up the first token
+- Tokens per pass: `VT` in each `graph.rs`. Qwen4 has 6, on cards under `ROOMY` 4 (`FEW_STATES`): two more recurrent states take 130 MB, which halved the chunk of a 12 GB card.
+  With 7 or 8 its kernels spill registers, and a pass costs more per token than with 6. Tests must not assume that `VT` divides anything
 - `src/muse/` Muse Glimmer: a dense model that lies in VRAM as a whole, so it has an engine of its own (`engine.rs`), its draft model
   (`draft.rs`), chat layout (`chat.rs`) and picture reader (`eyes.rs`). Kernels: `kernels/muse.cpp`, `kernels/museeyes.h`
 - `src/qwen4/nv.rs` Qwen4 files with NVFP4 experts (made for the Ember engine: experts NVFP4, word table FP8, the rest Q8_0). Their word
@@ -28,7 +32,8 @@ Layout:
 - Experts outside VRAM, where few fit (`Options::belt`, chosen in `Engine::new`): `swap_in` keeps several batches of swaps on their way, and `d_route_share` gives the
   GPU some of a token's missing experts, which `d_ffn1_both` and `d_ffn2_both` read from page-locked RAM. The choice may depend on that token only, never on the others in the
   pass: GPU and CPU round differently, and `check` must stay identical to the last bit. `share-test` checks the kernels alone
-- `src/run.rs` what commands and the server need from either engine; `src/cpu.rs` the thread pool; `src/mem.rs` VRAM and page-locked RAM
+- `src/run.rs` what commands and the server need from either engine; `src/cpu.rs` the thread pool; `src/mem.rs` VRAM and page-locked RAM;
+  `src/fetch.rs` reads experts that stay on the SSD
 - `src/server.rs` OpenAI-compatible HTTP server (`/v1/chat/completions`, `/health`, `/stats`, `/props`);
   `src/prompt.rs` chat layout and tool calls; `src/tok.rs` tokenizer; `src/json.rs` JSON
 - `src/grammar.rs` answers that must be JSON (schema to byte rules); `src/picture.rs` pictures: opening, cutting up, the picture reader
@@ -84,6 +89,16 @@ Rules of the road:
   slots `Cache::lone` have no copy there: only `swap_in` may change who lives in them (`Swap::Saving` copies the victim to RAM first), prompts never
   touch them. `PYROCLAST_SUMS=1` makes `bench`, `same` and `check` compare every expert's bytes with the file at the end; `PYROCLAST_LOCK=GIB`
   imitates a lower page-lock limit. The draft head's experts can fill every slot that may give way, so `idlest` takes them last.
+- Third place for experts (`Store::on_ssd`, `--ssd`): those that fit in neither VRAM nor RAM are only in the model file. `src/fetch.rs` reads them with the loader's own code
+  (`Model::load_part`) into RAM, never straight to the GPU. The service thread waits for them (`read_in`) while the GPU waits for it, so it gives up after `PATIENCE`, before Windows resets the
+  driver, and the engine stops rather than hand out a wrong token (never tested with a drive that hangs). In prompts they come last in `experts` (`FromSsd`). The rules, each learned from a fault:
+  - A place in RAM may only be given away when nobody can read it any more. `Store::pin` marks those a swap is about to read or has as the only copy; release first, unpin after.
+    In prompts the copy queue must be past it (`FromSsd::read` and `pass`).
+  - An expert that was read ahead may lose its place again: ask the store whether it is there (`has`, `coming`), not a list.
+  - What lies outside an expert's place (`Store::apart`, Qwen4 Unbound) stays in VRAM for good and must be read at the start for experts on the SSD too. `PYROCLAST_SUMS` does not cover it:
+    `same` with `--swaps 0` must be repeatable.
+  - The draft head's experts are never on the SSD.
+  - Tried without success: guessing the next layer's experts with its router. A layer is over before the SSD has delivered, and wrong guesses hold up the reads that are needed (0 to 7% slower).
 - With the table on the SSD the CPU waits for the rows before it launches the kernel that needs them. Never let a kernel wait for a drive: Windows kills one that
   takes too long, and the driver with it. That is also why single tokens are not queued ahead there (`step_by_step`).
 - How the rows of a table are read outside Windows was measured on that Linux PC, with one drive (Crucial T500), not guessed: rows asked for in sorted
@@ -119,9 +134,11 @@ Rules of the road:
 number rises when something gets faster, new or different, the third for corrections. For a new version, in this order:
 
 1. Raise `version` in `Cargo.toml`, build, run the checks (unit tests, `check`, `same`, `tools/server_test.py` with both models).
-2. `python tools/version_bench.py --models DIR`: BetterBench `--quick` with all four model files, about 15 minutes, to `docs/bench-results/vX.Y.Z`.
+2. `python tools/version_bench.py --models DIR`: BetterBench `--quick` with every model file, two to seven minutes each, to `docs/bench-results/vX.Y.Z`.
+   `--only NAME,NAME` if a change cannot touch the others: the charts then keep their last run.
    Same PC, same power limit, same settings as the version before, or say so on the page.
-3. `python tools/readme_art.py` draws every chart with the newest version, compares it with the one before and fills in the tables in `docs`. Adapt the badge
+   If writing got faster where text is repeated, also `docs/bench-results/2026-12-23-copies/coding.py` with this version and the one before: `MODEL-VERSION.json` in that folder is drawn too.
+3. `python tools/readme_art.py` draws every chart with the newest version, compares it with the one before (or the one named in `AGAINST`) and fills in the tables in `docs`. Adapt the badge
    and the texts of `README.md` by hand. The start page stays short: details belong in `docs`, a new model is one more row (see `MODELS` in the script).
 4. A section in `CHANGELOG.md`. A slowdown is named there like a gain.
 5. After the merge, a tag `vX.Y.Z` on `main`.

@@ -2,6 +2,53 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.5.7 - 2026-12-24
+
+**New**
+- Two new models, each with pictures, tools, JSON answers and thinking: **Qwen3.8-Flash-Next** in 4 bits (`--model flash-next`) and **DeepSeek V4.1 Flash 1214** in 2 bits (`--model deepseek`).
+  In BetterBench, Flash-Next writes 80 tokens per second and reads up to 3,191, DeepSeek 45 and 1,861. Both need 96 GB of RAM as far as anyone has tried, and DeepSeek 241 GiB on a fast SSD.
+  [Downloads](docs/MODELS.md#qwen38-flash-next) · [measurements](docs/bench-results/v0.5.7/README.md).
+- Longer chats: a chat can now grow to what the model was made for, if the card has room. Until now 524,288 tokens were the most without `--ctx`. On a 24 GB card NemoChonk now offers 1,048,576 tokens
+  and 4-bit Qwen4 671,744. `--ctx` sets any other length, and where RAM is short it now comes first, with more experts on the SSD instead.
+
+**Fixed**
+- JSON answers (`response_format`) could come out empty with models that begin their thoughts on a new line, such as Qwen3.8-Flash-Next.
+- A picture reader that belongs to a model of another size is refused at the start.
+
+The older models write the same texts as before. Version 0.5.6 was skipped, because each new model counts as one version.
+
+## 0.5.5 - 2026-12-23
+
+**Faster**
+- NemoChonk and Qwen4 write 2 to 6% faster than with 0.5.4. In BetterBench, 4-bit Qwen4 goes from 284 to 298 tokens per second, 8-bit from 192 to 203, 3-bit from 292 to 305,
+  Unbound from 286 to 292 and NemoChonk from 189 to 196. While it waited for the graphics card, the processor used to take short naps, and so saw the words of a step about 0.3 ms late;
+  a step takes about 9 ms. Now it stays awake, for about 2% more processor time. [Measurements](docs/bench-results/v0.5.5/README.md).
+
+The texts are the same as before. Reading and the six [coding tasks](docs/bench-results/2026-12-23-copies/README.md#with-version-055) are about as fast as with 0.5.4 (NemoChonk's coding tasks 1% slower, within what one
+run can tell). Nothing changes for Muse Glimmer, which already waited this way.
+
+## 0.5.4 - 2026-12-23
+
+**Faster**
+- Coding answers that repeat code: on six typical requests of a coding tool, 4-bit Qwen4 writes 20% faster (312 to 376 tokens per second), 8-bit Qwen4 16%, Muse Glimmer INT4 14% and
+  NemoChonk 8%. Whole files gain most, up to 39%. Coding tools show files with line numbers, which the model leaves out when it writes the code back; Pyroclast now guesses from the files
+  without the numbers. [Measurements](docs/bench-results/2026-12-23-copies/README.md).
+- Qwen4 checks up to six tokens per pass instead of four, on cards with 22 GB or more. This takes about 130 MB of graphics memory. Smaller cards keep four, and their memory.
+
+Ordinary chats and reading are as fast as before, and the first token comes as soon as before. Guesses still never change an answer.
+
+## 0.5.3 - 2026-12-23
+
+**New**
+- Models that do not fit into graphics memory and RAM together: the experts that are needed least stay in the model file on the SSD and are read when one is needed. NemoChonk now starts
+  on PCs with 32 GB of RAM, and so does 8-bit Qwen4 with cards under 24 GB. The answers are as good as before, and nothing is ever written to the drive. Asked for by FasterFall (#42).
+  On a PC limited to a 24 GB card and 32 GB of RAM, NemoChonk writes 110 to 150 tokens per second; prompts are read much slower than with enough RAM. Not yet tried on a real PC of that size.
+  [Measurements](docs/bench-results/2026-12-23-experts-on-ssd/README.md).
+- `--ssd on` does the same for longer chats: 8-bit Qwen4 with a 24 GB card and 32 GB of RAM gets 65,536 tokens instead of 36,864. `--ssd off` never uses the SSD.
+  Also on the settings page of the live display ("Rarest experts"). For NemoChonk and Qwen4; Muse Glimmer has no experts.
+
+Nothing changes on PCs where the model fits: the same texts at the same speed, and the graphics card runs the same instructions as in 0.5.2.
+
 ## 0.5.2 - 2026-12-23
 
 **New**

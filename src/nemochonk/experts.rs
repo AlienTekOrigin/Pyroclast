@@ -25,18 +25,24 @@ pub unsafe fn layer1(e: *const u8, lat: *const f32, r0: usize, r1: usize, inter:
 }
 pub const ROWS: usize = 128; // rows of W2 in one piece
 pub const PIECES: usize = L / ROWS;
+/// The same for the first layer.
+pub const PARTS: usize = 16;
 /// Microseconds a thread pool needs for one expert from RAM, and for one token of one expert.
 pub const COST: (f64, f64) = (35.0, 1.6);
 /// What `time_cpu` finds on the same PC: microseconds per expert with 1 token and with 32. PYROCLAST_PACE=1 prints them.
 pub const TIMED: (f64, f64) = (38.2, 133.0);
 /// Piece `q` of the second layer: rows q * 128 .. + 128. Reads only the columns whose input is not zero.
 pub unsafe fn layer2(e: *const u8, inter: *const f32, q: usize, out: *mut f32) { if wide() { avx512::layer2(e, inter, q, out) } else { avx2::layer2(e, inter, q, out) } }
+/// The same for the tokens that share an expert while writing, one after the other.
+pub unsafe fn first(e: *const u8, x: &[*const f32], r0: usize, r1: usize, mid: &[*mut f32]) { for (x, m) in x.iter().zip(mid) { layer1(e, *x, r0, r1, *m); } }
+pub unsafe fn second(e: *const u8, mid: &[*const f32], q: usize, out: &[*mut f32]) { for (m, o) in mid.iter().zip(out) { layer2(e, *m, q, *o); } }
 /// Brings W2 from the order of the file (rows of blocks: one scale, then 16 bytes for 32 columns) into the one above.
-pub unsafe fn pack2(src: *const u8, dst: *mut u8) {
+/// Only the pieces `qs`; `src` begins with the first of them, `dst` is all of W2.
+pub unsafe fn pack2(src: *const u8, dst: *mut u8, qs: std::ops::Range<usize>) {
     let low = _mm_set1_epi8(15);
-    for q in 0..PIECES {
+    for q in qs.clone() {
         for b in 0..I / 32 {
-            let from = |r: usize| src.add(((q * ROWS + r) * (I / 32) + b) * 17);
+            let from = |r: usize| src.add((((q - qs.start) * ROWS + r) * (I / 32) + b) * 17);
             let to = dst.add(q * I * 64 + b * 32 * 64);
             for g in 0..4 {
                 let (mut x, mut y) = ([_mm_setzero_si128(); 16], [_mm_setzero_si128(); 16]);
@@ -79,7 +85,7 @@ mod tests {
         #[repr(align(64))] #[derive(Clone)] struct A([u8; 64]);
         let mut e = vec![A([0; 64]); SLOT / 64];
         let p = e.as_mut_ptr() as *mut u8;
-        unsafe { pack2(src.as_ptr(), p.add(W_NIB + W_SCL)) };
+        unsafe { pack2(src.as_ptr(), p.add(W_NIB + W_SCL), 0..PIECES) };
         let inter: Vec<f32> = (0..I).map(|_| if rnd() % 6 == 0 { (rnd() % 1000) as f32 / 100.0 } else { 0.0 }).collect();
         let mut out = vec![0f32; L];
         for q in 0..PIECES { unsafe { layer2(p, inter.as_ptr(), q, out.as_mut_ptr()) }; }

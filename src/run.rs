@@ -56,6 +56,18 @@ fn prefill_cost_limits() {
 }
 
 /// One model on one GPU with one conversation at a time. src/engine.rs implements it once per model.
+
+/// What the request in flight has done so far. The engine writes the tokens it has read, the
+/// server writes the tokens it has written, and any thread may read them: the web UI shows
+/// them while a request runs.
+#[derive(Default)]
+pub struct Watch {
+    pub read: std::sync::atomic::AtomicU64,   // tokens read of the prompt
+    pub gen: std::sync::atomic::AtomicU64,    // tokens written of the answer
+    pub prompt: std::sync::atomic::AtomicU64, // the size of the prompt
+    pub max: std::sync::atomic::AtomicU64,    // the limit the answer may reach
+}
+
 pub trait Engine: Send {
     fn prepare(&mut self, ids: &[u32]) -> (usize, usize);
     fn generate(&mut self, first: u32, max: usize, sp: &Sampling, rules: Option<&mut Rules>, f: &mut dyn FnMut(u32) -> bool);
@@ -72,6 +84,9 @@ pub trait Engine: Send {
     fn set_cancel(&mut self, c: Arc<AtomicBool>);
     /// Ordinary tokens, the ones repetition penalties apply to.
     fn set_usual(&mut self, usual: std::ops::Range<u32>);
+    /// Where the running request's progress is published: the engine fills in the tokens it
+    /// reads, the server the tokens it writes. The default ignores it.
+    fn set_watch(&mut self, _w: Option<std::sync::Arc<Watch>>) {}
     fn set_memory(&mut self, tokens: f32);
     /// Text the next answer may copy, besides the chat itself (source.rs): only for guesses.
     fn sources(&mut self, all: Vec<Vec<u32>>);
@@ -82,9 +97,14 @@ pub trait Engine: Send {
     fn stats(&self) -> Stats;
     fn trust(&self) -> String;
     fn pcie(&self) -> f64;
+    /// The size of one expert, in bytes: what a copy over the bus costs.
+    /// The size of one expert, in bytes: what a copy over the bus costs.
+    fn expert_bytes(&self) -> usize { 0 }
     fn max_ctx(&self) -> usize;
     fn vram_bytes(&self) -> usize;
     fn vram_experts(&self) -> usize;
+    /// Conversations set aside in RAM: (how many, how many bytes).
+    fn parked(&self) -> (usize, usize);
     fn all_experts(&self) -> usize;
     /// Expert look-ups per token.
     fn lookups(&self) -> usize;

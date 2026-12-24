@@ -5,3 +5,4 @@ logs/
 *.gguf
 *.eprof
 settings.json
+pyroclast.env

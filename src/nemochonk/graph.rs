@@ -1008,6 +1008,9 @@ impl Engine {
         if let Some(&(_, l0)) = attn_layers.first() { self.prefetch_layer(l0, 0); }
         let mut attn_at = 0usize;
         for (b, blk) in m.blocks.iter().enumerate() {
+            // the read's progress, block by block: a prompt shorter than one chunk still
+            // shows a curve
+            if let Some(w) = &self.watch { w.read.fetch_add((t / m.blocks.len().max(1)) as u64, Relaxed); }
             let mut seq = 0;
             if let Ffn::Moe(q) = &blk.ffn {
                 let sc = &self.sc;

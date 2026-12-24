@@ -2172,6 +2172,9 @@ impl Engine {
                 if let Some(&(_, ln)) = attn_layers.get(attn_at + 1) { self.prefetch_layer(ln, alt); }
                 attn_at += 1;
             }
+            // the read's progress, block by block: a prompt shorter than one chunk still
+            // shows a curve
+            if let Some(w) = &self.watch { w.read.fetch_add((t / m.blocks.len().max(1)) as u64, Relaxed); }
             let sc = &self.sc;
             self.stamp("enter");
             for (j, &(o, n)) in subs.iter().enumerate() {

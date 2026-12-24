@@ -35,6 +35,9 @@ pub struct Shared {
     active: AtomicUsize,
     decoding: AtomicUsize,
     watch: std::sync::Arc<crate::run::Watch>,   // the request in flight: read, written, prompt size, limit
+    tune: Mutex<[f64; 5]>,          // the settings that can change while the engine runs
+    settings: Mutex<String>,       // the rest, as a JSON fragment, written when it starts
+    cmdline: Mutex<String>,        // the command line it was started with
     started: AtomicU64,            // when it started, in seconds since the epoch
     pcie_us: AtomicU64,           // how long a copy of an expert takes, in microseconds
     pcie_bytes: AtomicU64,        // the size of an expert, in bytes
@@ -91,7 +94,7 @@ pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job> }
 impl Server {
     /// Takes the ports. Requests that come in while the model is loading wait for it.
     pub fn open(ports: &[u16], family: Family, name: String, hosts: Vec<String>, https_host: Option<String>, bind: &str) -> Result<Server, String> {
-        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), vram_bytes: AtomicUsize::new(0), parked_n: AtomicUsize::new(0), parked_bytes: AtomicU64::new(0), park_budget: AtomicUsize::new(0), reqs: Mutex::default(), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), watch: std::sync::Arc::new(crate::run::Watch::default()), started: AtomicU64::new(0), pcie_us: AtomicU64::new(0), pcie_bytes: AtomicU64::new(0), pcie_mb_s: AtomicU64::new(0), req_total: AtomicUsize::new(0), req_started: AtomicU64::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind(family)), name, album: Album::default(), words: OnceLock::new(), hosts, https_host, api_key: std::env::var("PYROCLAST_API_KEY").ok().filter(|k| !k.is_empty()) });
+        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), vram_bytes: AtomicUsize::new(0), parked_n: AtomicUsize::new(0), parked_bytes: AtomicU64::new(0), park_budget: AtomicUsize::new(0), reqs: Mutex::default(), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), watch: std::sync::Arc::new(crate::run::Watch::default()), tune: Mutex::new([0.35, 160.0, 0.0, 3.0, 7.0]), settings: Mutex::new("[]".into()), cmdline: Mutex::new("".into()), started: AtomicU64::new(0), pcie_us: AtomicU64::new(0), pcie_bytes: AtomicU64::new(0), pcie_mb_s: AtomicU64::new(0), req_total: AtomicUsize::new(0), req_started: AtomicU64::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind(family)), name, album: Album::default(), words: OnceLock::new(), hosts, https_host, api_key: std::env::var("PYROCLAST_API_KEY").ok().filter(|k| !k.is_empty()) });
         let (tx, jobs) = channel();
         // By default this PC only: nothing is reachable from the network. --bind lifts that, and there is no password.
         let ip: std::net::IpAddr = bind.parse().map_err(|e| format!("bind {bind}: {e}"))?;
@@ -112,12 +115,34 @@ impl Server {
     /// Answers requests until the program is stopped.
     pub fn run(self, mut e: Box<dyn Engine>, tk: Tokenizer, eyes: Option<std::path::PathBuf>) {
         e.set_watch(Some(self.shared.watch.clone()));
+        *self.shared.cmdline.lock().unwrap() = std::env::args().collect::<Vec<_>>().join(" ");
         {
             // the settings, for the config page: what they are worth now, and what they are
             // worth by default
-
+            fn one(parts: &mut Vec<String>, key: &str, value: String, default: &str, runtime: bool, help: &str) {
+                parts.push(format!(r#"{{"key":"{key}","kind":"number","value":{value},"default":"{default}","runtime":{runtime},"help":"{help}"}}"#));
+            }
+            // a setting that takes one of a few words: the page shows a list to pick from
+            fn one_list(parts: &mut Vec<String>, key: &str, value: &str, default: &str, choices: &[&str], runtime: bool, help: &str) {
+                let c: Vec<String> = choices.iter().map(|x| format!(r#""{x}""#)).collect();
+                parts.push(format!(r#"{{"key":"{key}","kind":"text","value":"{value}","default":"{default}","runtime":{runtime},"help":"{help}","choices":[{}]}}"#, c.join(",")));
+            }
             let o = e.opt();
-            
+            *self.shared.tune.lock().unwrap() = [o.bar as f64, o.memory as f64, o.swaps as f64, o.guess as f64, o.copy as f64];
+            let mut parts: Vec<String> = Vec::new();
+            one(&mut parts, "ctx", o.ctx.to_string(), "524288", false, "How many tokens the conversation may hold; the key-value ring is made for it when the engine starts");
+            one(&mut parts, "threads", o.threads.to_string(), "16", false, "Worker threads; the pool is made when the engine starts");
+            one(&mut parts, "chunk", o.chunk.to_string(), "16384", false, "How many tokens are read at a time; a chunk is one unit of work");
+            one(&mut parts, "reserve", format!("{:.2}", o.reserve), "auto", false, "Video memory kept free for other programs");
+            one(&mut parts, "park", format!("{:.1}", o.park as f64 / (1u64 << 30) as f64), "8.0", false, "GiB of memory for conversations set aside, so a request that continues one gets it back instead of reading it again");
+            one(&mut parts, "checkpoints", o.checkpoints.to_string(), "16", false, "How many checkpoints of the conversation are kept, so it can branch off");
+            one(&mut parts, "prefill_cpu_cost", format!("{:.1}", o.prefill_cpu_cost), "none", false, "How much of the reading is left to the processor, as a cost per token");
+            one_list(&mut parts, "kv", o.kv.name(), "f16", &["f16", "nvfp4", "q4_0", "int8"], false, "How the keys and values are kept: f16, nvfp4, q4_0 or int8");
+            one(&mut parts, "kv-spill", format!("{:.1}", o.kv_spill as f64 / (1u64 << 30) as f64), "0", false, "GiB of RAM for the older part of a long chat, so it is not read from the card again; 0 keeps the whole ring on the card");
+            one(&mut parts, "kv-window", o.kv_window.to_string(), "0", false, "How many blocks of the spilled key-values stay on the card; 0 keeps 8");
+            one_list(&mut parts, "ssd", match o.ssd { Some(true) => "on", Some(false) => "off", None => "auto" }, "auto", &["auto", "on", "off"], false, "Experts that fit in neither video memory nor RAM stay in the model file on the SSD");
+            one_list(&mut parts, "belt", o.belt.map(|b| format!("{b}")).unwrap_or_else(|| "auto".into()).as_str(), "auto", &[], false, "How many batches of experts move between RAM and the card at once; auto is 4 where few experts fit, otherwise 1");
+            *self.shared.settings.lock().unwrap() = parts.join(",");
         }
         self.shared.started.store(now() as u64, SeqCst);
         // what the bus costs for one expert: the time the copy takes and the size of what
@@ -140,7 +165,17 @@ impl Server {
         for mut job in self.jobs {
             if job.cancel.load(SeqCst) { continue; }
             e.set_cancel(job.cancel.clone());
-
+            // the settings that can change while the engine runs take effect here, so a
+            // request in flight keeps the values it started with
+            {
+                let t = *self.shared.tune.lock().unwrap();
+                e.set_memory(t[1] as f32);
+                let o = e.opt();
+                o.bar = t[0] as f32;
+                o.swaps = t[2] as usize;
+                o.guess = t[3] as usize;
+                o.copy = t[4] as usize;
+            }
             self.shared.req_started.store(now() as u64, SeqCst);
             self.shared.req_total.fetch_add(1, SeqCst);
             self.shared.watch.gen.store(0, Relaxed);
@@ -553,8 +588,45 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
                 reply(&mut s, Some(&rq), 200, &format!("{{\"object\":\"list\",\"data\":[{{\"id\":\"{}\",\"object\":\"model\",\"created\":0,\"owned_by\":\"pyroclast\",\"context_length\":{ctx}}}]}}", model(sh).0))?
             }
             ("GET", "/hardware") => reply(&mut s, Some(&rq), 200, &hardware_json(sh))?,
-
-
+            ("GET", "/config") => {
+                // the settings that can change while the engine runs, and the rest
+                let t = *sh.tune.lock().unwrap();
+                let rest = sh.settings.lock().unwrap().clone();
+                let mut live = String::new();
+                for (i, key) in crate::run::TUNE.iter().enumerate() {
+                    let (value, default, help) = match *key {
+                        "bar" => (t[0], 0.35, "How far a graph is built before it is good enough; lower writes faster"),
+                        "memory" => (t[1], 160.0, "Tokens over which the use of the experts is averaged, so the busy ones stay in video memory"),
+                        "swaps" => (t[2], 0.0, "How many times the table of experts is swapped per pass; 0 means as many as the work needs"),
+                        "guess" => (t[3], 3.0, "How many tokens the draft head may guess per pass"),
+                        "copy" => (t[4], 7.0, "How wide the copies of experts are"),
+                        _ => (0.0, 0.0, ""),
+                    };
+                    if i > 0 { live.push(','); }
+                    live.push_str(&format!(r#"{{"key":"{key}","kind":"number","value":{value},"default":{default},"runtime":true,"help":"{help}"}}"#));
+                }
+                let rest = rest.trim().to_string();
+                let sep = if rest.is_empty() { "" } else { "," };
+                let cmd = sh.cmdline.lock().unwrap().trim().replace('\\', "\\\\").replace('"', "\\\"");
+                let body = format!(r#"{{"keys":[{live}{sep}{rest}],"cmdline":"{cmd}"}}"#);
+                reply(&mut s, Some(&rq), 200, &body)?
+            }
+            ("POST", "/config") => {
+                // only the settings that can change while the engine runs
+                let b = match std::str::from_utf8(&rq.body).map_err(|e| e.to_string()).and_then(J::parse) {
+                    Ok(b) => b, Err(e) => { reply(&mut s, Some(&rq), 400, &fail("invalid_request_error", &format!("bad JSON: {e}")))?; return Ok(()); }
+                };
+                let mut t = *sh.tune.lock().unwrap();
+                for (i, key) in crate::run::TUNE.iter().enumerate() {
+                    let Some(v) = b.get(key).and_then(|v| v.num()) else { continue };
+                    let (lo, hi) = match *key { "bar" => (0.0, 1.0), "memory" => (1.0, 100000.0), "swaps" => (0.0, 1024.0), "guess" => (0.0, 64.0), _ => (0.0, 1024.0) };
+                    if v < lo || v > hi { reply(&mut s, Some(&rq), 400, &fail("invalid_request_error", &format!("{key}: {v} is out of range ({lo}..{hi})")))?; return Ok(()); }
+                    t[i] = v;
+                }
+                *sh.tune.lock().unwrap() = t;
+                let body = format!(r#"{{"applied":[{},{},{},{},{}],"note":"takes effect on the next request"}}"#, t[0], t[1], t[2], t[3], t[4]);
+                reply(&mut s, Some(&rq), 200, &body)?
+            }
 
             ("GET", "/props") => {
                 let ctx = sh.ready.get().map_or(0, |x| x.1);

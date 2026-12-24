@@ -56,6 +56,11 @@ fn prefill_cost_limits() {
 }
 
 /// One model on one GPU with one conversation at a time. src/engine.rs implements it once per model.
+/// The settings that can be changed while the engine runs: the bar that tells a graph how
+/// far to build, the window over which expert use is averaged, how many times the expert
+/// table is swapped per pass, how many tokens the draft head guesses, and how wide the
+/// copies are. The tuner writes them into a running engine; the web UI writes them here.
+pub const TUNE: [&str; 5] = ["bar", "memory", "swaps", "guess", "copy"];
 
 /// What the request in flight has done so far. The engine writes the tokens it has read, the
 /// server writes the tokens it has written, and any thread may read them: the web UI shows

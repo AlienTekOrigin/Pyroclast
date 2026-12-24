@@ -24,7 +24,6 @@ use std::time::Instant;
 
 const KV_POS: usize = 4096;
 const ALL: usize = (MOE + 1) * EXPERTS; // the model's experts, then the draft head's
-const DRAFT_WORTH: f32 = 0.5; // a draft expert in VRAM only makes a guess better, a main one saves the CPU its work
 const PCIE: f64 = 128.0 / 3342336.0; // microseconds per byte
 const AHEAD: u64 = 2;
 const CONV_T: usize = 8; // tokens per group of p_conv
@@ -900,7 +899,7 @@ impl Engine {
             let n = if c.slots.contains(&-1) && self.opt.swaps > 0 { 32 } else { self.opt.swaps.min(32) }; // empty slots first
             // the hottest missing experts against the coldest resident ones, without those an earlier batch is about to move
             // the draft head leaves out what is missing, and guesses worse: its experts stay when many are on the move
-            let keep = self.opt.belt != Some(1);
+            let keep = self.opt.belt != Some(1) && !DRAFT_LEAVES;
             let (coming, going): (Vec<usize>, Vec<usize>) = self.belt.iter().flat_map(|b| b.moving.iter().copied()).unzip();
             let mut want: Vec<(f32, usize)> = (0..c.table.len()).filter(|&e| c.table[e] == -1).map(|e| (c.score(e), e)).filter(|x| x.0 > 0.02 && !coming.contains(&x.1) && (!self.m.store.on_ssd || self.m.store.has(x.1))).collect();
             let mut have: Vec<(f32, usize)> = c.slots.iter().enumerate().filter(|x| *x.1 > -2 && !going.contains(&x.0) && !(keep && *x.1 >= (MOE * EXPERTS) as i32)).map(|(s, &e)| (if e < 0 { -1.0 } else { c.score(e as usize) }, s)).collect();

@@ -37,6 +37,8 @@ const KV_KV_LAYER: usize = KV_POS * (2 * 256) * 2;
 const KV_KV_BLOCK: usize = KV_LAYERS * KV_KV_LAYER;
 const TOPN: usize = 2048;
 const SHARES: bool = false; // no kernels for it
+const DRAFT_WORTH: f32 = 0.5; // a draft expert in VRAM only makes a guess better, a main one saves the CPU its work
+const DRAFT_LEAVES: bool = false;
 const VT: usize = 8; // most tokens in one decode pass: one real token and the guesses
 const DRAFTS: usize = 3; // guesses in a row from the draft head; text that was seen before may fill the whole pass
 /// Tokens and milliseconds per pass, without and with guesses, until some have been timed; and the longest that one counts.

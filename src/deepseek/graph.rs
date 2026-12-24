@@ -27,6 +27,8 @@ const TOPN: usize = 2048; // tokens that a draw may choose from
 const PICKS: usize = 512; // kept keys that a token attends to
 const OFFER: usize = 2048 * 8; // keys in the blocks that layer 20 offers to later ones
 const SHARES: bool = false;
+const DRAFT_WORTH: f32 = 0.5; // a draft expert in VRAM only makes a guess better, a main one saves the CPU its work
+const DRAFT_LEAVES: bool = false;
 const VT: usize = 6; // most tokens in one decode pass: one real token and the guesses
 const DRAFTS: usize = GT;
 /// Tokens and milliseconds per pass, without and with guesses, until some have been timed; and the longest that one counts.

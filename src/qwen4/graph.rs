@@ -55,6 +55,9 @@ fn kv_block(kv: Kv) -> Result<usize, String> { Ok(ATTN * KV_POS * kvq::per_posit
 /// Tokens of context that fit into so many bytes of VRAM.
 pub fn context_in(n: usize, kv: Kv) -> Result<usize, String> { Ok(n / kv_block(kv)? * KV_POS) }
 const SHARES: bool = true; // the GPU helps with experts that are not in VRAM
+const DRAFT_WORTH: f32 = if NEXT { 2.0 } else { 0.5 }; // a draft expert in VRAM only makes a guess better, a main one saves the CPU its work - or, where the GPU reads it from RAM instead, waits for it
+/// Whether the draft head's idle experts give way while many others are on the move. Flash-Next has 512 of them, 1.5 GiB: writing got 4% faster.
+const DRAFT_LEAVES: bool = NEXT;
 /// Streamed KV layout: finished indexer keys stay in VRAM and the K/V bytes use the window ring or host spill.
 const KV_IDX_LAYER: usize = KV_POS * 64;
 const KV_IDX_BLOCK: usize = ATTN * KV_IDX_LAYER;
@@ -2062,11 +2065,20 @@ impl Engine {
         self.mix(&d.fmix, sc.lat, 1);
         let q = &d.moe;
         s.launch(kt.d_ffn_a[0], (N_ONE + 1, 1), HG, &FfnAA { router: q.router.w, sh: q.s1.w, gate: q.gate, x: sc.lat, logits: sc.logits, sy: sc.sy, sg: sc.sg, rscale: q.router.scale, sscale: q.s1.scale });
-        s.launch(k.d_route, (1, 1), 32, &RouteA { logits: sc.logits, x: sc.lat, table: self.table + (MOE * EXPERTS * 4) as Ptr, route: sc.route, mail, seq: 0, batch: 1 });
+        let r = RouteA { logits: sc.logits, x: sc.lat, table: self.table + (MOE * EXPERTS * 4) as Ptr, route: sc.route, mail, seq: 0, batch: 1 };
         let f = self.ffn_args(q);
-        s.launch(k.d_ffn1, (N_X1, 1), GH, &f);
-        s.launch(kt.d_ffn2[0], (N_S2 + N_X2, 1), G_X, &f);
-        // its experts that are not in VRAM are left out: the guess gets a little worse, the text does not change
+        // Its experts that are not in VRAM: the GPU reads them from page-locked RAM, 0.1 ms each, so the idle ones need no room in VRAM.
+        // Where it cannot, they are left out: the guess gets a little worse, the text does not change.
+        if let Some(h) = self.share.filter(|_| NEXT) {
+            s.launch(k.d_route_share, (1, 1), 32, &RouteShareA { r, cpu: 1e9, gpu: h.gpu, begin: 0.0 }); // the CPU never comes for them
+            let f = FfnBothA { f, ram: h.ram };
+            s.launch(k.d_ffn1_both, (N_X1, 1), GH, &f);
+            s.launch(kt.d_ffn2_both[0], (N_S2 + N_X2, 1), G_X, &f);
+        } else {
+            s.launch(k.d_route, (1, 1), 32, &r);
+            s.launch(k.d_ffn1, (N_X1, 1), GH, &f);
+            s.launch(kt.d_ffn2[0], (N_S2 + N_X2, 1), G_X, &f);
+        }
         self.enter(k.d_enter_moe, o, 1, Some(&d.head_mix), EnterA { u: sc.us, route: sc.route, part: sc.part, ..EnterA::default() });
         self.mix(&d.head_mix, sc.xa, 1);
         self.gemv_to(&Mat { n: SHORT, ..self.m.head }, sc.xa, sc.vocab, 1, LOGITS);

@@ -60,18 +60,21 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                 m.w[off / 8][r] = lo;
                 m.w[off / 8 + 1][r] = hi;
             }
-        } else if constexpr (FMT == K4T || FMT == K5T || FMT == K6T || FMT == I3T || FMT == I4T || FMT == K8T || FMT == K40T) { // whole tiles, laid out as for Q8T; s: the upper bits, if they lie apart
-            constexpr int BITS = FMT == K4T ? 4 : FMT == K5T ? 5 : FMT == K6T ? 6 : FMT == I3T ? 3 : FMT == K8T ? 8 : FMT == K40T ? 40 : 14;
+        } else if constexpr (FMT == K4T || FMT == K5T || FMT == K6T || FMT == I3T || FMT == I4T || FMT == K8T || FMT == K40T || FMT == K51T) { // whole tiles, laid out as for Q8T; s: the upper bits, if they lie apart
+            constexpr int BITS = FMT == K4T ? 4 : FMT == K5T ? 5 : FMT == K6T ? 6 : FMT == I3T ? 3 : FMT == K8T ? 8 : FMT == K40T ? 40 : FMT == K51T ? 51 : 14;
             KParts p = kq_parts(w, (i64)rows * K);
             if (s) p.ext = (const u32*)s;
+            if constexpr (BITS == 51) p = q51_parts(w, (i64)rows * K);
 #pragma unroll
             for (int q = l; q < NN * (KS / 32); q += NT) {
                 const int r = q / (KS / 32), off = (q % (KS / 32)) * 32;
                 const i64 b = ((i64)row0 * K + (i64)k0 * NN + r * KS + off) >> 5;
                 const u32x4 v = ((const u32x4*)p.low)[b];
-                const KScale k = kq_scale<BITS>(p.sc[b], ((const f16x2*)p.sup)[(i64)(row0 + r) * (K / 256) + ((k0 + off) >> 8)]);
+                KScale k;
+                if constexpr (BITS == 51) k = kq_scale<BITS>(p.sc[b], (f16x2){((const f16*)p.sup)[b], 0});
+                else k = kq_scale<BITS>(p.sc[b], ((const f16x2*)p.sup)[(i64)(row0 + r) * (K / 256) + ((k0 + off) >> 8)]);
                 u32 e0 = 0, e1 = 0;
-                if constexpr (BITS == 5) e0 = p.ext[b];
+                if constexpr (BITS == 5 || BITS == 51) e0 = p.ext[b];
                 if constexpr (BITS == 6) { const u32x2 e = ((const u32x2*)p.ext)[b]; e0 = e.x; e1 = e.y; }
                 u32x4 up = {0, 0, 0, 0};
                 if constexpr (BITS == 8) up = ((const u32x4*)p.ext)[b];

@@ -3,8 +3,8 @@
 [← All models](../BENCHMARKS.md)
 
 The 2-bit file (GSQ-RCO IQ2_XXS) with its draft model, on a Radeon RX 7900 XTX with a Ryzen 9 9950X3D, 96 GB of RAM and a WD_BLACK SN850X. The model is larger
-than graphics memory and RAM together: a third of its experts and its word table stay on the SSD, so the drive matters. No other engine has run this file on
-this PC yet, so there is no comparison.
+than graphics memory and RAM together: a third of its experts and its word table stay on the SSD, so the drive matters. There is no comparison: Avalon
+(24 December 2026) does not know this kind of model and stops with "unknown model architecture: 'deepseek41'".
 
 <!-- deepseek: filled in by tools/readme_art.py -->
 

@@ -307,13 +307,14 @@ move $to\MTP\*.gguf $to
 | **Context** | 262,144 tokens, all of which fit on a 24 GB card |
 | **License** | Qwen Community License 1.0 (comes with the model) |
 
-- **Memory:** its experts take 73 GiB of RAM; it was made and tested with 96 GB. The word table for the layers (26.8 GiB) stays on the SSD there. Nobody has tried it with less RAM.
+- **Memory:** its experts take 73 GiB of RAM; it was made and tested with 96 GB. The word table for the layers (26.8 GiB) stays on the SSD there. Nobody has tried it on a PC with less. With `--ram 40` on this PC, the rarest 9,766 experts stay on the SSD as well
+  and it writes [41 to 51 tokens per second](bench-results/v0.5.8/README.md#what-changed).
 - **With 24 GB** of graphics memory, 4,336 of its experts are on the card.
 - **Exactness:** in a text of 4,000 tokens the distance from a full-precision calculation (mean KL divergence, last 500 positions) is 0.003. For Qwen4 35B-A3B it is
   [0.005 to 0.007](QUALITY.md), on other texts.
 - Other sizes from that page do not work.
 
-[Numbers and checks](bench-results/v0.5.7/README.md)
+Numbers and checks: [0.5.8](bench-results/v0.5.8/README.md) · [0.5.7](bench-results/v0.5.7/README.md)
 
 ## DeepSeek V4.1 Flash
 

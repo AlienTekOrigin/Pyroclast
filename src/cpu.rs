@@ -131,31 +131,38 @@ fn find_cores() -> Vec<usize> {
 /// The hardware threads that share a last-level cache, as masks. One mask with all of them if that cannot be found out.
 pub fn caches() -> &'static [usize] {
     static CACHES: OnceLock<Vec<usize>> = OnceLock::new();
-    CACHES.get_or_init(|| { let v = find_caches(); if v.is_empty() { vec![usize::MAX] } else { v } })
+    CACHES.get_or_init(|| if found().is_empty() { vec![usize::MAX] } else { found().iter().map(|c| c.0).collect() })
 }
+fn found() -> &'static [(usize, usize)] {
+    static FOUND: OnceLock<Vec<(usize, usize)>> = OnceLock::new();
+    FOUND.get_or_init(find_caches)
+}
+/// Bytes that fit into the last-level caches if work is dealt out evenly between them (`two`), or into the one that is used. None: unknown.
+pub fn cache_bytes(two: bool) -> Option<usize> { found().iter().map(|c| c.1).min().filter(|&b| b > 0).map(|b| if two { b * 2 } else { b }) }
 #[cfg(not(windows))]
-fn find_caches() -> Vec<usize> {
-    let mut all: Vec<usize> = vec![];
+fn find_caches() -> Vec<(usize, usize)> {
+    let mut all: Vec<(usize, usize)> = vec![];
     for i in 0..64 {
         let Ok(s) = std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{i}/cache/index3/shared_cpu_list")) else { continue };
         let m = mask_of(&s);
-        if m != 0 && !all.contains(&m) { all.push(m); }
+        let size = std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{i}/cache/index3/size")).ok().and_then(|s| s.trim().strip_suffix('K').and_then(|k| k.parse::<usize>().ok()));
+        if m != 0 && !all.iter().any(|c| c.0 == m) { all.push((m, size.unwrap_or(0) << 10)); }
     }
     all
 }
 #[cfg(windows)]
-fn find_caches() -> Vec<usize> {
+fn find_caches() -> Vec<(usize, usize)> {
     unsafe {
         let mut n = 0u32;
         GetLogicalProcessorInformationEx(2, std::ptr::null_mut(), &mut n);
         let mut b = vec![0u64; n as usize / 8 + 1];
         if GetLogicalProcessorInformationEx(2, b.as_mut_ptr() as _, &mut n) == 0 { return vec![]; }
         let (p, mut at, mut all) = (b.as_ptr() as *const u8, 0, vec![]);
-        // entries: u32 kind, u32 size, u8 level, 29 bytes, u16 groups, then {usize mask, u16 group}
+        // entries: u32 kind, u32 size, u8 level, 3 bytes, u32 bytes of the cache, 22 bytes, u16 groups, then {usize mask, u16 group}
         while at + 50 <= n as usize {
             let e = p.add(at);
             let m = (e.add(40) as *const usize).read_unaligned();
-            if *e.add(8) == 3 && (e.add(48) as *const u16).read_unaligned() == 0 && !all.contains(&m) { all.push(m); }
+            if *e.add(8) == 3 && (e.add(48) as *const u16).read_unaligned() == 0 && !all.iter().any(|c: &(usize, usize)| c.0 == m) { all.push((m, (e.add(12) as *const u32).read_unaligned() as usize)); }
             at += ((e.add(4) as *const u32).read_unaligned() as usize).max(8);
         }
         all

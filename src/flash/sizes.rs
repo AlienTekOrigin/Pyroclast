@@ -2,6 +2,9 @@
 pub const NEXT: bool = true;
 pub const NAME: &str = "Qwen3.8-Flash-Next";
 pub const BLOCKS: usize = 48;
+/// For every expert, layer by layer: 255 times the root of the share of words that choose it, counted in 49 answers about many things in
+/// ten languages. So that the busy ones are in VRAM before the first word.
+pub static USAGE: Option<&[u8; BLOCKS * EXPERTS]> = Some(include_bytes!("usage.bin"));
 pub const ATTN: usize = 12;
 pub const H: usize = 2560;
 pub const M: usize = 640;
@@ -13,7 +16,7 @@ pub const HV: usize = 48;
 pub const HG: u32 = 160;
 pub const JOIN: &str = "d_mulq_5120";
 pub const FIRST: usize = 20;
-pub const KQ_COST: (f64, f64) = (70.0, 4.4); // of Qwen4's 4-bit experts, by weights: not timed yet
+pub const KQ_COST: (f64, f64) = (20.0, 4.4); // what reads prompts fastest on that PC: an expert from RAM alone takes 46
 pub const KQ_TIMED: (f64, f64) = (46.4, 152.4);
 pub const PLE_W: usize = 160;
 pub const PLE_ROWS: usize = 320001536;

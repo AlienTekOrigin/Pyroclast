@@ -1325,6 +1325,57 @@ KERNEL WG(32) void d_route_share(RouteShareArgs a) {
     barrier();
     if (lane == 0) host_store(&mail->seq, a.seq);
 }
+// A guess at the experts of the next layer, whose router has seen this layer's input: the best ten, and how far each lies above the line
+// between the last that is taken and the first that is not, in standard deviations. Only for what is read early: nothing is calculated with it, and it must not
+// decide who calculates, because the running average depends on what came before and GPU and CPU round differently.
+#define LOOK 10
+#define HINT 12288
+struct Hint { volatile u32 seq; u32 ids[LOOK]; f32 above[LOOK]; };
+static_assert(sizeof(Mail) <= HINT && HINT + sizeof(Hint) <= 16384);
+// `logits`: this layer's, `was`: what the guess before took them for, `bias`: the usual difference, a running average. `now` and `next` are
+// the same for the layer to come.
+struct LookArgs { const f32* logits; const f32* was; f32* bias; const f32* now; const f32* next; u8* mail; u32 seq; f32 rate; };
+KERNEL WG(32) void d_look(LookArgs a) {
+    constexpr int N = EXPERTS / 32;
+    const int lane = tid(), t = gid();
+    const f32* now = a.now + t * EXPERTS;
+    Hint* hint = (Hint*)(a.mail + t * 16384 + HINT);
+    f32 key[N], sum = 0, sq = 0, best[LOOK + 1];
+    u32 ids[LOOK + 1];
+#pragma unroll
+    for (int j = 0; j < N; ++j) { key[j] = now[lane + j * 32] + a.next[lane + j * 32]; sum += key[j]; sq += key[j] * key[j]; }
+    if (t == 0 && a.was)
+#pragma unroll
+        for (int j = 0; j < N; ++j) { const int e = lane + j * 32; a.bias[e] += a.rate * (a.logits[e] - a.was[e] - a.bias[e]); }
+    const f32 mean = lane_sum<32>(sum) / EXPERTS, var = lane_sum<32>(sq) / EXPERTS - mean * mean;
+#pragma unroll 1
+    for (int k = 0; k <= LOOK; ++k) {
+        f32 bk = key[0];
+        u32 bi = lane;
+#pragma unroll
+        for (int j = 1; j < N; ++j) if (key[j] > bk) { bk = key[j]; bi = lane + j * 32; }
+        auto merge = [&](u32 ok, u32 oi) { const f32 o = as_f32(ok); if (o > bk || (o == bk && oi < bi)) { bk = o; bi = oi; } };
+        merge(xmask<1>(as_u32(bk)), xmask<1>(bi));
+        merge(xmask<2>(as_u32(bk)), xmask<2>(bi));
+        merge(xmask<4>(as_u32(bk)), xmask<4>(bi));
+        merge(xmask<8>(as_u32(bk)), xmask<8>(bi));
+        merge(swap16(as_u32(bk)), swap16(bi));
+        ids[k] = bi; best[k] = bk;
+#pragma unroll
+        for (int j = 0; j < N; ++j) if (bi == (u32)(lane + j * 32)) key[j] = -__builtin_inff();
+    }
+    const f32 line = (best[KX - 1] + best[KX]) * 0.5f, per = 1.0f / __builtin_sqrtf(var + 1e-20f);
+    if (lane < LOOK) {
+        u32 id = 0; f32 b = 0;
+#pragma unroll
+        for (int k = 0; k < LOOK; ++k) if (k == lane) { id = ids[k]; b = best[k]; }
+        hint->ids[lane] = id;
+        hint->above[lane] = (b - line) * per;
+    }
+    __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "");
+    barrier();
+    if (lane == 0) host_store(&hint->seq, a.seq);
+}
 // The resident experts' first halves: expert e = token * 8 + rank, input x[token], output ey[e].
 struct FfnArgs { const u8* arena; const Route* route; const f32* x; f32* ey; const u8* sh; const f32* sy; const f32* sg; f32* us; f32* part; f32 scale; i32 kind; };
 // The same with the RAM that has the experts the GPU takes over from the CPU.

@@ -19,6 +19,10 @@ fn lines(m: &Model, e: usize, j: usize) -> [(usize, usize); 2] {
     let of = |n: usize, j: usize, parts: usize| (j * (n / parts), n / parts);
     if j < maths::PARTS { let (a, n) = of(u, j, maths::PARTS); [(a, n), (u + a, n)] } else { let (a, n) = of(d, j - maths::PARTS, maths::PIECES); [(k.down_at() + a, n), (0, 0)] }
 }
+const FORESEEN: usize = 0;
+const WARM: usize = 4; // experts of the next layer that come into the processor's caches ahead of time, at most
+const WARMED: f32 = 1.0;
+fn touch(m: &Model, e: usize, p: usize, j: usize) { for (a, n) in lines(m, e, j) { for i in (a..a + n).step_by(64) { unsafe { std::ptr::read_volatile((p + i) as *const u8) }; } } }
 const HINT: usize = 20992; // where in a mail the guess at the next layer's experts is; 0: there is none
 const SSD_CHUNK: usize = 16384; // the longest chunk of a prompt if some experts stay on the SSD
 const MAX_PARTS: usize = 20; // of the staging ring while a prompt is read

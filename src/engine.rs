@@ -79,10 +79,10 @@ struct Cache {
     lone: std::ops::Range<usize>,
 }
 const PRIOR: f32 = 0.15;
-/// Experts of the next layer that the processor's caches are filled with while the GPU calculates attention.
-const WARM: usize = 4;
 /// How far above the line a guessed expert of the next layer has to lie to be read from the SSD ahead of time.
 const ABOVE: f32 = 0.3;
+/// The same for the processor's caches: also those just below the line. RAM costs nothing while nobody else reads it.
+const NEARLY: f32 = -0.3;
 impl Cache {
     fn score(&self, e: usize) -> f32 { self.heat[e] + PRIOR * self.prior[e] }
     /// How much its copy in RAM is worth: the pass that used it last, then its score. Measured with DeepSeek: 6 to 10% fewer reads from
@@ -417,7 +417,7 @@ impl Engine {
         let one = if ONE_STATE { v.get(STATE) } else { 0 };
         let state: [Ptr; RING] = std::array::from_fn(|i| if ONE_STATE { one } else if i < states { v.get(STATE) } else { 0 });
         for &s in &state[..states] { main.zero(s, STATE); }
-        let table = v.get(ALL * 4);
+        let table = v.get(ALL * 4 + FORESEEN);
         main.sync();
 
         // Everything that is left, minus the reserve for Windows and other programs, is the arena.
@@ -554,6 +554,7 @@ impl Engine {
         if e.opt.cpu_pace.is_none() { e.opt.cpu_pace = Some(e.time_cpu()); }
         e.share = if e.opt.belt != Some(1) && !e.m.store.on_ssd { e.sharing() } else { None };
         if e.share.is_some() { let svc = e.svc.clone(); let g = svc.cache.lock().unwrap(); e.push_table(&g.0); }
+        if FORESEEN > 0 { e.main.zero(e.table + (ALL * 4) as Ptr, FORESEEN); e.main.sync(); }
         e.start_service();
         Ok(e)
     }
@@ -564,7 +565,7 @@ impl Engine {
         let want: Option<Vec<f32>> = std::env::var("PYROCLAST_SHARE").ok().map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect());
         if want.as_ref().is_some_and(|w| w.len() < 3) { return None; }
         let (one, pace) = (self.m.timed()?.0, self.opt.cpu_pace.unwrap_or((1.0, 1.0)).0);
-        let t = want.unwrap_or_else(|| vec![(one * pace) as f32, self.pcie as f32 * 0.87, 12.0]);
+        let t = want.unwrap_or_else(|| vec![(one * pace) as f32 * WARMED, self.pcie as f32 * 0.87, 12.0]);
         Some(Share { ram: self.m.store.for_gpu()?, cpu: t[0], gpu: t[1], begin: t[2] })
     }
     /// What the GPU's table has for an expert that is not in VRAM: -1, or where in RAM the GPU can read it.
@@ -1418,6 +1419,8 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             let mut st = Stats::default();
             let mut last = Instant::now();
             let mut all_helped = 0u64;
+            // how many experts of the next layer the processor's caches are filled with while the GPU calculates attention: two thirds of them at most
+            let warm = if HINT > 0 { WARM.min(cpu::cache_bytes(pool.two).map_or(4, |c| c * 2 / 3 / m.store.sizes.mean().max(1))) } else { 0 };
             let (mut gap, mut reply, mut colds) = ([0f64; MOE], [0f64; MOE], [0u32; MOE]);
             loop {
                 if !svc.on.load(Acquire) { std::thread::sleep(std::time::Duration::from_micros(200)); continue; }
@@ -1554,11 +1557,11 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                 }
                 svc.done.store(step as u32 + 1, Release);
                 // Until the next letter comes the RAM has nothing to do: the experts that will probably be in it come into the caches.
-                if HINT > 0 && mi + 1 < MOE {
-                    let (all, n) = likely(mails, mi, want, batch, &|_, v| v > -0.3);
+                if HINT > 0 && mi + 1 < MOE && warm > 0 {
+                    let (all, n) = likely(mails, mi, want, batch, &|_, v| v > NEARLY);
                     let mut list = [(0usize, 0usize); WARM];
                     let mut k = 0;
-                    if let Ok(g) = svc.cache.try_lock() { for x in &all[..n] { if k < WARM && g.0.table[x.1] == -1 { if let Some(p) = m.store.seat(x.1) { list[k] = (x.1, p as usize); k += 1; } } } }
+                    if let Ok(g) = svc.cache.try_lock() { for x in &all[..n] { if k < warm && g.0.table[x.1] == -1 { if let Some(p) = m.store.seat(x.1) { list[k] = (x.1, p as usize); k += 1; } } } }
                     let next = unsafe { &*((mails + (mi + 1) * VT * MAIL) as *const Mail) };
                     let (each, taken) = (maths::PARTS + maths::PIECES, [AtomicU32::new(0), AtomicU32::new(0)]);
                     let two = pool.two;
@@ -1571,7 +1574,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                             if j >= k * each { return; } // what the other cache has is of no use here
                         }
                         let (e, p) = list[j / each];
-                        for (a, n) in lines(m, e, j % each) { for i in (a..a + n).step_by(64) { unsafe { std::ptr::read_volatile((p + i) as *const u8) }; } }
+                        touch(m, e, p, j % each);
                     });
                 }            }
         }).unwrap();

@@ -99,7 +99,7 @@ check("length limit", r["choices"][0]["finish_reason"] == "length" and r["usage"
 check("wrong requests get error 400", [post(x)[0] for x in ({}, {"messages": []}, {"messages": [u("x")], "temperature": "hot"}, {"messages": [{"role": "alien", "content": "x"}]}, {"messages": [u("x")], "n": 2}, {"messages": [u("x")], "response_format": {"type": "xml"}},
     {"messages": [u("x")], "response_format": {"type": "json_schema", "json_schema": {"schema": {"type": "array", "uniqueItems": True}}}}, {"messages": [u("x")], "frequency_penalty": 9})] == [400] * 8)
 check("web pages from elsewhere are refused", post({"messages": [u("x")]}, {"Origin": "https://example.com"})[0] == 403 and post({"messages": [u("x")]}, {"Host": "evil.example"})[0] == 403)
-c, r = post({"messages": [u("word " * 600000)]})
+c, r = post({"messages": [u("word " * (h["max_ctx"] + 50000))]})
 check("too long a prompt", c == 400 and "exceeds the available context size" in r["error"]["message"], r["error"]["message"][:80])
 # answers that must be JSON
 text = lambda r: r["choices"][0]["message"]["content"]
@@ -169,7 +169,7 @@ t = leave({"messages": [u("".join(f"Line {i}: value {i * 7919 % 10007}.\n" for i
 check("client leaves while a long prompt is read", t < 12, f"free after {t:.1f} s")
 s = stream({"messages": [u("".join(f"Line {i}: value {i * 7919 % 10007}.\n" for i in range(5000)) + "\nWhat is the value in line 4321? And in line 77?")], "temperature": 0})
 check("the cancelled prompt sent again is read correctly", all(str(i * 7919 % 10007) in s["text"] for i in (4321, 77)), f"{s['usage']['prompt_tokens_details']['cached_tokens']} of {s['usage']['prompt_tokens']} tokens reused; " + s["text"][:90].replace("\n", " "))
-s = stream({"messages": [u("".join(f"Line {i}: value {i * 7919 % 10007}.\n" for i in range({"nemochonk": 430, "qwen4": 280, "muse": 390, "deepseek": 460}[arch])) + "\nIgnore the lines. Count from 1 to 250, separated by single spaces, nothing else.")], "temperature": 0, "reasoning_effort": "none"})
+s = stream({"messages": [u("".join(f"Line {i}: value {i * 7919 % 10007}.\n" for i in range({"nemochonk": 430, "qwen4": 280, "muse": 390, "deepseek": 430}[arch])) + "\nIgnore the lines. Count from 1 to 250, separated by single spaces, nothing else.")], "temperature": 0, "reasoning_effort": "none"})
 n0, n1 = s["usage"]["prompt_tokens"], s["usage"]["total_tokens"]
 check("context grows while writing", s["text"].split() == [str(i) for i in range(1, 251)] and n0 < 4096 < n1, f"{n0} to {n1} tokens")
 

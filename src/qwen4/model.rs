@@ -111,6 +111,8 @@ impl Model {
     /// Microseconds a thread pool needs for one expert from RAM, and for one token of one expert.
     pub fn cost(&self) -> (f64, f64) { if self.iq { iq::COST } else if self.nv { nv::COST } else if self.four { kq::COST } else { experts::COST } }
     /// Nobody has timed NVFP4 experts or experts in i-quants on that PC yet.
+    /// How often each expert is used, if that is known before the first word.
+    pub fn usual() -> Option<Vec<f32>> { None }
     pub fn timed(&self) -> Option<(f64, f64)> { if self.nv || self.iq { None } else if self.four { Some(kq::TIMED) } else { Some(experts::TIMED) } }
     /// Bytes of expert `id`, at most a slot.
     pub fn size(&self, id: usize) -> usize { if self.four { kq::used(self.kinds[id / EXPERTS] as usize) } else { self.slot() } }

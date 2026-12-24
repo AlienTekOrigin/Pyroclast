@@ -212,6 +212,9 @@ impl Loader<'_> {
         Ok(Part { w: to, n: n as i32, at: 0 })
     }
 }
+/// For every expert of the model, layer by layer, then for those of the guesser: 255 times the root of how often it is used.
+static USAGE: &[u8; BLOCKS * EXPERTS + GUESS_LAYERS * GE] = include_bytes!("usage.bin");
+fn share(x: &u8) -> f32 { (*x as f32 / 255.0).powi(2) }
 impl Draft {
     /// `held`: the experts that get a place in VRAM; the others are left out when they are chosen.
     fn load(g: &Gguf, threads: usize, held: Vec<u32>) -> Result<(Draft, usize), String> {
@@ -378,7 +381,11 @@ impl Model {
             None => (None, (0, 0)),
             Some(d) => {
                 let most = std::env::var("PYROCLAST_GUESS_EXPERTS").ok().and_then(|x| x.parse().ok()).unwrap_or(GUESS_LAYERS * GE).min(GUESS_LAYERS * GE);
-                let (d, vram) = Draft::load(d, threads, (0..most as u32).collect())?;
+                let often = &USAGE[BLOCKS * EXPERTS..];
+                let mut best: Vec<u32> = (0..often.len() as u32).collect();
+                best.sort_by_key(|&e| std::cmp::Reverse(often[e as usize]));
+                best.truncate(most);
+                let (d, vram) = Draft::load(d, threads, best)?;
                 (Some(d), (vram, VOCAB * 512))
             }
         };
@@ -427,6 +434,8 @@ impl Model {
     /// See `Lists`: the kernels need no expert's number.
     pub fn mark(&self) -> u32 { 0 }
     pub fn cost(&self) -> (f64, f64) { super::experts::COST }
+    /// The share of words for which a layer chooses each expert, counted in answers about many things in several languages.
+    pub fn usual() -> Option<Vec<f32>> { Some(USAGE[..BLOCKS * EXPERTS].iter().map(share).collect()) }
     pub fn timed(&self) -> Option<(f64, f64)> { None }
     pub fn weights(&self, id: usize) -> E { E { p: self.expert(id), kind: self.blocks[id / EXPERTS].kind } }
     pub fn expert(&self, id: usize) -> *const u8 { self.store.at(id) }

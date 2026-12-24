@@ -12,7 +12,7 @@ const XO: usize = H;
 const IMG: u32 = crate::tok::deepseek::IMG;
 const LOGITS: usize = 1 << 18; // floats per row of logits, as the kernels that draw a token want it; those past the vocabulary are -inf
 const AHEAD_TOKENS: usize = usize::MAX;
-const MAX_PARTS: usize = 12; // of the staging ring while a prompt is read
+const MAX_PARTS: usize = 20; // of the staging ring while a prompt is read
 const ABATCH: usize = 128; // prompt tokens per attention batch
 const TOPN: usize = 2048; // tokens that a draw may choose from
 const PICKS: usize = 512; // kept keys that a token attends to
@@ -316,6 +316,14 @@ impl Engine {
     fn draft(&mut self, input: u32, most: usize) -> (Ptr, Vec<(u32, f32)>) {
         let m = self.m.clone();
         let d = m.draft.as_ref().unwrap();
+        if let Ok(f) = std::env::var("PYROCLAST_TOLD") { // TEMPORARY: what the last guess chose
+            static N: std::sync::Mutex<(u32, Vec<u32>)> = std::sync::Mutex::new((0, vec![]));
+            let mut n = N.lock().unwrap();
+            n.1.resize(384, 0);
+            for i in 0..3 { for j in 0..GT * GX { n.1[i * GE + unsafe { *((self.near.told as *const u32).add(i * GT * GX + j)) } as usize % GE] += 1; } }
+            n.0 += 1;
+            if n.0 % 50 == 0 { let _ = std::fs::write(&f, n.1.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ")); }
+        }
         self.draft_catch_up(input);
         let (k, kt, s, sc) = (self.k, self.kt, self.main, &self.sc);
         let (pos, tn, gid) = (self.tokens.len(), GT as u32, sc.token + 64);
@@ -397,6 +405,7 @@ impl Engine {
     fn chunk(&mut self, ids: &[u32]) {
         let m = self.m.clone();
         let (t, pos, k, s) = (ids.len(), self.tokens.len(), self.k, self.main);
+        let (host0, read0) = (Instant::now(), self.svc.fetch.count.load(Relaxed));
         // the first token that goes all the way through layer b; the layer after it sees the same ones
         let more = self.near.more;
         let whole = move |b: usize| match more { Some(r) if b >= OFFERS => (t + r).saturating_sub(WINDOW_KEYS * (BLOCKS - 1 - b)).min(t), _ => 0 };
@@ -467,6 +476,8 @@ impl Engine {
             self.stamp("sum of the experts");
         }
         s.sync();
+        if stamps().is_some() { println!("{} experts from the SSD", self.svc.fetch.count.load(Relaxed) - read0); }
+        self.report_stamps(t, host0.elapsed().as_secs_f64());
         let svc = self.svc.clone();
         let g = svc.cache.lock().unwrap();
         self.push_table(&g.0);

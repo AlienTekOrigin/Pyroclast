@@ -256,6 +256,8 @@ pub struct Engine {
     eager: bool, // the GPU has nothing to do: hand it the next pass in pieces
     part_ready: Vec<Relay>,
     from_ssd: FromSsd,
+    early: Vec<(usize, Vec<usize>)>, // slots with classes: parts of the ring that were queued before the layer asked, and their experts
+    turn: usize, // slots with classes: parts queued in this chunk so far
     coming: Vec<usize>,  // the experts that are in, or on their way to, the cache's `ahead` slots
     ahead_ready: Relay,
     ahead_done: Relay,
@@ -473,7 +475,7 @@ impl Engine {
         }
 
         let co = |n: usize| hip::host_alloc(n, true);
-        let mut prior = opt.profile.as_deref().and_then(read_profile).unwrap_or(vec![0.0; MOE * EXPERTS]);
+        let mut prior = opt.profile.as_deref().and_then(read_profile).or_else(Model::usual).unwrap_or(vec![0.0; MOE * EXPERTS]);
         prior.resize(ALL, if m.all() > MOE * EXPERTS { 0.1 } else { -1.0 });
         let n_slots = sizes.fit(arena_len - if plan.win > 0 { plan.win * kvkvb + kv_idxb } else { kvb });
         // the busiest live in VRAM alone, in the order `fill` has
@@ -510,7 +512,7 @@ impl Engine {
         let mut e = Engine {
             own, sizes, lent: 0, k, kt, sk, states, small: sc, look: Lookup::default(), pace: PACE, rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, kvkvb, kv_layer, kv_stage, kv_idxb, stage: 0, win_base: if plan.win > 0 { arena + arena_len as Ptr - (plan.win * kvkvb) as Ptr } else { 0 }, win: plan.win, win_mask: plan.win_mask, first: 0, spill_host, spill_dev, spill_blocks: plan.spill_blocks, spill_src: Relay::new(), spill_dst: Relay::new(), spill_copy: Stream::new(), stage_bufs: [0; 2], stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], passing: 0, lead: None, splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)),
             svc, pool: Pool::new(opt.threads), mails: co((MOE + 1) * VT * MAIL) as _, share: None, replies: co(MOE * VT * XO * 4) as _, reply_flags: co(MOE * 64) as _, outs: co(8192) as _,
-            step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS).map(|_| Relay::new()).collect(), belt: vec![], lanes: vec![], leaving: VecDeque::new(), refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS).map(|_| Relay::new()).collect(), from_ssd: FromSsd { read: vec![0; ALL], ..Default::default() }, coming: vec![], ahead_ready: Relay::new(), ahead_done: Relay::new(), back: Stream::new(), lat_ready: Event::new(), lat_copied: Event::new(),
+            step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS).map(|_| Relay::new()).collect(), belt: vec![], lanes: vec![], leaving: VecDeque::new(), refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS).map(|_| Relay::new()).collect(), early: vec![], turn: 0, from_ssd: FromSsd { read: vec![0; ALL], ..Default::default() }, coming: vec![], ahead_ready: Relay::new(), ahead_done: Relay::new(), back: Stream::new(), lat_ready: Event::new(), lat_copied: Event::new(),
             h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
             h_groups: co(1 << 20) as _, h_tasks: co(c * KX * 4 + 4096) as _, h_table: co(ALL * 4) as _, flag: co(4096) as _, flag_seq: 0,
             h_adjust: std::ptr::null_mut(), adjust: [0; VT], usual: 0..VOCAB as u32, pictures: vec![], eyes: None, placed: (0, 0, 0),
@@ -1480,6 +1482,13 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                     let d = decay.powi(batch as i32);
                     for h in &mut c.heat { *h *= d; }
                     for &e in &used { c.heat[e as usize] += 1.0 - decay; }
+                    if let Ok(f) = std::env::var("PYROCLAST_ROUTES") { // TEMPORARY
+                        static N: Mutex<Vec<u8>> = Mutex::new(vec![]);
+                        let mut n = N.lock().unwrap();
+                        n.extend((batch as u16).to_le_bytes());
+                        for &e in &used { n.extend((e as u16).to_le_bytes()); }
+                        if n.len() > 1 << 20 { use std::io::Write; let _ = std::fs::OpenOptions::new().append(true).create(true).open(&f).and_then(|mut f| f.write_all(&n)); n.clear(); }
+                    }
                     s.lookups += st.lookups; s.cold += st.cold; s.reads += st.reads; s.cpu_us += st.cpu_us; s.ssd += st.ssd; s.ssd_us += st.ssd_us;
                     st = Stats::default();
                     used.clear();
@@ -1738,7 +1747,9 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             self.ring_of((t / 128).min(most).min(streamed.div_ceil(STAGE)).clamp(PARTS, MAX_PARTS));
             if self.svc.cache.lock().unwrap().0.slots.contains(&-1) { self.fill(); }
             self.last_chunk = at + t == ids.len();
-            { let svc = self.svc.clone(); let g = svc.cache.lock().unwrap(); self.fetch_ahead(&g.0, 0); self.read_ahead(&g.0, 0, t); }
+            self.early.clear();
+            self.turn = 0;
+            { let svc = self.svc.clone(); let g = svc.cache.lock().unwrap(); self.fetch_ahead(&g.0, 0); self.read_ahead(&g.0, 0, t); self.early_from_ram(&g.0, 0, t); }
             // what follows this chunk before the state must be complete: up to a checkpoint that is wanted, or the end
             let more = self.splits.iter().filter(|&&s| s >= now + t).map(|s| s - now - t).min().unwrap_or(usize::MAX).min(ids.len() - at - t);
             self.near_next(&ids[at + t..], if logits.is_some() { None } else { Some(more) });
@@ -1843,11 +1854,54 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         let mut want: Vec<usize> = (lay..lay + EXPERTS).filter(|&e| c.table[e] == -1 && !st.has(e) && !st.coming(e) && t as f32 * c.score(e).max(5e-4) > 1.2).collect();
         want.sort_by(|&a, &b| c.score(b).total_cmp(&c.score(a)));
         for e in want {
-            let Some((place, _, _)) = st.take(st.class(e)) else { break };
+            let Some((place, _, _)) = st.take(st.class(e)) else {
+                if st.sizes.classes() == 1 { break; }
+                self.from_ssd.wait.push_back(e);
+                self.from_ssd.begun.push(e);
+                continue;
+            };
             let few = st.few();
             st.begin(e, place, few.len() as u8);
             self.svc.fetch.ask(e, few, false);
             self.from_ssd.begun.push(e);
+        }
+    }
+    /// Slots with classes: queues the copies of a part of layer `mi`'s experts into the next part of the ring.
+    fn send_early(&mut self, c: &Cache, part: Vec<usize>) {
+        let h = self.turn % c.stage.len();
+        self.turn += 1;
+        self.copy.wait_event(self.part_done[h].last());
+        for (&e, &s) in part.iter().zip(&c.stage[h]) { self.bring(e, self.slot(s as usize)); }
+        self.part_ready[h].record(&self.copy);
+        if self.m.store.on_ssd { let f = &mut self.from_ssd; for &e in &part { f.read[e] = f.pass + 1; } }
+        self.early.push((h, part));
+    }
+    /// Slots with classes: while the GPU calculates what comes before the experts of layer `mi`, PCIe brings those that a chunk of `t`
+    /// tokens probably needs. A third of the ring stays for those that come from the SSD in that time.
+    fn early_from_ram(&mut self, c: &Cache, mi: usize, t: usize) {
+        if self.sizes.classes() == 1 || c.stage.len() <= PARTS { return; }
+        let (st, lay) = (&self.m.store, mi * EXPERTS);
+        let mut want: Vec<usize> = (lay..lay + EXPERTS).filter(|&e| c.table[e] == -1 && st.is_locked(e) && t as f32 * c.score(e).max(5e-4) > 1.2).collect();
+        want.sort_by(|&a, &b| c.score(b).total_cmp(&c.score(a)));
+        want.truncate((c.stage.len() - if st.on_ssd { c.stage.len() / 3 } else { 0 }) * STAGE);
+        self.flush(); // the copies wait for what the GPU does with the ring
+        for part in want.chunks(STAGE) { self.send_early(c, part.to_vec()); }
+    }
+    /// The same for what has arrived from the SSD; also keeps the drive busy. Called while waiting for the router of the layer from `lay` on.
+    fn early_from_ssd(&mut self, lay: usize) {
+        let svc = self.svc.clone();
+        let g = svc.cache.lock().unwrap();
+        let mut f = std::mem::take(&mut self.from_ssd);
+        f.pump(&g.0, &self.m.store, &svc.fetch, lay);
+        let mut there: Vec<usize> = f.begun.iter().copied().filter(|&e| self.m.store.is_locked(e)).collect();
+        let pass = f.pass; // not the coming one: what that has queued by then may still have to be read
+        self.from_ssd = f;
+        while there.len() >= STAGE && self.early.len() < g.0.stage.len() {
+            let part: Vec<usize> = there.drain(..STAGE).collect();
+            self.from_ssd.begun.retain(|e| !part.contains(e));
+            self.send_early(&g.0, part.clone());
+            let ready = self.part_ready[self.early.last().unwrap().0].last();
+            self.from_ssd.held.push_back((ready, pass, part));
         }
     }
     /// After a prompt: every place that was borrowed for experts from the SSD is free again. The copy queue must be idle.
@@ -1913,7 +1967,9 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
     fn experts(&mut self, mi: usize, t: usize, seq: u32) -> bool {
         let t0 = Instant::now();
         let fl = self.flag as usize;
-        spin(|| unsafe { (*(fl as *const AtomicU32)).load(Acquire) } == seq);
+        let routed = || unsafe { (*(fl as *const AtomicU32)).load(Acquire) } == seq;
+        if self.sizes.classes() > 1 && self.m.store.on_ssd { while !routed() { self.early_from_ssd(mi * EXPERTS); for _ in 0..200 { std::hint::spin_loop(); } } }
+        spin(routed);
         let t1 = Instant::now();
         let route = unsafe { std::slice::from_raw_parts(self.h_route, t * KX) };
         // bucket the (token, rank) pairs by expert
@@ -1941,6 +1997,8 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         let (mut hot, mut cold): (Vec<usize>, Vec<usize>) = (0..EXPERTS).filter(|&e| count(e) > 0).partition(|&e| c.table[lay + e] >= 0);
         let coming = std::mem::take(&mut self.coming);
         cold.retain(|&e| !coming.contains(&(lay + e)));
+        let early = std::mem::take(&mut self.early);
+        cold.retain(|&e| !early.iter().any(|p| p.1.contains(&(lay + e))));
         // Those from the SSD all go to VRAM, after everything else: until then they have time to arrive.
         let mut ssd = std::mem::take(&mut self.from_ssd);
         let mut far = vec![];
@@ -1951,12 +2009,14 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             let mut begun: Vec<usize> = again;
             begun.append(&mut ssd.begun);
             let (used, not): (Vec<usize>, Vec<usize>) = begun.into_iter().partition(|&e| count(e - lay) > 0);
-            ssd.spare.extend(not);
+            ssd.wait.retain(|&e| used.contains(&e));
+            ssd.spare.extend(not.into_iter().filter(|&e| self.m.store.has(e) || self.m.store.coming(e)));
             let (f, near): (Vec<usize>, Vec<usize>) = cold.into_iter().partition(|&e| used.contains(&(lay + e)) || !self.m.store.has(lay + e));
             cold = near;
             far = f;
             far.sort_by_key(|&e| (used.iter().position(|&u| u == lay + e).unwrap_or(usize::MAX), std::cmp::Reverse(count(e))));
-            ssd.wait.extend(far.iter().map(|&e| lay + e).filter(|&e| !self.m.store.has(e) && !self.m.store.coming(e))); // one left over from the chunk before may have lost its place
+            let new: Vec<usize> = far.iter().map(|&e| lay + e).filter(|&e| !self.m.store.has(e) && !self.m.store.coming(e) && !ssd.wait.contains(&e)).collect();
+            ssd.wait.extend(new); // one left over from the chunk before may have lost its place
             ssd.pump(c, &self.m.store, &svc.fetch, lay);
         }
         // Missing experts: the CPU takes the least used ones, PCIe the rest, so that both finish together.
@@ -1990,10 +2050,14 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         w.close(None);
         for (j, &e) in coming.iter().enumerate() { w.add(of(e - lay), self.slot(c.ahead[j] as usize), e - lay, Some(usize::MAX)); }
         w.close(Some(usize::MAX));
-        let near = stream.len().div_ceil(STAGE);
-        let parts: Vec<&[usize]> = stream.chunks(STAGE).chain(far.chunks(STAGE)).collect();
-        for (i, part) in parts.iter().enumerate() {
-            for (j, &e) in part.iter().enumerate() { w.add(of(e), self.slot(c.stage[i % ring][j] as usize), e, Some(i)); }
+        // the part of the ring, and whose experts it holds; the first ones are on their way already
+        let sent = early.len();
+        let near = sent + stream.len().div_ceil(STAGE);
+        let mut parts: Vec<(usize, Vec<usize>)> = early.into_iter().map(|(h, p)| (h, p.into_iter().map(|e| e - lay).collect())).collect();
+        for part in stream.chunks(STAGE).chain(far.chunks(STAGE)) { parts.push(((self.turn + parts.len() - sent) % ring, part.to_vec())); }
+        if self.sizes.classes() > 1 { self.turn += parts.len() - sent; }
+        for (i, (h, part)) in parts.iter().enumerate() {
+            for (j, &e) in part.iter().enumerate() { w.add(of(e), self.slot(c.stage[*h][j] as usize), e, Some(i)); }
             w.close(Some(i));
         }
         let (k, main, copy) = (self.k, self.main, self.copy);
@@ -2014,21 +2078,24 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         }
         self.stamp("experts fetched ahead");
         let mut calculated = false;
-        for (i, part) in parts.iter().enumerate() {
-            let h = i % ring;
+        for (i, (h, part)) in parts.iter().enumerate() {
+            let h = *h;
             if i >= near {
                 self.flush();
                 if !calculated { calculated = true; self.cpu_share(t, lay, &cold, &start, &tasks); }
                 let t = Instant::now();
                 while part.iter().any(|&e| !self.m.store.has(lay + e)) { ssd.pump(c, &self.m.store, &svc.fetch, lay); self.drive(t); }
             }
-            copy.wait_event(self.part_done[h].last());
-            for (j, &e) in part.iter().enumerate() { self.bring(lay + e, self.slot(c.stage[h][j] as usize)); c.staged[h][j] = (lay + e) as i32; }
-            self.part_ready[h].record(&copy);
+            for (j, &e) in part.iter().enumerate() { c.staged[h][j] = (lay + e) as i32; }
+            if i >= sent {
+                copy.wait_event(self.part_done[h].last());
+                for (j, &e) in part.iter().enumerate() { self.bring(lay + e, self.slot(c.stage[h][j] as usize)); }
+                self.part_ready[h].record(&copy);
+            }
             main.wait_event(self.part_ready[h].last());
             for b in w.batches.iter().filter(|b| b.part == Some(i)) { self.run_experts(mi, b, shape); }
             self.part_done[h].record(&main);
-            if self.m.store.on_ssd { for &e in *part { ssd.read[lay + e] = ssd.pass; } }
+            if self.m.store.on_ssd { for &e in part { ssd.read[lay + e] = ssd.pass; } }
             if i >= near { ssd.held.push_back((self.part_ready[h].last(), ssd.pass, part.iter().map(|e| lay + e).collect())); ssd.pump(c, &self.m.store, &svc.fetch, lay); }
         }
         self.stamp("experts streamed, with waiting for PCIe");
@@ -2038,12 +2105,12 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         let mut idle: Vec<(f32, usize)> = c.resident().filter(|x| !classes || self.sizes.class(x.0) == self.m.class(lay)).map(|(s, v)| (v, s)).collect();
         let mut main_copied = 0u32;
         let n_last = parts.len().saturating_sub(ring);
-        let cand: usize = parts[n_last..].iter().map(|x| x.len()).sum::<usize>() + coming.len();
+        let cand: usize = parts[n_last..].iter().map(|x| x.1.len()).sum::<usize>() + coming.len();
         if cand > 0 && (idle.len() > cand || classes) {
             if idle.len() > cand { idle.select_nth_unstable_by(cand, |a, b| a.0.total_cmp(&b.0)); idle.truncate(cand); }
             idle.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut cs: Vec<(f32, usize, usize, usize)> = vec![];
-            for (i, part) in parts.iter().enumerate().skip(n_last) { for (j, &e) in part.iter().enumerate() { cs.push((c.score(lay + e), lay + e, i % ring, j)); } }
+            for (h, part) in &parts[n_last..] { for (j, &e) in part.iter().enumerate() { cs.push((c.score(lay + e), lay + e, *h, j)); } }
             for (j, &e) in coming.iter().enumerate() { cs.push((c.score(e), e, ring, j)); }
             cs.sort_by(|a, b| b.0.total_cmp(&a.0));
             for ((score, e, h, j), (low, s)) in cs.into_iter().zip(idle) {
@@ -2072,7 +2139,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         self.from_ssd = ssd;
         let next = self.tokens_after(t);
         if mi + 1 < MOE && next > 0 { self.fetch_ahead(c, mi + 1); }
-        if mi + 1 < MOE && next > 0 { self.read_ahead(c, mi + 1, next); }
+        if mi + 1 < MOE && next > 0 { self.read_ahead(c, mi + 1, next); self.early_from_ram(c, mi + 1, next); }
 
         let t2 = Instant::now();
 

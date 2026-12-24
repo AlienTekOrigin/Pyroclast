@@ -311,6 +311,8 @@ impl Model {
     /// See `Lists`: the kernels need no expert's number.
     pub fn mark(&self) -> u32 { 0 }
     pub fn cost(&self) -> (f64, f64) { super::experts::COST }
+    /// How often each expert is used, if that is known before the first word.
+    pub fn usual() -> Option<Vec<f32>> { None }
     pub fn timed(&self) -> Option<(f64, f64)> { Some(super::experts::TIMED) }
     pub fn weights(&self, id: usize) -> *const u8 { self.expert(id) }
     pub fn expert(&self, id: usize) -> *const u8 { self.store.at(id) }

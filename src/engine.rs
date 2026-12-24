@@ -566,7 +566,7 @@ impl Engine {
         Some(Share { ram: self.m.store.for_gpu()?, cpu: t[0], gpu: t[1], begin: t[2] })
     }
     /// What the GPU's table has for an expert that is not in VRAM: -1, or where in RAM the GPU can read it.
-    fn outside(&self, e: usize) -> i32 { if self.share.is_none() { -1 } else { self.m.store.locked_place(e).map_or(-1, |p| -2 - p as i32) } }
+    fn outside(&self, e: usize) -> i32 { if self.share.is_none() { -1 } else { self.m.store.locked_place(e).map_or(-1, |p| -2 - self.m.store.sizes.number(p as usize)) } }
     /// Milliseconds until an expert is there from the SSD: one at a time, as while writing.
     fn time_ssd(&self) -> Result<f64, String> {
         let st = &self.m.store;

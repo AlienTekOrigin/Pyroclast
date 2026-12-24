@@ -425,19 +425,19 @@ template <int FMT, int T> DEV void mix(const MixArgs& a) {
 #ifdef NEXT
     // values 256 .. 319: eight per lane, four lanes to a scale
     static_assert(LOW == 320);
-    f32 more[T];
+    f32 more[T], unit;
     {
         const int at = 256 + sub * 8;
         const u32x2 q8 = FMT == Q8 ? *(const u32x2*)(a.w + (i64)row * LOW + at) : (u32x2){0, 0};
         const f16x8 u8s = FMT == Q8 ? (f16x8){0, 0, 0, 0, 0, 0, 0, 0} : *(const f16x8*)((const f16*)a.w + (i64)row * LOW + at);
-        const f32 s8 = FMT == Q8 ? (f32)((const f16*)a.s)[row * (LOW / 32) + 8 + (sub >> 2)] : 1.0f;
+        unit = FMT == Q8 ? (f32)((const f16*)a.s)[row * (LOW / 32) + 8 + (sub >> 2)] : 1.0f;
 #pragma unroll
         for (int t = 0; t < T; ++t) {
             const f32x4 v0 = *(const f32x4*)(a.lo + t * LOW + at), v1 = *(const f32x4*)(a.lo + t * LOW + at + 4);
             f32 d = 0;
 #pragma unroll
             for (int i = 0; i < 8; ++i) d += (FMT == Q8 ? (f32)(i32)(i8)(q8[i >> 2] >> ((i & 3) * 8)) : (f32)u8s[i]) * (i < 4 ? v0[i & 3] : v1[i & 3]);
-            more[t] = d * s8;
+            more[t] = d;
         }
     }
 #endif
@@ -445,7 +445,7 @@ template <int FMT, int T> DEV void mix(const MixArgs& a) {
     for (int t = 0; t < T; ++t) {
         if constexpr (FMT == Q8) acc[t] *= sc;
 #ifdef NEXT
-        acc[t] += more[t];
+        acc[t] = __builtin_fmaf(more[t], unit, acc[t]); // written out: of two products the compiler would choose which one to round, not always the same
 #endif
         const f32 v = sigmoid(lane_sum<8>(acc[t]) * a.scale) * xv[t];
         const f32 m = lane_sum<32>(sub == 0 ? v : 0.0f);

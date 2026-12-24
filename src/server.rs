@@ -65,7 +65,7 @@ pub struct Shared {
     https_host: Option<String>, // automatically discovered Tailscale Serve name
     hosts: Vec<String>, // names besides this PC's own that requests may carry
     api_key: Option<String>, // when set, every request must carry it as a bearer token
-
+    webui: std::path::PathBuf, // the single-page web UI served at /monitor
 }
 struct Job { begun: Vec<u32>, schemas: Vec<(String, J)>, ids: Vec<u32>, base: usize, start: prompt::Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, max: usize, sp: Sampling, rules: Option<Rules>, pictures: Vec<(usize, Arc<Picture>)>, to: Sender<Event>, cancel: Arc<AtomicBool> }
 enum Event { Piece(Piece), Done(Report), Failed(String) }
@@ -94,7 +94,7 @@ pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job> }
 impl Server {
     /// Takes the ports. Requests that come in while the model is loading wait for it.
     pub fn open(ports: &[u16], family: Family, name: String, hosts: Vec<String>, https_host: Option<String>, bind: &str) -> Result<Server, String> {
-        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), vram_bytes: AtomicUsize::new(0), parked_n: AtomicUsize::new(0), parked_bytes: AtomicU64::new(0), park_budget: AtomicUsize::new(0), reqs: Mutex::default(), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), watch: std::sync::Arc::new(crate::run::Watch::default()), tune: Mutex::new([0.35, 160.0, 0.0, 3.0, 7.0]), settings: Mutex::new("[]".into()), cmdline: Mutex::new("".into()), started: AtomicU64::new(0), pcie_us: AtomicU64::new(0), pcie_bytes: AtomicU64::new(0), pcie_mb_s: AtomicU64::new(0), req_total: AtomicUsize::new(0), req_started: AtomicU64::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind(family)), name, album: Album::default(), words: OnceLock::new(), hosts, https_host, api_key: std::env::var("PYROCLAST_API_KEY").ok().filter(|k| !k.is_empty()) });
+        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), vram_bytes: AtomicUsize::new(0), parked_n: AtomicUsize::new(0), parked_bytes: AtomicU64::new(0), park_budget: AtomicUsize::new(0), reqs: Mutex::default(), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), watch: std::sync::Arc::new(crate::run::Watch::default()), tune: Mutex::new([0.35, 160.0, 0.0, 3.0, 7.0]), settings: Mutex::new("[]".into()), cmdline: Mutex::new("".into()), started: AtomicU64::new(0), pcie_us: AtomicU64::new(0), pcie_bytes: AtomicU64::new(0), pcie_mb_s: AtomicU64::new(0), req_total: AtomicUsize::new(0), req_started: AtomicU64::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind(family)), name, album: Album::default(), words: OnceLock::new(), hosts, https_host, api_key: std::env::var("PYROCLAST_API_KEY").ok().filter(|k| !k.is_empty()), webui: std::env::var("PYROCLAST_WEBUI").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("monitor.html"))).unwrap_or_else(|| std::path::PathBuf::from("monitor.html"))) });
         let (tx, jobs) = channel();
         // By default this PC only: nothing is reachable from the network. --bind lifts that, and there is no password.
         let ip: std::net::IpAddr = bind.parse().map_err(|e| format!("bind {bind}: {e}"))?;
@@ -349,8 +349,20 @@ fn reply(s: &mut TcpStream, q: Option<&Request>, code: u16, body: &str) -> std::
     let keep = q.is_some_and(|q| q.keep);
     s.write_all(format!("HTTP/1.1 {code} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Connection: {}\r\n\r\n{body}", reason(code), body.len(), cors(q), if keep { "keep-alive" } else { "close" }).as_bytes())
 }
-
-
+/// An HTML reply, for the web UI. Served without the API key: the page itself carries no
+/// data, and every call it makes still goes through the key check.
+fn reply_html(s: &mut TcpStream, q: Option<&Request>, code: u16, body: &str) -> std::io::Result<()> {
+    let keep = q.is_some_and(|q| q.keep);
+    s.write_all(format!("HTTP/1.1 {code} {}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\n{}Connection: {}\r\n\r\n{body}", reason(code), body.len(), cors(q), if keep { "keep-alive" } else { "close" }).as_bytes())
+}
+/// A reply with raw bytes and a content type, for the web UI's assets (fonts, icons).
+fn reply_bytes(s: &mut TcpStream, q: Option<&Request>, code: u16, mime: &str, body: &[u8]) -> std::io::Result<()> {
+    let keep = q.is_some_and(|q| q.keep);
+    let head = format!("HTTP/1.1 {code} {}\r\nContent-Type: {mime}\r\nCache-Control: no-store\r\nContent-Length: {}\r\n{}Connection: {}\r\n\r\n",
+        reason(code), body.len(), cors(q), if keep { "keep-alive" } else { "close" });
+    s.write_all(head.as_bytes())?;
+    s.write_all(body)
+}
 /// GPU and host numbers for the web UI's monitor tab: rocm-smi for the card, /proc for the
 /// host. CPU and disk rates are differences between two samples, so the last one is kept.
 ///
@@ -514,7 +526,11 @@ fn hardware_json(sh: &Shared) -> String {
     *CACHE.lock().unwrap() = Some((now, body.clone()));
     body
 }
-
+/// A redirect, for the root of the address that reaches the engine.
+fn reply_redirect(s: &mut TcpStream, q: Option<&Request>, code: u16, to: &str) -> std::io::Result<()> {
+    let keep = q.is_some_and(|q| q.keep);
+    s.write_all(format!("HTTP/1.1 {code} {}\r\nLocation: {to}\r\nContent-Length: 0\r\n{}Connection: {}\r\n\r\n", reason(code), cors(q), if keep { "keep-alive" } else { "close" }).as_bytes())
+}
 fn fail(kind: &str, msg: &str) -> String { format!("{{\"error\":{{\"message\":{},\"type\":{},\"code\":null,\"param\":null}}}}", q(msg), q(kind)) }
 
 /// Has the other side closed the connection?
@@ -533,13 +549,43 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
     let mut r = BufReader::new(s.try_clone()?);
     loop {
         let rq = match read_request(&mut r)? { Ok(q) => q, Err((code, why)) => return reply(&mut s, None, code, &fail("invalid_request_error", why)) };
-
-
+        // The web UI: a static page, no key of its own, before any of the checks below.
+        if rq.method == "GET" && (rq.path == "/monitor" || rq.path == "/monitor/" || rq.path == "/monitor/index.html") {
+            return match std::fs::read_to_string(&sh.webui) {
+                Ok(html) => reply_html(&mut s, Some(&rq), 200, &html),
+                Err(e) => reply(&mut s, Some(&rq), 500, &fail("server_error", &format!("web UI: {e}"))),
+            };
+        }
+        // The web UI's assets: stylesheets and fonts, no key of their own, like the page itself.
+        if rq.method == "GET" && (rq.path.starts_with("/web/") || rq.path.starts_with("/fonts/")) {
+            let name = rq.path.rsplit('/').next().unwrap_or("");
+            let plain = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_');
+            if plain {
+                let dir = sh.webui.parent().unwrap_or(std::path::Path::new(".")).join("web");
+                let file = if rq.path.starts_with("/fonts/") { dir.join("fonts").join(name) } else { dir.join(name) };
+                let mime = match file.extension().and_then(|e| e.to_str()).unwrap_or("") {
+                    "css" => "text/css; charset=utf-8",
+                    "js" => "text/javascript; charset=utf-8",
+                    "json" => "application/json",
+                    "svg" => "image/svg+xml",
+                    "png" => "image/png",
+                    "ico" => "image/x-icon",
+                    "woff2" => "font/woff2",
+                    "woff" => "font/woff",
+                    "html" => "text/html; charset=utf-8",
+                    _ => "application/octet-stream",
+                };
+                return match std::fs::read(&file) {
+                    Ok(b) => reply_bytes(&mut s, Some(&rq), 200, mime, &b),
+                    Err(_) => reply(&mut s, Some(&rq), 404, &fail("not_found", "no such asset")),
+                };
+            }
+        }
         if let Err(why) = welcome(&rq.host, rq.origin.as_deref(), &sh.hosts, sh.https_host.as_deref()) { return reply(&mut s, None, 403, &fail("forbidden", &why)); }
-
-
+        // the page and the root that leads to it carry no data; the page asks for the key
+        let open_path = rq.path == "/" || rq.path.starts_with("/monitor") || rq.path.starts_with("/web/");
         if let Some(k) = sh.api_key.as_deref() {
-            if !bearer_ok(&rq, k) { return reply(&mut s, Some(&rq), 401, &fail("invalid_request_error", "Invalid API key")); }
+            if !open_path && !bearer_ok(&rq, k) { return reply(&mut s, Some(&rq), 401, &fail("invalid_request_error", "Invalid API key")); }
         }
         let path = rq.path.strip_prefix("/v1").unwrap_or(&rq.path);
         match (rq.method.as_str(), path) {
@@ -627,7 +673,7 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
                 let body = format!(r#"{{"applied":[{},{},{},{},{}],"note":"takes effect on the next request"}}"#, t[0], t[1], t[2], t[3], t[4]);
                 reply(&mut s, Some(&rq), 200, &body)?
             }
-
+            ("GET", "/") => reply_redirect(&mut s, Some(&rq), 302, "/monitor")?,
             ("GET", "/props") => {
                 let ctx = sh.ready.get().map_or(0, |x| x.1);
                 reply(&mut s, Some(&rq), 200, &format!("{{\"model_path\":\"{}\",\"total_slots\":1,\"default_generation_settings\":{{\"n_ctx\":{ctx}}},\"modalities\":{{\"vision\":{},\"audio\":false}}}}", model(sh).0, sh.sees.load(SeqCst)))?

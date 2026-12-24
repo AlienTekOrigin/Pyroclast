@@ -1,0 +1,50 @@
+Pyroclast
+=========
+
+The web interface (web/) was built on the web interface of Strata
+(https://github.com/Niko1221/Strata), which is MIT licensed:
+
+    MIT License
+
+    Copyright (c) 2026 Niko1221 and the Strata contributors
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy of this
+    software and associated documentation files (the "Software"), to deal in the Software
+    without restriction, including without limitation the rights to use, copy, modify, merge,
+    publish, distribute, sublicense, and/or sell copies of the Software, and to permit
+    persons to whom the Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all copies or
+    substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+    INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+    PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+    LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+    TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+    OTHER DEALINGS IN THE SOFTWARE.
+
+Files taken from Strata (serve/web/ of the Strata repository), and changed afterwards:
+
+    web/app.css         the layout of the pages
+    web/components.css  the components: cards, tables, badges, buttons
+    web/tokens.css      the colours, the type, the radii
+    web/sprite.svg      the icons
+    web/favicon.svg     the tab icon
+    web/fonts/          Outfit, see below
+
+They are covered by the MIT license above. The rest of Pyroclast is under the license in
+LICENSE (noncommercial, AlienTekOrigin).
+
+The typeface
+------------
+
+web/fonts/ holds Outfit, which is licensed under the SIL Open Font License 1.1. Its text is
+in web/fonts/OFL.txt and travels with the font files.
+
+A note on the tokens
+--------------------
+
+web/tokens.css says its values are derived from the Gainsty design system. The license of
+Gainsty itself was not checked here. The values in it are colour, size and radius numbers;
+if Pyroclast is ever published, that license is worth reading before it is.

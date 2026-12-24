@@ -50,7 +50,7 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B or Muse Glimm
   pyroclast probe                                                    hardware checks, no model needed
   pyroclast --version                                                which version this is
 
-Common: --model nemochonk|qwen4|muse|DIR  --ple FILE (Qwen4: n-gram table from a separate GGUF)  --ctx 524288  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16 (8-bit Qwen4: 32)  --guess 3 (tokens guessed per pass, 0 = off)  --draft DIR|off (draft head or draft model)
+Common: --model nemochonk|qwen4|muse|DIR  --ple FILE (Qwen4: n-gram table from a separate GGUF)  --ctx N (longest chat in tokens; without it what the model was made for, if it fits)  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16 (8-bit Qwen4: 32)  --guess 3 (tokens guessed per pass, 0 = off)  --draft DIR|off (draft head or draft model)
         --gpu N (which graphics card, if there are several)  --card GIB (use no more VRAM than a card of this size has)  --ram GIB (use no more RAM than this)
         --ssd auto|on|off (whether the rarest experts may stay on the SSD: if they fit nowhere else, for a longer context too, or never)
         --table auto|ram|disk (Qwen4: whether its word table for the layers lies in RAM or stays on the SSD)
@@ -149,6 +149,7 @@ fn validate_prefill_cost() {
 macro_rules! here { ($f:ident($($x:expr),*)) => { if NEXT_TESTS.load(std::sync::atomic::Ordering::Relaxed) { flash::engine::$f($($x),*) } else { qwen4::engine::$f($($x),*) } } }
 static NEXT_TESTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const DECENT: usize = 65536; // tokens of context
+const LONGEST: usize = 1 << 20; // the longest any of the models was made for; each stops at its own limit
 /// Bytes of RAM Pyroclast leaves alone: for Windows and the picture reader.
 fn ram_left(a: &Args) -> usize { ((if eyes_file(a).is_some() { 1.9 } else { 1.0 }) * (1u64 << 30) as f64) as usize }
 
@@ -169,7 +170,7 @@ fn table_on_disk(a: &Args, g: &gguf::Gguf, draft: bool, vram: usize) -> Result<O
     if want == "ram" || want == "auto" && free.is_none_or(|n| n >= needs) { return Ok(None); }
     // about what is left on the card for the context if the experts that RAM cannot hold live there: 2 GiB are buffers
     let left = vram.saturating_sub(weights + (2 << 30) + (needs - free.unwrap_or(needs).min(needs)).next_multiple_of(one));
-    if want == "auto" && context_in(left, a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?)? >= DECENT.min(a.num("ctx", 524288)?) {
+    if want == "auto" && context_in(left, a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?)? >= DECENT.min(a.num("ctx", LONGEST)?) {
         eprintln!("  RAM is short: with --table disk the word table for the layers ({:.1} GiB) would stay on the SSD, for a longer context", table as f64 / gib);
         return Ok(None);
     }
@@ -257,7 +258,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     if !kv_spill_gib.is_finite() || kv_spill_gib < 0.0 { return Err("--kv-spill must be non-negative and finite".into()); }
     let ssd = match a.str("ssd").unwrap_or("auto") { "auto" => None, "on" => Some(true), "off" => Some(false), x => return Err(format!("--ssd {x}: it is auto, on or off")) };
     let opt = Options { ssd, ram, cpu_pace, prefill_cpu_cost, prefill_cpu_cost_1k,
-        chunk: a.num("chunk", 16384usize)?.clamp(256, 16384).next_multiple_of(128), reserve, card: (card * (1u64 << 30) as f64) as usize, threads: a.num("threads", if cpu::cores().is_empty() { 16 } else { cpu::cores().len() })?.clamp(1, 16), ctx: a.num("ctx", 524288)?,
+        chunk: a.num("chunk", 16384usize)?.clamp(256, 16384).next_multiple_of(128), reserve, card: (card * (1u64 << 30) as f64) as usize, threads: a.num("threads", if cpu::cores().is_empty() { 16 } else { cpu::cores().len() })?.clamp(1, 16), ctx: a.num("ctx", LONGEST)?, ctx_asked: a.str("ctx").is_some() || deepseek /* its context is small: a million tokens cost 0.5% of the places for experts */,
         swaps: a.num("swaps", busy)?, belt: a.str("belt").map(|_| a.num("belt", 1)).transpose()?, guess: a.num("guess", if deepseek { deepseek::args::GT } else { 3 })?, copy: a.num("copy", if tk.family == tok::Family::Muse { 15 } else { 7 })?, bar: a.num("bar", if deepseek || matches!(m, Loaded::F(_)) { 0.45 } else { 0.35 })?, memory: a.num("memory", 160.0)?, checkpoints: a.num("checkpoints", 16)?, park: (a.num("park", 8.0f64)? * (1u64 << 30) as f64) as usize, kv: a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?, profile: Some(g.dir.join(if qwen { "qwen4.eprof" } else if deepseek { "deepseek.eprof" } else { "nemochonk.eprof" })),
         kv_spill: (kv_spill_gib * (1u64 << 30) as f64) as usize, kv_window: a.num("kv-window", 0usize)?,
     };
@@ -595,7 +596,8 @@ fn served_name(a: &Args) -> Result<String, String> {
     let file = |p: &std::path::Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mut names: Vec<String> = if m.is_dir() { std::fs::read_dir(&m).map_err(|e| format!("{}: {e}", m.display()))?.filter_map(|e| e.ok()).map(|e| file(&e.path())).filter(|n| n.ends_with(".gguf") && !gguf::is_companion(n)).collect() } else { vec![file(&m)] };
     names.sort();
-    let n = names.first().map_or("model", |n| n.trim_end_matches(".gguf"));
+    // the first part of a model comes before anything that lies beside it, such as its word table
+    let n = names.iter().find(|n| n.contains("-00001-of-")).or(names.first()).map_or("model", |n| n.trim_end_matches(".gguf"));
     Ok(n.split_once("-00001-of-").map_or(n, |x| x.0).to_string())
 }
 
@@ -647,7 +649,7 @@ fn serve(a: &Args) -> Result<(), String> {
     std::panic::set_hook(Box::new(move |i| { old(i); if !std::thread::current().name().is_some_and(|n| n.starts_with("http")) { std::process::exit(3); } }));
     let (e, tk) = load(a)?;
     println!("listening on http://127.0.0.1:{}/v1", ports[0]);
-    let eyes = eyes_file(a).filter(|f| match picture::usable(f, picture::Kind::for_model(tk.family)) { Ok(()) => true, Err(x) => { eprintln!("  no pictures: {x}"); false } });
+    let eyes = eyes_file(a).filter(|f| match picture::usable(f, picture::Kind::for_model(tk.family), e.width()) { Ok(()) => true, Err(x) => { eprintln!("  no pictures: {x}"); false } });
     s.run(e, tk, eyes);
     Ok(())
 }

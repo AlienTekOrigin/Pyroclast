@@ -32,7 +32,8 @@ impl Kv {
 /// `ssd`: whether the rarest experts may stay on the SSD: only if there is no other way (None), rather than a short context, or never.
 /// `cpu_pace`: how much longer than on the PC of the estimates (`COST`) the processor takes to read an expert, and to calculate with it;
 /// None: the engine measures it.
-pub struct Options { pub ssd: Option<bool>, pub cpu_pace: Option<(f64, f64)>, pub prefill_cpu_cost: f64, pub prefill_cpu_cost_1k: Option<f64>, pub ram: Option<usize>, pub chunk: usize, pub reserve: f64, pub card: usize, pub threads: usize, pub ctx: usize, pub swaps: usize, pub belt: Option<usize>, pub checkpoints: usize, pub park: usize, pub kv: Kv, pub guess: usize, pub copy: usize, pub bar: f32, pub memory: f32, pub profile: Option<std::path::PathBuf>, pub kv_spill: usize, pub kv_window: usize }
+pub struct Options { pub ssd: Option<bool>, pub cpu_pace: Option<(f64, f64)>, pub prefill_cpu_cost: f64, pub prefill_cpu_cost_1k: Option<f64>, pub ram: Option<usize>, pub chunk: usize, pub reserve: f64, pub card: usize, pub threads: usize, pub ctx: usize, /// whether --ctx was given
+    pub ctx_asked: bool, pub swaps: usize, pub belt: Option<usize>, pub checkpoints: usize, pub park: usize, pub kv: Kv, pub guess: usize, pub copy: usize, pub bar: f32, pub memory: f32, pub profile: Option<std::path::PathBuf>, pub kv_spill: usize, pub kv_window: usize }
 
 /// With short chunks, CPU computation can overlap transfers of missing experts.
 /// Scale the estimate by the number of new tokens, capped at the fixed cost.
@@ -67,6 +68,8 @@ pub trait Engine: Send {
     fn split_at(&mut self, pos: usize);
     /// The next prompt's last `n` tokens will be missing when the chat goes on: `prepare` keeps its checkpoint before them.
     fn passing(&mut self, _n: usize) {}
+    /// Values per token between the layers: what a picture reader has to put out.
+    fn width(&self) -> usize;
     fn open_eyes(&mut self, file: Option<&Path>, pictures: &[(usize, Arc<Picture>)]) -> Result<(), String>;
     fn set_pictures(&mut self, p: Vec<(usize, Arc<Picture>)>);
     fn set_cancel(&mut self, c: Arc<AtomicBool>);

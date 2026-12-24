@@ -360,8 +360,10 @@ fn plan(b: &J, tk: &Arc<Tokenizer>, ctx: usize, sh: &Shared) -> Result<Plan, (&'
         Some(schema) if p.start == prompt::Start::Text => {
             if b.get("messages").and_then(|m| m.arr().last()).is_some_and(|m| m.get("role").and_then(|r| r.str()) == Some("assistant")) { return Err(bad("response_format cannot be combined with an answer that is already begun".into())); }
             let words = sh.words.get_or_init(|| Arc::new(Words::new(tk.clone()))).clone();
-            let r = Rules::new(schema.as_ref(), words, !p.ids.ends_with(&[tk.c.think, tk.c.think_end]), !p.tools.is_empty()).map_err(|e| bad(format!("response_format: {e}")))?;
-            Some(if p.ids.last() == Some(&tk.c.think) { r.thinking() } else { r })
+            // some models have line breaks after these marks, so what the chat code has begun counts as well
+            let (thought, over) = (p.begun.contains(&tk.c.think), p.begun.contains(&tk.c.think_end));
+            let r = Rules::new(schema.as_ref(), words, !over && !p.ids.ends_with(&[tk.c.think, tk.c.think_end]), !p.tools.is_empty()).map_err(|e| bad(format!("response_format: {e}")))?;
+            Some(if thought && !over || p.ids.last() == Some(&tk.c.think) { r.thinking() } else { r })
         }
         _ => None,
     };

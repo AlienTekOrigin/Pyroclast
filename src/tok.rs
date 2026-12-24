@@ -136,9 +136,9 @@ impl Tokenizer {
         let ch: Vec<(usize, char)> = text.char_indices().collect();
         let cs: Vec<(char, u8)> = ch.iter().map(|&(_, c)| (c, self.cls(c))).collect();
         let mut out = Vec::with_capacity(text.len() / 3);
-        let mut i = 0;
+        let (mut i, mut part) = (0, 0);
         while i < cs.len() {
-            let j = match self.family { Family::Qwen => split_qwen(&cs, i), Family::DeepSeek => split_deepseek(&cs, i), f => split(&cs, i, f == Family::Muse) };
+            let j = match self.family { Family::Qwen => split_qwen(&cs, i), Family::DeepSeek => split_deepseek(&cs, i, &mut part), f => split(&cs, i, f == Family::Muse) };
             let end = if j < ch.len() { ch[j].0 } else { text.len() };
             self.bpe(&text.as_bytes()[ch[i].0..end], &mut out);
             i = j;
@@ -248,12 +248,14 @@ fn sign(c: char) -> bool { if c.is_ascii() { c.is_ascii_punctuation() } else { l
 /// End of the piece starting at `i`, DeepSeek's way: first \p{N}{1,3} is cut out, then runs of Chinese characters and kana, and what lies
 /// between them is cut by itself:
 /// [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+ | [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+ | ?[\p{P}\p{S}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
-fn split_deepseek(s: &[(char, u8)], i: usize) -> usize {
+/// `part`: where the part between such characters ends that the last piece came from; looked for once per part, not once per piece.
+fn split_deepseek(s: &[(char, u8)], i: usize, part: &mut usize) -> usize {
     let far = |k: usize| matches!(s[k].0, '\u{4E00}'..='\u{9FA5}' | '\u{3040}'..='\u{30FF}');
     let run = |mut k: usize, n: usize, f: &dyn Fn(usize) -> bool| { while k < n && f(k) { k += 1; } k };
     if s[i].1 == 5 { return run(i, s.len().min(i + 3), &|k| s[k].1 == 5); }
     if far(i) { return run(i, s.len(), &far); }
-    let n = run(i, s.len(), &|k| s[k].1 != 5 && !far(k));
+    if *part <= i { *part = run(i, s.len(), &|k| s[k].1 != 5 && !far(k)); }
+    let n = *part;
     let letter = |k: usize| matches!(s[k].1, 1..=4); // L and M
     let nl = |k: usize| matches!(s[k].0, '\r' | '\n');
     let ws = |k: usize| s[k].0.is_whitespace();
@@ -276,7 +278,7 @@ fn split_deepseek(s: &[(char, u8)], i: usize) -> usize {
 mod tests {
     use super::*;
     #[test] fn deepseek_pieces() {
-        let cut = |t: &str| { let s: Vec<(char, u8)> = t.chars().map(|c| (c, class(c))).collect(); let (mut i, mut out) = (0, vec![]); while i < s.len() { let j = split_deepseek(&s, i); out.push(s[i..j].iter().map(|x| x.0).collect::<String>()); i = j; } out };
+        let cut = |t: &str| { let s: Vec<(char, u8)> = t.chars().map(|c| (c, class(c))).collect(); let (mut i, mut part, mut out) = (0, 0, vec![]); while i < s.len() { let j = split_deepseek(&s, i, &mut part); assert_eq!(j, split_deepseek(&s, i, &mut 0)); out.push(s[i..j].iter().map(|x| x.0).collect::<String>()); i = j; } out };
         assert_eq!(cut("Hello world, it's 12345 x"), ["Hello", " world", ",", " it", "'s", " ", "123", "45", " x"]);
         assert_eq!(cut("a.b (foo) \"bar\"!\n\nnext"), ["a", ".b", " (", "foo", ")", " \"", "bar", "\"!\n\n", "next"]);
         assert_eq!(cut("  two   three  \n \n    x"), [" ", " two", "  ", " three", "  \n \n", "   ", " x"]);
@@ -286,5 +288,11 @@ mod tests {
         assert_eq!(cut("\u{1}\u{2}?"), ["\u{1}\u{2}", "?"]);
         assert_eq!(cut("\u{1}\u{2}ab"), ["\u{1}", "\u{2}ab"]);
         assert_eq!(cut("€5 – ok"), ["€", "5", " –", " ok"]);
+        let t = std::time::Instant::now(); // a long text without digits, once cut in quadratic time
+        let s: Vec<(char, u8)> = "word ".repeat(200_000).chars().map(|c| (c, class(c))).collect();
+        let (mut i, mut part, mut k) = (0, 0, 0);
+        while i < s.len() { i = split_deepseek(&s, i, &mut part); k += 1; }
+        assert_eq!(k, 200_001);
+        assert!(t.elapsed().as_secs() < 5);
     }
 }

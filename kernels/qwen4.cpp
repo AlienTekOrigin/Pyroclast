@@ -733,13 +733,13 @@ KERNEL WG(PLE_W / 4) void d_ple_here(PleRowArgs a) { ple_row<f32, true>(a); }
 KERNEL WG(PLE_W / 4) void p_ple_here(PleRowArgs a) { ple_row<f16, true>(a); }
 
 struct PleArgs { f32* st; const void* kv; const f32* nk; const f32* nq; const f32* nc; const f32* conv; f32* n; const f32* from; f32* to; i32 T, off; f32 eps; };
-DEV f32 group_sum(f32 v, f32* sums) {                      // over a group of GH
+template <int WAVES = GW> DEV f32 group_sum(f32 v, f32* sums) { // over a group of GH, or of so many waves
     v = lane_sum<32>(v);
     if ((tid() & 31) == 0) sums[tid() >> 5] = v;
     barrier();
     v = 0;
 #pragma unroll
-    for (int i = 0; i < GW; ++i) v += sums[i];
+    for (int i = 0; i < WAVES; ++i) v += sums[i];
     barrier();
     return v;
 }
@@ -1897,7 +1897,7 @@ DEV void turn(const f32* rot, u32 pos, int i, f32& c, f32& s) {
 // Normalizes the vector whose elements the first N threads hold, weights it, and turns its first 64 elements by the position.
 template <int N> DEV f32 ready(f32 v, const f32* norm, const f32* rot, u32x2 pos, f32 eps, f32* sums, f32* first) {
     const int l = tid();
-    const f32 r = rsqrt(group_sum(l < N ? v * v : 0.0f, sums) / (f32)N + eps);
+    const f32 r = rsqrt(group_sum<8>(l < N ? v * v : 0.0f, sums) / (f32)N + eps);
     v = l < N ? v * r * norm[l] : 0.0f;
     if (l < 64) first[l] = v;
     barrier();

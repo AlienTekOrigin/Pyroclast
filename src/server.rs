@@ -121,7 +121,7 @@ impl Server {
             let read_ms = t.elapsed().as_secs_f64() * 1000.0;
             if job.cancel.load(SeqCst) { println!("{} request cancelled while reading ({} tokens)", clock(), job.ids.len()); continue; }
             let mut a = match tk.family {
-                Family::Qwen => Answer::qwen(&job.start, job.stops, job.one_call, job.tools, job.schemas, job.ids.last() == Some(&tk.c.think)),
+                Family::Qwen => Answer::qwen(&job.start, job.stops, job.one_call, job.tools, job.schemas, job.begun.contains(&tk.c.think) && !job.begun.contains(&tk.c.think_end)),
                 Family::Muse => Answer::muse(&job.start, job.stops, job.one_call, job.tools, job.schemas, crate::muse::chat::within(&job.ids)),
                 Family::DeepSeek => Answer::deepseek(&job.start, job.stops, job.one_call, job.tools, job.schemas, job.ids.last() == Some(&tk.c.think)),
                 Family::Tekken => Answer::new(&job.start, job.stops, job.one_call, job.tools),

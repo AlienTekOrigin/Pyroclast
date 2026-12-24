@@ -70,7 +70,8 @@ pub mod deepseek {
     pub const IMG: u32 = 129264;
 }
 
-pub struct Tokenizer { pub family: Family, pub c: Control, bytes: Vec<Vec<u8>>, rank: HashMap<Vec<u8>, u32>, base: u32, usual: std::ops::Range<u32>, ascii: [u8; 128] }
+pub struct Tokenizer { pub family: Family, /// Qwen3.8-Flash-Next: Qwen4's tokens, but prompts laid out in another way
+    pub next: bool, pub c: Control, bytes: Vec<Vec<u8>>, rank: HashMap<Vec<u8>, u32>, base: u32, usual: std::ops::Range<u32>, ascii: [u8; 128] }
 
 fn class(c: char) -> u8 { RUNS[RUNS.partition_point(|r| r.0 <= c as u32) - 1].1 }
 
@@ -120,7 +121,7 @@ impl Tokenizer {
         }
         let mut ascii = [0; 128];
         for (i, a) in ascii.iter_mut().enumerate() { *a = class(i as u8 as char); }
-        Ok(Tokenizer { family, c, bytes, rank, base, usual, ascii })
+        Ok(Tokenizer { family, next: crate::is_next(g), c, bytes, rank, base, usual, ascii })
     }
     pub fn bytes(&self, id: u32) -> &[u8] { self.bytes.get(id as usize).map_or(&[], |b| b) }
     pub fn is_special(&self, id: u32) -> bool { !self.usual.contains(&id) }

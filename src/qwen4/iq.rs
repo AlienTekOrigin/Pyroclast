@@ -12,7 +12,8 @@
 //   2 bytes per block: s of the first and of the second 16 weights, 4 bits each; then, with groups of 4, the ninth bits of the indices
 //   4 bytes per 256 weights of a row, row by row: an f32, the block's f16 times what its format multiplies every weight by
 // A weight is its entry's byte * (2s + 1) * that f32: as in the file, exact in f32.
-use super::experts::{glu, pair_row, H, M, PIECES};
+use super::experts::{self, glu, pair_row, H, M, PIECES, W2, S2};
+use super::sizes::NEXT;
 use super::grids::{self, M_AT, S_AT, X3_AT, XS_AT};
 use super::{avx2, avx512};
 use crate::cpu::wide;
@@ -35,9 +36,9 @@ pub const fn size(n: usize) -> usize { unit_at(n) + n / 64 }
 pub const N1: usize = 2 * M * H;
 pub const N2: usize = H * M;
 /// One expert, the same bytes in RAM and in VRAM: gate and up in one matrix of 1024 rows (32 of gate, 32 of up, and so on), then down.
-/// Every kind takes the same room: 3.625 bits per weight.
+/// Flash-Next (NEXT) keeps the down matrix as Q8_0 (W2 + S2 bytes); Qwen4 keeps every kind in i-quants.
 pub const DOWN_AT: usize = size(N1);
-pub const SLOT: usize = DOWN_AT + size(N2);
+pub const SLOT: usize = if NEXT { DOWN_AT + W2 + S2 } else { DOWN_AT + size(N2) };
 /// Microseconds a thread pool needs for one expert from RAM, and for one token of one expert. Measured with the test `speed` on a
 /// Ryzen 9 7950X3D (16 threads, AVX-512), between experts in groups of 8 weights (27 and 3.5) and in groups of 4 (40 and 3.5).
 pub const COST: (f64, f64) = (40.0, 3.5);
@@ -224,26 +225,27 @@ pub fn down(e: *const u8, kind: usize) -> Matrix { Matrix { m: unsafe { e.add(DO
 pub unsafe fn layer1(e: *const u8, kind: usize, x: *const f32, r0: usize, r1: usize, mid: *mut f32) {
     let (mut g, mut u) = ([0f32; 32], [0f32; 32]);
     for b in (r0..r1).step_by(32) {
-        rows32::<64>(up(e, kind), pair_row(0, b), x, &mut g);
-        rows32::<64>(up(e, kind), pair_row(1, b), x, &mut u);
+        rows32::<{ H / 32 }>(up(e, kind), pair_row(0, b), x, &mut g);
+        rows32::<{ H / 32 }>(up(e, kind), pair_row(1, b), x, &mut u);
         glu(g.as_ptr(), u.as_ptr(), mid.add(b), 32);
     }
 }
 /// Piece `q` of the second layer.
 pub unsafe fn layer2(e: *const u8, kind: usize, mid: *const f32, q: usize, out: *mut f32) {
-    for b in (q * H / PIECES..(q + 1) * H / PIECES).step_by(32) { rows32::<16>(down(e, kind), b, mid, &mut *(out.add(b) as *mut [f32; 32])); }
+    if NEXT { return experts::layer2_at(unsafe { e.add(DOWN_AT) }, mid, q, out); }
+    for b in (q * H / PIECES..(q + 1) * H / PIECES).step_by(32) { rows32::<{ M / 32 }>(down(e, kind), b, mid, &mut *(out.add(b) as *mut [f32; 32])); }
 }
 /// One whole expert for up to 32 tokens. `x[t]` and `out[t]` are 2048 floats each.
 pub unsafe fn expert(e: *const u8, kind: usize, x: &[*const f32], out: &[*mut f32], tmp: &mut Vec<f32>) {
     tmp.resize(x.len() * 3 * M, 0.0);
     let base = tmp.as_mut_ptr();
     let both: Vec<*mut f32> = (0..x.len()).map(|t| base.add(t * 3 * M)).collect(); // gate and up as they lie, then the product
-    gemm::<64>(up(e, kind), x, 2 * M, &both);
+    gemm::<{ H / 32 }>(up(e, kind), x, 2 * M, &both);
     let mid: Vec<*const f32> = both.iter().map(|&b| {
         for r in (0..M).step_by(32) { glu(b.add(pair_row(0, r)), b.add(pair_row(1, r)), b.add(2 * M + r), 32); }
         b.add(2 * M) as *const f32
     }).collect();
-    gemm::<16>(down(e, kind), &mid, H, out);
+    if NEXT { experts::down_expert(unsafe { e.add(DOWN_AT) }, &mid, out); } else { gemm::<{ M / 32 }>(down(e, kind), &mid, H, out); }
 }
 
 #[cfg(test)]
@@ -384,6 +386,7 @@ pub mod tests {
         assert!(all < 0.12, "{all}");
     }
     #[test] fn one_token_or_many() {
+        if NEXT { return; } // Flash-Next keeps the down matrix in Q8_0; the model check covers that path
         let mut seed = 1u32;
         let mut next = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed >> 8 };
         for (a, d) in [(IQ1_M, IQ2_XXS), (IQ2_XXS, IQ3_S), (IQ2_XS, IQ2_S), (IQ2_S, IQ3_XXS), (IQ3_XXS, IQ2_XS), (IQ3_S, IQ3_S)] {
@@ -405,6 +408,7 @@ pub mod tests {
         }
     }
     #[test] fn both_kinds_of_kernels_agree() {
+        if NEXT { return; }
         use crate::cpu::tests::same;
         if !is_x86_feature_detected!("avx512bw") || !is_x86_feature_detected!("avx512dq") || !is_x86_feature_detected!("avx512vl") { return; }
         let mut seed = 5u32;

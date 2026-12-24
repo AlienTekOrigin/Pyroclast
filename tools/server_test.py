@@ -35,7 +35,7 @@ T = [{"type": "function", "function": {"name": "get_weather", "description": "Cu
 h, h2 = get("/health"), get("/health", 8082)
 arch = h2["arch"]  # the test runs against every model
 check("health on both ports", h["status"] == "ok" and arch in ("nemochonk", "qwen4", "muse", "deepseek") and h["arch"] == arch and h["shim"] == arch + "-tools", f"{arch}, context {h['max_ctx']}, {h['vram_experts']} experts in VRAM")
-check("models", get("/v1/models")["data"][0]["id"].startswith({"nemochonk": "NemoChonk", "qwen4": ("Qwen4", "Qwen3.8"), "muse": "Muse", "deepseek": "DeepSeek"}[arch]) and get("/v1/models")["data"][0]["id"] == h["model"], h["model"])
+check("models", get("/v1/models")["data"][0]["id"].startswith({"nemochonk": "NemoChonk", "qwen4": ("Qwen4", "Qwen3.8", "Swift"), "muse": "Muse", "deepseek": "DeepSeek"}[arch]) and get("/v1/models")["data"][0]["id"] == h["model"], h["model"])
 
 # who may ask: programs on this PC, also through a proxy that passes on an address; no web pages
 def ask(path, headers):
@@ -63,7 +63,7 @@ check("tool calls", s["finish"] == "tool_calls" and [a.get("city") for a in args
 m += [{"role": "assistant", "content": s["text"], "reasoning_content": s["think"], "tool_calls": s["calls"]}] + [{"role": "tool", "tool_call_id": x["id"], "content": t} for x, t in zip(s["calls"], ["-3 C, snow", "24 C, sunny"])]
 s = stream({"messages": m, "tools": T, "temperature": 0})
 check("answer from the tool results", s["finish"] == "stop" and "3" in s["text"] and "24" in s["text"], s["text"][:110].replace("\n", " "))
-again = 25 if arch == "muse" else 5 if h["model"].startswith("Qwen3.8") else 0  # Flash-Next has more marks around a tool's result; Muse writes the end of an earlier answer differently into the chat, so a little more is read again
+again = 25 if arch == "muse" else 5 if h["model"].startswith(("Qwen3.8", "Swift")) else 0  # Flash-Next has more marks around a tool's result; Muse writes the end of an earlier answer differently into the chat, so a little more is read again
 unread = lambda s: s["usage"]["prompt_tokens"] - s["usage"]["prompt_tokens_details"]["cached_tokens"]
 check("earlier part of the chat reused", unread(s) < 40 + again, f"read {unread(s)} of {s['usage']['prompt_tokens']} tokens")
 # opencode sends tool arguments back without the spaces the model wrote

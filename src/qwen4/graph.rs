@@ -1698,7 +1698,7 @@ impl Engine {
         self.main.launch(first, (XG.0, n), th, &x);
         self.main.launch(second, (XG.1, n), th, &x);
     }
-    fn expert_args(&self, layer: usize, b: &Batch) -> ExpertA { let sc = &self.sc; ExpertA { groups: sc.groups + (b.g0 * 16) as Ptr, tasks: sc.tasks + (b.t0 * 4) as Ptr, lat: sc.lat, inter: sc.inter, part: sc.part, kind: if NEXT { super::kq::Sort::Next.number(self.m.kinds[layer] as usize) } else { self.m.kinds[layer] as i32 } } }
+    fn expert_args(&self, layer: usize, b: &Batch) -> ExpertA { let sc = &self.sc; ExpertA { groups: sc.groups + (b.g0 * 16) as Ptr, tasks: sc.tasks + (b.t0 * 4) as Ptr, lat: sc.lat, inter: sc.inter, part: sc.part, kind: if NEXT { if self.m.iq { self.m.kinds[layer] as i32 } else { super::kq::Sort::Next.number(self.m.kinds[layer] as usize) } } else { self.m.kinds[layer] as i32 } } }
     /// The projections at the start of a linear attention and of an attention, for `n` tokens.
     /// How the experts of a prompt chunk run: tokens per group, threads per group, the two kernels.
     fn expert_shape(&self, _t: usize) -> (usize, u32, Kernel, Kernel) { (XT.0, XT.1, self.k.p_expert1, self.k.p_expert2) }

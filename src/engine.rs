@@ -1456,11 +1456,11 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                     let (ip, pp) = (inter.as_mut_ptr() as usize, part.as_mut_ptr() as usize);
                     let (per, pieces) = (maths::PARTS, maths::PIECES);
                     // Tokens that share an expert share one read of it from RAM: `of[u]` lists the entries of expert u.
-                    let mut of = [(0usize, [0usize; VT], 0usize); VT * KX];
+                    let mut of = [(0usize, [0usize; VT * KX], 0usize); VT * KX];
                     let mut nu = 0;
                     for e in 0..nc {
                         let u = (0..nu).find(|&u| of[u].0 == cold[e].0).unwrap_or(nu);
-                        if u == nu { of[u] = (cold[e].0, [0; VT], 0); nu += 1; }
+                        if u == nu { of[u] = (cold[e].0, [0; VT * KX], 0); nu += 1; }
                         let o = &mut of[u];
                         o.1[o.2] = e;
                         o.2 += 1;
@@ -1512,7 +1512,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                         }                        if j < nu * per {
                             let (u, q) = part_of(j, nu, per);
                             let o = &of[u];
-                            let (mut x, mut y) = ([std::ptr::null(); VT], [std::ptr::null_mut(); VT]);
+                            let (mut x, mut y) = ([std::ptr::null(); VT * KX], [std::ptr::null_mut(); VT * KX]);
                             for (i, &e) in o.1[..o.2].iter().enumerate() { (x[i], y[i]) = (lat[cold[e].2].as_ptr(), (ip as *mut f32).add(e * XM)); }
                             maths::first(m.weights(o.0), &x[..o.2], q * XM / per, (q + 1) * XM / per, &y[..o.2]);
                             did[u].0.fetch_add(1, Release);
@@ -1522,7 +1522,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                         let (u, q) = part_of(j, nu, pieces);
                         while did[u].0.load(Acquire) < per as u32 { std::hint::spin_loop(); }
                         let o = &of[u];
-                        let (mut x, mut y) = ([std::ptr::null(); VT], [std::ptr::null_mut(); VT]);
+                        let (mut x, mut y) = ([std::ptr::null(); VT * KX], [std::ptr::null_mut(); VT * KX]);
                         for (i, &e) in o.1[..o.2].iter().enumerate() { (x[i], y[i]) = ((ip as *const f32).add(e * XM), (pp as *mut f32).add(e * XO)); }
                         maths::second(m.weights(o.0), &x[..o.2], q, &y[..o.2]);
                     });

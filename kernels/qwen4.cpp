@@ -53,7 +53,11 @@ DEV int pair_row(int up, int r) { return (r >> 5) * 64 + up * 32 + (r & 31); }
 // gate and up, kind / 3 for down. The shared experts are 8 bits, their scales right behind the weights.
 DEV constexpr u32 iq_size(u32 n) { return n / 4 + n / 8 + n / 16 + n / 64; }
 #define IQ_DOWN iq_size(X1)
+#ifdef NEXT
+#define SLOT_BYTES (iq_size(X1) + X2 + X2S)
+#else
 #define SLOT_BYTES (iq_size(X1) + iq_size(X2))
+#endif
 static constexpr int SHARED = Q8;
 DEV const u8* shared_scales(const u8* w, i64 rows, i64 k) { return w + rows * k; }
 #elif defined(K4)
@@ -1489,11 +1493,15 @@ template <int T, class Args> DEV void ffn2(const Args& a) {
 #ifdef IQ
     WEIGHTS(p, + IQ_DOWN);
     const auto out = [&](auto sum) { if (l < 64) a.part[(i64)e * H + q * 64 + l] = sum(l); };
+#ifdef NEXT
+    tilev<XM, XM / 128>(p, p + X2, a.ey + e * XM, q * 64, out);
+#else
     switch (a.kind / 3) {
         case 0: tileq<0, XM, XM / 128, X2>(p, a.ey + e * XM, q * 64, out); break;
         case 1: tileq<1, XM, XM / 128, X2>(p, a.ey + e * XM, q * 64, out); break;
         default: tileq<2, XM, XM / 128, X2>(p, a.ey + e * XM, q * 64, out);
     }
+#endif
 #elif defined(NV4)
     WEIGHTS(nv, );
     const f32 fd = ((const f32*)(nv + NV_FACTORS))[2];
@@ -1738,11 +1746,15 @@ KERNEL WG(256) void p_expert2(ExpertArgs a) {
     Acc<4, 4> c;
     const auto x = [&](int t) { return a.inter + (i64)(g.off + t) * XM; };
 #ifdef IQ
+#ifdef NEXT
+    gemm<Q8T, 2, 4, 4, 4, 64>(m, g.expert + IQ_DOWN, g.expert + IQ_DOWN + X2, XM, r0, H, g.cnt, x, c);
+#else
     switch (a.kind / 3) {
         case 0: gemm<IQ8T, 2, 4, 4, 4, 64>(m, g.expert + IQ_DOWN, 0, XM, r0, H, g.cnt, x, c); break;
         case 1: gemm<IQ4T, 2, 4, 4, 4, 64>(m, g.expert + IQ_DOWN, 0, XM, r0, H, g.cnt, x, c); break;
         default: gemm<IQ4XT, 2, 4, 4, 4, 64>(m, g.expert + IQ_DOWN, 0, XM, r0, H, g.cnt, x, c);
     }
+#endif
     gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * H + r0 + r] = v; });
 #elif defined(NV4)
     gemm<NV4T, 2, 4, 4, 4, 64>(m, g.expert + NV_DOWN, 0, XM, r0, H, g.cnt, x, c);

@@ -8,10 +8,12 @@ pub mod chat;
 #[path = "../qwen4/eyes.rs"] pub mod eyes;
 #[path = "../qwen4/kq.rs"] pub mod kq;
 #[path = "../qwen4/maths.rs"] pub mod maths;
+#[path = "../qwen4/grids.rs"] mod grids;
+#[path = "../qwen4/iq.rs"] pub mod iq;
 #[path = "../qwen4/model.rs"] pub mod model;
 pub mod sizes;
 // formats that this model has no file in yet
-use crate::qwen4::{iq, kvq, nv};
+use crate::qwen4::{kvq, nv};
 pub mod engine {
     include!("../engine.rs");
     include!("../qwen4/graph.rs");

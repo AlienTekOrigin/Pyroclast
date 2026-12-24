@@ -40,10 +40,18 @@ pub const PARTS: usize = super::sizes::FIRST;
 pub const COST: (f64, f64) = (55.0, 2.6);
 /// What `time_cpu` finds on the same PC: microseconds per expert with 1 token and with 32. PYROCLAST_PACE=1 prints them.
 pub const TIMED: (f64, f64) = (43.3, 91.6);
+/// Piece `q` of the second layer, from a Q8_0 down matrix at `w` (weights, then W2 bytes of scales).
+pub unsafe fn layer2_at(w: *const u8, mid: *const f32, q: usize, out: *mut f32) {
+    for b in (q * H / PIECES..(q + 1) * H / PIECES).step_by(32) { rows32::<{ M / 32 }>(w, w.add(W2), b, mid, &mut *(out.add(b) as *mut [f32; 32])); }
+}
 /// Piece `q` of the second layer.
 pub unsafe fn layer2(e: *const u8, mid: *const f32, q: usize, out: *mut f32) {
     let w = e.add(W1 + S1);
-    for b in (q * H / PIECES..(q + 1) * H / PIECES).step_by(32) { rows32::<{ M / 32 }>(w, w.add(W2), b, mid, &mut *(out.add(b) as *mut [f32; 32])); }
+    layer2_at(w, mid, q, out);
+}
+/// The whole down matrix for up to 32 tokens, from a Q8_0 matrix at `w`.
+pub unsafe fn down_expert(w: *const u8, mid: &[*const f32], out: &[*mut f32]) {
+    gemm::<{ M / 32 }>(w, w.add(W2), mid, H, out);
 }
 
 /// One whole expert for up to 32 tokens. `x[t]` and `out[t]` are H floats each.

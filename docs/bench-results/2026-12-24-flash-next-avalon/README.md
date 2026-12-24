@@ -4,6 +4,8 @@ Made on 2026-12-24. PC: Radeon RX 7900 XTX (24 GB), Ryzen 9 9950X3D, 96 GB RAM, 
 [BetterBench](https://github.com/GGZ14/BetterBench) `--quick`: 5 passes for each of 8 tasks at temperature 0.7, 8 prompts for each of 4 lengths. One run per
 setup; expect a few percent of difference between runs, mostly in writing. The tables are on [the model's page](../../benchmarks/flash-next.md).
 
+Since then Pyroclast has become faster with this model: [version 0.5.8](../v0.5.8/README.md) writes 89.7 tokens per second. This page keeps the numbers of 0.5.7.
+
 | | Pyroclast | Avalon |
 | --- | --- | --- |
 | Version | 0.5.7 ([its run](../v0.5.7/README.md)) | [freriadoc/Avalon](https://github.com/freriadoc/Avalon), commit `2b4bf350f` of 24 December, unmodified, built with ROCm 10.2 |

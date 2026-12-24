@@ -570,9 +570,9 @@ fn tune(a: &Args) -> Result<(), String> {
             line += &format!(" {:6.1}", k as f64 / s);
         }
         let s = e.stats();
-        println!("{what} {v:>5}:{line}  | mean {:.1} tok/s | {:.2} tokens per pass, {:.0}% right, {:.1}% of experts in VRAM, per pass {:.1} cold, {:.1} read from RAM, {:.1} from the SSD, a pass takes {:.1} ms: CPU {:.2}, of that waiting for the SSD {:.2}", CHATS.len() as f64 / all, 1.0 + (s.right - start.right) as f64 / (s.passes - start.passes) as f64,
+        println!("{what} {v:>5}:{line}  | mean {:.1} tok/s | {:.2} tokens per pass, {:.0}% right, {:.1}% of experts in VRAM, per pass {:.1} swaps, {:.1} cold, {:.1} read from RAM, {:.1} from the SSD, a pass takes {:.1} ms: CPU {:.2}, of that waiting for the SSD {:.2}", CHATS.len() as f64 / all, 1.0 + (s.right - start.right) as f64 / (s.passes - start.passes) as f64,
             100.0 * (s.right - start.right) as f64 / (s.guesses - start.guesses).max(1) as f64, 100.0 * (1.0 - (s.cold - start.cold) as f64 / (s.lookups - start.lookups) as f64),
-            (s.cold - start.cold) as f64 / (s.passes - start.passes) as f64, (s.reads - start.reads) as f64 / (s.passes - start.passes) as f64, (s.ssd - start.ssd) as f64 / (s.passes - start.passes) as f64, spent * 1e3 / (s.passes - start.passes) as f64, (s.cpu_us - start.cpu_us) as f64 / 1e3 / (s.passes - start.passes) as f64, (s.ssd_us - start.ssd_us) as f64 / 1e3 / (s.passes - start.passes) as f64);
+            (s.swaps - start.swaps) as f64 / (s.passes - start.passes) as f64, (s.cold - start.cold) as f64 / (s.passes - start.passes) as f64, (s.reads - start.reads) as f64 / (s.passes - start.passes) as f64, (s.ssd - start.ssd) as f64 / (s.passes - start.passes) as f64, spent * 1e3 / (s.passes - start.passes) as f64, (s.cpu_us - start.cpu_us) as f64 / 1e3 / (s.passes - start.passes) as f64, (s.ssd_us - start.ssd_us) as f64 / 1e3 / (s.passes - start.passes) as f64);
     }
     println!("trust by position and confidence: {}", e.trust());
     experts_whole(&mut *e)

@@ -16,6 +16,7 @@ const MAIL: usize = 4096; // bytes per mail
 const LOGITS: usize = VOCAB; // floats per row of logits
 const IMG: u32 = crate::tok::IMG;
 const AHEAD_TOKENS: usize = usize::MAX; // no experts are fetched ahead: too many are missing per layer, it made nothing faster
+const SSD_CHUNK: usize = 8192; // the longest chunk of a prompt if some experts stay on the SSD
 const MAX_PARTS: usize = 12; // of the staging ring while a prompt is read
 const ABATCH: usize = 128; // prompt tokens per attention batch
 const SEEN: usize = 2048; // pairs the draft head attends to

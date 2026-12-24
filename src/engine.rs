@@ -37,7 +37,8 @@ const LOOSE: usize = 320; // the same besides those of `Cache::lone`, if there a
 /// With little RAM: contexts that should stay possible, each with the smallest chunks a prompt may be cut into for it.
 const WISHES: [(usize, usize); 3] = [(65536, 2 * SUB), (32768, SUB), (8192, SUB)];
 const HELD: f64 = 0.4; // share of the experts that VRAM and RAM must hold; the SSD has the rest
-const SAVES: usize = 16; // experts per batch that are copied to RAM before they leave VRAM
+const SAVES: usize = 32; // experts per batch that are copied to RAM before they leave VRAM
+const DETOURS: usize = 4; // of those, how many may go to places in RAM where the GPU cannot write by itself
 const BELT: usize = 4; // batches of swaps on their way at once where many experts are missing
 const REFILL: usize = 64; // experts per batch that go back to VRAM after a prompt
 const CPU_TASKS: usize = 24576; // routed pairs the CPU may take per layer pass
@@ -423,7 +424,8 @@ impl Engine {
         // Big chunks read fastest, but their buffers push experts out of VRAM while a prompt is read: small cards take small ones.
         let sizes = m.places().after(PARTS * STAGE);
         let buffers = |c: usize| sc.size(c) + lent(&sizes, c);
-        while opt.chunk > 256 && buffers(opt.chunk) > arena_len / 3 { opt.chunk = (opt.chunk / 2).next_multiple_of(128); }
+        let most = if sizes.classes() == 1 { arena_len / 3 } else { arena_len / 20 * 9 };
+        while opt.chunk > 256 && buffers(opt.chunk) > most { opt.chunk = if sizes.classes() > 1 && opt.chunk > 8192 { opt.chunk - 4096 } else { (opt.chunk / 2).next_multiple_of(128) }; }
         // Experts take most of the RAM. If it is short, some live in VRAM alone; the smaller the buffers of a prompt, the more can.
         let g = (1u64 << 30) as f64;
         let size = m.slot();
@@ -445,7 +447,7 @@ impl Engine {
                 let wishes = if opt.ssd == Some(true) { &WISHES[..1] } else { &WISHES[..] };
                 let fits = wishes.iter().find_map(|&(ctx, least)| cuts(least).find(|&c| alone_at(c) <= slots(c, ctx)));
                 // otherwise the rarest experts stay on the SSD
-                let ssd = || if opt.ssd == Some(false) { None } else { WISHES.iter().find_map(|&(ctx, least)| cuts(least).filter(|&c| c <= 4 * SUB).find_map(|c| {
+                let ssd = || if opt.ssd == Some(false) { None } else { WISHES.iter().find_map(|&(ctx, least)| cuts(least).filter(|&c| c <= SSD_CHUNK).find_map(|c| {
                     let (vram, places) = (slots(c, ctx), sizes.whole(fit(c)));
                     let held = vram + places.saturating_sub(sizes.spare());
                     (places > sizes.spare() + EXPERTS && held as f64 >= HELD * m.all() as f64).then_some((c, vram, held.min(m.all())))
@@ -530,7 +532,7 @@ impl Engine {
         let crowded = |e: &Engine| { let part = e.vram_experts() as f64 / (MOE * EXPERTS) as f64; SHARES && (part < 0.45 || alone > 0 && part < 0.67) };
         let bounce = e.m.store.places > e.m.store.locked && alone > 0;
         e.opt.belt = e.opt.belt.or_else(|| Some(if crowded(&e) { BELT } else { 1 }));
-        e.lanes = (0..e.opt.belt.unwrap().max(1)).map(|_| (Event::new(), if bounce { hip::host_alloc(SAVES * size, false) } else { std::ptr::null_mut() })).collect();
+        e.lanes = (0..e.opt.belt.unwrap().max(1)).map(|_| (Event::new(), if bounce { hip::host_alloc(DETOURS * size, false) } else { std::ptr::null_mut() })).collect();
         // only ever copied: ordinary RAM will do if Windows allows no more page-locked RAM
         e.spare = (0..e.opt.checkpoints).map(|_| hip::try_host_alloc(STATE, false).unwrap_or_else(|_| Box::leak(vec![0u8; STATE].into_boxed_slice()).as_mut_ptr())).collect();
         e.main.sync();
@@ -872,6 +874,7 @@ impl Engine {
             if have.len() > n && self.sizes.classes() == 1 { have.select_nth_unstable_by(n, |a, b| a.0.total_cmp(&b.0)); have.truncate(n); }
             want.sort_by(|a, b| b.0.total_cmp(&a.0));
             have.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut detours = 0;
             for ((hot, e), (cold, s)) in pairs(want, have, &self.sizes, |e| self.m.class(e)) {
                 if hot < cold * 1.25 + 0.008 { continue; }
                 // with experts on the SSD, no slot's expert has a copy for long
@@ -881,7 +884,7 @@ impl Engine {
                     else {
                         if b.saving.len() == SAVES { break; }
                         let Some((place, to, direct)) = self.m.store.take(self.m.class(old)) else { break };
-                        let to = if direct { to } else { unsafe { b.bounce.add(b.saving.len() * self.m.slot()) } };
+                        let to = if direct { to } else if detours < DETOURS { detours += 1; unsafe { b.bounce.add((detours - 1) * self.m.slot()) } } else { self.m.store.give_back(self.m.class(old), place); break };
                         self.copy.copy_d2h(to, self.slot(s), self.place(old));
                         b.saving.push((old, place, to));
                     }
@@ -1105,6 +1108,7 @@ impl Engine {
         let (again, uniform) = (|pos: usize| uniform(sp.seed ^ 0xA5A5_5A5A_C3C3_3C3C, pos), |pos: usize| uniform(sp.seed, pos));
         let max = max.min(self.max_ctx().saturating_sub(self.tokens.len() + VT));
         if max == 0 { return; }
+        let (stamped, host0) = (self.svc.cache.lock().unwrap().1.passes, Instant::now()); // TEMPORARY
         let lead = self.lead.take();
         self.adjust = [0; VT];
         let mut repeats = Repeats::new(sp.penalty, self.usual.clone(), self.tokens.iter().copied().chain(lead).chain([first]).collect());
@@ -1172,6 +1176,7 @@ impl Engine {
                     let us: Vec<f32> = (0..n).map(|t| uniform(pos + t)).collect();
                     if let Some(r) = &mut repeats { self.penalize(r, &guess); }
                     if self.step_by_step() { let all = [&[input], &guess[..]].concat(); self.now(&all); }
+                    if let Ok(f) = std::env::var("PYROCLAST_ROUTES") { use std::io::Write; let mut b = (n as u32).to_le_bytes().to_vec(); b.extend(input.to_le_bytes()); for g in &guess { b.extend(g.to_le_bytes()); } let _ = std::fs::OpenOptions::new().append(true).create(true).open(f + ".ids").and_then(|mut f| f.write_all(&b)); } // TEMPORARY
                     self.eager = true;
                     self.pass(ids, pos, n, Some((sp, &us)), false);
                     self.eager = false;
@@ -1269,6 +1274,8 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             }
         }
         self.wait_service();
+        self.main.sync();
+        if stamps().is_some() { println!("{} passes", self.svc.cache.lock().unwrap().1.passes - stamped); self.report_stamps(got, host0.elapsed().as_secs_f64()); }
         self.finish_swap();
         self.service(false);
     }
@@ -1485,6 +1492,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                     if let Ok(f) = std::env::var("PYROCLAST_ROUTES") { // TEMPORARY
                         static N: Mutex<Vec<u8>> = Mutex::new(vec![]);
                         let mut n = N.lock().unwrap();
+                        n.extend(0xFFFFu16.to_le_bytes());
                         n.extend((batch as u16).to_le_bytes());
                         for &e in &used { n.extend((e as u16).to_le_bytes()); }
                         if n.len() > 1 << 20 { use std::io::Write; let _ = std::fs::OpenOptions::new().append(true).create(true).open(&f).and_then(|mut f| f.write_all(&n)); n.clear(); }

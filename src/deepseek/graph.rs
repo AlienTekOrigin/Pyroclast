@@ -12,6 +12,7 @@ const XO: usize = H;
 const IMG: u32 = crate::tok::deepseek::IMG;
 const LOGITS: usize = 1 << 18; // floats per row of logits, as the kernels that draw a token want it; those past the vocabulary are -inf
 const AHEAD_TOKENS: usize = usize::MAX;
+const SSD_CHUNK: usize = 16384; // the longest chunk of a prompt if some experts stay on the SSD
 const MAX_PARTS: usize = 20; // of the staging ring while a prompt is read
 const ABATCH: usize = 128; // prompt tokens per attention batch
 const TOPN: usize = 2048; // tokens that a draw may choose from
@@ -222,6 +223,7 @@ impl Engine {
         let (step, i, tn, end) = (self.step, n - 1, n as u32, pos + n);
         s.launch(k.d_embed, (tn, 1), 160, &EmbedArgs { table: m.embed_dev, ids, u: sc.u });
         let (mut how, mut near) = (1, 0);
+        self.stamp("between passes");
         let mut chosen = (0, 0); // what the last search chose, and the blocks its numbers mean, if it chose from some
         for (b, blk) in m.blocks.iter().enumerate() {
             // the GPU has nothing else to do: it gets the first layers at once, and works while the words are fetched
@@ -233,19 +235,26 @@ impl Engine {
                 self.gemv(w, sc.near, sc.nkv, n);
                 s.launch(k.d_engram, (tn, 1), 256, &EngramArgs { st: sc.st, u: sc.u, mix: sc.mix, kv: sc.nkv, gate: *gate, on: 0, how, pad: 0 });
                 how = 2;
+                self.stamp("word table");
             }
             self.half(how, n, &blk.attn);
             if m.draft.is_some() && b >= BLOCKS - GUESS_LAYERS { s.launch(k.g_tap, (tn, 1), 256, &TapArgs { st: sc.st, y: sc.tap, at: (b + GUESS_LAYERS - BLOCKS) as i32, pad: 0 }); }
             how = 0;
+            self.stamp("streams");
             self.attention(blk, b, pos, n, &mut chosen);
+            self.stamp("attention");
             self.half(how, n, &blk.ffn);
+            self.stamp("streams");
             s.launch(kt.d_gates[i], ((EXPERTS / 4 + XM / 2) as u32, 1), 160, &GateArgs { gate: blk.gate, w: blk.shared[0].w, x: sc.xa, logits: sc.logits, mid: sc.mid });
             let seq = seq_of(step, b);
             s.launch(k.d_route, (tn, 1), 32, &RouteArgs { logits: sc.logits, bias: blk.bias, x: sc.xa, table: self.table + (b * EXPERTS * 4) as Ptr, route: sc.route, mail: p(self.mails) + (b * VT * MAIL) as Ptr, seq, batch: tn });
+            self.stamp("router");
             let f = FfnArgs { arena: self.arena, route: sc.route, x: sc.xa, y: sc.y1, w: blk.shared[1].w, mid: sc.mid, u: sc.u, slot: 4096, kind: blk.kind.number(), t: n as i32 };
             s.launch(k.d_ffn1, (tn * (KX * XM / 2) as u32, 1), 160, &f);
             s.launch(k.d_ffn2, (tn * ((KX + 1) * H / 16) as u32, 1), 288, &FfnArgs { x: sc.y1, y: sc.part, ..f });
+            self.stamp("experts in VRAM");
             s.launch(k.d_merge, (tn, 1), 256, &MergeArgs { route: sc.route, part: sc.part, flag: p(self.reply_flags) + (b * 64) as Ptr, cpu: p(self.replies) + (b * VT * XO * 4) as Ptr, u: sc.u, seq, pad: 0 });
+            self.stamp("waiting for the CPU");
         }
         let _ = end;
         self.half(how, n, &Half { func: 0, scale: 0, base: 0, norm: m.norm });
@@ -324,6 +333,7 @@ impl Engine {
             n.0 += 1;
             if n.0 % 50 == 0 { let _ = std::fs::write(&f, n.1.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ")); }
         }
+        self.stamp("drawing, and between passes");
         self.draft_catch_up(input);
         let (k, kt, s, sc) = (self.k, self.kt, self.main, &self.sc);
         let (pos, tn, gid) = (self.tokens.len(), GT as u32, sc.token + 64);
@@ -359,6 +369,7 @@ impl Engine {
             s.launch(k.g_markov, (groups(VOCAB, MROWS), 1), 256, &a);
             s.launch(k.g_best, (1, 1), 256, &a);
         }
+        self.stamp("guesser");
         self.flush();
         let (mut out, mut all, mut on) = (vec![], 1.0, true);
         for i in 0..most {

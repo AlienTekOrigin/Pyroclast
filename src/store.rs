@@ -184,6 +184,8 @@ impl Store {
     pub fn summed(&self) -> bool { !self.sums.is_empty() }
     /// A free place, for an expert of this class that has to leave VRAM: its index, its address, and whether the GPU can write there by itself.
     pub fn take(&self, class: u8) -> Option<(u32, *mut u8, bool)> { self.free.lock().unwrap()[class as usize].pop().map(|p| (p, self.addr(p), (p as usize) < self.locked)) }
+    /// A place that was taken and is not needed after all.
+    pub fn give_back(&self, class: u8, p: u32) { let f = &mut self.free.lock().unwrap()[class as usize]; if (p as usize) < self.locked { f.push(p) } else { f.insert(0, p) } }
     /// The copy of expert `e` is in this place now.
     pub fn put(&self, e: usize, place: u32) { self.place[e].store(place, Release); }
     /// Expert `e` is in VRAM, and nobody reads its copy any more.

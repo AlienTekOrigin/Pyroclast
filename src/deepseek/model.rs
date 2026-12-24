@@ -380,7 +380,7 @@ impl Model {
         let (draft, more) = match draft {
             None => (None, (0, 0)),
             Some(d) => {
-                let most = std::env::var("PYROCLAST_GUESS_EXPERTS").ok().and_then(|x| x.parse().ok()).unwrap_or(GUESS_LAYERS * GE).min(GUESS_LAYERS * GE);
+                let most = std::env::var("PYROCLAST_GUESS_EXPERTS").ok().and_then(|x| x.parse().ok()).unwrap_or(96).min(GUESS_LAYERS * GE); // of 384: they are 84% of what it uses, and the VRAM of the others is worth more to the model
                 let often = &USAGE[BLOCKS * EXPERTS..];
                 let mut best: Vec<u32> = (0..often.len() as u32).collect();
                 best.sort_by_key(|&e| std::cmp::Reverse(often[e as usize]));

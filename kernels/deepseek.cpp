@@ -847,6 +847,52 @@ KERNEL WG(32) void d_route(RouteArgs a) {
     if (lane == 0) host_store(&mail->seq, a.seq);
 }
 
+// A guess at the experts of the next layer, whose gate has seen this layer's input: the best ten, and how far each lies above the
+// line between the sixth and the seventh, in standard deviations. Only for what is fetched early; nothing is calculated with it.
+#define LOOK 10
+#define HINT 20992
+struct Hint { volatile u32 seq; u32 ids[LOOK]; f32 above[LOOK]; };
+static_assert(sizeof(Mail) <= HINT && HINT + sizeof(Hint) <= MAIL);
+struct LookArgs { const f32* logits; const f32* bias; u8* mail; u32 seq, pad; };
+KERNEL WG(32) void d_look(LookArgs a) {
+    constexpr int N = EXPERTS / 32;
+    const int lane = tid(), t = gid();
+    const f32* logits = a.logits + t * EXPERTS;
+    Hint* hint = (Hint*)(a.mail + t * MAIL + HINT);
+    f32 key[N], sum = 0, sq = 0, best[LOOK];
+    u32 ids[LOOK];
+#pragma unroll
+    for (int j = 0; j < N; ++j) { key[j] = __builtin_sqrtf(softplus(logits[lane + j * 32])) + a.bias[lane + j * 32]; sum += key[j]; sq += key[j] * key[j]; }
+    const f32 mean = lane_sum<32>(sum) / EXPERTS, var = lane_sum<32>(sq) / EXPERTS - mean * mean;
+#pragma unroll 1
+    for (int k = 0; k < LOOK; ++k) {
+        f32 bk = key[0];
+        u32 bi = lane;
+#pragma unroll
+        for (int j = 1; j < N; ++j) if (key[j] > bk) { bk = key[j]; bi = lane + j * 32; }
+        auto merge = [&](u32 ok, u32 oi) { const f32 o = as_f32(ok); if (o > bk || (o == bk && oi < bi)) { bk = o; bi = oi; } };
+        merge(xmask<1>(as_u32(bk)), xmask<1>(bi));
+        merge(xmask<2>(as_u32(bk)), xmask<2>(bi));
+        merge(xmask<4>(as_u32(bk)), xmask<4>(bi));
+        merge(xmask<8>(as_u32(bk)), xmask<8>(bi));
+        merge(swap16(as_u32(bk)), swap16(bi));
+        ids[k] = bi; best[k] = bk;
+#pragma unroll
+        for (int j = 0; j < N; ++j) if (bi == (u32)(lane + j * 32)) key[j] = -__builtin_inff();
+    }
+    const f32 line = (best[KX - 1] + best[KX]) * 0.5f, per = 1.0f / __builtin_sqrtf(var + 1e-20f);
+    if (lane < LOOK) {
+        u32 id = 0; f32 b = 0;
+#pragma unroll
+        for (int k = 0; k < LOOK; ++k) if (k == lane) { id = ids[k]; b = best[k]; }
+        hint->ids[lane] = id;
+        hint->above[lane] = (b - line) * per;
+    }
+    __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "");
+    barrier();
+    if (lane == 0) host_store(&hint->seq, a.seq);
+}
+
 // An expert is the file's own bytes, in VRAM as on the SSD: gate, up, down, row after row, in blocks of 256 weights that begin at any
 // even address: see raw.h.
 DEV constexpr i64 raw_size(int form) { return (i64)H * XM / 256 * raw_bytes(form); }

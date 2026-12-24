@@ -22,6 +22,8 @@ const LOGITS: usize = 262144; // floats per row of logits; those past the vocabu
 const IMG: u32 = crate::tok::qwen::IMG;
 fn code() -> &'static [u8] { hip::gpu().qwen4() }
 const AHEAD_TOKENS: usize = 40; // of a prompt for every expert that is fetched ahead: the GPU is busy with them in other parts of a layer for as long as the transfer takes
+fn lines(_: &Model, _: usize, _: usize) -> [(usize, usize); 2] { unreachable!() }
+const HINT: usize = 0; // where in a mail the guess at the next layer's experts is; 0: there is none
 const SSD_CHUNK: usize = 8192; // the longest chunk of a prompt if some experts stay on the SSD
 const MAX_PARTS: usize = PARTS; // of the staging ring while a prompt is read: few experts are missing per layer, more parts only take slots away
 const ABATCH: usize = 128; // prompt tokens per attention batch

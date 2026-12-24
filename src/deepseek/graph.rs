@@ -12,6 +12,14 @@ const XO: usize = H;
 const IMG: u32 = crate::tok::deepseek::IMG;
 const LOGITS: usize = 1 << 18; // floats per row of logits, as the kernels that draw a token want it; those past the vocabulary are -inf
 const AHEAD_TOKENS: usize = usize::MAX;
+/// The bytes that part `j` of an expert reads: of `maths::PARTS` in the first layer, then of `maths::PIECES` in the second.
+fn lines(m: &Model, e: usize, j: usize) -> [(usize, usize); 2] {
+    let k = m.blocks[e / EXPERTS].kind;
+    let (u, d) = (k.up_at(), k.size() - k.down_at());
+    let of = |n: usize, j: usize, parts: usize| (j * (n / parts), n / parts);
+    if j < maths::PARTS { let (a, n) = of(u, j, maths::PARTS); [(a, n), (u + a, n)] } else { let (a, n) = of(d, j - maths::PARTS, maths::PIECES); [(k.down_at() + a, n), (0, 0)] }
+}
+const HINT: usize = 20992; // where in a mail the guess at the next layer's experts is; 0: there is none
 const SSD_CHUNK: usize = 16384; // the longest chunk of a prompt if some experts stay on the SSD
 const MAX_PARTS: usize = 20; // of the staging ring while a prompt is read
 const ABATCH: usize = 128; // prompt tokens per attention batch
@@ -55,7 +63,7 @@ impl SpillKernels { fn new(_: &Module) -> SpillKernels { SpillKernels } }
 
 kernels! {
     d_table d_token d_copy d_flag d_stamp s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit m_sum m_pick
-    d_embed d_wide d_fin d_engram d_near d_prep d_latent d_find_q d_score d_blocks k_row b_row d_attn d_route d_ffn1 d_ffn2 d_merge
+    d_embed d_wide d_fin d_engram d_near d_prep d_latent d_find_q d_score d_blocks k_row b_row d_attn d_route d_look d_ffn1 d_ffn2 d_merge
     g_tap g_norm g_qb g_outa g_outb g_attn g_gates g_route g_ffn1 g_meet g_ffn2 g_merge g_markov g_best
     p_wide p_fin p_near p_prep p_ring p_attn p_mul_q8 p_mul_b p_mul_k p_outa p_route p_shared1 p_expert1 p_expert2 p_merge
 }
@@ -248,6 +256,10 @@ impl Engine {
             s.launch(kt.d_gates[i], ((EXPERTS / 4 + XM / 2) as u32, 1), 160, &GateArgs { gate: blk.gate, w: blk.shared[0].w, x: sc.xa, logits: sc.logits, mid: sc.mid });
             let seq = seq_of(step, b);
             s.launch(k.d_route, (tn, 1), 32, &RouteArgs { logits: sc.logits, bias: blk.bias, x: sc.xa, table: self.table + (b * EXPERTS * 4) as Ptr, route: sc.route, mail: p(self.mails) + (b * VT * MAIL) as Ptr, seq, batch: tn });
+            if let Some(next) = m.blocks.get(b + 1).filter(|_| m.store.on_ssd) {
+                s.launch(kt.d_gates[i], ((EXPERTS / 4) as u32, 1), 160, &GateArgs { gate: next.gate, w: 0, x: sc.xa, logits: sc.logits, mid: 0 });
+                s.launch(k.d_look, (tn, 1), 32, &LookArgs { logits: sc.logits, bias: next.bias, mail: p(self.mails) + (b * VT * MAIL) as Ptr, seq, pad: 0 });
+            }
             self.stamp("router");
             let f = FfnArgs { arena: self.arena, route: sc.route, x: sc.xa, y: sc.y1, w: blk.shared[1].w, mid: sc.mid, u: sc.u, slot: 4096, kind: blk.kind.number(), t: n as i32 };
             s.launch(k.d_ffn1, (tn * (KX * XM / 2) as u32, 1), 160, &f);
@@ -325,14 +337,6 @@ impl Engine {
     fn draft(&mut self, input: u32, most: usize) -> (Ptr, Vec<(u32, f32)>) {
         let m = self.m.clone();
         let d = m.draft.as_ref().unwrap();
-        if let Ok(f) = std::env::var("PYROCLAST_TOLD") { // TEMPORARY: what the last guess chose
-            static N: std::sync::Mutex<(u32, Vec<u32>)> = std::sync::Mutex::new((0, vec![]));
-            let mut n = N.lock().unwrap();
-            n.1.resize(384, 0);
-            for i in 0..3 { for j in 0..GT * GX { n.1[i * GE + unsafe { *((self.near.told as *const u32).add(i * GT * GX + j)) } as usize % GE] += 1; } }
-            n.0 += 1;
-            if n.0 % 50 == 0 { let _ = std::fs::write(&f, n.1.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ")); }
-        }
         self.stamp("drawing, and between passes");
         self.draft_catch_up(input);
         let (k, kt, s, sc) = (self.k, self.kt, self.main, &self.sc);

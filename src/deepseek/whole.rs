@@ -114,7 +114,7 @@ pub fn run(g: &Gguf, ids: &[u32], layers: usize) -> Result<Vec<Vec<f32>>, String
                     // the code for rows looks a little ahead: a copy with room behind it
                     let mut own = d.to_vec(); own.resize(d.len() + 4096, 0);
                     let p = own.as_ptr() as usize;
-                    Ok(each(rows / 32, |r| { let mut o = [0f32; 32]; unsafe { raw::rows(t.ty, p as *const u8, x.len(), r * 32, r * 32 + 32, x.as_ptr(), o.as_mut_ptr()) }; o.map(|x| x as f64) }).concat())
+                    Ok(each(rows / 32, |r| { let mut o = [0f32; 32]; unsafe { raw::rows(t.ty, &[(p as *const u8, &[o.as_mut_ptr()])], x.len(), r * 32, r * 32 + 32, &[x.as_ptr()]) }; o.map(|x| x as f64) }).concat())
                 };
                 let mid = act(&mat("gate", x, 2304)?, &mat("up", x, 2304)?);
                 for (y, v) in y.iter_mut().zip(mat("down", &mid, H)?) { *y += v * w; }

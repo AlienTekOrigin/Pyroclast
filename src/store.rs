@@ -122,6 +122,8 @@ impl Store {
     fn addr(&self, place: u32) -> *mut u8 { debug_assert!((place as usize) < self.places); unsafe { self.base.add(self.sizes.at(place as usize)) } }
     /// An expert's copy in RAM; it must have one.
     #[inline] pub fn at(&self, e: usize) -> *const u8 { self.addr(self.place[e].load(Acquire)) }
+    /// The same if it has one, for a look at bytes that may be replaced meanwhile.
+    pub fn seat(&self, e: usize) -> Option<*const u8> { Some(self.place[e].load(Acquire)).filter(|&p| p < COMING).map(|p| self.addr(p) as *const u8) }
     pub fn has(&self, e: usize) -> bool { self.place[e].load(Acquire) < COMING }
     /// On its way from the SSD.
     pub fn coming(&self, e: usize) -> bool { (COMING..NONE).contains(&self.place[e].load(Acquire)) }

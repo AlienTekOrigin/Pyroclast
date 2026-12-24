@@ -45,11 +45,10 @@ pub unsafe fn layer1(e: E, x: &[*const f32], r0: usize, r1: usize, mid: &[*mut f
     let n = r1 - r0;
     let (mut g, mut u) = (vec![0f32; n * x.len()], vec![0f32; n * x.len()]);
     let up = e.p.add(e.kind.up_at());
-    if let [x] = x {
-        raw::rows(e.kind.up, e.p, H, r0, r1, *x, g.as_mut_ptr());
-        raw::rows(e.kind.up, up, H, r0, r1, *x, u.as_mut_ptr());
+    let to = |v: &mut Vec<f32>| -> Vec<*mut f32> { let p = v.as_mut_ptr(); (0..x.len()).map(|t| p.add(t * n)).collect() };
+    if x.len() <= raw::FEW {
+        raw::rows(e.kind.up, &[(e.p, &to(&mut g)), (up, &to(&mut u))], H, r0, r1, x);
     } else {
-        let to = |v: &mut Vec<f32>| -> Vec<*mut f32> { let p = v.as_mut_ptr(); (0..x.len()).map(|t| p.add(t * n)).collect() };
         raw::gemm(e.kind.up, e.p, H, r0, r1, x, &to(&mut g));
         raw::gemm(e.kind.up, up, H, r0, r1, x, &to(&mut u));
     }
@@ -59,8 +58,8 @@ pub unsafe fn layer1(e: E, x: &[*const f32], r0: usize, r1: usize, mid: &[*mut f
 pub unsafe fn layer2(e: E, mid: &[*const f32], q: usize, out: &[*mut f32]) {
     let (r0, r1) = (q * H / PIECES, (q + 1) * H / PIECES);
     let down = e.p.add(e.kind.down_at());
-    if let ([m], [o]) = (mid, out) { raw::rows(e.kind.down, down, M, r0, r1, *m, o.add(r0)); }
-    else { raw::gemm(e.kind.down, down, M, r0, r1, mid, &out.iter().map(|o| o.add(r0)).collect::<Vec<_>>()); }
+    let to: Vec<*mut f32> = out.iter().map(|o| o.add(r0)).collect();
+    if mid.len() <= raw::FEW { raw::rows(e.kind.down, &[(down, &to)], M, r0, r1, mid); } else { raw::gemm(e.kind.down, down, M, r0, r1, mid, &to); }
 }
 /// The names the engine has for them: tokens that share an expert are calculated together.
 pub use layer1 as first;
@@ -120,7 +119,7 @@ pub mod tests {
     }
     /// Microseconds per expert from RAM: `cargo test --release deepseek::experts::tests::speed -- --ignored --nocapture`.
     #[test] #[ignore] fn speed() {
-        let threads = cores().len().clamp(1, 16);
+        let threads = std::env::var("THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(cores().len().clamp(1, 16));
         pin(0);
         let pool = Pool::new(threads);
         pool.hot(true);

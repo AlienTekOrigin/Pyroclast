@@ -70,7 +70,8 @@ unsafe impl Sync for Shared {}
 unsafe impl Send for Shared {}
 
 #[derive(Clone)]
-pub struct Pool { s: Arc<Shared> }
+pub struct Pool { s: Arc<Shared>, /// the processor has two last-level caches, and there are threads at both
+    pub two: bool }
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
@@ -127,17 +128,55 @@ fn find_cores() -> Vec<usize> {
         all.into_iter().map(|c| c.1).collect()
     }
 }
+/// The hardware threads that share a last-level cache, as masks. One mask with all of them if that cannot be found out.
+pub fn caches() -> &'static [usize] {
+    static CACHES: OnceLock<Vec<usize>> = OnceLock::new();
+    CACHES.get_or_init(|| { let v = find_caches(); if v.is_empty() { vec![usize::MAX] } else { v } })
+}
+#[cfg(not(windows))]
+fn find_caches() -> Vec<usize> {
+    let mut all: Vec<usize> = vec![];
+    for i in 0..64 {
+        let Ok(s) = std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{i}/cache/index3/shared_cpu_list")) else { continue };
+        let m = mask_of(&s);
+        if m != 0 && !all.contains(&m) { all.push(m); }
+    }
+    all
+}
+#[cfg(windows)]
+fn find_caches() -> Vec<usize> {
+    unsafe {
+        let mut n = 0u32;
+        GetLogicalProcessorInformationEx(2, std::ptr::null_mut(), &mut n);
+        let mut b = vec![0u64; n as usize / 8 + 1];
+        if GetLogicalProcessorInformationEx(2, b.as_mut_ptr() as _, &mut n) == 0 { return vec![]; }
+        let (p, mut at, mut all) = (b.as_ptr() as *const u8, 0, vec![]);
+        // entries: u32 kind, u32 size, u8 level, 29 bytes, u16 groups, then {usize mask, u16 group}
+        while at + 50 <= n as usize {
+            let e = p.add(at);
+            let m = (e.add(40) as *const usize).read_unaligned();
+            if *e.add(8) == 3 && (e.add(48) as *const u16).read_unaligned() == 0 && !all.contains(&m) { all.push(m); }
+            at += ((e.add(4) as *const u32).read_unaligned() as usize).max(8);
+        }
+        all
+    }
+}
+thread_local! { static SIDE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+/// Which of `caches` the calling thread uses, if `pin` was called.
+pub fn side() -> usize { SIDE.get() }
+fn find_side(core: usize) { if let Some(m) = cores().get(core) { SIDE.set(caches().iter().position(|c| c & m != 0).unwrap_or(0)); } }
 /// Keeps the calling thread on one physical core, either hardware thread, at raised priority. Pinned to a single hardware
 /// thread at normal priority it now and then lost it to another program for a 25 ms time slice, and every token waited.
 #[cfg(not(windows))]
 pub fn pin(core: usize) {
     unsafe {
+        find_side(core);
         if let Some(m) = cores().get(core) { sched_setaffinity(0, std::mem::size_of::<usize>(), m); }
         setpriority(0, 0, -5); // needs CAP_SYS_NICE; without it nothing changes
     }
 }
 #[cfg(windows)]
-pub fn pin(core: usize) { unsafe { if let Some(&m) = cores().get(core) { SetThreadAffinityMask(GetCurrentThread(), m); } SetThreadPriority(GetCurrentThread(), 2); } }
+pub fn pin(core: usize) { unsafe { find_side(core); if let Some(&m) = cores().get(core) { SetThreadAffinityMask(GetCurrentThread(), m); } SetThreadPriority(GetCurrentThread(), 2); } }
 
 impl Pool {
     /// `threads` workers including the caller of `run`.
@@ -168,7 +207,8 @@ impl Pool {
                 }
             }).unwrap();
         }
-        Pool { s }
+        let at = |c: &usize| cores().iter().take(threads).any(|m| m & c != 0);
+        Pool { s, two: caches().len() == 2 && caches().iter().all(at) }
     }
     pub fn hot(&self, on: bool) {
         self.s.hot.store(on, Relaxed);

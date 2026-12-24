@@ -432,6 +432,19 @@ fn mixture(l: &mut Lab) {
                 && (0..H).all(|i| m[21 + i] == x[t * H + i].to_bits())
         });
         l.told(&format!("{name}: the chosen ones and the letter to the CPU"), good, String::new());
+        l.run("d_look", (T, 1), 32, &LookArgs { logits: pl, bias: pb, mail: mail as u64, seq: 43, pad: 0 });
+        let good = (0..T).all(|t| unsafe {
+            let m = std::slice::from_raw_parts(mail.add(t * MAIL + 20992) as *const u32, 21);
+            let key: Vec<f64> = (0..EXPERTS).map(|e| (logits[t * EXPERTS + e] as f64).exp().ln_1p().sqrt() + bias[e] as f64).collect();
+            let mut o: Vec<usize> = (0..EXPERTS).collect();
+            o.sort_by(|&a, &b| key[b].total_cmp(&key[a]));
+            let mean = key.iter().sum::<f64>() / EXPERTS as f64;
+            let dev = (key.iter().map(|k| (k - mean).powi(2)).sum::<f64>() / EXPERTS as f64).sqrt();
+            let line = (key[o[5]] + key[o[6]]) / 2.0;
+            m[0] == 43 && (0..10).all(|k| m[1 + k] == o[k] as u32 && (f32::from_bits(m[11 + k]) as f64 - (key[o[k]] - line) / dev).abs() < 1e-3)
+                && *(mail.add(t * MAIL) as *const u32) == 41
+        });
+        l.told(&format!("{name}: the guess at the next layer's experts"), good, String::new());
         let a = FfnArgs { arena: pa, route, x: px, y: y1, w: ps, mid: pm, u, slot: slot as i64, kind: kind.number(), t: T as i32 };
         l.run("d_ffn1", (T * KX * M / 2, 1), 160, &a);
         l.run("d_ffn2", (T * (KX + 1) * H / 16, 1), 288, &FfnArgs { x: y1, y: y2, ..a });

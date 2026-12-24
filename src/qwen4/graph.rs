@@ -36,8 +36,44 @@ const LOGITS: usize = 262144; // floats per row of logits; those past the vocabu
 const IMG: u32 = crate::tok::qwen::IMG;
 fn code() -> &'static [u8] { if NEXT { hip::gpu().qwen4f() } else { hip::gpu().qwen4() } }
 const AHEAD_TOKENS: usize = if NEXT { usize::MAX } else { 40 }; // of a prompt for every expert that is fetched ahead: the GPU is busy with them in other parts of a layer for as long as the transfer takes; Qwen3.8-Flash-Next has slots of several sizes: there early_from_ram does it
-fn lines(_: &Model, _: usize, _: usize) -> [(usize, usize); 2] { unreachable!() }
-const HINT: usize = 0; // where in a mail the guess at the next layer's experts is; 0: there is none
+/// Reads what part `j` of an expert needs into the caches: of `maths::PARTS` in the first layer, then of `maths::PIECES` in the second.
+fn touch(m: &Model, e: usize, p: usize, j: usize) {
+    use super::kq::{ext_at, sc_at, sup_at, tight_at, up_at, upper, KINDS, N1, N2};
+    let kind = m.kinds[e / EXPERTS] as usize;
+    let read = |at: usize, n: usize| for i in (at..at + n).step_by(64) { unsafe { std::ptr::read_volatile((p + i) as *const u8) }; };
+    if j < maths::PARTS {
+        let (rows, kb, base) = (2 * XM / maths::PARTS, H / 32, up_at(kind));
+        let q = j * rows;
+        let bits = upper(KINDS[kind].0, N1) * 32 / N1; // bytes per block of 32 weights
+        for c in (0..kb).step_by(2) {
+            let at = super::experts::place(q, c, kb);
+            read(base + at * 16, rows * 32);
+            read(base + sc_at(N1) + at * 2, rows * 4);
+            if bits > 0 { read(base + ext_at(N1) + at * bits, rows * 2 * bits); }
+        }
+        read(base + sup_at(N1) + q * (kb / 8) * 4, rows * (kb / 8) * 4);
+        return;
+    }
+    let (rows, kb, ty) = (H / maths::PIECES, XM / 32, KINDS[kind].1);
+    let q = (j - maths::PARTS) * rows;
+    let bits = upper(ty, N2) * 32 / N2;
+    for q in (q..q + rows).step_by(32) {
+        for c in (0..kb).step_by(2) {
+            let at = super::experts::place(q, c, kb);
+            read(at * 16, 32 * 32);
+            read(sc_at(N2) + at * 2, 32 * 4);
+            if ty == crate::gguf::Q5_1 { read(sup_at(N2) + at * 2, 32 * 4); }
+            if bits > 0 { read(tight_at(ty, N2) + at * bits, 64 * bits); }
+        }
+    }
+}
+const WARM: usize = if NEXT { 8 } else { 0 }; // of them come into the processor's caches ahead of time, at most
+/// What an expert from RAM costs the processor while writing, as a share of what `time_cpu` finds: more than half of them are in its caches by then.
+const WARMED: f32 = if NEXT { 0.43 } else { 1.0 };
+/// Behind the table of experts: for every layer how much its router's values usually differ from the guess, the guessed values of two
+/// layers in turns.
+const FORESEEN: usize = if NEXT { MOE * EXPERTS * 4 + 2 * VT * EXPERTS * 4 } else { 0 };
+const HINT: usize = if NEXT { 12288 } else { 0 }; // where in a mail the guess at the next layer's experts is; 0: there is none
 const SSD_CHUNK: usize = 8192; // the longest chunk of a prompt if some experts stay on the SSD
 const MAX_PARTS: usize = if NEXT { 20 } else { PARTS }; // of the staging ring while a prompt is read: few experts are missing per layer of the 35B, more parts only take slots away
 const ABATCH: usize = 128; // prompt tokens per attention batch
@@ -99,6 +135,7 @@ const STATE: usize = PAST + 9 * WIDE * 4;
 #[repr(C)] #[derive(Clone, Copy)] struct PGdn { x: Ptr, c: Ptr, conv: Ptr, a: Ptr, dt: Ptr, norm: Ptr, conv_in: Ptr, conv_out: Ptr, ssm_in: Ptr, ssm_out: Ptr, o: Ptr, prep: Ptr, t: i32, eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct FfnAA { router: Ptr, sh: Ptr, gate: Ptr, x: Ptr, logits: Ptr, sy: Ptr, sg: Ptr, rscale: f32, sscale: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct RouteA { logits: Ptr, x: Ptr, table: Ptr, route: Ptr, mail: Ptr, seq: u32, batch: u32 }
+#[repr(C)] #[derive(Clone, Copy)] struct LookA { logits: Ptr, was: Ptr, bias: Ptr, now: Ptr, next: Ptr, mail: Ptr, seq: u32, rate: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct FfnA { arena: Ptr, route: Ptr, x: Ptr, ey: Ptr, sh: Ptr, sy: Ptr, sg: Ptr, us: Ptr, part: Ptr, scale: f32, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct RouteShareA { r: RouteA, cpu: f32, gpu: f32, begin: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct FfnBothA { f: FfnA, ram: Ptr }
@@ -117,7 +154,7 @@ kernels! {
     d_table d_token d_copy d_flag s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit b_hist b_pick b_count b_emit
     d_enter p_enter d_enter_moe p_enter_moe d_embed d_ple_rows p_ple_rows d_ple_here p_ple_here d_ple p_ple p_ple_conv d_gdn p_conv p_gdn_prep p_gdn p_gdn_blocks p_gdn_scan p_gdn_norm
     d_ple_rows_q8 p_ple_rows_q8 d_ple_here_q8 p_ple_here_q8 d_ple_rows_bf16 p_ple_rows_bf16 d_ple_here_bf16 p_ple_here_bf16
-    d_route d_route_share d_ffn1 d_ffn1_both p_mul_q8 p_low1 p_lowh1 p_low2 p_mul p_mix p_router p_route p_shared1 p_expert1 p_expert2
+    d_route d_route_share d_look d_ffn1 d_ffn1_both p_mul_q8 p_low1 p_lowh1 p_low2 p_mul p_mix p_router p_route p_shared1 p_expert1 p_expert2
     d_attn_prep p_attn_prep p_idx_score a_list d_choose a_dot a_soft a_val d_attn_sum p_attn_sum p_flash p_flash_list p_flash_sum p_attn_exact
     p_find p_among p_rest p_find4 p_among4 p_rest4 p_find8 p_among8 p_rest8
     p_mix_q8 m_join m_join_many m_cast m_prep m_prep_many m_sum m_pick d_stamp v_put
@@ -1878,11 +1915,13 @@ impl Engine {
             let f = self.ffn_args(q);
             if let Some(h) = self.share {
                 s.launch(k.d_route_share, (tn, 1), 32, &RouteShareA { r, cpu: h.cpu, gpu: h.gpu, begin: h.begin });
+                self.foresee(b, n, seq);
                 let f = FfnBothA { f, ram: h.ram };
                 s.launch(k.d_ffn1_both, (tn * N_X1, 1), GH, &f);
                 s.launch(kt.d_ffn2_both[i], (N_S2 + tn * N_X2, 1), G_X, &f);
             } else {
                 s.launch(k.d_route, (tn, 1), 32, &r);
+                self.foresee(b, n, seq);
                 s.launch(k.d_ffn1, (tn * N_X1, 1), GH, &f);
                 s.launch(kt.d_ffn2[i], (N_S2 + tn * N_X2, 1), G_X, &f);
             }
@@ -1899,6 +1938,23 @@ impl Engine {
             } else { self.enter(k.d_enter_moe, 0, n, Some(next), e); }
         }
         self.mix(&m.head_mix, sc.xa, n);
+    }
+    /// Of layer `b`: the usual difference and the guessed values.
+    fn foreseen(&self, b: usize) -> (Ptr, Ptr) {
+        let at = self.table + (ALL * 4) as Ptr;
+        (at + (b * EXPERTS * 4) as Ptr, at + ((MOE + b % 2 * VT) * EXPERTS * 4) as Ptr)
+    }
+    /// Which experts will the layer after `b` choose? Its router looks at the streams as they are now, before `b`'s own experts and the next
+    /// attention, and what that usually changes is added. Launched right after the mail, when the GPU would soon wait for the processor anyway.
+    fn foresee(&self, b: usize, n: usize, seq: u32) {
+        let (k, kt, s, sc) = (self.k, self.kt, self.main, &self.sc);
+        let Some(x) = self.m.blocks.get(b + 1).filter(|_| HINT > 0) else { return };
+        let q = &x.moe;
+        let ((bias, was), (next, now)) = (self.foreseen(b), self.foreseen(b + 1));
+        s.launch(k.d_enter, (n as u32, 1), GH, &EnterA { st: sc.st, norm: x.fmix.norm, xn: sc.xn, eps: self.m.eps, ..EnterA::default() });
+        self.mix(&x.fmix, sc.xa, n);
+        s.launch(kt.d_ffn_a[n - 1], ((EXPERTS / 4) as u32, 1), HG, &FfnAA { router: q.router.w, sh: q.s1.w, gate: q.gate, x: sc.xa, logits: now, sy: sc.sy, sg: sc.sg, rscale: q.router.scale, sscale: q.s1.scale });
+        s.launch(k.d_look, (n as u32, 1), 32, &LookA { logits: sc.logits, was: if b > 0 { was } else { 0 }, bias, now, next, mail: p(self.mails) + (b * VT * MAIL) as Ptr, seq, rate: 0.03 });
     }
     /// The kernels that read experts from page-locked RAM: the same bits as from VRAM, how long they take, and d_route_share's choice.
     fn share_test(&self) -> Result<String, String> {

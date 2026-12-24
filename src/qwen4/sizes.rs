@@ -3,6 +3,7 @@
 pub const NEXT: bool = false; // Flash-Next
 pub const NAME: &str = "Qwen4 35B-A3B";
 pub const BLOCKS: usize = 40;
+pub static USAGE: Option<&[u8; BLOCKS * EXPERTS]> = None; // how busy each expert usually is
 pub const ATTN: usize = 10; // attention layers: blocks 3, 7, .. 39; the others are linear attention
 pub const H: usize = 2048;
 pub const M: usize = 512; // the middle of an expert

@@ -8,6 +8,8 @@ One run per model; expect a few percent of difference between runs, mostly in wr
 
 `*-writing.json` and `*-reading.json` are BetterBench's results with every single pass. The tables: [Qwen3.8-Flash-Next](../../benchmarks/flash-next.md) · [DeepSeek V4.1 Flash](../../benchmarks/deepseek.md).
 
+Qwen3.8-Flash-Next against Avalon: [the comparison](../2026-12-24-flash-next-avalon/README.md).
+
 The older models were not run again. They write the same texts as with 0.5.5, and on RDNA 2 and RDNA 3 the graphics card runs the same instructions for them. (For RDNA 4 the compiler arranges four of Qwen4's search
 kernels a little differently in every build, also from the same source.)
 

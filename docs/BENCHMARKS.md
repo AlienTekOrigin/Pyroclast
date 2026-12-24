@@ -19,7 +19,7 @@ a run behind it does not go in this file or in the README.
 | [Qwen4 35B-A3B, 8-bit](benchmarks/qwen4.md) | Avalon | 203 tok/s | 1.66x | 6,786 tok/s | 1.05x to 4.96x | 181 ms, instead of 468 |
 | [Qwen4 35B-A3B, 3-bit](benchmarks/qwen4.md) | Avalon | 305 tok/s | 1.80x | 7,201 tok/s | 1.10x to 1.93x | 127 ms, instead of 154 |
 | [Muse Glimmer 1.5 30B](benchmarks/muse.md) | Avalon | 171 tok/s | 2.03x | 1,500 tok/s | 1.27x to 1.46x | 162 ms, instead of 349 |
-| [Qwen3.8-Flash-Next, 4-bit](benchmarks/flash-next.md) | not compared yet | 80 tok/s | | 3,191 tok/s | | 495 ms |
+| [Qwen3.8-Flash-Next, 4-bit](benchmarks/flash-next.md) | Avalon | 80 tok/s | 1.17x | 3,191 tok/s | 0.99x to 2.98x | 495 ms, instead of 1027 |
 | [DeepSeek V4.1 Flash, 2-bit](benchmarks/deepseek.md) | not compared yet | 45 tok/s | | 1,861 tok/s | | 868 ms |
 
 <!-- end of summary -->
@@ -33,6 +33,6 @@ a run behind it does not go in this file or in the README.
 One engine after the other on the same PC with the same model file: Radeon RX 7900 XTX, Ryzen 9 9950X3D, 96 GB RAM, Windows 11, ROCm 10.2.
 [BetterBench](https://github.com/GGZ14/BetterBench) `--quick`: five passes for each of eight writing tasks at temperature 0.7, eight prompts for each of four lengths.
 That is little, so small differences mean nothing. Where the other engine ran in several setups, the faster one counts.
-Qwen3.8-Flash-Next and DeepSeek V4.1 Flash ran with Pyroclast only.
+DeepSeek V4.1 Flash ran with Pyroclast only, because Avalon does not support it.
 
 The models ran against different engines on different days. Compare each model with its rival, not the models with each other.

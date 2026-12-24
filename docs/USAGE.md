@@ -9,7 +9,7 @@
 <table>
 <tr><td nowrap><b>opencode</b></td><td>Tested with NemoChonk, including tools and pictures, and briefly with both Qwen4 files. Not tried with Muse Glimmer yet</td></tr>
 <tr><td nowrap><b>Other OpenAI-compatible apps</b></td><td>Should work with the address <code>http://127.0.0.1:8083/v1</code> and any API key</td></tr>
-<tr><td><b>Apps that need <code>/v1/completions</code>, <code>/v1/responses</code> or embeddings</b></td><td>No: only chat completions are offered</td></tr>
+<tr><td><b>Apps that need <code>/v1/completions</code> or embeddings</b></td><td>These endpoints are not offered</td></tr>
 </table>
 
 ## opencode
@@ -137,7 +137,8 @@ are left out on purpose: they are only for the command line.
 
 ## API
 
-`POST /v1/chat/completions`, streaming or not. Also `/v1/models`, `/health`, `/stats`, `/status` (busy or not, sizes of the last request), `/metrics` (counters
+`POST /v1/chat/completions` and `POST /v1/responses`, streaming or not. The Responses API is stateless: send the full conversation in `input`;
+`previous_response_id` and `conversation` are not supported. Also `/v1/models`, `/v1/models/{id}`, `/v1/context`, `/health`, `/stats`, `/status` (busy or not, sizes of the last request), `/metrics` (counters
 for Prometheus, named as in llama.cpp) and `/props`. While the model loads, `/health` answers with
 code 503 and `"status":"loading"`; chat requests wait until it is ready.
 

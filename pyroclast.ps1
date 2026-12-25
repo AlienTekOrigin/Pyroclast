@@ -4,9 +4,10 @@
 #   stop     stop whatever engine is running
 #   status   print what is running
 #   restart  like start, but also when the model runs already: this is how the live display applies new settings
+#   tui      the terminal UI (tools\tui.py) in this terminal; starts and stops nothing
 # settings.json holds the settings chosen in the live display (key S), for each model; they are passed on as options here.
 # Only one engine fits in VRAM and RAM, so a running one is stopped first (engines\nemochonk.ps1 does that for all of them).
-param([ValidateSet('start', 'stop', 'status', 'restart')][string]$Do = 'start', [ValidateSet('nemochonk', 'qwen4', 'qwen4-4bit', 'qwen4-3bit', 'qwen4-unbound', 'muse', 'muse-int4', 'muse-3bit', 'flash-next', 'deepseek')][string]$Model = 'nemochonk')
+param([ValidateSet('start', 'stop', 'status', 'restart', 'tui')][string]$Do = 'start', [ValidateSet('nemochonk', 'qwen4', 'qwen4-4bit', 'qwen4-3bit', 'qwen4-unbound', 'muse', 'muse-int4', 'muse-3bit', 'flash-next', 'deepseek')][string]$Model = 'nemochonk')
 $ErrorActionPreference = 'Continue'
 $AI   = Split-Path -Parent $PSScriptRoot
 $EXE  = "$PSScriptRoot\target\release\pyroclast.exe"
@@ -53,6 +54,7 @@ function OpenMonitor {
   catch { Say "the live display could not be opened: $_" }
 }
 
+if ($Do -eq 'tui') { & python "$PSScriptRoot\tools\tui.py"; exit $LASTEXITCODE }
 $h = Health
 if ($Do -eq 'status') { if ($h) { "running: pyroclast ($($h.status)) $($h.model)" } elseif (Test-Path -LiteralPath "$AI\engines\nemochonk.ps1") { & "$AI\engines\nemochonk.ps1" -Engine status } else { 'nothing is running' }; exit 0 }
 if ($Do -eq 'stop') { StopAll; exit 0 }

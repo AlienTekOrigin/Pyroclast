@@ -104,6 +104,27 @@ what it does. **Enter** saves them for this model and restarts it, which takes 1
 They are kept in `settings.json` beside `pyroclast.ps1` and `pyroclast.sh`, which pass them on as the options below. Pyroclast must have been started by one of these scripts. Options that open Pyroclast to a network
 are left out on purpose: they are only for the command line.
 
+### Terminal UI
+
+```sh
+python tools/tui.py                 # Linux: python3 tools/tui.py; or: .\pyroclast.ps1 tui, ./pyroclast.sh tui
+```
+
+A display with five views that runs in the terminal you are in, so it also works over SSH. It needs Python with `psutil`, true colour and at least 80 x 24 characters. It finds the port of the running
+Pyroclast by itself; `--port 9931` names one. It only reads: it changes nothing, and closing it does not stop Pyroclast.
+
+| View | Shows |
+| --- | --- |
+| 1 Overview | state, speed, graphics card, memory, recent requests |
+| 2 Requests | the requests since the terminal UI was opened |
+| 3 Engine | model, version, experts on the card, tokens and speeds since the start, the options it was started with |
+| 4 Logs | the logs of Pyroclast |
+| 5 Connect | the address and ready settings for OpenCode and others; **c** copies one |
+
+**1** to **5** or left/right change the view, up/down scroll or choose, **space** freezes the picture, **q** closes it.
+
+The logs and the share of experts on the card are only there if Pyroclast was started by `pyroclast.ps1` or `pyroclast.sh`.
+
 ## Start options
 
 | Option | Default | Meaning |

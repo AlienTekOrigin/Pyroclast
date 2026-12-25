@@ -43,6 +43,7 @@ Layout:
   `src/hip.rs` picks the card and its code. What differs on RDNA 4 is behind `RDNA4` in `kernels/prelude.h`,
   what replaces the matrix units on RDNA 2 behind `RDNA2` (`mmuls`)
 - `tools/server_test.py` checks a running server from outside; `tools/bench.py` the standard benchmark
+- `tools/tui.py` the terminal UI. It takes sensors and polling from `tools/monitor.py`: a function renamed there breaks it
 
 Rules of the road:
 

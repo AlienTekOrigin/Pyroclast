@@ -43,8 +43,9 @@ MODES = {"light": dict(bg="#ffffff", ink="#191919", soft="#666666", line="#e3e3e
          "dark": dict(bg="#191919", ink="#efefef", soft="#9c9c9c", line="#383838", c=("#e76624", "#338ced", "#00a888"))}
 
 
-BOARD = {"light": dict(page="#f3f3f3", card="#ffffff", ink="#191919", soft="#666666", line="#dedede", c=("#257de0", "#f47230", "#00a583"), old="#8a8a8a"),
-         "dark": dict(page="#0a0a0a", card="#191919", ink="#f2f2f2", soft="#9c9c9c", line="#2e2e2e", c=("#338ced", "#e76624", "#00a888"), old="#858585")}
+# Pyroclast is a gradient from red to amber, the other engine blue, its second setup or a third engine green; `old`: an older version of Pyroclast
+BOARD = {"light": dict(page="#f3f3f3", card="#ffffff", ink="#191919", soft="#666666", line="#dedede", c=("url(#fire)", "#257de0", "#00a583"), fire=("#dd3f12", "#f9a03c"), old="#8a8a8a"),
+         "dark": dict(page="#0a0a0a", card="#191919", ink="#f2f2f2", soft="#9c9c9c", line="#2e2e2e", c=("url(#fire)", "#338ced", "#00a888"), fire=("#d8420f", "#f99a3a"), old="#858585")}
 
 
 def change(new, old):
@@ -120,7 +121,7 @@ class Board:
         for r, vals in enumerate(rows):
             for i, v in enumerate(vals):
                 yb, l = y0 + r * ROW + (i * 17 if len(vals) > 1 else 8), v * scale
-                s.o.append(f'<path d="M{x:.1f} {yb}h{l - 4:.1f}a4 4 0 0 1 4 4v7a4 4 0 0 1 -4 4h-{l - 4:.1f}z" fill="{s.m["old"] if i else s.m["c"][0]}"/>')
+                s.o.append(f'<path d="M{x:.1f} {yb}h{l - 4:.1f}a4 4 0 0 1 4 4v7a4 4 0 0 1 -4 4h-{l - 4:.1f}z" fill="{s.m["c"][i]}"/>')
                 s.text(x + l + 7, yb + 12, f"{v:,.0f}", 13, i > 0, 400 if i else 600)
             if len(vals) > 1: s.text(x + w, y0 + r * ROW + 22, f"{vals[0] / vals[1]:.2f}x", 18, weight=600, end=True)
 
@@ -129,7 +130,8 @@ class Board:
         s.text(right if not split else x, y if not split else y + 19, "github.com/AlienTekOrigin/Pyroclast", 12.5, True, end=not split)
 
     def save(s, name, h, label):
-        o = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {s.w} {h}" {FONT} role="img" aria-label="{label}">', f'<rect width="{s.w}" height="{h}" rx="14" fill="{s.m["page"]}"/>']
+        o = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {s.w} {h}" {FONT} role="img" aria-label="{label}">', f'<rect width="{s.w}" height="{h}" rx="14" fill="{s.m["page"]}"/>',
+             '<defs><linearGradient id="fire">' + "".join(f'<stop offset="{i}" stop-color="{c}"/>' for i, c in enumerate(s.m["fire"])) + "</linearGradient></defs>"]
         (OUT / f"{name}.svg").write_text("\n".join(o + s.o + ["</svg>\n"]), encoding="utf8", newline="\n")
 
 
@@ -166,7 +168,7 @@ def overview(done):
         b.box(0, 0, 880, H)
         lx = 24
         for i, which in enumerate(("Pyroclast", "The other engine, named under each model")):
-            b.o.append(f'<rect x="{lx}" y="22" width="12" height="12" rx="3" fill="{b.m["old"] if i else b.m["c"][0]}"/>')
+            b.o.append(f'<rect x="{lx}" y="22" width="12" height="12" rx="3" fill="{b.m["c"][i]}"/>')
             b.text(lx + 18, 32.5, which, 13, True)
             lx += 42 + len(which) * 6.6
         for r, m in enumerate(done):
@@ -396,7 +398,7 @@ def small():
         h += 16 + b.panel(0, h + 16, 880, "Reading", "tokens per second, longer is better", ("Pyroclast", "Avalon"), read, 7000, 1000, names=112, room=84)
         b.save(f"small-avalon-{mode}", h, f"12 GB of graphics memory, 32 GB of RAM. Writing: Pyroclast {write[-1][1]:.0f}, Avalon {write[-1][2]:.0f} tokens per second. Reading: " + ", ".join(f"{n} {p:,} instead of {a:,}" for n, p, a in read) + ".")
         b, ink = Board(880, mode), BOARD[mode]
-        blue, soft = ink["c"][0], ink["soft"]
+        blue, soft = ink["c"][1], ink["soft"]
         b.o.append(f'<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L8 4L0 8z" fill="{soft}"/></marker></defs>')
         def place(x, w, title, size, part, what):
             b.box(x, 20, w, 212)

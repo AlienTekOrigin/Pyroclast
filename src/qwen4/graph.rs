@@ -113,7 +113,6 @@ const RING: usize = VT + 1; // recurrent states: one before and one after every 
 const FEW_STATES: usize = 5; // on cards under ROOMY: four tokens per pass, for 130 MB more of experts and context
 const ROOMY: usize = 22 << 30;
 const ONE_STATE: bool = false;
-const TOGETHER: bool = false; // one pass serves one chat: several take turns
 const SHOWN: usize = WIDE * 4; // bytes per token of what the draft head sees of the model
 const GDNS: usize = BLOCKS - ATTN;
 const PREP: usize = 4096 + 2 * HV; // floats per token from p_gdn_prep; kernels know this number too
@@ -134,6 +133,9 @@ const STATE: usize = PAST + 9 * WIDE * 4;
 #[repr(C)] #[derive(Clone, Copy)] struct PleA { st: Ptr, kv: Ptr, nk: Ptr, nq: Ptr, nc: Ptr, conv: Ptr, n: Ptr, from: Ptr, to: Ptr, t: i32, off: i32, eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PleStep { p: PleA, st: [Ptr; RING], off: u64, ring: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct GdnA { x: Ptr, conv: Ptr, a: Ptr, dt: Ptr, norm: Ptr, out: Ptr, st: [Ptr; RING], c: u64, s: u64, ring: i32, t: i32, eps: f32 }
+/// The rows of several chats: `first[c]` is chat c's first row, `from` its state before that, `to` where the state after each row goes.
+#[repr(C)] #[derive(Clone, Copy)] struct ChatsA { first: [i32; VT + 1], chats: i32, from: [Ptr; VT], to: [Ptr; VT] }
+#[repr(C)] #[derive(Clone, Copy)] struct GdnChats { g: GdnA, c: ChatsA }
 #[repr(C)] #[derive(Clone, Copy)] struct Squeeze { w: Ptr, s: Ptr, x: Ptr, part: Ptr, y: Ptr, t: i32, scale: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PGdn { x: Ptr, c: Ptr, conv: Ptr, a: Ptr, dt: Ptr, norm: Ptr, conv_in: Ptr, conv_out: Ptr, ssm_in: Ptr, ssm_out: Ptr, o: Ptr, prep: Ptr, t: i32, eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct FfnAA { router: Ptr, sh: Ptr, gate: Ptr, x: Ptr, logits: Ptr, sy: Ptr, sg: Ptr, rscale: f32, sscale: f32 }
@@ -151,6 +153,8 @@ const STATE: usize = PAST + 9 * WIDE * 4;
 #[repr(C)] #[derive(Clone, Copy)] struct ExpertA { groups: Ptr, tasks: Ptr, lat: Ptr, inter: Ptr, part: Ptr, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct ExpertMixedA { x: ExpertA, sh: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct AttnA { x: Ptr, kv: Ptr, q: Ptr, iq: Ptr, nq: Ptr, nk: Ptr, niq: Ptr, nik: Ptr, rot: Ptr, y: Ptr, score: Ptr, blocks: Ptr, list: Ptr, dots: Ptr, part: Ptr, layer: i32, pos: i32, t: i32, chunk: i32, stride: i32, eps: f32, placed: i32, shift: i32, place: Ptr }
+/// An attention for rows of several chats: keys and values, position and turn of each row, and how many rows of its chat are before it.
+#[repr(C)] #[derive(Clone, Copy)] struct AttnChats { a: AttnA, kv: [Ptr; VT], pos: [i32; VT], shift: [i32; VT], mine: [i32; VT] }
 #[repr(C)] #[derive(Clone, Copy)] struct AttnAS { x: Ptr, kv: Ptr, q: Ptr, iq: Ptr, nq: Ptr, nk: Ptr, niq: Ptr, nik: Ptr, rot: Ptr, y: Ptr, score: Ptr, blocks: Ptr, list: Ptr, dots: Ptr, part: Ptr, layer: i32, pos: i32, t: i32, chunk: i32, stride: i32, eps: f32, placed: i32, shift: i32, place: Ptr, win_base: Ptr, spill: Ptr, win_mask: u32, first: u32, stage: Ptr }
 
 kernels! {
@@ -165,6 +169,7 @@ kernels! {
     d_attn_prep_q p_attn_prep_q a_dot_q a_val_q p_flash_q p_flash_list_q p_attn_exact_q p_idx_score4
     d_attn_prep_i p_attn_prep_i a_dot_i a_val_i p_int8 p_int8_list p_int8_sum p_attn_exact_i p_idx_score8
     p_mul_k
+    c_gdn c_attn_prep c_idx_score c_choose c_dot c_soft c_val c_attn_sum
 }
 /// The rows of the n-gram table for the next pass or chunk, if the table stays on the SSD. They are asked for as early as possible: a
 /// token's as soon as it is known, a chunk's while the one before is read.
@@ -177,7 +182,7 @@ struct Near {
     asked: [Option<Asked>; 2],               // what is on its way into them
     turn: usize,
     soon: Vec<([u32; 3], Arc<Fetch>)>,       // tokens that may come
-    now: Vec<u32>,                           // the tokens of the next pass
+    now: Vec<[u32; 3]>,                      // the tokens of the next pass, each with the two before it
     next: Vec<u32>,                          // the tokens after the chunk that comes
     was: Vec<u32>,                           // the tokens the rows on their way are for
 }
@@ -209,9 +214,13 @@ impl Engine {
     }
     /// The tokens of the next pass.
     fn now(&mut self, ids: &[u32]) {
+        self.near.now.clear();
+        self.now_too(ids);
+    }
+    /// More tokens of the next pass: those of the present chat, if several share it.
+    fn now_too(&mut self, ids: &[u32]) {
         if !self.near.on { return; }
-        self.near.now = ids.to_vec();
-        for i in 0..ids.len() { let t = self.three(ids, self.tokens.len() + i); self.ask(t); }
+        for i in 0..ids.len() { let t = self.three(ids, self.tokens.len() + i); self.near.now.push(t); self.ask(t); }
     }
     /// Waits for the rows of a pass; where the GPU finds them.
     fn near_pass(&self, n: usize) -> Ptr {
@@ -219,7 +228,7 @@ impl Engine {
         let to = self.near.ring + self.step as usize % NEAR * VT * bytes;
         assert!(self.near.now.len() == n);
         for i in 0..n {
-            let t = self.three(&self.near.now, self.tokens.len() + i);
+            let t = self.near.now[i];
             let b = &self.near.soon.iter().find(|x| x.0 == t).expect("asked for in `now`").1;
             unsafe { std::ptr::copy_nonoverlapping(b.own().as_ptr(), (to + i * bytes) as *mut u8, bytes) };
         }
@@ -521,6 +530,98 @@ pub fn attn_test(pos: usize, t: usize, chosen: bool, kind: Kv) -> Result<(), Str
     if bad || en > 2e-3 || en > eo * 1.25 + 1e-6 || far_ex > 0 { return Err("attn-test: FAIL".into()); }
     println!("attn-test: PASS");
     Ok(())
+}
+
+/// `pyroclast chats-test`: the kernels of a pass for several chats (--slots), without the model: the same bits as the kernels for one chat.
+pub fn chats_test() -> Result<(), String> {
+    use crate::gguf::f32_to_f16;
+    let module = Module::load(code())?;
+    let k = |n: &str| module.get(n);
+    let s = Stream::new();
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 40) as f32 / 8388608.0 - 1.0 };
+    let up = |v: *const u8, n: usize| { let p = hip::malloc(n); s.copy_h2d(p, v, n); s.sync(); p };
+    let floats: Vec<f32> = (0..1 << 20).map(|_| rnd()).collect();
+    let below: Vec<f32> = floats.iter().take(HV).map(|v| -v.abs() - 0.1).collect();
+    let keys: Vec<u16> = (0..2 * KV_BLOCK / 2).map(|_| f32_to_f16(rnd())).collect();
+    let rot: Vec<f32> = (0..(1024 + 8) * 32).flat_map(|i| { let a = (i % 32 + 1) as f32 * 0.37 * (i / 32) as f32; [a.cos(), a.sin()] }).collect();
+    let (df, db, drot) = (up(floats.as_ptr() as _, floats.len() * 4), up(below.as_ptr() as _, HV * 4), up(rot.as_ptr() as _, rot.len() * 4));
+    const END: usize = 2 * KV_POS;
+    const LONG: usize = 6000; // 1500 blocks, of which 512 are chosen; in the second part of the context
+    let mut bad = vec![];
+    // rows and positions of the chats, some about to finish a block of four, two around the point from which blocks are chosen
+    let mixes: [&[(usize, usize)]; 6] = [&[(1, 5), (1, LONG)], &[(3, 5), (1, LONG), (2, 2050)], &[(1, LONG), (3, 100), (1, 0), (1, LONG + 7)], &[(3, 701), (3, LONG)], &[(1, 0), (1, 3), (1, 2047), (1, 2051), (1, LONG + 3), (1, 9)], &[(2, 40), (2, 1023)]];
+    for chats in mixes {
+        let n: usize = chats.iter().map(|c| c.0).sum();
+        let first: Vec<usize> = std::iter::once(0).chain(chats.iter().scan(0, |a, c| { *a += c.0; Some(*a) })).collect();
+        let end = chats.iter().map(|c| c.0 + c.1).max().unwrap();
+        let mut all: [Vec<Vec<u32>>; 2] = [vec![], vec![]];
+        for (together, out) in all.iter_mut().enumerate() {
+            let state = CONV + SSM;
+            let from: Vec<Ptr> = (0..chats.len()).map(|c| up(unsafe { floats.as_ptr().add(c * 1000) } as _, state)).collect();
+            let kv: Vec<Ptr> = chats.iter().map(|_| up(keys.as_ptr() as _, 2 * KV_BLOCK)).collect();
+            let row = AH * 256 * 4;
+            // what is compared: states, recurrence, attention, lists; and in between: queries, indexer's queries, scores, blocks, dots, parts
+            let sizes = [VT * state, VT * HV * 128 * 4, VT * row, VT * KEYS * 4, VT * row, VT * 512 * 4, VT * (END / 4) * 4, VT * BEST * 4, VT * AH * KEYS * 4, VT * KEYS.div_ceil(32) * row];
+            let b: Vec<Ptr> = sizes.iter().map(|&n| { let p = hip::malloc(n); s.zero(p, n); p }).collect();
+            let to: [Ptr; VT] = std::array::from_fn(|t| b[0] + (t * state) as Ptr);
+            let g = GdnA { x: df, conv: df, a: db, dt: df, norm: df, out: b[1], st: [0; RING], c: 0, s: CONV as u64, ring: 0, t: n as i32, eps: 1e-6 };
+            let a = AttnA { x: df, kv: 0, q: b[4], iq: b[5], nq: df, nk: df, niq: df, nik: df, rot: drot, y: b[2], score: b[6], blocks: b[7], list: 0, dots: b[8], part: b[9], layer: 3, pos: 0, t: n as i32, chunk: 32, stride: (END / 4) as i32, eps: 1e-6, placed: 0, shift: 0, place: 0 };
+            let turned = |c: usize| (c * 5 % 3) as i32; // as after pictures
+            if together == 1 {
+                let c = ChatsA { first: std::array::from_fn(|i| first.get(i).copied().unwrap_or(n) as i32), chats: chats.len() as i32, from: std::array::from_fn(|i| from.get(i).copied().unwrap_or(0)), to };
+                s.launch(k("c_gdn"), (NV * chats.len() as u32, 1), 256, &GdnChats { g, c });
+                let rows: Vec<(Ptr, i32, i32, i32)> = chats.iter().zip(&kv).enumerate().flat_map(|(i, (c, &v))| (0..c.0).map(move |t| (v + (2 * KV_BLOCK) as Ptr, (c.1 + t) as i32, turned(i), t as i32))).collect();
+                let of = |f: &dyn Fn(&(Ptr, i32, i32, i32)) -> i32| std::array::from_fn(|i| rows.get(i).map_or(0, f));
+                let mut c = AttnChats { a, kv: std::array::from_fn(|i| rows.get(i).map_or(0, |r| r.0)), pos: of(&|r| r.1), shift: of(&|r| r.2), mine: of(&|r| r.3) };
+                s.launch(k("c_attn_prep"), (N_PREP, n as u32), 256, &c);
+                let mut e = end;
+                if end / 4 > BEST {
+                    s.launch(k("c_idx_score"), (groups(end / 4, SCORED), n as u32), 32, &c);
+                    c.a.list = b[3];
+                    s.launch(k("c_choose"), (n as u32, 1), 256, &c);
+                    e = BEST * 4 + 3;
+                }
+                s.launch(k("c_dot"), (groups(e, 8), n as u32), 32, &AttnChats { a: AttnA { chunk: DOTTED, ..c.a }, ..c });
+                for (name, g, th) in [("c_soft", NA, 256), ("c_val", groups(e, 32), 32), ("c_attn_sum", NA, 256)] { s.launch(k(name), (g, n as u32), th, &c); }
+            } else {
+                for (i, &(t, pos)) in chats.iter().enumerate() {
+                    let r = first[i];
+                    let at = |p: Ptr, bytes: usize| p + (r * bytes) as Ptr;
+                    s.launch(k("d_gdn"), (NV, 1), 256, &GdnA { x: at(df, GDIM * 4), out: at(g.out, HV * 128 * 4), st: std::array::from_fn(|j| if j == 0 { from[i] } else { to.get(r + j - 1).copied().unwrap_or(0) }), t: t as i32, ..g });
+                    let mut a = AttnA { x: at(df, ADIM * 4), kv: kv[i] + (2 * KV_BLOCK) as Ptr, q: at(a.q, row), iq: at(a.iq, 2048), y: at(a.y, row), score: at(a.score, END), blocks: at(a.blocks, BEST * 4), dots: at(a.dots, AH * KEYS * 4), part: at(a.part, KEYS.div_ceil(32) * row), pos: pos as i32, t: t as i32, shift: turned(i), ..a };
+                    s.launch(k("d_attn_prep"), (N_PREP, t as u32), 256, &a);
+                    let mut e = pos + t;
+                    if e / 4 > BEST {
+                        s.launch(k(&format!("d_idx_score_t{t}")), (groups(e / 4, SCORED), 1), 32, &a);
+                        a.list = at(b[3], KEYS * 4);
+                        s.launch(k("d_choose"), (t as u32, 1), 256, &a);
+                        e = BEST * 4 + 3;
+                    }
+                    s.launch(k("a_dot"), (groups(e, 8), t as u32), 32, &AttnA { chunk: DOTTED, ..a });
+                    for (name, g, th) in [("a_soft", NA, 256), ("a_val", groups(e, 32), 32), ("d_attn_sum", NA, 256)] { s.launch(k(name), (g, t as u32), th, &a); }
+                }
+            }
+            s.sync();
+            // a short chat has a list only beside a long one, and then it holds every position: not compared
+            let long: Vec<bool> = chats.iter().flat_map(|c| vec![(c.0 + c.1) / 4 > BEST; c.0]).collect();
+            for (j, (&p, n)) in b.iter().zip(sizes).enumerate().take(4).map(|(j, x)| (j, x)).chain(from.iter().map(|p| (p, state)).chain(kv.iter().map(|p| (p, 2 * KV_BLOCK))).map(|x| (9, x))) {
+                let mut v = vec![0u32; n / 4];
+                s.copy_d2h(v.as_mut_ptr() as _, p, n);
+                s.sync();
+                if j == 3 { for (r, x) in v.chunks_mut(KEYS).enumerate() { if !long.get(r).copied().unwrap_or(false) { x.fill(0); } } }
+                out.push(v);
+            }
+            for p in b.into_iter().chain(from).chain(kv) { hip::free(p); }
+        }
+        let names = ["states", "recurrence", "attention", "lists"];
+        let differ: Vec<String> = all[0].iter().zip(&all[1]).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| names.get(i).map_or(format!("state or context {i}"), |n| n.to_string())).collect();
+        let usable = [0, 1, 2].iter().all(|&i| all[1][i].iter().any(|&v| v != 0) && all[1][i].iter().all(|&v| f32::from_bits(v).is_finite()));
+        println!("{} chats, rows and positions {chats:?}: {}", chats.len(), if !usable { "NO USABLE NUMBERS".into() } else if differ.is_empty() { "same bits".into() } else { format!("DIFFERENT: {}", differ.join(", ")) });
+        if !usable || !differ.is_empty() { bad.push(format!("{chats:?}")); }
+    }
+    for p in [df, db, drot] { hip::free(p); }
+    if bad.is_empty() { println!("chats-test: PASS"); Ok(()) } else { Err(format!("chats-test: {}", bad.join(", "))) }
 }
 
 /// `pyroclast kv-test [T]`: what the kernels write as keys and values at 8 or 4 bits (--kv int8, nvfp4, q4_0), for T made-up tokens
@@ -1887,13 +1988,45 @@ impl Engine {
     fn past(&self, o: &Own) -> Ptr { o.past }
     /// Where a pass leaves what the draft head wants to see of the model: the four streams after the last block.
     fn for_draft(&self) -> Ptr { self.sc.st }
-    /// The 40 blocks for `n` tokens; their final hidden states land in sc.xa.
-    fn graph(&self, ids: Ptr, pos: usize, n: usize, _: Option<&Rows>) {
+    /// Whether one pass can serve several chats, see `Rows` in engine.rs. With a rounded chat memory they take turns.
+    fn shares(&self) -> bool { self.sk.is_none() && self.opt.kv == Kv::F16 }
+    /// Where the rows of every chat begin, and how many there are, with their first position.
+    fn each(r: &Rows) -> impl Iterator<Item = (usize, usize, usize)> + '_ { (0..r.chats()).map(|c| (r.first[c], r.first[c + 1] - r.first[c], r.pos[r.first[c]])) }
+    /// An attention for the rows of several chats, up to its result in sc.o.
+    fn attend(&self, r: &Rows, a: &Attn) {
+        let (k, s, sc, tn, end) = (self.k, self.main, &self.sc, r.n as u32, r.end());
+        let t = AttnA { stride: (end / 4).max(1) as i32, place: 0, placed: 0, shift: 0, ..self.attn_args(a, 0, r.n, 32) };
+        let mut c = AttnChats { a: t, kv: r.kv, pos: std::array::from_fn(|i| r.pos[i] as i32), shift: r.shift, mine: [0; VT] };
+        for (o, n, _) in Self::each(r) { for i in 0..n { c.mine[o + i] = i as i32; } }
+        s.launch(k.c_attn_prep, (N_PREP, tn), 256, &c);
+        let mut keys = end;
+        if end / 4 > BEST {
+            s.launch(k.c_idx_score, (groups(end / 4, SCORED), tn), 32, &c);
+            c.a.list = sc.list;
+            s.launch(k.c_choose, (tn, 1), 256, &c);
+            // very long chats: their choice takes several kernels
+            for (o, n, pos) in Self::each(r).filter(|x| (x.2 + x.1) / 4 > CHOOSE) {
+                let t = AttnA { score: t.score + (o * t.stride as usize * 4) as Ptr, blocks: t.blocks + (o * BEST * 4) as Ptr, list: sc.list + (o * KEYS * 4) as Ptr, pos: pos as i32, t: n as i32, ..t };
+                self.top_blocks(t.score, t.blocks, t.stride as usize, pos + 1, n);
+                s.launch(k.a_list, (n as u32, 1), 256, &t);
+            }
+            keys = BEST * 4 + 3;
+        }
+        s.launch(k.c_dot, (groups(keys, DOTTED as usize), tn), 32, &AttnChats { a: AttnA { chunk: DOTTED, ..c.a }, ..c });
+        s.launch(k.c_soft, (NA, tn), 256, &c);
+        s.launch(k.c_val, (groups(keys, 32), tn), 32, &c);
+        s.launch(k.c_attn_sum, (NA, tn), 256, &c);
+    }
+    /// The 40 blocks for `n` tokens; their final hidden states land in sc.xa. With `rows` they belong to several chats, and `pos` means nothing.
+    fn graph(&self, ids: Ptr, pos: usize, n: usize, rows: Option<&Rows>) {
         let m = self.m.clone();
         let (k, kt, s, sc) = (self.k, self.kt, self.main, &self.sc);
         let (step, eps, i, tn) = (self.step, m.eps, n - 1, n as u32);
         let (d_ple_rows, _) = self.ple_rows();
-        s.launch(k.d_embed, (tn, 1), (H / 32) as u32, &Embed { table: m.embed_dev, ids, st: sc.st, past: sc.past + (pos * 4) as Ptr });
+        // (first row, rows, position, list of tokens) of each chat
+        let own: Vec<(usize, usize, usize, Ptr)> = rows.map_or(vec![(0, n, pos, sc.past)], |r| Self::each(r).map(|(o, n, pos)| (o, n, pos, r.past[o])).collect());
+        let chats = rows.map(|r| ChatsA { first: std::array::from_fn(|i| r.first.get(i).copied().unwrap_or(n) as i32), chats: r.chats() as i32, from: std::array::from_fn(|i| r.from.get(i).copied().unwrap_or(0)), to: r.to });
+        for &(o, n, pos, past) in &own { s.launch(k.d_embed, (n as u32, 1), (H / 32) as u32, &Embed { table: m.embed_dev, ids: ids + (o * 4) as Ptr, st: sc.st + (o * WIDE * 4) as Ptr, past: past + (pos * 4) as Ptr }); }
         self.enter(k.d_enter, 0, n, Some(&m.blocks[0].amix), EnterA::default());
         let mut gi = 0;
         for (b, blk) in m.blocks.iter().enumerate() {
@@ -1902,12 +2035,14 @@ impl Engine {
             match &blk.mixer {
                 Mixer::Gdn(g) => {
                     self.lin(g, n);
-                    s.launch(k.d_gdn, (NV, 1), 256, &GdnA { x: sc.proj, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, out: sc.o, st: self.states_from_here(), c: (gi * CONV) as u64, s: (GDNS * CONV + gi * SSM) as u64, ring: 0, t: n as i32, eps });
+                    let x = GdnA { x: sc.proj, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, out: sc.o, st: self.states_from_here(), c: (gi * CONV) as u64, s: (GDNS * CONV + gi * SSM) as u64, ring: 0, t: n as i32, eps };
+                    if let Some(c) = chats { s.launch(k.c_gdn, (NV * c.chats as u32, 1), 256, &GdnChats { g: x, c }); } else { s.launch(k.d_gdn, (NV, 1), 256, &x); }
                     self.gemv(&g.out, sc.o, sc.um, n);
                     gi += 1;
                 }
                 Mixer::Attn(a) => {
                     self.heads(a, n);
+                    if let Some(r) = rows { self.attend(r, a); } else {
                     let mut t = self.attn_args(a, pos, n, 32);
                     let lk = self.look();
                     if let Some(sl) = self.sk.map(|sk| sk.look(self.opt.kv)) {
@@ -1916,6 +2051,7 @@ impl Engine {
                     } else {
                         s.launch(lk.d_prep, (N_PREP, tn), 256, &t);
                         self.look_up(&mut t, k.d_attn_sum, SCORED, |t, g| s.launch(lk.d_score[i], (g, 1), 32, t));
+                    }
                     }
                     self.gemv(&a.out, sc.o, sc.um, n);
                 }
@@ -1945,9 +2081,14 @@ impl Engine {
                 self.enter(k.d_enter_moe, 0, n, None, e);
                 // from the SSD: the GPU has begun with the pass, and goes on when the rows are there
                 let table = if self.near.on { self.flush(); self.near_pass(n) } else { m.ple.table };
-                s.launch(d_ple_rows, (16, tn), G_ROW, &PleRow { table, past: sc.past, y: sc.emb, pos: pos as i32, scale: m.ple.scale });
+                let per = if self.near.on { 16 * m.rows.as_ref().unwrap().row() } else { 0 }; // just the pass's rows, one token after another
+                for &(o, n, pos, past) in &own { s.launch(d_ple_rows, (16, n as u32), G_ROW, &PleRow { table: table + (o * per) as Ptr, past, y: sc.emb + (o * H * 4) as Ptr, pos: pos as i32, scale: m.ple.scale }); }
                 self.gemv(&m.ple.kv, sc.emb, sc.proj, n);
-                s.launch(k.d_ple, (4, 1), GH, &PleStep { p: self.ple_args(n), st: self.states_from_here(), off: PAST as u64, ring: 0 });
+                for (c, &(o, n, ..)) in own.iter().enumerate() {
+                    let st = rows.map_or_else(|| self.states_from_here(), |r| std::array::from_fn(|j| if j == 0 { r.from[c] } else { r.to.get(o + j - 1).copied().unwrap_or(0) }));
+                    let x = self.ple_args(n);
+                    s.launch(k.d_ple, (4, 1), GH, &PleStep { p: PleA { st: x.st + (o * WIDE * 4) as Ptr, kv: x.kv + (o * (WIDE + H) * 4) as Ptr, ..x }, st, off: PAST as u64, ring: 0 });
+                }
                 self.enter(k.d_enter, 0, n, Some(next), EnterA::default());
             } else { self.enter(k.d_enter_moe, 0, n, Some(next), e); }
         }
@@ -2174,7 +2315,7 @@ impl Engine {
         let gid = self.sc.token + 64;
         self.main.launch(self.k.d_token, (1, 1), 1, &TokenA { token: gid, v: input });
         let (mut out, mut all) = (vec![], 1.0);
-        let mut next = (p(self.h_ids), self.last_h, c, self.pairs);
+        let mut next = (self.pair_ids(), self.last_h, c, self.pairs);
         for i in 0..most {
             let host = unsafe { &*(self.guess_at(i) as *const [AtomicU32; 2]) };
             host[0].store(u32::MAX, Release);
@@ -2197,7 +2338,7 @@ impl Engine {
     fn draft_catch_up(&mut self, input: u32) {
         if self.last_n == 0 { return; }
         let (m, c) = (self.m.clone(), self.new_pairs(input));
-        let (ids, hs, at) = (p(self.h_ids), self.last_h, self.pairs);
+        let (ids, hs, at) = (self.pair_ids(), self.last_h, self.pairs);
         self.drafting(|e| e.draft_in(m.draft.as_ref().unwrap(), ids, hs, c, at));
         self.pairs += c;
     }

@@ -51,7 +51,6 @@ const SLOW: f32 = 40.0;
 const RING: usize = 9; // recurrent states: one before and one after every token of a pass; kernels know this number too
 const FEW_STATES: usize = RING; // the same on every card
 const ONE_STATE: bool = false;
-const TOGETHER: bool = true; // one pass can serve several chats, see `Rows` in engine.rs
 const SHOWN: usize = H * 4; // bytes per token of what the draft head sees of the model
 const ROOMY: usize = 0;
 const CONV: usize = 16896 * 3 * 4;
@@ -737,6 +736,7 @@ impl Engine {
     fn step_by_step(&self) -> bool { false }
     fn soon(&mut self, _: &[u32]) {}
     fn now(&mut self, _: &[u32]) {}
+    fn now_too(&mut self, _: &[u32]) {}
     fn near_over(&mut self) {}
     fn near_next(&mut self, _: &[u32], _: Option<usize>) {}
     fn complete(&self) -> bool { true }
@@ -797,6 +797,8 @@ impl Engine {
     }
     /// Where a pass leaves what the draft head wants to see of the model.
     fn for_draft(&self) -> Ptr { self.sc.xa }
+    /// Whether one pass can serve several chats, see `Rows` in engine.rs.
+    fn shares(&self) -> bool { true }
     /// The 40 blocks for `n` tokens; their final hidden states land in sc.xa. With `rows` they belong to several chats, and `pos` means nothing.
     fn graph(&self, ids: Ptr, pos: usize, n: usize, rows: Option<&Rows>) {
         let m = self.m.clone();

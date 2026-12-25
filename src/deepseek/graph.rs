@@ -51,7 +51,6 @@ const FEW_STATES: usize = RING;
 const ROOMY: usize = 0;
 /// What a layer has to know of the tokens before lies in rings by position (see below): one state is enough, and going back a few tokens is free.
 const ONE_STATE: bool = true;
-const TOGETHER: bool = false; // one pass serves one chat: several take turns
 const SHOWN: usize = 0;
 const WRING: usize = 256; // positions in the ring of a layer's window; it sees 128
 const PRING: usize = 16; // positions in the ring of what the compressor joins in pairs
@@ -180,6 +179,7 @@ impl Engine {
         let b = self.m.rows.fetch(self.m.table.rows_of(w).as_flattened(), None);
         self.near.soon.push((w, b));
     }
+    fn now_too(&mut self, _: &[u32]) {} // for `together`, see `shares`
     /// The tokens of the next pass.
     fn now(&mut self, ids: &[u32]) {
         self.near.now = ids.to_vec();
@@ -248,6 +248,8 @@ impl Engine {
     fn pairs_of(&self, source: usize) -> Ptr { self.state[0] + (LAYERS * WINDOW + source * PAIRS) as Ptr }
     /// Where a pass leaves what a guesser wants to see of the model.
     fn for_draft(&self) -> Ptr { self.sc.tap }
+    /// One pass serves one chat: several take turns.
+    fn shares(&self) -> bool { false }
     /// Gives the last half layer's result to the streams, and leaves the next one's input in sc.xa. `how`: see WideArgs.
     fn half(&self, how: i32, n: usize, h: &Half) {
         let (s, sc, tn) = (self.main, &self.sc, n as u32);

@@ -178,16 +178,19 @@ struct Chat {
     shown: Ptr,  // room for what the draft head has yet to see, while other chats have their passes
     goal: usize, // blocks it needs for the prompt that is being read
     used: Instant,
+    wrote: u64,  // when it last had a turn, by Engine::clock
     answer: Option<Writing>,
     away: Option<Vec<u8>>, // its context, if it had to give way in the middle of its answer
 }
 impl Chat {
-    fn new(state: Ptr, own: Own, kv_end: Ptr, shown: Ptr) -> Chat { Chat { tokens: vec![], marks: vec![], state, own, look: Lookup::default(), last_h: 0, last_n: 0, pairs: 0, lead: None, passing: 0, splits: vec![], pictures: vec![], placed: (0, 0, 0), cancel: Arc::default(), held: 0, kv_end, shown, goal: 0, used: Instant::now(), answer: None, away: None } }
+    fn new(state: Ptr, own: Own, kv_end: Ptr, shown: Ptr) -> Chat { Chat { tokens: vec![], marks: vec![], state, own, look: Lookup::default(), last_h: 0, last_n: 0, pairs: 0, lead: None, passing: 0, splits: vec![], pictures: vec![], placed: (0, 0, 0), cancel: Arc::default(), held: 0, kv_end, shown, goal: 0, used: Instant::now(), wrote: 0, answer: None, away: None } }
 }
 /// Positions that an answer has at least before its context has to grow.
 const AMPLE: usize = 64;
-/// Tokens per turn if a pass can serve one chat only.
+/// Passes per turn if there are more chats than go together.
 const TURN: usize = 12;
+/// Most chats in one pass. More rows need more different experts, and most of those that are not in VRAM cost the processor their full time.
+const CROWD: usize = 6;
 /// Seconds after which an idle chat makes room for experts while others are at work.
 const IDLE: u64 = 60;
 /// An answer that is being written: what is needed to go on with it.
@@ -1855,9 +1858,14 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         if let [one] = pens { return self.alone(one, usize::MAX); }
         for p in pens.iter_mut() { if self.chats[p.slot].answer.as_ref().is_some_and(|w| !w.begun) { self.alone(p, 1); } }
         if pens.iter().any(|p| p.over) { return; }
-        if !TOGETHER { for p in pens { self.alone(p, TURN); } return; }
-        let (most, all) = (self.widest(), pens.len());
-        for group in pens.chunks_mut(most) { if let [one] = group { self.alone(one, TURN) } else { self.together(group, if all > most { TURN } else { usize::MAX }); } }
+        if !self.shares() { for p in pens { self.alone(p, TURN); } return; }
+        let most = self.widest().min(CROWD);
+        if pens.len() <= most { return self.together(pens, usize::MAX); }
+        // a full pass is the best use of the time: those who wrote longest ago go next
+        pens.sort_by_key(|p| self.chats[p.slot].wrote);
+        self.clock += 1;
+        for p in &pens[..most] { self.chats[p.slot].wrote = self.clock; }
+        self.together(&mut pens[..most], TURN);
     }
     /// What the present chat probably goes on with: tokens, the draft head's confidence if they are its, and the guess from the text.
     /// `way`: see Pays.
@@ -1909,12 +1917,14 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             let spare = self.widest() - n_chats;
             let mut rows = Rows { n: 0, first: vec![0], from: vec![], to: std::array::from_fn(|r| free.get(r).map_or(0, |&f| self.state[f])), kv: [0; VT], pos: [0; VT], past: [0; VT], shift: [0; VT] };
             let mut said = vec![];
+            self.now(&[]);
             for j in 0..n_chats {
                 let (i, w) = (who[j], &work[j]);
                 let room = (spare / n_chats + ((j + turn) % n_chats < spare % n_chats) as usize).min(w.left - 1);
                 (self.cur, self.ids_at) = (i, 16 + j * VT);
                 self.exchange();
                 let g = self.guesses(w.input, room, &w.sp, way);
+                self.now_too(&[&[w.input], &g.0[..]].concat());
                 self.exchange();
                 let (c, r0) = (&self.chats[i], rows.n);
                 for (t, &id) in std::iter::once(&w.input).chain(&g.0).enumerate() {
@@ -1982,9 +1992,10 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                     if stop || !right { break; }
                 }
                 news += used;
+                let at_draft = self.for_draft();
                 let c = &mut self.chats[i];
                 std::mem::swap(&mut self.state[free[r0 + used - 1]], &mut c.state);
-                (c.last_h, c.last_n) = (self.sc.xa + (r0 * SHOWN) as Ptr, used);
+                (c.last_h, c.last_n) = (at_draft + (r0 * SHOWN) as Ptr, used);
                 for i in 0..sure.len().min(used) { let r = &mut self.trust[i][bin(sure[i])]; *r += 0.03 * ((i + 1 < used) as u32 as f32 - *r); }
                 let news: Vec<u32> = c.tokens[at.min(c.tokens.len())..].iter().copied().chain(std::iter::once(w.input)).collect();
                 c.look.learn(text, &news);
@@ -1996,6 +2007,8 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             }
             self.drawn(step, rows.n - 1); // the whole pass must be over before its states are dropped
             self.svc.cache.lock().unwrap().1.passes += 1;
+            self.near_over();
+            if self.step_by_step() { for (j, w) in work.iter().enumerate() { self.cur = who[j]; self.exchange(); self.soon(&[w.input]); self.exchange(); } }
             seen = sent;
             if turn > 0 { self.pays[n_chats].learn(way, news, (began.elapsed().as_secs_f32() * 1000.0).min(SLOW * 4.0)); }
             if self.opt.belt != Some(1) { self.swap_in(sent, seen, false); }

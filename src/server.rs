@@ -17,6 +17,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 fn model(sh: &Shared) -> (&str, &'static str) {
     (&sh.name, KINDS[sh.kind.load(SeqCst)].1)
 }
+fn model_details(sh: &Shared) -> String {
+    let ctx = sh.ready.get().map_or(0, |x| x.1);
+    let input = if sh.sees.load(SeqCst) { "[\"text\",\"image\"]" } else { "[\"text\"]" };
+    format!("{{\"id\":{},\"object\":\"model\",\"created\":0,\"owned_by\":\"pyroclast\",\"context_length\":{ctx},\"max_model_len\":{ctx},\"meta\":{{\"n_ctx\":{ctx}}},\"architecture\":{{\"input_modalities\":{input},\"output_modalities\":[\"text\"]}}}}", q(model(sh).0))
+}
 const KINDS: [(Family, &str); 4] = [(Family::Tekken, "nemochonk"), (Family::Qwen, "qwen4"), (Family::Muse, "muse"), (Family::DeepSeek, "deepseek")];
 fn kind(f: Family) -> usize { KINDS.iter().position(|k| k.0 == f).unwrap() }
 const MAX_BODY: usize = 256 << 20;
@@ -54,7 +59,7 @@ struct Job { begun: Vec<u32>, schemas: Vec<(String, J)>, ids: Vec<u32>, base: us
 enum Event { Piece(Piece), Done(Report), Failed(String) }
 #[derive(Clone)]
 /// drafted/accepted: tokens guessed ahead and kept (MTP head and repeated text together), llama.cpp's draft_n / draft_n_accepted.
-struct Report { finish: &'static str, prompt: usize, cached: usize, written: usize, drafted: usize, accepted: usize, read_ms: f64, write_ms: f64 }
+struct Report { finish: &'static str, prompt: usize, cached: usize, written: usize, thought: usize, drafted: usize, accepted: usize, read_ms: f64, write_ms: f64 }
 impl Report {
     fn usage(&self) -> String {
         format!("{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}", self.prompt, self.written, self.prompt + self.written, self.cached)
@@ -127,6 +132,7 @@ impl Server {
                 Family::Tekken => Answer::new(&job.start, job.stops, job.one_call, job.tools),
             };
             let (mut n, mut over, mut first) = (0usize, false, Instant::now());
+            let (mut thinking, mut thought) = (within_thought(&job.ids, &job.begun, &tk), 0usize);
             let before = e.stats();
             let mut out = vec![];
             let (mut wrote, mut said) = (job.begun, (String::new(), String::new(), vec![]));
@@ -135,9 +141,11 @@ impl Server {
                 e.generate(*job.ids.last().unwrap(), job.max, &job.sp, job.rules.as_mut(), &mut |id| {
                     if n == 0 { first = Instant::now(); }
                     n += 1;
+                    if tk.family == Family::Muse {} else if id == tk.c.think { thinking = true; } else if id == tk.c.think_end { thinking = false; } else if thinking { thought += 1; }
                     self.shared.tokens.fetch_add(1, Relaxed);
                     over = !a.token(id, tk.bytes(id), tk.is_special(id), &mut out);
                     if id != tk.c.eos { wrote.push(id); }
+                    if tk.family == Family::Muse { match out.last() { Some(Piece::Think(_)) => thinking = true, Some(_) => thinking = false, None => {} } if thinking { thought += 1; } } // it has no marks around its thoughts
                     for p in &out { match p { Piece::Think(t) => said.0 += t, Piece::Text(t) => said.1 += t, Piece::Call { name, args } => said.2.push((name.clone(), args.clone())) } }
                     for p in out.drain(..) { if job.to.send(Event::Piece(p)).is_err() { job.cancel.store(true, SeqCst); } }
                     !over && !job.cancel.load(Relaxed)
@@ -147,7 +155,7 @@ impl Server {
             if a.ended && job.start == prompt::Start::Text { self.shared.memory.lock().unwrap().add(prompt::meaning(&said.0, &said.1, said.2.iter().map(|c| (c.0.as_str(), c.1.clone()))), wrote); }
             let finish = if !over { "length" } else if a.calls > 0 { "tool_calls" } else { "stop" };
             let s = e.stats();
-            let r = Report { finish, prompt: job.ids.len(), cached, written: n, drafted: s.guesses.saturating_sub(before.guesses) as usize, accepted: s.right.saturating_sub(before.right) as usize, read_ms, write_ms: first.elapsed().as_secs_f64() * 1000.0 };
+            let r = Report { finish, prompt: job.ids.len(), cached, written: n, thought, drafted: s.guesses.saturating_sub(before.guesses) as usize, accepted: s.right.saturating_sub(before.right) as usize, read_ms, write_ms: first.elapsed().as_secs_f64() * 1000.0 };
             *self.shared.last.lock().unwrap() = r.timings();
             self.shared.pp_tokens.fetch_add((r.prompt - r.cached) as u64, Relaxed);
             self.shared.pp_us.fetch_add((r.read_ms * 1000.0) as u64, Relaxed);
@@ -160,10 +168,15 @@ impl Server {
             println!("{} read {} of {} tokens in {:.2} s{} | wrote {n} at {:.1} tok/s, {:.2} per pass{}{}{} | {}", clock(), r.prompt - cached, r.prompt, read_ms / 1000.0,
                 if swapped { " (conversation restored)" } else { "" }, n.saturating_sub(1) as f64 / (r.write_ms / 1000.0).max(1e-9), n as f64 / (s.passes - before.passes).max(1) as f64,
                 if e.all_experts() == 0 { String::new() } else { format!(", {:.0}% of experts in VRAM", 100.0 * (1.0 - (s.cold - before.cold) as f64 / (s.lookups - before.lookups).max(1) as f64)) },
-                if seen > 0 { format!(" | {seen} picture(s)") } else { String::new() }, job.rules.as_ref().map_or(String::new(), |r| format!(" | JSON, {} tokens redrawn", r.redrawn)), if job.cancel.load(SeqCst) { "cancelled" } else { finish });
+                if seen > 0 { format!(" | {seen} picture(s)") } else { String::new() }, job.rules.as_ref().map_or(String::new(), |r| format!(" | {}, {} tokens redrawn", if r.free { "limited thought" } else { "JSON" }, r.redrawn)), if job.cancel.load(SeqCst) { "cancelled" } else { finish });
             let _ = job.to.send(Event::Done(r));
         }
     }
+}
+
+/// Whether the prompt ends within a thought. Some models have a line break after the mark, so what the chat code has begun counts as well.
+fn within_thought(ids: &[u32], begun: &[u32], tk: &Tokenizer) -> bool {
+    tk.family != Family::Muse && (ids.last() == Some(&tk.c.think) || begun.contains(&tk.c.think) && !begun.contains(&tk.c.think_end))
 }
 
 fn now() -> f64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()) }
@@ -292,15 +305,20 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
                 s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{b}", b.len(), if keep { "keep-alive" } else { "close" }).as_bytes())?
             }
             ("GET", "/models") => {
+                reply(&mut s, Some(&rq), 200, &format!("{{\"object\":\"list\",\"data\":[{}]}}", model_details(sh)))?
+            }
+            ("GET", p) if p.strip_prefix("/models/").is_some_and(|id| id == model(sh).0) => reply(&mut s, Some(&rq), 200, &model_details(sh))?,
+            ("GET", "/context") => {
                 let ctx = sh.ready.get().map_or(0, |x| x.1);
-                reply(&mut s, Some(&rq), 200, &format!("{{\"object\":\"list\",\"data\":[{{\"id\":\"{}\",\"object\":\"model\",\"created\":0,\"owned_by\":\"pyroclast\",\"context_length\":{ctx}}}]}}", model(sh).0))?
+                reply(&mut s, Some(&rq), 200, &format!("{{\"model\":{},\"n_ctx\":{ctx},\"context_length\":{ctx}}}", q(model(sh).0)))?
             }
             ("GET", "/props") => {
                 let ctx = sh.ready.get().map_or(0, |x| x.1);
                 reply(&mut s, Some(&rq), 200, &format!("{{\"model_path\":\"{}\",\"total_slots\":1,\"default_generation_settings\":{{\"n_ctx\":{ctx}}},\"modalities\":{{\"vision\":{},\"audio\":false}}}}", model(sh).0, sh.sees.load(SeqCst)))?
             }
-            ("POST", "/chat/completions") => match chat(&mut s, &rq, sh, jobs)? { true => {} false => return Ok(()) },
-            (_, "/health" | "/stats" | "/status" | "/metrics" | "/models" | "/props" | "/chat/completions") => reply(&mut s, Some(&rq), 405, &fail("invalid_request_error", "wrong method"))?,
+            ("POST", "/chat/completions") => match chat(&mut s, &rq, sh, jobs, false)? { true => {} false => return Ok(()) },
+            ("POST", "/responses") => match chat(&mut s, &rq, sh, jobs, true)? { true => {} false => return Ok(()) },
+            (_, "/health" | "/stats" | "/status" | "/metrics" | "/models" | "/context" | "/props" | "/chat/completions" | "/responses") => reply(&mut s, Some(&rq), 405, &fail("invalid_request_error", "wrong method"))?,
             _ => reply(&mut s, Some(&rq), 404, &fail("not_found", "not found"))?,
         }
         if !rq.keep { return Ok(()); }
@@ -367,6 +385,21 @@ fn plan(b: &J, tk: &Arc<Tokenizer>, ctx: usize, sh: &Shared) -> Result<Plan, (&'
         }
         _ => None,
     };
+    // llama.cpp's names and meaning: 0 = no thoughts, -1 = no limit
+    let budget = match b.get("reasoning_budget_tokens").or(b.get("thinking_budget_tokens")) {
+        None => None,
+        Some(v) => match v.num().filter(|n| n.fract() == 0.0 && *n >= -1.0) { Some(n) => (n >= 0.0).then_some(n as usize), None => return Err(bad("'reasoning_budget_tokens' must be a whole number, or -1 for no limit".into())) },
+    };
+    let rules = match (rules, budget) {
+        (_, Some(_)) if tk.family == Family::Muse => return Err(bad("'reasoning_budget_tokens' is not supported for Muse Glimmer: use reasoning_effort".into())),
+        (Some(r), Some(n)) => Some(r.budget(n)),
+        (None, Some(n)) => {
+            let words = sh.words.get_or_init(|| Arc::new(Words::new(tk.clone()))).clone();
+            let r = Rules::text(words).map_err(bad)?.budget(n);
+            Some(if within_thought(&p.ids, &p.begun, tk) { r.thinking() } else { r })
+        }
+        (r, None) => r,
+    };
     // room for at least a short answer; the wording is the one clients know from llama.cpp
     if p.ids.len() + 64 > ctx { return Err(("exceed_context_size_error", format!("request ({} tokens) exceeds the available context size ({ctx} tokens), try increasing it", p.ids.len()))); }
     let max = match b.get("max_completion_tokens").or(b.get("max_tokens")) { None => usize::MAX, Some(v) => v.num().filter(|&n| n >= 1.0).ok_or_else(|| bad("'max_tokens' must be at least 1".into()))? as usize };
@@ -374,9 +407,10 @@ fn plan(b: &J, tk: &Arc<Tokenizer>, ctx: usize, sh: &Shared) -> Result<Plan, (&'
 }
 
 /// Returns whether the connection can be used again.
-fn chat(s: &mut TcpStream, rq: &Request, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<bool> {
+fn chat(s: &mut TcpStream, rq: &Request, sh: &Shared, jobs: &Sender<Job>, responses: bool) -> std::io::Result<bool> {
     let _active = Count::new(&sh.active);
     let b = match std::str::from_utf8(&rq.body).map_err(|e| e.to_string()).and_then(J::parse) { Ok(b) => b, Err(e) => { reply(s, Some(rq), 400, &fail("invalid_request_error", &format!("bad JSON: {e}")))?; return Ok(rq.keep); } };
+    let b = if !responses { b } else { match crate::responses::to_chat(&b) { Ok(b) => b, Err(e) => { reply(s, Some(rq), 400, &fail("invalid_request_error", &e))?; return Ok(rq.keep); } } };
     let (tk, ctx) = loop {
         if let Some(x) = sh.ready.get() { break x; }
         if gone(s) { return Ok(false); }
@@ -391,7 +425,8 @@ fn chat(s: &mut TcpStream, rq: &Request, sh: &Shared, jobs: &Sender<Job>) -> std
     let (to, events) = channel();
     let stream = b.get("stream").is_some_and(|x| x.is_true());
     if jobs.send(Job { begun: p.begun, schemas: p.schemas, ids: p.ids, base: p.base, start: p.start, stops, one_call, tools: p.tools, max, sp, rules, pictures: p.pictures, to, cancel: cancel.clone() }).is_err() { reply(s, Some(rq), 500, &fail("engine_error", "the engine has stopped"))?; return Ok(false); }
-    let r = if stream { streamed(s, rq, &b, &events, &id, made, &model) } else { whole(s, rq, &events, &id, made, &model) };
+    let r = if responses { answer(s, rq, &events, &mut crate::responses::Writer::new(stream, id.rsplit("pyro").next().unwrap_or(&id), made, &model)) }
+        else if stream { streamed(s, rq, &b, &events, &id, made, &model) } else { whole(s, rq, &events, &id, made, &model) };
     if !matches!(r, Ok(Some(_))) { cancel.store(true, SeqCst); } // the client left or cannot be written to
     r.map(|k| k.unwrap_or(false))
 }
@@ -438,6 +473,31 @@ fn streamed(s: &mut TcpStream, rq: &Request, b: &J, ev: &Receiver<Event>, id: &s
     }
 }
 
+/// The answer to a Responses API request, streamed or whole.
+fn answer(s: &mut TcpStream, rq: &Request, ev: &Receiver<Event>, w: &mut crate::responses::Writer) -> std::io::Result<Option<bool>> {
+    if w.stream { s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n{}Connection: close\r\n\r\n{}", cors(Some(rq)), w.start()).as_bytes())?; }
+    let mut seen = Instant::now();
+    loop {
+        let Some(mut e) = next(s, ev, &mut seen) else { return Ok(None) };
+        let mut o = String::new();
+        loop {
+            match e {
+                Event::Piece(p) => o += &w.piece(p),
+                Event::Failed(x) if w.stream => { s.write_all((o + &w.failed(&x)).as_bytes())?; return Ok(Some(false)); }
+                Event::Failed(x) => { reply(s, Some(rq), 500, &fail("engine_error", &x))?; return Ok(Some(rq.keep)); }
+                Event::Done(r) => {
+                    let end = w.finish(r.finish, r.prompt, r.cached, r.written, r.thought);
+                    if w.stream { s.write_all((o + &end).as_bytes())?; return Ok(Some(false)); }
+                    reply(s, Some(rq), 200, &end)?;
+                    return Ok(Some(rq.keep));
+                }
+            }
+            match ev.try_recv() { Ok(x) => e = x, Err(_) => break }
+        }
+        if !o.is_empty() { s.write_all(o.as_bytes())?; }
+    }
+}
+
 fn whole(s: &mut TcpStream, rq: &Request, ev: &Receiver<Event>, id: &str, made: u64, model: &str) -> std::io::Result<Option<bool>> {
     let (mut think, mut text, mut calls) = (String::new(), String::new(), vec![]);
     let mut seen = Instant::now();
@@ -465,7 +525,7 @@ mod tests {
 
     #[test]
     fn timings_carries_draft_tokens() {
-        let r = Report { finish: "stop", prompt: 100, cached: 40, written: 30, drafted: 12, accepted: 7, read_ms: 50.0, write_ms: 200.0 };
+        let r = Report { finish: "stop", prompt: 100, cached: 40, written: 30, thought: 0, drafted: 12, accepted: 7, read_ms: 50.0, write_ms: 200.0 };
         let t = r.timings();
         assert!(t.contains("\"draft_n\":12"), "{t}");
         assert!(t.contains("\"draft_n_accepted\":7"), "{t}");

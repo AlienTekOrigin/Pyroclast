@@ -1141,6 +1141,7 @@ KERNEL WG(32) void p_dot_tiles(AttnArgs a) {
         for (int e = 0; e < 8; ++e) out[fa_row(n, e) * TOPN + i + r] = (d[e] + d2[e]) * (1.0f / 16.0f);
     }
 }
+#include "search.h"
 // Softmax of one head's row, in place.
 KERNEL WG(256) void a_soft(AttnArgs a) {
     LDS f32 r[8];

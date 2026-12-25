@@ -5,6 +5,10 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
 ## Unreleased
 
 **Faster**
+- NemoChonk reads very long chats faster: 23% between 284,000 and 452,000 tokens and 28% between 452,000 and 574,000 (RX 7900 XTX). For every new token it looks
+  for the 2,048 most relevant earlier positions, and that search took longer the longer the chat was. From 131,072 tokens on, a sample now gives a limit that the best 2,048 are
+  proven to reach, and everything below it is dropped at once. The choice is the same, to the last bit. RDNA 3 and 4; not measured on a real RDNA 4 card.
+  [Measurements](docs/bench-results/2026-12-25-nemochonk-deep-search/README.md).
 - NemoChonk writes faster right after the start: the busiest experts are on the card before the first word (about 8% in the first round of chats on a 24 GB card, 4% with 16 GB, simulated). On cards with more than
   18 GB its draft head also chooses among four times as many words, which makes it 2 to 3% faster after that. The model still checks every guess, so the text is as exact as before.
   By [CodeXTF2](https://github.com/AlienTekOrigin/Pyroclast/pull/68). [Measurements](docs/bench-results/2026-12-25-nemochonk-first-words/README.md).

@@ -73,6 +73,49 @@ const STATE: usize = 32 * (CONV + SSM);
 #[repr(C)] #[derive(Clone, Copy)] struct PMerge { wts: Ptr, on_gpu: Ptr, part: Ptr, cpu: Ptr, norm: Ptr, out: Ptr, eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PGdp { x: Ptr, c: Ptr, conv: Ptr, a: Ptr, dt: Ptr, norm: Ptr, conv_in: Ptr, conv_out: Ptr, ssm_in: Ptr, ssm_out: Ptr, o: Ptr, t: i32, eps: f32, prep: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct AttnA { x: Ptr, kv: Ptr, q: Ptr, iw: Ptr, nw: Ptr, nb: Ptr, y: Ptr, score: Ptr, list: Ptr, dots: Ptr, part: Ptr, layer: i32, pos: i32, t: i32, chunk: i32, stride: i32, eps: f32 }
+/// For the search deep in a long chat, see kernels/search.h.
+#[repr(C)] #[derive(Clone, Copy)] struct Sift { x: Ptr, kv: Ptr, iw: Ptr, v: Ptr, at: Ptr, cnt: Ptr, th: Ptr, few: Ptr, out: Ptr, layer: i32, pos: i32, t: i32, stride: i32, step: i32, nf: i32 }
+/// From this position on the sifted search is faster than scoring and sorting everything (RX 7900 XTX).
+const SIFT_FROM: usize = 131072;
+/// Every how many positions one is scored for the limit. At SIFT_FROM that makes 8192, four times as many as get chosen.
+const SIFT_STEP: usize = 16;
+/// Not on RDNA 2, which has no matrix units. PYROCLAST_SEARCH=whole turns it off, for measuring: the lists are the same either way.
+fn sifting() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| !hip::gpu().rdna2() && std::env::var("PYROCLAST_SEARCH").as_deref() != Ok("whole"))
+}
+impl Sift {
+    const SEG: usize = 512;
+    const SEGS: usize = 2048;
+    /// How many positions to score for the limit: all tokens of a batch from `pos` on see them.
+    fn few(pos: usize, step: usize) -> usize { pos / step / 16 * 16 }
+    /// Bytes per token of a batch.
+    fn row(stride: usize) -> usize { stride.next_multiple_of(Self::SEG) * 6 + Self::SEGS * 2 }
+    /// The most tokens per search. More at once is faster: every launch has its fixed cost.
+    const MOST: usize = 512;
+    /// How many tokens to search for at once, before position `end`: their lists and rows fit in `rows` bytes, the sample in `few`.
+    fn tokens(rows: usize, few: usize, end: usize) -> usize {
+        ((rows - Self::MOST * TOPN * 4) / Self::row(end)).min(few / (Self::few(end, SIFT_STEP) * 4 + 4)).min(Self::MOST).max(64) / 64 * 64
+    }
+    /// For the sample of `t` tokens from x.pos on, at `at`.
+    fn sample(x: &AttnA, t: usize, step: usize, at: Ptr) -> Sift {
+        Sift { x: x.x, kv: x.kv, iw: x.iw, v: 0, at: 0, cnt: 0, th: at, few: at + (t * 4) as Ptr, out: 0, layer: x.layer, pos: x.pos, t: t as i32, stride: 0, step: step as i32, nf: Self::few(x.pos as usize, step) as i32 }
+    }
+    /// For the search of the batch `x`, with limits that lie at `th`; `at`: room for x.t rows.
+    fn batch(x: &AttnA, th: Ptr, at: Ptr) -> Sift {
+        let (t, stride) = (x.t as usize, (x.stride as usize).next_multiple_of(Self::SEG));
+        let cnt = at + (t * stride * 4) as Ptr;
+        Sift { x: x.x, kv: x.kv, iw: x.iw, v: at, at: cnt + (t * Self::SEGS * 2) as Ptr, cnt, th, few: 0, out: x.list, layer: x.layer, pos: x.pos, t: x.t, stride: stride as i32, step: 0, nf: 0 }
+    }
+    fn limits(&self, s: &Stream, few: Kernel, floor: Kernel) {
+        s.launch(few, (groups(self.nf as usize, 16), 1), 32, self);
+        s.launch(floor, (self.t as u32, 1), 256, self);
+    }
+    fn search(&self, s: &Stream, sift: Kernel, best: Kernel) {
+        s.launch(sift, (groups(self.t as usize, 64), groups((self.pos + self.t) as usize, Self::SEG)), 256, self);
+        s.launch(best, (self.t as u32, 1), 256, self);
+    }
+}
 #[repr(C)] #[derive(Clone, Copy)] struct AttnAS { x: Ptr, kv: Ptr, q: Ptr, iw: Ptr, nw: Ptr, nb: Ptr, y: Ptr, score: Ptr, list: Ptr, dots: Ptr, part: Ptr, layer: i32, pos: i32, t: i32, chunk: i32, stride: i32, eps: f32, win_base: Ptr, spill: Ptr, win_mask: u32, first: u32, stage: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct PrepBesideS { a: AttnAS, f: FfnA }
 #[derive(Clone, Copy)] struct SpillKernels { d_prep_s: Kernel, p_prep_s: Kernel, p_idx_score_s: Kernel, p_idx_tiles_s: Kernel, a_dot_s: Kernel, p_dot_tiles_s: Kernel, a_val_s: Kernel, p_attn_exact_s: Kernel, d_idx_score_s: [Kernel; VT], d_prep_beside_s: [Kernel; VT] }
@@ -91,7 +134,7 @@ impl SpillKernels {
 kernels! {
     d_few d_wide p_wide d_embed d_route d_table
     d_merge d_gdp p_gemm p_gemm_act p_gate p_route p_expert1 p_expert2 p_expert1_wide p_expert2_wide p_merge p_conv p_gdp p_gdp_blocks p_gdp_scan p_gdp_exact p_attn_exact p_gdp_norm d_attn_prep p_attn_prep d_idx_norm
-    p_idx_norm p_idx_score p_idx_tiles p_dot_tiles t_row a_dot a_soft a_val d_attn_sum p_attn_sum t_hist t_pick t_count t_emit v_put s_adjust s_max s_gum s_sum s_pick d_token
+    p_idx_norm p_idx_score p_idx_tiles p_sift_few p_sift_floor p_sift p_sift_best p_dot_tiles t_row a_dot a_soft a_val d_attn_sum p_attn_sum t_hist t_pick t_count t_emit v_put s_adjust s_max s_gum s_sum s_pick d_token
     d_copy d_flag d_stamp m_norm m_norm_many m_norm_half m_sum m_pick
 }
 
@@ -302,6 +345,41 @@ pub fn tiles_test() -> Result<(), String> {
         let (e0, e1) = (off(&mut p0.into_iter()), off(&mut p1.into_iter()));
         println!("queries x keys, {what}: one by one {m0:.3} ms, off by {e0:.2e} | matrix units {m1:.3} ms, {e1:.2e}");
         if !(e1 < 3e-7) { bad.push("queries x keys"); }
+    }
+    // the search deep in a chat: the same lists as scores of everything and the best 2048 of them. The keys repeat from some position
+    // on, so there are equal scores, and one row in four has only negative weights.
+    {
+        const BLOCKS: usize = 64;
+        let all = BLOCKS * KV_POS;
+        let (kv, score) = (hip::malloc(BLOCKS * KV_BLOCK), hip::malloc(t * all * 4));
+        let (l0, l1, room) = (hip::malloc(t * TOPN * 4), hip::malloc(t * TOPN * 4), hip::malloc(t * (Sift::row(all) + all + 4)));
+        for b in 0..BLOCKS {
+            for (i, v) in one.iter_mut().enumerate() { *v = if b < BLOCKS * 3 / 4 { f32_to_f16(rnd() * 2.0) } else { v.rotate_left((i % 640 == 0) as u32) }; }
+            s.copy_h2d(kv + ((BLOCKS - 1 - b) * KV_BLOCK) as Ptr, one.as_ptr() as _, one.len() * 2);
+            s.sync();
+        }
+        let iw: Vec<f32> = iw.iter().enumerate().map(|(i, w)| if i / 4 % 4 == 3 { -w.abs() } else { *w }).collect();
+        let diw = up(iw.as_ptr() as _, iw.len() * 4);
+        for (n, t, step) in [(all, t, 16usize), (all, t, 8), (all - 1000, 37, 16), (131072, t, 16), (131072, t, 8), (70001, t, 8), (70001, 1, 4)] {
+            let x = AttnA { x: diq, kv: kv + (BLOCKS * KV_BLOCK) as Ptr, iw: diw, score, pos: (n - t) as i32, t: t as i32, stride: n as i32, list: l1, ..base };
+            let top = Top { v: score, hist: 0, meta: 0, cnt: 0, out: l0, stride: n as i32, n0: (n - t + 1) as i32, inc: 1, level: 0 };
+            let (ka, kb) = (k("p_idx_tiles"), k("t_row"));
+            let m0 = best(&|| s.launch(ka, (groups(n, 16), 1), 32, &x));
+            let m1 = best(&|| s.launch(kb, (t as u32, 1), 256, &top));
+            let few = Sift::sample(&x, t, step, room);
+            let sift = Sift::batch(&x, room, room + (t * (few.nf as usize * 4 + 4)) as Ptr);
+            let ks = ["p_sift_few", "p_sift_floor", "p_sift", "p_sift_best"].map(k);
+            s.copy_h2d(l1, vec![0u8; t * TOPN * 4].as_ptr(), t * TOPN * 4);
+            let m = best(&|| { few.limits(&s, ks[0], ks[1]); sift.search(&s, ks[2], ks[3]); });
+            let (tt, nn) = (t, n);
+            let each = [best(&|| s.launch(ks[0], (groups(few.nf as usize, 16), 1), 32, &few)), best(&|| s.launch(ks[1], (tt as u32, 1), 256, &few)),
+                best(&|| s.launch(ks[2], (groups(tt, 64), groups(nn, Sift::SEG)), 256, &sift)), best(&|| s.launch(ks[3], (tt as u32, 1), 256, &sift))];
+            let (v0, v1) = (fetch(l0, t * TOPN), fetch(l1, t * TOPN));
+            let wrong = (0..t).filter(|r| (0..TOPN).any(|i| v0[r * TOPN + i].to_bits() != v1[r * TOPN + i].to_bits())).count();
+            println!("search in {n}, {t} tokens, every {step}th: scores {m0:.3} + best 2048 {m1:.3} ms | sifted {m:.3} ms ({:.3} few, {:.3} floor, {:.3} sift, {:.3} best), {}", each[0], each[1], each[2], each[3], if wrong == 0 { "the same lists".into() } else { format!("{wrong} DIFFERENT LISTS") });
+            if wrong > 0 { bad.push("search"); }
+        }
+        for p in [kv, score, l0, l1, room, diw] { hip::free(p); }
     }
     for p in [kv, diq, diw, dq, dl, score, dots] { hip::free(p); }
     // the best 2048, with many equal values
@@ -1135,16 +1213,30 @@ impl Engine {
             self.gemm(&a.qb, um, sc.iq, n, false);
         }
         self.stamp("attention, projections");
-        let batch = sc.abatch.min(sc.score_len / end).max(1);
+        let deep = pos >= SIFT_FROM && end <= Sift::SEG * Sift::SEGS && prompt_kind() == Prompt::Tiles && self.sk.is_none() && sifting();
+        let batch = if deep { sc.abatch } else { sc.abatch.min(sc.score_len / end).max(1) };
+        // deep in a chat: the search for `many` tokens at once, whose lists serve several batches. sc.dots and the rest of its buffer are free until then
+        let many = if deep { Sift::tokens(sc.score_len * 4, sc.abatch * (16 * TOPN + 64 * 4096) * 4, end) } else { 0 };
+        let mut lists = 0..0;
         let tiles = prompt_kind() == Prompt::Tiles;
-        for o in (0..n).step_by(batch) {
-            let c = batch.min(n - o);
+        let mut next = 0;
+        while next < n {
+            let o = next;
+            if deep && o == lists.end {
+                lists = o..(o + many).min(n);
+                let x = AttnA { x: sc.iq + (o * 1024) as Ptr, iw: sc.aiw + (o * 16) as Ptr, pos: (pos + o) as i32, t: lists.len() as i32, list: sc.score, ..base };
+                Sift::sample(&x, lists.len(), SIFT_STEP, sc.dots).limits(&s, k.p_sift_few, k.p_sift_floor);
+                Sift::batch(&x, sc.dots, sc.score + (Sift::MOST * TOPN * 4) as Ptr).search(&s, k.p_sift, k.p_sift_best);
+            }
+            let c = batch.min(if deep { lists.end } else { n } - o);
+            next += c;
             let last = pos + o + c;
             let off = |b: Ptr, per: usize| b + (o * per) as Ptr;
             let mut t = AttnA { q: off(sc.aq, 4096 * 4), iw: off(sc.aiw, 16), y: off(sc.o, 4096 * 2), pos: (pos + o) as i32, t: c as i32, ..base };
             if last > TOPN {
                 let x = AttnA { x: off(sc.iq, 1024), ..t };
-                if tiles {
+                if deep {
+                } else if tiles {
                     if let Some(sk) = self.sk { s.launch(sk.p_idx_tiles_s, (groups(last, 16), 1), 32, &self.spill_args(x)); }
                     else { s.launch(k.p_idx_tiles, (groups(last, 16), 1), 32, &x); }
                     s.launch(k.t_row, (c as u32, 1), 256, &Top { v: sc.score, hist: 0, meta: 0, cnt: 0, out: sc.list, stride: end as i32, n0: (pos + o + 1) as i32, inc: 1, level: 0 });
@@ -1153,7 +1245,7 @@ impl Engine {
                     else { s.launch(k.p_idx_score, (groups(last, 128), c as u32), 32, &x); }
                     self.top(sc.score, sc.list, end, pos + o + 1, 1, c);
                 }
-                t.list = sc.list;
+                t.list = if deep { sc.score + ((o - lists.start) * TOPN * 4) as Ptr } else { sc.list };
                 self.stamp("attention, search");
             }
             let g = (groups(last.min(TOPN), 64), c as u32);

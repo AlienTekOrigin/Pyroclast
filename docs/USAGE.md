@@ -133,6 +133,21 @@ are left out on purpose: they are only for the command line.
 | `--draft` | found by itself | draft head: a folder for NemoChonk, a file for Qwen4 and Muse, or `off` |
 | `--eyes` | found by itself | picture reader file, or `off` |
 
+**Which `--reserve`?** What it keeps free is never used for the chat, so the task manager always shows that much as free. With `--ctx`, or if the chat is shorter than the
+model allows, the start says where the graphics memory went. An example from an RX 7900 XT with 20 GB and Muse Glimmer in 4 bits, [measured by its owner](https://github.com/AlienTekOrigin/Pyroclast/issues/51):
+
+| `--reserve` | Longest chat |
+| ---: | ---: |
+| 3 (default) | 56,320 tokens |
+| 2.5 | 96,256 |
+| 1 | 217,088 |
+| 0 | 226,304 |
+
+Below 1 there is little to gain, and Windows may move parts of the model to RAM, which makes everything very slow.
+
+**`HIP ... failed: unspecified launch failure (719)` at the start?** [One PC](https://github.com/AlienTekOrigin/Pyroclast/issues/48) with an RX 9070 XT and 64 GB of RAM did not cope with so much page-locked
+RAM. Set the environment variable `PYROCLAST_LOCK` to the most GiB to lock, or to 0: `$env:PYROCLAST_LOCK = "0"`.
+
 `pyroclast.exe` without arguments lists all commands, such as `chat` for a single question without a server.
 
 ## API
@@ -147,6 +162,7 @@ code 503 and `"status":"loading"`; chat requests wait until it is ready.
 | `temperature`, `top_p`, `min_p`, `top_k`, `seed` | choosing words |
 | `max_tokens`, `stop` | ending an answer |
 | `reasoning_effort` | `none`, `low`, `high`, `max` |
+| `reasoning_budget_tokens` | ends the model's thoughts after so many tokens, so that `max_tokens` leaves room for the answer. 0 = no thoughts, -1 = no limit. A thought cut short can make the answer worse. `thinking_budget_tokens` means the same. Not for Muse Glimmer |
 | `tools`, `tool_choice` | function calls |
 | `response_format` | `json_object` or `json_schema`. The model does not see the schema, so describe what you want in the prompt. Refused with error 400: `not`, `patternProperties`, `uniqueItems`, `contains`, `multipleOf`, `if`. `oneOf` counts as `anyOf`. |
 | `frequency_penalty`, `presence_penalty` | over the answer so far |

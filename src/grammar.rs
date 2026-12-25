@@ -724,19 +724,21 @@ enum Phase { /// nothing written yet
     Head, Next }
 /// What the answer may look like: thoughts first if it likes, then JSON (or a tool call, if there are tools).
 pub struct Rules { m: Machine, at: u32, phase: Phase, tools: bool, words: Arc<Words>, /// Muse: what stands in the head so far, and what may stand there
-    head: Vec<u8>, heads: Vec<Vec<u8>>, called: bool, pub redrawn: usize }
+    head: Vec<u8>, heads: Vec<Vec<u8>>, called: bool, pub redrawn: usize, /// how many tokens a thought may have, and has
+    budget: Option<usize>, thought: usize, /// only the thought is limited, not the answer
+    pub free: bool }
 impl Rules {
     /// `schema`: None for any JSON object. `think`: whether the answer may begin with thoughts.
     pub fn new(schema: Option<&J>, words: Arc<Words>, think: bool, tools: bool) -> Result<Rules, String> {
         let m = machine(schema)?;
-        Ok(Rules { at: m.start, m, phase: if think { Phase::Open } else { Phase::Json }, tools, words, head: vec![], heads: vec![], called: false, redrawn: 0 })
+        Ok(Rules { at: m.start, m, phase: if think { Phase::Open } else { Phase::Json }, tools, words, head: vec![], heads: vec![], called: false, redrawn: 0, budget: None, thought: 0, free: false })
     }
     /// For Muse Glimmer: thoughts, comments and calls of `tools` as it likes, but what it says to the user has to be JSON. Without a
     /// `schema` it has to call a tool. `within`: the answer begins within the message to the user.
     pub fn muse(schema: Option<Option<&J>>, words: Arc<Words>, tools: &[String], within: bool) -> Result<Rules, String> {
         let m = machine(schema.flatten())?;
         let heads = ["self", "commentary"].into_iter().chain(schema.map(|_| "user")).chain(tools.iter().map(|t| t.as_str())).map(|t| format!("assistant to={t}").into_bytes()).collect();
-        Ok(Rules { at: m.start, m, phase: if within { Phase::Json } else { Phase::Head }, tools: !tools.is_empty(), words, head: b"assistant".to_vec(), heads, called: false, redrawn: 0 })
+        Ok(Rules { at: m.start, m, phase: if within { Phase::Json } else { Phase::Head }, tools: !tools.is_empty(), words, head: b"assistant".to_vec(), heads, called: false, redrawn: 0, budget: None, thought: 0, free: false })
     }
     fn muse_allows(&mut self, id: u32) -> bool {
         use crate::tok::muse::*;
@@ -774,6 +776,11 @@ impl Rules {
     }
     /// The answer begins in the middle of a thought.
     pub fn thinking(mut self) -> Rules { self.phase = Phase::Thinking; self }
+    /// Free text, for `budget`.
+    pub fn text(words: Arc<Words>) -> Result<Rules, String> { Ok(Rules { free: true, ..Rules::new(None, words, true, true)? }) }
+    /// Ends a thought after `n` tokens: then only the mark that closes it is allowed. Not for Muse, whose thoughts are messages.
+    pub fn budget(mut self, n: usize) -> Rules { self.budget = Some(n); self }
+    fn spent(&self) -> bool { self.phase == Phase::Thinking && self.budget.is_some_and(|b| self.thought >= b) }
     /// DeepSeek: how a tool call begins, which no JSON does.
     fn calls(&self, id: u32) -> bool {
         let tk = &self.words.tk;
@@ -781,6 +788,8 @@ impl Rules {
     }
     pub fn allows(&mut self, id: u32) -> bool {
         if !self.heads.is_empty() { return self.muse_allows(id); }
+        if self.spent() { return id == self.words.tk.c.think_end; }
+        if self.free { return true; }
         if self.calls(id) { return true; }
         let c = self.words.tk.c;
         match self.phase {
@@ -795,6 +804,8 @@ impl Rules {
     /// Takes in a token that is allowed.
     pub fn take(&mut self, id: u32) {
         if !self.heads.is_empty() { return self.muse_take(id); }
+        if self.phase == Phase::Thinking { self.thought += 1; }
+        if self.free { let c = self.words.tk.c; if id == c.think { self.phase = Phase::Thinking; } else if id == c.think_end { self.phase = Phase::Open; } return; }
         if self.calls(id) { self.phase = if self.words.tk.bytes(id) == b"<" { Phase::Call } else { Phase::Json }; return; }
         let c = self.words.tk.c;
         match (self.phase, id) {
@@ -812,6 +823,8 @@ impl Rules {
     /// Takes every forbidden token out of the running.
     pub fn mask(&mut self, logits: &mut [f32]) {
         self.redrawn += 1;
+        if self.spent() { let end = self.words.tk.c.think_end as usize; for (i, l) in logits.iter_mut().enumerate() { if i != end { *l = f32::NEG_INFINITY; } } return; }
+        if self.free { return; }
         let mut ok = vec![false; logits.len()];
         let usual = self.words.tk.usual();
         for id in (0..usual.start).chain(usual.end..self.words.tk.len() as u32) { ok[id as usize] = self.allows(id); }
@@ -959,6 +972,32 @@ mod tests {
         while n < 300 { if let Some(t) = random(&mut m, &mut d) { assert!(valid(&J::parse(&t).unwrap_or_else(|e| panic!("{t}: {e}"))), "{t}"); n += 1; } }
     }
     /// With the model's own words: set PYROCLAST_MODEL to the model folder and run with --ignored.
+    /// A thought ends after so many tokens, and nothing else is touched. Needs a model's tokenizer: PYROCLAST_MODEL.
+    #[test] #[ignore] fn limited_thoughts() {
+        let g = crate::gguf::Gguf::open(std::path::Path::new(&std::env::var("PYROCLAST_MODEL").unwrap())).unwrap();
+        let tk = Arc::new(Tokenizer::load(&g).unwrap());
+        let (words, c) = (Arc::new(Words::new(tk.clone())), tk.c);
+        let word = tk.encode("well")[0];
+        let free = |r: &mut Rules| { let mut l = vec![0f32; tk.len()]; r.mask(&mut l); l.iter().filter(|x| **x == 0.0).count() };
+        for n in [0, 1, 5] {
+            for json in [false, true] {
+                let make = || if json { Rules::new(None, words.clone(), true, false) } else { Rules::text(words.clone()) }.unwrap().budget(n);
+                // one begins within a thought, the other opens it itself
+                let mut open = make();
+                assert!(open.allows(c.think));
+                open.take(c.think);
+                for mut r in [make().thinking(), open] {
+                    for _ in 0..n { assert!(r.allows(word) && r.allows(c.think_end) && free(&mut r) > 1000); r.take(word); }
+                    assert!(!r.allows(word) && !r.allows(c.eos) && r.allows(c.think_end));
+                    assert_eq!(free(&mut r), 1);
+                    r.take(c.think_end);
+                    assert_eq!(r.allows(word), !json);
+                    if !json { assert_eq!(free(&mut r), tk.len()); for _ in 0..20 { r.take(word); assert!(r.allows(word) && r.allows(c.eos)); } }
+                    else { let b = tk.encode("{")[0]; assert!(r.allows(b)); }
+                }
+            }
+        }
+    }
     #[test] #[ignore] fn real_words() {
         let g = crate::gguf::Gguf::open(std::path::Path::new(&std::env::var("PYROCLAST_MODEL").unwrap())).unwrap();
         let tk = Arc::new(Tokenizer::load(&g).unwrap());

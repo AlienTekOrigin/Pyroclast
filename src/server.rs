@@ -132,7 +132,7 @@ impl Server {
                 Family::Tekken => Answer::new(&job.start, job.stops, job.one_call, job.tools),
             };
             let (mut n, mut over, mut first) = (0usize, false, Instant::now());
-            let (mut thinking, mut thought) = (job.ids.last() == Some(&tk.c.think), 0usize);
+            let (mut thinking, mut thought) = (within_thought(&job.ids, &job.begun, &tk), 0usize);
             let before = e.stats();
             let mut out = vec![];
             let (mut wrote, mut said) = (job.begun, (String::new(), String::new(), vec![]));
@@ -141,10 +141,11 @@ impl Server {
                 e.generate(*job.ids.last().unwrap(), job.max, &job.sp, job.rules.as_mut(), &mut |id| {
                     if n == 0 { first = Instant::now(); }
                     n += 1;
-                    if id == tk.c.think { thinking = true; } else if id == tk.c.think_end { thinking = false; } else if thinking { thought += 1; }
+                    if tk.family == Family::Muse {} else if id == tk.c.think { thinking = true; } else if id == tk.c.think_end { thinking = false; } else if thinking { thought += 1; }
                     self.shared.tokens.fetch_add(1, Relaxed);
                     over = !a.token(id, tk.bytes(id), tk.is_special(id), &mut out);
                     if id != tk.c.eos { wrote.push(id); }
+                    if tk.family == Family::Muse { match out.last() { Some(Piece::Think(_)) => thinking = true, Some(_) => thinking = false, None => {} } if thinking { thought += 1; } } // it has no marks around its thoughts
                     for p in &out { match p { Piece::Think(t) => said.0 += t, Piece::Text(t) => said.1 += t, Piece::Call { name, args } => said.2.push((name.clone(), args.clone())) } }
                     for p in out.drain(..) { if job.to.send(Event::Piece(p)).is_err() { job.cancel.store(true, SeqCst); } }
                     !over && !job.cancel.load(Relaxed)
@@ -167,10 +168,15 @@ impl Server {
             println!("{} read {} of {} tokens in {:.2} s{} | wrote {n} at {:.1} tok/s, {:.2} per pass{}{}{} | {}", clock(), r.prompt - cached, r.prompt, read_ms / 1000.0,
                 if swapped { " (conversation restored)" } else { "" }, n.saturating_sub(1) as f64 / (r.write_ms / 1000.0).max(1e-9), n as f64 / (s.passes - before.passes).max(1) as f64,
                 if e.all_experts() == 0 { String::new() } else { format!(", {:.0}% of experts in VRAM", 100.0 * (1.0 - (s.cold - before.cold) as f64 / (s.lookups - before.lookups).max(1) as f64)) },
-                if seen > 0 { format!(" | {seen} picture(s)") } else { String::new() }, job.rules.as_ref().map_or(String::new(), |r| format!(" | JSON, {} tokens redrawn", r.redrawn)), if job.cancel.load(SeqCst) { "cancelled" } else { finish });
+                if seen > 0 { format!(" | {seen} picture(s)") } else { String::new() }, job.rules.as_ref().map_or(String::new(), |r| format!(" | {}, {} tokens redrawn", if r.free { "limited thought" } else { "JSON" }, r.redrawn)), if job.cancel.load(SeqCst) { "cancelled" } else { finish });
             let _ = job.to.send(Event::Done(r));
         }
     }
+}
+
+/// Whether the prompt ends within a thought. Some models have a line break after the mark, so what the chat code has begun counts as well.
+fn within_thought(ids: &[u32], begun: &[u32], tk: &Tokenizer) -> bool {
+    tk.family != Family::Muse && (ids.last() == Some(&tk.c.think) || begun.contains(&tk.c.think) && !begun.contains(&tk.c.think_end))
 }
 
 fn now() -> f64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()) }
@@ -378,6 +384,21 @@ fn plan(b: &J, tk: &Arc<Tokenizer>, ctx: usize, sh: &Shared) -> Result<Plan, (&'
             Some(if thought && !over || p.ids.last() == Some(&tk.c.think) { r.thinking() } else { r })
         }
         _ => None,
+    };
+    // llama.cpp's names and meaning: 0 = no thoughts, -1 = no limit
+    let budget = match b.get("reasoning_budget_tokens").or(b.get("thinking_budget_tokens")) {
+        None => None,
+        Some(v) => match v.num().filter(|n| n.fract() == 0.0 && *n >= -1.0) { Some(n) => (n >= 0.0).then_some(n as usize), None => return Err(bad("'reasoning_budget_tokens' must be a whole number, or -1 for no limit".into())) },
+    };
+    let rules = match (rules, budget) {
+        (_, Some(_)) if tk.family == Family::Muse => return Err(bad("'reasoning_budget_tokens' is not supported for Muse Glimmer: use reasoning_effort".into())),
+        (Some(r), Some(n)) => Some(r.budget(n)),
+        (None, Some(n)) => {
+            let words = sh.words.get_or_init(|| Arc::new(Words::new(tk.clone()))).clone();
+            let r = Rules::text(words).map_err(bad)?.budget(n);
+            Some(if within_thought(&p.ids, &p.begun, tk) { r.thinking() } else { r })
+        }
+        (r, None) => r,
     };
     // room for at least a short answer; the wording is the one clients know from llama.cpp
     if p.ids.len() + 64 > ctx { return Err(("exceed_context_size_error", format!("request ({} tokens) exceeds the available context size ({ctx} tokens), try increasing it", p.ids.len()))); }

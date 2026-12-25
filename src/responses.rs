@@ -75,7 +75,7 @@ pub fn to_chat(b: &J) -> Result<J, String> {
         _ => return Err("'input' must be text or a list of items".into()),
     }
     let mut c = vec![("messages".to_string(), J::Arr(msgs))];
-    for k in ["model", "stream", "temperature", "top_p", "top_k", "min_p", "seed", "stop", "parallel_tool_calls", "repeat_penalty", "repeat_last_n", "repetition_penalty", "presence_penalty", "frequency_penalty"] {
+    for k in ["model", "stream", "temperature", "top_p", "top_k", "min_p", "seed", "stop", "parallel_tool_calls", "repeat_penalty", "repeat_last_n", "repetition_penalty", "presence_penalty", "frequency_penalty", "reasoning_budget_tokens", "thinking_budget_tokens"] {
         if let Some(v) = b.get(k) { c.push((k.into(), v.clone())); }
     }
     if let Some(n) = b.get("max_output_tokens") { c.push(("max_completion_tokens".into(), n.clone())); }

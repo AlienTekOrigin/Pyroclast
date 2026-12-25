@@ -81,7 +81,8 @@ fn api() -> &'static Api { API.get().expect("hip::init was not called") }
 fn ck(r: i32, what: &str) {
     if r != 0 {
         let s = unsafe { CStr::from_ptr((api().hipGetErrorString)(r)) }.to_string_lossy();
-        panic!("HIP {what} failed: {s} ({r})");
+        let hint = if r == 719 && crate::mem::MUCH.load(std::sync::atomic::Ordering::Relaxed) { "\nIf this happens at every start: some PCs do not cope with so much page-locked RAM. Set the environment variable PYROCLAST_LOCK to the most GiB to\nlock, for example 16, or 0. That is slower, but the answers are as good." } else { "" };
+        panic!("HIP {what} failed: {s} ({r}){hint}");
     }
 }
 fn try_ck(r: i32, what: &str) -> Result<(), String> {

@@ -1,0 +1,4 @@
+300 patches x 2048 x 1000 rows, off by at most (of the mean size of a result): Q8_0 as it is 1.27e-5 | weights rounded to bf16 8.49e-3, from their own product 2.11e-5
+77 patches x 6144 x 2048 rows, off by at most (of the mean size of a result): Q8_0 as it is 1.23e-5 | weights rounded to bf16 7.13e-3, from their own product 6.34e-5
+130 patches x 2048 x 3072 rows, off by at most (of the mean size of a result): Q8_0 as it is 1.20e-5 | weights rounded to bf16 8.30e-3, from their own product 2.29e-5
+eyes-test: PASS

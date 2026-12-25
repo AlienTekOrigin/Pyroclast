@@ -1,0 +1,13 @@
+recurrence, 2048 tokens: token by token 2.267 ms, output off by 2.08e-4, state by 4.07e-7 | matrix units 0.664 + 4.521 ms, 2.08e-4, 4.15e-7
+recurrence, 37 tokens: token by token 0.101 ms, output off by 2.06e-4, state by 2.44e-7 | matrix units 0.103 + 0.208 ms, 2.06e-4, 3.67e-7
+position scores, 128 tokens x 32768: one by one 0.617 ms, off by 6.53e-8 | matrix units 1.101 ms, 8.12e-8
+queries x keys, chosen positions: one by one 0.493 ms, off by 7.42e-8 | matrix units 0.746 ms, 9.32e-8
+queries x keys, first positions: one by one 0.286 ms, off by 7.41e-8 | matrix units 0.497 ms, 9.33e-8
+best 2048 of 2049, 128 rows: eight launches 0.087 ms | one 0.034 ms, the same lists
+best 2048 of 4096, 128 rows: eight launches 0.108 ms | one 0.040 ms, the same lists
+best 2048 of 32768, 128 rows: eight launches 0.337 ms | one 0.119 ms, the same lists
+best 2048 of 32768, 1 rows: eight launches 0.089 ms | one 0.062 ms, the same lists
+best 2048 of 131072, 64 rows: eight launches 0.604 ms | one 0.252 ms, the same lists
+best 2048 of 131072, 1 rows: eight launches 0.089 ms | one 0.164 ms, the same lists
+best 2048 of 262144, 32 rows: eight launches 0.612 ms | one 0.369 ms, the same lists
+tiles-test: PASS

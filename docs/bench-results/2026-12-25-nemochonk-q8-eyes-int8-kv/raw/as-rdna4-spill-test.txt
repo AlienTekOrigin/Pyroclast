@@ -1,0 +1,7 @@
+  f16: the streamed kernels give the bits of the others
+  int8: the streamed kernels give the bits of the others
+spill-test (NemoChonk): PASS
+spill-test (Qwen4 f16): PASS
+spill-test (Qwen4 nvfp4): PASS
+spill-test (Qwen4 q4_0): PASS
+spill-test (Qwen4 int8): PASS

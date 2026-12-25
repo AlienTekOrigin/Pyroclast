@@ -18,7 +18,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub const WIDEST: usize = 16; // most tokens in one pass: the rows of a matrix operand
-const CHUNK: usize = 1024; // prompt tokens per pass; 2048 read 1% faster, but their buffers take the room of 18000 tokens of context
+const CHUNK: usize = 1024; // prompt tokens per pass
+const LONG_CHUNK: usize = 1536; // reads 2% faster, but its buffers take the room of 7000 tokens of context: only if ROOMY are left. 2048: 1% more, for as much again
+const ROOMY: usize = 262144;
+const TALL: usize = 768; // tokens in a chunk from which groups of 256 rows are faster than those of 128
 const BATCH: usize = 128; // of them per attention launch
 const PARTS: usize = 8; // FA_SPLIT in kernels/muse.cpp
 const PROMPT_BATCH: usize = 512; // the same two for prompts: PA_SPLIT, and tokens
@@ -63,7 +66,7 @@ const SPLIT: usize = 8; // DSPLIT in kernels/dflash.h
 #[repr(C, align(64))] struct Out { seq: AtomicU32, token: u32, overflow: u32, max_logit: f32 }
 
 macro_rules! kernels { ($($n:ident)*) => { struct Kernels { $($n: Kernel,)* } impl Kernels { fn new(m: &Module) -> Kernels { Kernels { $($n: m.get(stringify!($n)),)* } } } } }
-kernels! { d_mul_q8 d_mul_k4 d_mul_k6 d_head d_head_k4 d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_ffn1 d_mix d_mix_ffn d_mix8 d_mix8_ffn p_mix p_mix_ffn m_embed_bf16 p_turn p_attn p_sum m_embed m_embed_k4 m_sums m_turn a_prep a_flash a_sum a_long a_long_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_mul_k4 f_mul_wide_k4 f_ffn_k4 f_head f_head_k4 f_mul_bf16 f_conv f_turn f_prep f_attn f_join f_top f_pick f_score f_score_bf16 d_flag v_put }
+kernels! { d_mul_q8 d_mul_k4 d_mul_k6 d_head d_head_k4 d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_ffn1 p_mul_q8_tall p_mul_k4_tall p_mul_k6_tall p_ffn1_tall d_mix d_mix_ffn d_mix8 d_mix8_ffn p_mix p_mix_ffn m_embed_bf16 p_turn p_attn p_sum m_embed m_embed_k4 m_sums m_turn a_prep a_flash a_sum a_long a_long_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_mul_k4 f_mul_wide_k4 f_ffn_k4 f_head f_head_k4 f_mul_bf16 f_conv f_turn f_prep f_attn f_join f_top f_pick f_score f_score_bf16 d_flag v_put }
 
 /// No branches: every token follows the one before it.
 const LINE: Tree = Tree { way: [0; WIDEST], depth: [0; WIDEST], on: 0, pad: 0 };
@@ -175,8 +178,12 @@ impl Engine {
         if crate::hip::gpu().rdna4() || crate::hip::gpu().rdna2() { crate::probe::matrix_units()?; } // rather no answer than a wrong one
         let module = Module::load(hip::gpu().muse())?;
         let k = Kernels::new(&module);
-        let chunk = opt.chunk.clamp(256, CHUNK);
         let own = std::cell::Cell::new(m.vram + draft.as_ref().map_or(0, |d| d.vram));
+        let budget = opt.card.saturating_sub((opt.reserve * (1u64 << 30) as f64) as usize);
+        let each = MIDDLE * 2 + H * 6 + QKGV * 4 + 2 * SLIDING * SLOT + draft.as_ref().map_or(0, |d| TAPS.len() * H * 2 + 2 * d.layers.len() * DSLOT); // what a token of a chunk takes
+        let left = budget.saturating_sub(own.get()).min(hip::mem_info().0.saturating_sub(256 << 20)).saturating_sub((64 << 20) + (WINDOW + LONG_CHUNK) * each);
+        let roomy = left / ((LAYERS - SLIDING) * 2 * SLOT) >= ROOMY.min(opt.ctx).min(m.ctx);
+        let chunk = opt.chunk.clamp(256, if roomy { LONG_CHUNK } else { CHUNK });
         let get = |n: usize| -> Result<Ptr, String> { let n = n.next_multiple_of(256); own.set(own.get() + n); hip::try_malloc(n).map_err(|e| format!("not enough VRAM: {e}")) };
         // queries and the attention's result are done with when the middle of the feed-forward is written: they share its memory
         let mid = get(chunk * MIDDLE * 2)?;
@@ -195,7 +202,7 @@ impl Engine {
             flash = Some(Flash { d, kv, taps: get(chunk * TAPS.len() * H * 2)?, pad: get(1 << 18)?, seen: (0, 0), top: 0, ids: hip::try_host_alloc(4096, true)? as _, best: hip::try_host_alloc(4096, true)? as _, scores: hip::try_host_alloc(BLOCK * RANK * 4, true)? as _, flag: hip::try_host_alloc(4096, true)? as _, seq: 0 });
         }
         let gib = |n: usize| n as f64 / (1u64 << 30) as f64;
-        let room = opt.card.saturating_sub((opt.reserve * (1u64 << 30) as f64) as usize).saturating_sub(own.get()).min(hip::mem_info().0.saturating_sub(256 << 20));
+        let room = budget.saturating_sub(own.get()).min(hip::mem_info().0.saturating_sub(256 << 20));
         let ctx = (room / ((LAYERS - SLIDING) * 2 * SLOT)).min(opt.ctx).min(m.ctx) / 1024 * 1024;
         if ctx < 8192 { return Err(format!("not enough VRAM: the model takes {:.1} GiB, and with {:.1} GiB left for other programs there is room for {ctx} tokens only (8192 are needed). Close other programs or use a smaller --reserve", gib(own.get()), opt.reserve)); }
         let desk = (LAYERS - SLIDING) * 2 * ctx * SLOT;
@@ -238,11 +245,15 @@ impl Engine {
         let k = match self.m.table_ty { crate::gguf::Q4_K => self.k.m_embed_k4, crate::gguf::BF16 => self.k.m_embed_bf16, _ => self.k.m_embed };
         self.main.launch(k, (n as u32, 1), 256, &Embed { table: self.m.table, ids, h, plain });
     }
+    /// Tall groups for a prompt's products? Only on the chip they were measured on (RX 7900). For mixed formats they are 9% slower.
+    fn tall(&self, n: usize) -> bool { n >= TALL && hip::gpu().chip == "gfx1100" && !hip::gpu().rdna4() && !hip::gpu().rdna2() }
     /// y = W x for `n` tokens; `sx`: the sums of x, for formats that need them.
     #[allow(clippy::too_many_arguments)]
     fn mul(&self, m: &Mat, x: Ptr, sx: Ptr, y: Ptr, n: usize, scale: f32, prompt: bool) {
         use crate::gguf::{Q4_K, Q8_0};
-        let k = match (m.ty, prompt) { (Q8_0, false) => self.k.d_mul_q8, (Q4_K, false) => self.k.d_mul_k4, (_, false) => self.k.d_mul_k6, (Q8_0, true) => self.k.p_mul_q8, (Q4_K, true) => self.k.p_mul_k4, _ => self.k.p_mul_k6 };
+        let k = &self.k;
+        let [q8, k4, k6] = if !prompt { [k.d_mul_q8, k.d_mul_k4, k.d_mul_k6] } else if self.tall(n) { [k.p_mul_q8_tall, k.p_mul_k4_tall, k.p_mul_k6_tall] } else { [k.p_mul_q8, k.p_mul_k4, k.p_mul_k6] };
+        let k = match m.ty { Q8_0 => q8, Q4_K => k4, _ => k6 };
         let sx = if !prompt && m.ty == Q4_K && sx == 0 { self.sums(x, m.k, n); self.sc.sx } else { sx };
         self.launch_mul(k, m, Mul { w: m.w, s: m.s, x, sx, y, sy: 0, t: n as i32, k: m.k as i32, n: m.n as i32, stride: m.rows as i32, scale, parts: if m.k == MIDDLE && !prompt { DOWN_PARTS as i32 } else { 1 } }, prompt);
     }
@@ -279,7 +290,7 @@ impl Engine {
     fn mul_pair(&self, b: &Block, n: usize, prompt: bool) {
         let sc = &self.sc;
         match &b.mats {
-            Mats::Same { pair, .. } => self.launch_mul(if prompt { self.k.p_ffn1 } else { self.k.d_ffn1 }, pair, Mul { w: pair.w, s: 0, x: sc.x, sx: sc.sx, y: sc.mid, sy: sc.sums, t: n as i32, k: H as i32, n: pair.n as i32, stride: MIDDLE as i32, scale: 1.0, parts: 1 }, prompt),
+            Mats::Same { pair, .. } => self.launch_mul(if !prompt { self.k.d_ffn1 } else if self.tall(n) { self.k.p_ffn1_tall } else { self.k.p_ffn1 }, pair, Mul { w: pair.w, s: 0, x: sc.x, sx: sc.sx, y: sc.mid, sy: sc.sums, t: n as i32, k: H as i32, n: pair.n as i32, stride: MIDDLE as i32, scale: 1.0, parts: 1 }, prompt),
             Mats::Mixed { pair, .. } => self.mix_ffn(pair, sc.x, sc.mid, n, prompt),
         }
     }
@@ -289,8 +300,9 @@ impl Engine {
     }
     fn launch_mul(&self, k: Kernel, m: &Mat, a: Mul, prompt: bool) {
         if prompt { // `parts`, of use to the other kernels, is 2 if the groups go along the rows first
-            let (g, rows) = hip::tiles(a.t as usize, m.n);
-            return self.main.launch(k, g, 128, &Mul { parts: 1 + rows as i32, ..a });
+            let high = self.tall(a.t as usize); // `k` is the tall kernel then
+            let (g, rows) = hip::tiles(a.t as usize, if high { m.n.div_ceil(2) } else { m.n });
+            return self.main.launch(k, g, if high { 256 } else { 128 }, &Mul { parts: 1 + rows as i32, ..a });
         }
         // rows per group, waves that share the columns, lanes: the shapes in kernels/muse.cpp
         let (rows, shares, lanes) = if m.k == MIDDLE { (32, 16, 512) } else if m.ty != crate::gguf::Q8_0 && m.rows == 2 * MIDDLE { (64, 16, 512) } else if m.ty != crate::gguf::Q8_0 { (32, 16, 512) } else if m.rows == VOCAB { (128, 4, 256) } else { (32, 4, 128) };

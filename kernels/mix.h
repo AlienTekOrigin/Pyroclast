@@ -204,8 +204,9 @@ struct Book {
     u32x4 (&e)[1024];
     template <class T> __attribute__((device, always_inline)) T at(u32 i) const { return *(const T*)((const u8*)e + i); }
 };
-// NARROW, for passes of up to 8 tokens: each half of a wave works out the same 8 tokens, for 16 rows of its own. That is half the products,
-// and nothing to swap; the same sums in the same order. Not on RDNA 4, whose halves need each other.
+// EIGHTS > 0: each half of a wave works out the same 8 tokens, for 16 rows of its own, and then the next 8 with the same weights. Nothing has
+// to be swapped, and a pass of up to 8 tokens takes half the products; the same sums in the same order. Not on RDNA 4, whose halves need
+// each other: 0.
 template <int F, class Books> DEV Operand whole_operand(const MixRaw& r, u32 signs, int h, const Books& books) {
     f16x2 p[8];
     mix_eight<F, false>(r, signs, h, 0, p, books);
@@ -214,37 +215,45 @@ template <int F, class Books> DEV Operand whole_operand(const MixRaw& r, u32 sig
     __builtin_memcpy(&o, p, sizeof o);
     return o;
 }
-template <int F, bool NARROW> DEV Operand mix_part(const MixRaw& r, u32 signs, int h, int half, const Book& book) {
-    if constexpr (NARROW) return whole_operand<F>(r, signs, h, book); else return mix_operand<F>(r, signs, h, half, book);
+#ifndef WIDE_EIGHTS
+#define WIDE_EIGHTS (RDNA4 ? 0 : 2)
+#endif
+template <int F, int EIGHTS> DEV Operand mix_part(const MixRaw& r, u32 signs, int h, int half, const Book& book) {
+    if constexpr (EIGHTS > 0) return whole_operand<F>(r, signs, h, book); else return mix_operand<F>(r, signs, h, half, book);
 }
-template <int F, int ROWS16, bool NARROW> DEV void mix16(const u8* w, i64 N, const FormatArgs& a, int row0, f32 (&part)[MIX_WAVES][ROWS16 * 16][16], u32x4 (&words)[1024]) {
-    constexpr int EACH = NARROW ? 32 : 16, Q = ROWS16 * 16 / EACH;   // rows that a product gives
+template <int F, int ROWS16, int EIGHTS> DEV void mix16(const u8* w, i64 N, const FormatArgs& a, int row0, f32 (&part)[MIX_WAVES][ROWS16 * 16][16], u32x4 (&words)[1024]) {
+    constexpr bool NARROW = EIGHTS > 0;
+    constexpr int EACH = NARROW ? 32 : 16, Q = ROWS16 * 16 / EACH, G = NARROW ? EIGHTS : 1;   // rows that a product gives; products with the same weights
     const Book book{words};
     const int l = tid(), n = l & 31, r = n & (EACH - 1), token = NARROW ? (n & 15) >> 1 : n & 15, half = NARROW ? 0 : n >> 4, c = same(l >> 5);
     const int steps = a.K / 32 / MIX_WAVES / a.parts, s0 = (gidy() * MIX_WAVES + c) * steps, end = s0 + steps;
     const i64 tile = (i64)(row0 >> 7) * (a.K >> 5) * 128 + (row0 & 127), sup = (i64)(row0 >> 7) * (a.K >> 8) * 128 + (row0 & 127);
     const u8* x = (const u8*)a.x;
-    const u32 mine = (u32)((token < a.T ? token : a.T - 1) * a.K + (FA_OP == 8 ? half * 8 : 0)) * 2;   // rows past the last token: any numbers do
+    u32 mine[G];
+#pragma unroll
+    for (int g = 0; g < G; ++g) mine[g] = (u32)((token + g * 8 < a.T ? token + g * 8 : a.T - 1) * a.K + (FA_OP == 8 ? half * 8 : 0)) * 2;   // rows past the last token: any numbers do
     constexpr int RING = MIX_SLOTS<F>;
-    struct Step { Operand x[2]; MixRaw raw[Q]; };
+    struct Step { Operand x[G][2]; MixRaw raw[Q]; };
     auto load = [&](int s, Step& o) {
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const u8* from = x + (i64)(s * 32 + i * 16) * 2;
+        for (int g = 0; g < G; ++g)
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const u8* from = x + (i64)(s * 32 + i * 16) * 2;
 #if FA_OP == 16
-            o.x[i].lo = mix_at<f16x8>(from, mine); o.x[i].hi = mix_at<f16x8>(from + 16, mine);
+                o.x[g][i].lo = mix_at<f16x8>(from, mine[g]); o.x[g][i].hi = mix_at<f16x8>(from + 16, mine[g]);
 #else
-            o.x[i] = mix_at<Operand>(from, mine);
+                o.x[g][i] = mix_at<Operand>(from, mine[g]);
 #endif
-        }
+            }
 #pragma unroll
         for (int q = 0; q < Q; ++q) mix_load<F, !NARROW>(o.raw[q], w, N, tile + (i64)s * 128 + q * EACH, sup + (i64)(s >> 3) * 128 + q * EACH, (u32)r, half);
         STAY;
     };
     const f32x8 none = {0, 0, 0, 0, 0, 0, 0, 0};
-    f32x8 acc[Q];
+    f32x8 acc[G][Q];
 #pragma unroll
-    for (int q = 0; q < Q; ++q) acc[q] = none;
+    for (int i = 0; i < G * Q; ++i) acc[i / Q][i % Q] = none;
     Operand ones;
 #pragma unroll
     for (int i = 0; i < FA_OP; ++i) ones[i] = (f16)1;
@@ -257,22 +266,29 @@ template <int F, int ROWS16, bool NARROW> DEV void mix16(const u8* w, i64 N, con
         barrier();
     }
     auto work = [&](const Step& now) {
-        f32x8 sum0 = none, sum1 = none;                    // of the inputs
-        if constexpr (MIX_LOW<F>) {
-            sum0 = mmul(now.x[0], ones, none);
-            if constexpr (MIX_TWO<F>) sum1 = mmul(now.x[1], ones, none); else sum0 = mmul(now.x[1], ones, sum0);
-        }
+        f32x8 sum0[G], sum1[G];                            // of the inputs
+        if constexpr (MIX_LOW<F>)
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                sum0[g] = mmul(now.x[g][0], ones, none);
+                if constexpr (MIX_TWO<F>) sum1[g] = mmul(now.x[g][1], ones, none); else sum0[g] = mmul(now.x[g][1], ones, sum0[g]);
+            }
 #pragma unroll
         for (int q = 0; q < Q; ++q) {
             const MixScale v = mix_scale<F>(now.raw[q]);
-            const f32x8 u = mmul(now.x[0], mix_part<F, NARROW>(now.raw[q], v.signs, 0, half, book), none);
-            if constexpr (MIX_TWO<F>) {
-                acc[q] += u * v.a[0];
-                acc[q] += mmul(now.x[1], mix_part<F, NARROW>(now.raw[q], v.signs, 1, half, book), none) * v.a[1];
-                if constexpr (MIX_LOW<F>) { acc[q] -= sum0 * v.c[0]; acc[q] -= sum1 * v.c[1]; }
-            } else {
-                acc[q] += mmul(now.x[1], mix_part<F, NARROW>(now.raw[q], v.signs, 1, half, book), u) * v.a[0];
-                if constexpr (MIX_LOW<F>) acc[q] -= sum0 * v.c[0];
+            const Operand w0 = mix_part<F, EIGHTS>(now.raw[q], v.signs, 0, half, book), w1 = mix_part<F, EIGHTS>(now.raw[q], v.signs, 1, half, book);
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                f32x8& to = acc[g][q];
+                const f32x8 u = mmul(now.x[g][0], w0, none);
+                if constexpr (MIX_TWO<F>) {
+                    to += u * v.a[0];
+                    to += mmul(now.x[g][1], w1, none) * v.a[1];
+                    if constexpr (MIX_LOW<F>) { to -= sum0[g] * v.c[0]; to -= sum1[g] * v.c[1]; }
+                } else {
+                    to += mmul(now.x[g][1], w1, u) * v.a[0];
+                    if constexpr (MIX_LOW<F>) to -= sum0[g] * v.c[0];
+                }
             }
         }
     };
@@ -286,9 +302,9 @@ template <int F, int ROWS16, bool NARROW> DEV void mix16(const u8* w, i64 N, con
         }
     }
 #pragma unroll
-    for (int q = 0; q < Q; ++q)
+    for (int q = 0; q < G * Q; ++q)
 #pragma unroll
-        for (int i = 0; i < 8; ++i) part[c][q * EACH + r][NARROW ? i : mm_token(0, n, i)] = acc[q][i];
+        for (int i = 0; i < 8; ++i) part[c][q % Q * EACH + r][NARROW ? q / Q * 8 + i : mm_token(0, n, i)] = acc[q / Q][q % Q][i];
 }
 template <int Q> DEV f32 mix_sum(const f32 (&part)[MIX_WAVES][Q * 16][16], int row, int t) {
     f32 v = part[0][row][t];
@@ -296,14 +312,14 @@ template <int Q> DEV f32 mix_sum(const f32 (&part)[MIX_WAVES][Q * 16][16], int r
     for (int c = 1; c < MIX_WAVES; ++c) v += part[c][row][t];
     return v;
 }
-template <bool NARROW> DEV void mix_pass(const FormatArgs& a) {
+template <int EIGHTS> DEV void mix_pass(const FormatArgs& a) {
     LDS f32 part[MIX_WAVES][MIX_Q * 16][16];
     LDS u32x4 book[1024];
     const int first = same(gid()) * MIX_Q * 16;
     int row = first;
     FormatMat m = a.m[0];
     if (row >= m.rows) { row -= m.rows; m = a.m[1]; if (row >= m.rows) { row -= m.rows; m = a.m[2]; } }
-    with_format(m.fmt, [&](auto f) { mix16<decltype(f)::FMT, MIX_Q, NARROW>(m.w, (i64)m.rows * a.K, a, row, part, book); });
+    with_format(m.fmt, [&](auto f) { mix16<decltype(f)::FMT, MIX_Q, EIGHTS>(m.w, (i64)m.rows * a.K, a, row, part, book); });
     barrier();
 #pragma unroll
     for (int j = tid(); j < MIX_Q * 256; j += MIX_WAVES * 32) {
@@ -313,7 +329,7 @@ template <bool NARROW> DEV void mix_pass(const FormatArgs& a) {
     }
 }
 // silu(gate) * up as the next input. m: gate, up.
-template <bool NARROW> DEV void mix_pass_ffn(const FormatArgs& a) {
+template <int EIGHTS> DEV void mix_pass_ffn(const FormatArgs& a) {
     LDS f32 part[MIX_WAVES][MIX_Q * 16][16];
     LDS u32x4 book[1024];
     const int first = same(gid()) * MIX_Q * 16;
@@ -321,7 +337,7 @@ template <bool NARROW> DEV void mix_pass_ffn(const FormatArgs& a) {
     f32 gate[MINE];
 #pragma unroll
     for (int k = 0; k < 2; ++k) {
-        with_format(a.m[k].fmt, [&](auto f) { mix16<decltype(f)::FMT, MIX_Q, NARROW>(a.m[k].w, (i64)a.m[k].rows * a.K, a, first, part, book); });
+        with_format(a.m[k].fmt, [&](auto f) { mix16<decltype(f)::FMT, MIX_Q, EIGHTS>(a.m[k].w, (i64)a.m[k].rows * a.K, a, first, part, book); });
         barrier();
 #pragma unroll
         for (int e = 0; e < MINE; ++e) {
@@ -334,10 +350,10 @@ template <bool NARROW> DEV void mix_pass_ffn(const FormatArgs& a) {
         if (k == 0) barrier();
     }
 }
-KERNEL WG(MIX_WAVES * 32) void d_mix(FormatArgs a) { mix_pass<false>(a); }
-KERNEL WG(MIX_WAVES * 32) void d_mix_ffn(FormatArgs a) { mix_pass_ffn<false>(a); }
-KERNEL WG(MIX_WAVES * 32) void d_mix8(FormatArgs a) { mix_pass<!RDNA4>(a); }
-KERNEL WG(MIX_WAVES * 32) void d_mix8_ffn(FormatArgs a) { mix_pass_ffn<!RDNA4>(a); }
+KERNEL WG(MIX_WAVES * 32) void d_mix(FormatArgs a) { mix_pass<WIDE_EIGHTS>(a); }
+KERNEL WG(MIX_WAVES * 32) void d_mix_ffn(FormatArgs a) { mix_pass_ffn<WIDE_EIGHTS>(a); }
+KERNEL WG(MIX_WAVES * 32) void d_mix8(FormatArgs a) { mix_pass<RDNA4 ? 0 : 1>(a); }
+KERNEL WG(MIX_WAVES * 32) void d_mix8_ffn(FormatArgs a) { mix_pass_ffn<RDNA4 ? 0 : 1>(a); }
 
 // ================================================================ prompts
 // As `pmul`, but a wave asks for the format of its rows' matrix. `which(wave)`: matrix and first row of a wave's 32 rows of the tile.

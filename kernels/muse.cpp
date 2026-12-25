@@ -173,7 +173,9 @@ KERNEL WG(512) void d_ffn1(MulArgs a) { ffn<K4T>(a); }
 // ================================================================ prompts: matrix times many tokens
 // A workgroup takes 128 tokens x 128 rows, a tile of the weights, 32 columns at a time: a lane turns one block of 32 weights into f16,
 // four waves share the operands. As `gemm`, but for the way to the weights: 5 to 10% faster, with the same results to the last bit.
-// Tried without gain: larger and smaller groups, 64 columns at a time, fetching the next step's operands while this one multiplies.
+// Or 256 rows and eight waves (ROWS), the kernels named _tall: the inputs are fetched for twice as many rows, which leaves the card more of its
+// power for the products. For long prompts, as short ones make too few such groups.
+// Tried without gain: 256 tokens a group, smaller groups, 64 columns at a time, fetching the next step's operands while this one multiplies.
 struct Coded { u32x4 a, b; KScale k; f16 sc; u32 e0, e1; };
 template <int FMT> DEV Coded coded(const u8* w, const u8* s, const KParts& p, int K, int row, int col) {
     const i64 b = (i64)(row >> 7) * (K >> 5) * 128 + (i64)(col >> 5) * 128 + (row & 127);
@@ -214,10 +216,10 @@ template <int FMT> DEV void decoded(const Coded& c, f16x8 (&e)[4]) {
             }
     }
 }
-template <int FMT, class Out> DEV void pmul(const MulArgs& a, Out out) {
-    LDS Tile<128, 128, 32> m;
+template <int FMT, int ROWS, class Out> DEV void pmul(const MulArgs& a, Out out) {
+    LDS Tile<128, ROWS, 32> m;
     const int l = tid(), wave = l >> 5, n = l & 15, K = a.K;
-    const int t0 = (a.parts > 1 ? gidy() : gid()) * 128, r0 = (a.parts > 1 ? gid() : gidy()) * 128, cnt = a.T - t0; // see `launch_mul`
+    const int t0 = (a.parts > 1 ? gidy() : gid()) * 128, r0 = (a.parts > 1 ? gid() : gidy()) * ROWS, cnt = a.T - t0; // see `launch_mul`
     const int tw = (wave & 1) * 64, rw = (wave >> 1) * 64; // the first token and row of this wave
     const KParts parts = kq_parts(a.w, (i64)a.N * K);
     Acc<4, 4> acc;
@@ -228,8 +230,8 @@ template <int FMT, class Out> DEV void pmul(const MulArgs& a, Out out) {
 #pragma unroll 1
     for (int k0 = 0; k0 < K; k0 += 32) {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {                      // a lane fetches 8 columns of 4 tokens and 32 of one row
-            const int q = l + i * 128, t = q >> 2, off = (q & 3) * 8;
+        for (int i = 0; i < 512 / ROWS; ++i) {             // a lane fetches 8 columns of a few tokens and 32 of one row
+            const int q = l + i * ROWS, t = q >> 2, off = (q & 3) * 8;
             f16x8 v = {0, 0, 0, 0, 0, 0, 0, 0};
             if (t < cnt) v = *(const f16x8*)(a.x + (i64)(t0 + t) * K + k0 + off);
             m.x[q & 3][t] = v;
@@ -262,16 +264,19 @@ template <int FMT, class Out> DEV void pmul(const MulArgs& a, Out out) {
     }
     out(t0, r0, acc);
 }
-template <int FMT> DEV void pmul_plain(const MulArgs& a) {
-    pmul<FMT>(a, [&](int t0, int r0, const Acc<4, 4>& c) {
+template <int FMT, int ROWS> DEV void pmul_plain(const MulArgs& a) {
+    pmul<FMT, ROWS>(a, [&](int t0, int r0, const Acc<4, 4>& c) {
         gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t0 + t < a.T && r0 + r < a.stride) a.y[(i64)(t0 + t) * a.stride + r0 + r] = v * a.scale; });
     });
 }
-KERNEL WG(128) void p_mul_q8(MulArgs a) { pmul_plain<Q8T>(a); }
-KERNEL WG(128) void p_mul_k4(MulArgs a) { pmul_plain<K4T>(a); }
-KERNEL WG(128) void p_mul_k6(MulArgs a) { pmul_plain<K6T>(a); }
-KERNEL WG(128) void p_ffn1(MulArgs a) {
-    pmul<K4T>(a, [&](int t0, int r0, const Acc<4, 4>& c) {
+KERNEL WG(128) void p_mul_q8(MulArgs a) { pmul_plain<Q8T, 128>(a); }
+KERNEL WG(128) void p_mul_k4(MulArgs a) { pmul_plain<K4T, 128>(a); }
+KERNEL WG(128) void p_mul_k6(MulArgs a) { pmul_plain<K6T, 128>(a); }
+KERNEL WG(256) void p_mul_q8_tall(MulArgs a) { pmul_plain<Q8T, 256>(a); }
+KERNEL WG(256) void p_mul_k4_tall(MulArgs a) { pmul_plain<K4T, 256>(a); }
+KERNEL WG(256) void p_mul_k6_tall(MulArgs a) { pmul_plain<K6T, 256>(a); }
+template <int ROWS> DEV void pmul_ffn(const MulArgs& a) {
+    pmul<K4T, ROWS>(a, [&](int t0, int r0, const Acc<4, 4>& c) {
         const int l = tid(), wave = l >> 5, n = l & 31, at = r0 / 2 + (wave >> 1) * 32 + (n & 15);
 #pragma unroll
         for (int j = 0; j < 4; ++j)
@@ -284,6 +289,8 @@ KERNEL WG(128) void p_ffn1(MulArgs a) {
                 }
     });
 }
+KERNEL WG(128) void p_ffn1(MulArgs a) { pmul_ffn<128>(a); }
+KERNEL WG(256) void p_ffn1_tall(MulArgs a) { pmul_ffn<256>(a); }
 
 // ================================================================ the stream between the blocks
 // Lane l has the 32 values from l * 32 on; the last lanes have none. The root mean square of all of them.

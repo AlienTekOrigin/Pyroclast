@@ -509,6 +509,14 @@ fn prompts(l: &mut Lab) {
             let got = if width > k { from_half(&l.get::<u16>(y, T * n)) } else { l.get::<f32>(y, T * n) };
             let e = off(&got, &want);
             worst = if e < worst { worst } else { e };
+            // in groups of 256 rows: the same bits
+            if let Some(tall) = match name { "p_mul_k" => Some("p_mul_k_tall"), "p_outa" => Some("p_outa_tall"), _ => None } {
+                let (b, y2) = (n.div_ceil(256), l.room(T * n * 4));
+                l.run(tall, if rows == 1 { (b, a) } else { (a, b) }, 256, &PMulArgs { w: pw, x: px, y: y2, t: T as i32, k: k as i32, n: n as i32, stride: n as i32, rows, pad: 0 });
+                let other = if width > k { from_half(&l.get::<u16>(y2, T * n)) } else { l.get::<f32>(y2, T * n) };
+                if got.iter().zip(&other).any(|(a, b)| a.to_bits() != b.to_bits()) { worst = 9.0; }
+                hip::free(y2);
+            }
         }
         l.told(&format!("{name}, {k} columns"), worst < 4e-4, format!("off by {worst:.1e}"));
         for p in [pw, px, y] { hip::free(p); }

@@ -368,23 +368,27 @@ template <int T> DEV void gates(const GateArgs& a) {
 PER_T(MULS)
 // The same for prompts: x is f16, results lie `stride` numbers apart per token. `rows`: see GemmArgs.
 struct PMulArgs { const u8* w; const f16* x; f32* y; i32 T, K, N, stride, rows, pad; };
-template <int FMT> DEV void pmul(const PMulArgs& a, const u8* s, f32 scale) {
-    LDS Tile<128, 128, 32> m;
-    const int t0 = (a.rows ? gidy() : gid()) * 128, r0 = (a.rows ? gid() : gidy()) * 128;
+// ROWS: 128, or 256 for the kernels named _tall, which fetch the inputs half as often.
+template <int FMT, int ROWS = 128> DEV void pmul(const PMulArgs& a, const u8* s, f32 scale) {
+    LDS Tile<128, ROWS, 32> m;
+    const int t0 = (a.rows ? gidy() : gid()) * 128, r0 = (a.rows ? gid() : gidy()) * ROWS;
     Acc<4, 4> c;
-    gemm<FMT, 2, 2, 4, 4, 32>(m, a.w, s, a.K, r0, a.N, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * a.K; }, c);
+    gemm<FMT, 2, ROWS / 64, 4, 4, 32>(m, a.w, s, a.K, r0, a.N, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * a.K; }, c);
     gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t0 + t < a.T && r0 + r < a.N) a.y[(i64)(t0 + t) * a.stride + r0 + r] = v * scale; });
 }
 KERNEL WG(128) void p_mul_q8(PMulArgs a) { pmul<Q8>(a, a.w + (i64)a.N * a.K, 1.0f); }
 KERNEL WG(128) void p_mul_b(PMulArgs a) { pmul<BFW>(a, 0, 0.0625f); }
 KERNEL WG(128) void p_mul_k(PMulArgs a) { pmul<KR5>(a, 0, 1.0f); }
-KERNEL WG(128) void p_outa(PMulArgs a) {                    // y is f16 here
-    LDS Tile<128, 128, 32> m;
-    const int t0 = (a.rows ? gidy() : gid()) * 128, r0 = (a.rows ? gid() : gidy()) * 128;
+KERNEL WG(256) void p_mul_k_tall(PMulArgs a) { pmul<KR5, 256>(a, 0, 1.0f); }
+template <int ROWS> DEV void pouta(const PMulArgs& a) {      // y is f16 here
+    LDS Tile<128, ROWS, 32> m;
+    const int t0 = (a.rows ? gidy() : gid()) * 128, r0 = (a.rows ? gid() : gidy()) * ROWS;
     Acc<4, 4> c;
-    gemm<KR5, 2, 2, 4, 4, 32>(m, a.w, 0, 4096, r0, a.N, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * (HEADS * HD) + (r0 >> 10) * 4096; }, c);
+    gemm<KR5, 2, ROWS / 64, 4, 4, 32>(m, a.w, 0, 4096, r0, a.N, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * (HEADS * HD) + (r0 >> 10) * 4096; }, c);
     gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t0 + t < a.T) ((f16*)a.y)[(i64)(t0 + t) * a.stride + r0 + r] = (f16)v; });
 }
+KERNEL WG(128) void p_outa(PMulArgs a) { pouta<128>(a); }
+KERNEL WG(256) void p_outa_tall(PMulArgs a) { pouta<256>(a); }
 
 // ================================================================ keys
 // A block of 4096 positions of context: the keys of the four layers that keep some, 2048 of the first three each (one for two

@@ -21,7 +21,7 @@
 use super::experts::{glu, pair_row, H, M, PIECES};
 use super::{avx2, avx512};
 use crate::cpu::wide;
-use crate::gguf::{f16_to_f32, IQ3_S, IQ4_XS, Q4_0, Q4_K, Q5_1, Q5_K, Q6_K, Q8_0};
+use crate::gguf::{f16_to_f32, IQ3_S, IQ4_XS, Q2_0, Q4_0, Q4_K, Q5_1, Q5_K, Q6_K, Q8_0};
 
 /// Where the parts of a matrix of `n` weights begin (after the low bits, at 0), and its size.
 pub const fn sc_at(n: usize) -> usize { n / 2 }
@@ -163,6 +163,14 @@ pub fn values(ty: u32, b: &[u8]) -> Vec<f32> {
     let half = |i: usize| f16_to_f32(u16::from_le_bytes([k.sup[i], k.sup[i + 1]]));
     let (d, l) = (half(0), if matches!(ty, Q4_K | Q5_K) { half(2) } else { 0.0 });
     if ty == Q5_1 { return (0..256).map(|i| f16_to_f32(u16::from_le_bytes(k.sc[i / 32])) * k.q[i] as f32 + f16_to_f32(u16::from_le_bytes(k.low[i / 32]))).collect(); }
+    if ty == Q2_0 {
+        let mut y = Vec::with_capacity(256);
+        for b in b.chunks_exact(18) {
+            let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+            for j in 0..64 { let q = (b[2 + j / 4] >> (j % 4 * 2)) & 3; y.push((q as f32 - 1.0) * d); }
+        }
+        return y;
+    }
     if ty == Q8_0 || ty == Q4_0 { return (0..256).map(|i| f16_to_f32(u16::from_le_bytes(k.sc[i / 32])) * if ty == Q8_0 { k.q[i] as i8 as f32 } else { k.q[i] as f32 - 8.0 }).collect(); }
     if ty == IQ3_S { return (0..256).map(|i| d * k.sc[i / 32][0] as f32 * (k.q[i] as f32 * 2.0 - 15.0)).collect(); }
     if ty == IQ4_XS { return (0..256).map(|i| d * k.sc[i / 32][0] as i8 as f32 * STEPS[k.q[i] as usize] as f32).collect(); }

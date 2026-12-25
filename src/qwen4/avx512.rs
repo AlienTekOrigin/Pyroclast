@@ -1,7 +1,7 @@
 // The experts' maths with AVX-512. avx2.rs does the same sums in the same order: change both together.
-use super::experts::{place, TILE};
+use super::experts::{place, M, TILE};
 use super::iq;
-use super::kq::{Matrix, Scales, NL};
+use super::kq::{Matrix, Scales, NL, STEPS};
 use super::nv::UE;
 use crate::gguf::{IQ4_XS, Q5_1, Q5_K, Q6_K, Q8_0};
 use std::arch::x86_64::*;
@@ -332,5 +332,54 @@ pub unsafe fn i_gemm<const KB: usize>(m: iq::Matrix, x: &[*const f32], rows: usi
             }
         }
         for (t, yt) in y.iter().enumerate() { for r in 0..16 { *yt.add(q + r) = _mm512_reduce_add_ps(a[t][r]); } }
+    }
+}
+
+
+// ---------------------------------------------------------------- compact down formats of Flash-Next GSQ-RCO
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+unsafe fn hsum16(v: __m512) -> f32 { _mm512_reduce_add_ps(v) }
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,f16c")]
+pub unsafe fn legacy_dot<const FORM: usize>(e: *const u8, r: usize, x: *const f32) -> f32 {
+    let rt = r / 256; let rr = r % 256;
+    if FORM == 3 {
+        let steps = _mm_loadu_si128(STEPS.as_ptr() as *const __m128i);
+        let mask = _mm_set1_epi8(0x0f);
+        let mut acc = _mm512_setzero_ps();
+        for t in 0..M / 64 {
+            for sub in 0..2 {
+                let b = e.add(((rt * (M / 64) + t) * 256 + rr) * 36 + sub * 18);
+                let sc = crate::gguf::f16_to_f32(std::ptr::read_unaligned(b as *const u16));
+                let code = _mm_loadu_si128(b.add(2) as *const __m128i);
+                let lo = _mm_shuffle_epi8(steps, _mm_and_si128(code, mask));
+                let hi = _mm_shuffle_epi8(steps, _mm_and_si128(_mm_srli_epi16(code, 4), mask));
+                let xp = x.add(t * 64 + sub * 32);
+                let p0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo));
+                let p1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_srli_si128::<8>(lo)));
+                let p2 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi));
+                let p3 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_srli_si128::<8>(hi)));
+                let mut d = _mm512_mul_ps(p0, _mm512_loadu_ps(xp));
+                d = _mm512_fmadd_ps(p1, _mm512_loadu_ps(xp.add(8)), d);
+                d = _mm512_fmadd_ps(p2, _mm512_loadu_ps(xp.add(16)), d);
+                d = _mm512_fmadd_ps(p3, _mm512_loadu_ps(xp.add(24)), d);
+                acc = _mm512_fmadd_ps(d, _mm512_set1_ps(sc), acc);
+            }
+        }
+        hsum16(acc)
+    } else {
+        let mut total = 0.0f32;
+        for t in 0..M / 64 {
+            let b = e.add(((rt * (M / 64) + t) * 256 + rr) * 18);
+            let sc = crate::gguf::f16_to_f32(std::ptr::read_unaligned(b as *const u16));
+            let xp = x.add(t * 64);
+            let mut d = 0.0f32;
+            for j in 0..16 {
+                let byte = *b.add(2 + j) as u32;
+                for k in 0..4 { d += (((byte >> (2 * k)) & 3) as i32 - 1) as f32 * *xp.add(j * 4 + k); }
+            }
+            total += d * sc;
+        }
+        total
     }
 }

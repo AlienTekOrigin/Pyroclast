@@ -117,7 +117,7 @@ impl Model {
     pub fn weights(&self, id: usize) -> maths::E { maths::E { p: self.expert(id), kind: if self.iq { maths::IQ + self.kinds[id / EXPERTS] as usize } else if self.nv { maths::NV } else if self.four { self.kinds[id / EXPERTS] as usize + 1 } else { 0 }, more: self.store.apart.get(id / EXPERTS).map_or(std::ptr::null(), |&(p, each)| p.wrapping_add(id % EXPERTS * each)) } }
     /// What the experts of a token read in block `b`: first and second matrix.
     pub fn experts_bytes(&self, b: usize) -> (usize, usize) {
-        if self.iq { return if NEXT { (KX * iq::size(iq::N1), KX * (super::experts::W2 + super::experts::S2)) } else { (KX * iq::size(iq::N1), KX * iq::size(iq::N2)) }; }
+        if self.iq { return if NEXT { let down = if self.kinds[b] / 3 == iq::DOWN_Q2_0 as u8 { H * (M / 64) * 18 } else { iq::DOWN_NL_SIZE }; (KX * iq::size(iq::N1), KX * down) } else { (KX * iq::size(iq::N1), KX * iq::size(iq::N2)) }; }
         if self.nv { return (KX * nv::size(nv::N1), KX * nv::size(nv::N2)); }
         let (a, d) = if self.four { kq::KINDS[self.kinds[b] as usize] } else { return (KX * (W1 + S1), KX * (W2 + W2 / 16)) };
         (KX * kq::size(a, kq::N1), KX * if NEXT { kq::tight(d, kq::N2) } else { kq::size(d, kq::N2) })
@@ -434,39 +434,38 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
             let d = g.read(t, e0 * n, (e1 - e0) * n, buf)?;
             if iq {
                 if NEXT && *which == 2 {
-                    let row_bytes = t.bytes_of(M);
-                    let expert_bytes = row_bytes * H;
-                    let kb = M / 32;
+                    let iq4 = t.ty == gguf::IQ4_NL;
+                    if !iq4 && t.ty != gguf::Q2_0 { return Err(format!("block {b}: unsupported Flash-Next down expert type {}", t.ty)); }
+                    let rb = t.bytes_of(M);
+                    let eb = rb * H;
+                    let nb = if iq4 { M / 32 } else { M / 64 };
+                    let row_bytes = if iq4 { 36 } else { 18 };
+                    let mut tiled = vec![0u8; eb];
                     for e in *e0..*e1 {
-                        let dst = store.load_to(b * EXPERTS + e);
-                        let src = &d[(e - *e0) * expert_bytes..];
-                        let (dbase, sbase) = unsafe { (dst.add(iq::DOWN_AT), dst.add(iq::DOWN_AT + super::experts::W2)) };
-                        for r in 0..H {
-                            let row = &src[r * row_bytes..];
-                            for c in 0..kb {
-                                let block = match t.ty {
-                                    gguf::Q8_0 => {
-                                        let b = &row[c * 34..c * 34 + 34];
-                                        let mut o = [0u8; 34]; o.copy_from_slice(b); o
-                                    }
-                                    gguf::IQ4_NL => {
-                                        let b = &row[c * 18..c * 18 + 18];
-                                        let mut o = [0u8; 34]; o[..2].copy_from_slice(&b[..2]);
-                                        for i in 0..32 { let n = if i < 16 { b[2 + i] & 15 } else { b[2 + i - 16] >> 4 } as usize; o[2 + i] = kq::STEPS[n] as u8; }
-                                        o
-                                    }
-                                    gguf::Q2_0 => {
-                                        let b = &row[(c / 2) * 18..(c / 2) * 18 + 18];
-                                        let mut o = [0u8; 34]; o[..2].copy_from_slice(&b[..2]);
-                                        for i in 0..32 { let j = (c % 2) * 32 + i; let q = (b[2 + j / 4] >> (j % 4 * 2)) & 3; o[2 + i] = q.wrapping_sub(1); }
-                                        o
-                                    }
-                                    _ => unreachable!(),
-                                };
-                                let p = place(r, c, kb);
-                                unsafe { std::ptr::copy_nonoverlapping(block[..2].as_ptr(), sbase.add(p * 2), 2); std::ptr::copy_nonoverlapping(block[2..].as_ptr(), dbase.add(p * 32), 32); }
+                        let src = &d[(e - *e0) * eb..];
+                        tiled.fill(0);
+                        if iq4 {
+                            for row in 0..H {
+                                let rt = row / 256; let rr = row % 256;
+                                for c32 in 0..nb {
+                                    let t = c32 / 2; let sub = c32 % 2;
+                                    let so = (row * nb + c32) * 18;
+                                    let dof = ((rt * 10 + t) * 256 + rr) * 36 + sub * 18;
+                                    tiled[dof..dof + 18].copy_from_slice(&src[so..so + 18]);
+                                }
+                            }
+                        } else {
+                            for row in 0..H {
+                                let rt = row / 256; let rr = row % 256;
+                                for c in 0..nb {
+                                    let so = (row * nb + c) * 18;
+                                    let dof = ((rt * 10 + c) * 256 + rr) * 18;
+                                    tiled[dof..dof + 18].copy_from_slice(&src[so..so + 18]);
+                                }
                             }
                         }
+                        let dst = store.load_to(b * EXPERTS + e);
+                        unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), dst.add(iq::DOWN_AT), eb); }
                         store.loaded(b * EXPERTS + e, iq::SLOT, stage, s);
                     }
                     return Ok(());
@@ -829,7 +828,10 @@ impl Loader<'_> {
             let (g, u, d) = (t("gate")?, t("up")?, t("down")?);
             // gate and up are one matrix here
             if form(g) != form(u) { return Err(format!("block {b}: the experts' gate and up are of types {} and {}, whose indices are read differently", g.ty, u.ty)); }
-            if NEXT { return Ok(iq::kind(form(g), iq::FOUR)); }
+            if NEXT {
+                let down = match d.ty { gguf::IQ4_NL => iq::DOWN_IQ4_NL, gguf::Q2_0 => iq::DOWN_Q2_0, _ => return Err(format!("block {b}: unsupported Flash-Next down expert type {}", d.ty)) };
+                return Ok(iq::kind(form(g), down));
+            }
             return Ok(iq::kind(form(g), form(d)));
         }
         let ty = |t: &str| self.g.tensor(&format!("blk.{b}.ffn_{t}_exps.weight")).map(|t| t.ty);
@@ -852,7 +854,7 @@ impl Loader<'_> {
             if self.iq {
                 // the draft head may be that of a file of another kind: `run` rounds its experts
                 let dims = if which < 2 { [H, M, EXPERTS] } else { [M, H, EXPERTS] };
-                let ok = if NEXT && which == 2 { iq::form(x.ty).is_some() || matches!(x.ty, gguf::IQ4_NL | gguf::Q2_0 | gguf::Q8_0 | gguf::IQ4_XS) } else if NEXT && which < 2 { iq::form(x.ty).is_some() || x.ty == gguf::IQ4_XS } else { iq::form(x.ty).is_some() || b == BLOCKS && (x.ty == gguf::Q8_0 || is_k(x)) };
+                let ok = if NEXT && which == 2 { matches!(x.ty, gguf::IQ4_NL | gguf::Q2_0) } else if NEXT && which < 2 { iq::form(x.ty).is_some() || matches!(x.ty, gguf::IQ4_XS | gguf::Q2_0) } else { iq::form(x.ty).is_some() || b == BLOCKS && (x.ty == gguf::Q8_0 || is_k(x)) };
                 if !ok || x.dims != dims { return Err(format!("{name}: expected experts in i-quants {dims:?}, found type {} {:?}", x.ty, x.dims)); }
             } else if self.nv {
                 // the draft head may be that of a file of another kind: `run` rounds its experts to NVFP4
@@ -868,7 +870,7 @@ impl Loader<'_> {
     /// The shared expert's gate and up, laid out like a routed expert's.
     fn pair(&mut self, gate: &str, up: &str) -> Result<Mat, String> {
         if self.four || self.nv || self.iq {
-            for name in [gate, up] { let t = self.g.tensor(name)?; if !self.eight(t) || t.dims != [H, M] { return Err(format!("{name}: expected Q8_0 {H} x {M}, found type {} {:?}", t.ty, t.dims)); } }
+            for name in [gate, up] { let t = self.g.tensor(name)?; if !self.q8able(t) || t.dims != [H, M] { return Err(format!("{name}: expected Q8_0 {H} x {M}, found type {} {:?}", t.ty, t.dims)); } }
             let w = self.v.get(2 * M * H / 32 * 34);
             let to = Mat { w, s: w + (2 * M * H) as Ptr, k: H, n: 2 * M, scale: 1.0, k6: false, kq: 0 };
             self.jobs.push(Job::Pair { gate: gate.into(), up: up.into(), to });

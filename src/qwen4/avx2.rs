@@ -1,8 +1,8 @@
 // The experts' maths with AVX2, for processors without AVX-512. It does the same sums in the same order as avx512.rs, eight numbers
 // at a time instead of sixteen, so the results are the same to the last bit: change both together.
-use super::experts::{place, TILE};
+use super::experts::{place, M, TILE};
 use super::iq;
-use super::kq::{Matrix, Scales, NL};
+use super::kq::{Matrix, Scales, NL, STEPS};
 use super::nv::UE;
 use crate::cpu::sum16;
 use crate::gguf::{IQ4_XS, Q5_1, Q5_K, Q6_K, Q8_0};
@@ -322,5 +322,59 @@ pub unsafe fn i_gemm<const KB: usize>(m: iq::Matrix, x: &[*const f32], rows: usi
             meet(&piece, x, c * 32, &mut a);
         }
         for (t, yt) in y.iter().enumerate() { for r in 0..NR { *yt.add(q + r) = sum16(a[t][r]); } }
+    }
+}
+
+
+// ---------------------------------------------------------------- compact down formats of Flash-Next GSQ-RCO
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn hsum8(v: __m256) -> f32 {
+    let s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    let s = _mm_hadd_ps(s, s);
+    _mm_cvtss_f32(_mm_hadd_ps(s, s))
+}
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn legacy_dot<const FORM: usize>(e: *const u8, r: usize, x: *const f32) -> f32 {
+    let rt = r / 256; let rr = r % 256;
+    if FORM == 3 {
+        let steps = _mm_loadu_si128(STEPS.as_ptr() as *const __m128i);
+        let mask = _mm_set1_epi8(0x0f);
+        let mut acc = _mm256_setzero_ps();
+        for t in 0..M / 64 {
+            for sub in 0..2 {
+                let b = e.add(((rt * (M / 64) + t) * 256 + rr) * 36 + sub * 18);
+                let sc = crate::gguf::f16_to_f32(std::ptr::read_unaligned(b as *const u16));
+                let code = _mm_loadu_si128(b.add(2) as *const __m128i);
+                let lo = _mm_shuffle_epi8(steps, _mm_and_si128(code, mask));
+                let hi = _mm_shuffle_epi8(steps, _mm_and_si128(_mm_srli_epi16(code, 4), mask));
+                let xp = x.add(t * 64 + sub * 32);
+                let p0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo));
+                let p1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(lo)));
+                let p2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi));
+                let p3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(hi)));
+                let mut d = _mm256_mul_ps(p0, _mm256_loadu_ps(xp));
+                d = _mm256_fmadd_ps(p1, _mm256_loadu_ps(xp.add(8)), d);
+                d = _mm256_fmadd_ps(p2, _mm256_loadu_ps(xp.add(16)), d);
+                d = _mm256_fmadd_ps(p3, _mm256_loadu_ps(xp.add(24)), d);
+                acc = _mm256_fmadd_ps(d, _mm256_set1_ps(sc), acc);
+            }
+        }
+        hsum8(acc)
+    } else {
+        let mut total = 0.0f32;
+        for t in 0..M / 64 {
+            let b = e.add(((rt * (M / 64) + t) * 256 + rr) * 18);
+            let sc = crate::gguf::f16_to_f32(std::ptr::read_unaligned(b as *const u16));
+            let xp = x.add(t * 64);
+            let mut d = 0.0f32;
+            for j in 0..16 {
+                let byte = *b.add(2 + j) as u32;
+                let mut k = 0;
+                while k < 4 { d += (((byte >> (2 * k)) & 3) as i32 - 1) as f32 * *xp.add(j * 4 + k); k += 1; }
+            }
+            total += d * sc;
+        }
+        total
     }
 }

@@ -37,8 +37,29 @@ pub const N1: usize = 2 * M * H;
 pub const N2: usize = H * M;
 /// One expert, the same bytes in RAM and in VRAM: gate and up in one matrix of 1024 rows (32 of gate, 32 of up, and so on), then down.
 /// Flash-Next (NEXT) keeps the down matrix as Q8_0 (W2 + S2 bytes); Qwen4 keeps every kind in i-quants.
+pub const DOWN_IQ4_NL: usize = 3;
+pub const DOWN_Q2_0: usize = 4;
+pub const DOWN_NL_SIZE: usize = H * (M / 32) * 18; // largest compact down matrix
 pub const DOWN_AT: usize = size(N1);
-pub const SLOT: usize = if NEXT { DOWN_AT + W2 + S2 } else { DOWN_AT + size(N2) };
+pub const SLOT: usize = if NEXT { DOWN_AT + DOWN_NL_SIZE } else { DOWN_AT + size(N2) };
+/// Dot of one compact down row with x: FORM 3 = IQ4_NL, FORM 4 = Q2_0. Rows are tiled in 256-row groups.
+pub unsafe fn legacy_dot(form: usize, e: *const u8, r: usize, x: *const f32) -> f32 {
+    if form == DOWN_Q2_0 {
+        if wide() { avx512::legacy_dot::<4>(e, r, x) } else { avx2::legacy_dot::<4>(e, r, x) }
+    } else {
+        if wide() { avx512::legacy_dot::<3>(e, r, x) } else { avx2::legacy_dot::<3>(e, r, x) }
+    }
+}
+pub unsafe fn legacy_layer2(e: *const u8, form: usize, mid: *const f32, q: usize, out: *mut f32) {
+    for r in (q * H / PIECES)..((q + 1) * H / PIECES) {
+        *out.add(r) = legacy_dot(form, e, r, mid);
+    }
+}
+pub unsafe fn legacy_down_expert(e: *const u8, form: usize, x: &[*const f32], out: &[*mut f32]) {
+    for r in 0..H {
+        for (t, xt) in x.iter().enumerate() { *out[t].add(r) = legacy_dot(form, e, r, *xt); }
+    }
+}
 /// Microseconds a thread pool needs for one expert from RAM, and for one token of one expert. Measured with the test `speed` on a
 /// Ryzen 9 7950X3D (16 threads, AVX-512), between experts in groups of 8 weights (27 and 3.5) and in groups of 4 (40 and 3.5).
 pub const COST: (f64, f64) = (40.0, 3.5);
@@ -232,7 +253,7 @@ pub unsafe fn layer1(e: *const u8, kind: usize, x: *const f32, r0: usize, r1: us
 }
 /// Piece `q` of the second layer.
 pub unsafe fn layer2(e: *const u8, kind: usize, mid: *const f32, q: usize, out: *mut f32) {
-    if NEXT { return experts::layer2_at(unsafe { e.add(DOWN_AT) }, mid, q, out); }
+    if NEXT { return legacy_layer2(unsafe { e.add(DOWN_AT) }, kind / 3, mid, q, out); }
     for b in (q * H / PIECES..(q + 1) * H / PIECES).step_by(32) { rows32::<{ M / 32 }>(down(e, kind), b, mid, &mut *(out.add(b) as *mut [f32; 32])); }
 }
 /// One whole expert for up to 32 tokens. `x[t]` and `out[t]` are 2048 floats each.
@@ -245,7 +266,7 @@ pub unsafe fn expert(e: *const u8, kind: usize, x: &[*const f32], out: &[*mut f3
         for r in (0..M).step_by(32) { glu(b.add(pair_row(0, r)), b.add(pair_row(1, r)), b.add(2 * M + r), 32); }
         b.add(2 * M) as *const f32
     }).collect();
-    if NEXT { experts::down_expert(unsafe { e.add(DOWN_AT) }, &mid, out); } else { gemm::<{ M / 32 }>(down(e, kind), &mid, H, out); }
+    if NEXT { legacy_down_expert(unsafe { e.add(DOWN_AT) }, kind / 3, &mid, out); } else { gemm::<{ M / 32 }>(down(e, kind), &mid, H, out); }
 }
 
 #[cfg(test)]

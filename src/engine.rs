@@ -74,6 +74,8 @@ struct Cache {
     stage: Vec<Vec<u32>>,
     staged: Vec<Vec<i32>>, // the expert each of those slots holds, or -1
     ahead: Vec<u32>, // slots for experts of the next layer of a prompt, fetched before anyone asked for them
+    /// Experts in RAM only because a forecast named them (for the layer they belong to, not yet run); settled when it runs.
+    spec: Vec<usize>,
     /// Slots whose experts have no copy in RAM, if that is short (store.rs); otherwise empty. Always the same slots: who moves in gives
     /// up its copy, who moves out gets one first. Only `swap_in` does that; everything else leaves these slots alone.
     lone: std::ops::Range<usize>,
@@ -84,6 +86,13 @@ const PRIOR: f32 = 0.15;
 fn part_of(j: usize, n: usize, parts: usize) -> (usize, usize) { if TURNS && parts % 2 == 0 { (j / 2 % n, j / 2 / n * 2 + j % 2) } else { (j / parts, j % parts) } }
 /// How far above the line a guessed expert of the next layer has to lie to be read from the SSD ahead of time.
 const ABOVE: f32 = 0.3;
+/// The same for a guess two layers ahead: earlier, so a little less sure of itself.
+const ABOVE2: f32 = 0.2;
+/// Guessed experts that may lie in RAM at the same time (see `read_in`), and the most guesses to queue for the I/O workers.
+const SPEC: usize = 48;
+const GUESS_QUEUE: usize = 12;
+/// How many experts a far guess may ask for at one layer.
+const FAR_MAX: usize = 6;
 /// The same for the processor's caches: also those just below the line. RAM costs nothing while nobody else reads it.
 const NEARLY: f32 = -0.3;
 impl Cache {
@@ -518,7 +527,7 @@ impl Engine {
         load(&mut m, places, direct, &skip)?;
         if held < m.all() { eprintln!("  the {} rarest of {} experts stay on the SSD", m.all() - held, m.all()); }
         if alone > 0 { eprintln!("  RAM is short: {alone} experts stay in VRAM only, {} others take {:.1} GiB of RAM", held - alone, m.places().at(places) as f64 / g); }
-        let mut cache = Cache { table: vec![-1; ALL], slots: vec![-1; n_slots], heat: vec![0.0; ALL], prior, last: vec![0; ALL], pass: 1, stage: vec![vec![]; PARTS], staged: vec![vec![-1; STAGE]; PARTS], ahead: vec![], lone: lone.clone() };
+        let mut cache = Cache { table: vec![-1; ALL], slots: vec![-1; n_slots], heat: vec![0.0; ALL], prior, last: vec![0; ALL], pass: 1, stage: vec![vec![]; PARTS], staged: vec![vec![-1; STAGE]; PARTS], ahead: vec![], spec: vec![], lone: lone.clone() };
         for &(e, s) in &first { cache.slots[s] = e as i32; cache.table[e] = s as i32; }
         for i in 0..PARTS * STAGE { cache.slots[i] = -2; cache.stage[i / STAGE].push(i as u32); }
         let svc = Arc::new(Service {
@@ -538,7 +547,7 @@ impl Engine {
         };
         if e.m.store.on_ssd {
             let (m, s) = (e.m.clone(), e.copy);
-            e.svc.fetch.start(e.m.source.as_ref().unwrap(), Arc::new(move |g, id, part, buf| m.load_part(g, id, part, buf, &s)))?;
+            e.svc.fetch.start(e.m.source.as_ref().unwrap(), Arc::new(move |g, id, part, buf| m.load_piece(g, id, part, buf, &s)))?;
             let ms = e.time_ssd()?;
             if ms > 6.0 { return Err(format!("not enough RAM for all experts, and the drive with the model file is too slow to fetch them when they are needed: {ms:.1} ms each")); }
             eprintln!("  {ms:.2} ms to fetch one of them");
@@ -668,14 +677,14 @@ impl Engine {
         if HINT == 0 || !st.on_ssd { return Ok(()); }
         let mut all = vec![];
         {
-            let g = self.svc.cache.lock().unwrap();
-            let c = &g.0;
+            let mut g = self.svc.cache.lock().unwrap();
+            let c = &mut g.0;
             let mut twice = vec![0; self.sizes.classes()];
             for e in 0..MOE * EXPERTS { if c.table[e] >= 0 && st.has(e) { twice[st.class(e) as usize] += 1; } }
             let mut want: Vec<usize> = (0..MOE * EXPERTS).filter(|&e| c.table[e] == -1 && !st.has(e) && !st.coming(e)).collect();
             want.sort_by(|&a, &b| c.score(b).total_cmp(&c.score(a)));
             for e in want { let n = &mut twice[st.class(e) as usize]; if *n > 0 { *n -= 1; all.push(e); } }
-            read_in(c, st, &self.svc.fetch, &all, false, &|_| false);
+            read_in(c, st, &self.svc.fetch, &all, false, &|_| false, false);
         }
         let t = Instant::now();
         while all.iter().any(|&e| !st.has(e)) {
@@ -1440,6 +1449,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                 let batch = unsafe { std::ptr::read_volatile(&mail(0).batch) } as usize;
                 let mut cold: [(usize, f32, usize); VT * KX] = [(0, 0.0, 0); VT * KX]; // expert, weight, token
                 let (mut nc, mut helped) = (0, 0u64);
+                let first_used = used.len();
                 for t in 0..batch {
                     wait(t);
                     let r = unsafe { std::ptr::read_volatile(&(mail(t).ids, mail(t).wts, mail(t).slots)) };
@@ -1450,6 +1460,11 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                         else if r.2[j] >= FROM_RAM { helped += 1; }
                     }
                     if nc > before { lat[t] = mail(t).lat; } // out of uncached-for-the-GPU memory into L1
+                }
+                // the layer's guesses: those it picked are no guesses anymore, the others give their place in RAM back
+                if m.store.on_ssd {
+                    let mut g = svc.cache.lock().unwrap();
+                    if !g.0.spec.is_empty() { settle(&mut g.0, &m.store, mi, &used[first_used..]); }
                 }
                 if nc > 0 {
                     let t0 = Instant::now();
@@ -1473,9 +1488,19 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                         while a < b { if m.store.has(of[a].0) { a += 1; } else { b -= 1; of.swap(a, b); } }
                         late = nu - a;
                         if late > 0 {
-                            let g = svc.cache.lock().unwrap();
                             let need: Vec<usize> = of[a..nu].iter().map(|o| o.0).collect();
-                            read_in(&g.0, &m.store, &svc.fetch, &need, true, &|e| of[..a].iter().any(|b| b.0 == e));
+                            let t = Instant::now();
+                            let mut left = need;
+                            while !left.is_empty() {
+                                for &e in &left { if m.store.coming(e) { svc.fetch.promote(e); } } // its pieces may still be queued as a guess
+                                let mut g = svc.cache.lock().unwrap();
+                                left = read_in(&mut g.0, &m.store, &svc.fetch, &left, true, &|e| of[..a].iter().any(|b| b.0 == e), false);
+                                drop(g);
+                                if left.is_empty() { break; }
+                                // nothing may go right now (pins of a swap in flight): wait a little, the pass goes on meanwhile
+                                if svc.lost.load(Relaxed) || t.elapsed() > crate::fetch::PATIENCE || svc.fetch.bad.load(Acquire) { svc.lost.store(true, Release); break; }
+                                std::thread::sleep(std::time::Duration::from_micros(200));
+                            }
                         }
                     }
                     let (cold, lat, of) = (&cold, &lat, &of);
@@ -2282,20 +2307,50 @@ fn coldest(c: &Cache, st: &crate::store::Store, n: usize, class: u8, busy: &dyn 
     }
     out
 }
-/// Starts to read the experts `want` from the SSD, each into the place of the one in RAM that was needed least lately, but none of `busy`.
+/// Starts to read the experts `want` from the SSD, each into a free place or the place of the one in RAM that was needed least lately,
+/// but none of `busy`. Returns the experts that found no place, which is none unless every place of their class is in use or pinned:
+/// a needed expert is waited for (the caller tries again), a guess is dropped. With Flash-Next's classes, one of them a single
+/// layer, a class can run out of places that may go, which used to panic here.
+/// `spec`: the experts were only guessed ahead; they never take the place of more than SPEC others, and those placed are noted in
+/// `c.spec` so that `settle` gives their place back when their layer did not pick them.
 /// `c` is locked: the engine's thread chooses what moves to VRAM under the same lock, and pins it.
-fn read_in(c: &Cache, st: &crate::store::Store, fetch: &crate::fetch::Fetch, want: &[usize], first: bool, busy: &dyn Fn(usize) -> bool) {
+fn read_in(c: &mut Cache, st: &crate::store::Store, fetch: &crate::fetch::Fetch, want: &[usize], first: bool, busy: &dyn Fn(usize) -> bool, spec: bool) -> Vec<usize> {
+    let mut left = vec![];
     for class in 0..st.sizes.classes() as u8 {
         let mine: Vec<usize> = want.iter().copied().filter(|&e| st.class(e) == class && !st.coming(e) && !st.has(e)).collect();
         if mine.is_empty() { continue; }
         let mut out = coldest(c, st, mine.len(), class, &|e| busy(e) || want.contains(&e)).into_iter();
         let mut room = st.room(class);
         for e in mine {
+            if spec && c.spec.len() >= SPEC { left.push(e); continue; }
             let free = if room > 0 { room -= 1; st.take(class).map(|t| t.0) } else { None };
-            let place = free.or_else(|| out.next().map(|x| st.evict(x.1))).or_else(|| st.take(class).map(|t| t.0)).expect("no place in RAM for an expert from the SSD");
+            let place = free.or_else(|| out.next().map(|x| {
+                if let Some(i) = c.spec.iter().position(|&s| s == x.1) { c.spec.swap_remove(i); }
+                st.evict(x.1)
+            }));
+            let place = match place {
+                Some(p) => p,
+                None if spec => { left.push(e); continue; } // a guess that finds no place is dropped
+                None => match st.take(class) { Some(t) => t.0, None => { left.push(e); continue; } }
+            };
             st.begin(e, place, st.pieces[0]);
             fetch.ask(e, 0..st.pieces[0], first);
+            if spec { c.spec.push(e); }
         }
+    }
+    left
+}
+/// Settles the guesses for the layer `layer` (and any older ones): those it did not pick give their place in RAM back.
+fn settle(c: &mut Cache, st: &crate::store::Store, layer: usize, used: &[u32]) {
+    let mut i = 0;
+    while i < c.spec.len() {
+        let e = c.spec[i];
+        let l = e / EXPERTS;
+        if l <= layer {
+            let picked = l == layer && used.iter().any(|&u| u as usize == e);
+            if !picked && st.has(e) && !st.pinned(e) { st.release(e); }
+            c.spec.swap_remove(i);
+        } else { i += 1; }
     }
 }
 /// The experts that the layer after `mi` will probably use, the likeliest first: those of the card's guess that `keep` likes, given how
@@ -2317,13 +2372,47 @@ fn likely(mails: usize, mi: usize, want: u32, batch: usize, keep: &dyn Fn(usize,
     all[..n].sort_by(|a, b| b.0.total_cmp(&a.0));
     (all, n)
 }
-/// Starts to read the experts that the layer after `mi` will probably need and that are only on the SSD. `busy`: those in use now.
+/// The guess kept at `hoff` in the mail of layer `mi`, for the target layer `target` (one or two ahead of `mi`): every named expert,
+/// with how far above the line the guess put it, the likeliest first.
+fn hint_list(mails: usize, mi: usize, want: u32, batch: usize, hoff: usize, target: usize) -> ([(f32, usize); VT * 10], usize) {
+    let mut all = [(0f32, 0usize); VT * 10];
+    let mut n = 0;
+    let t0 = Instant::now();
+    for t in 0..batch {
+        let h = unsafe { &*((mails + (mi * VT + t) * MAIL + hoff) as *const Hint) };
+        while h.seq.load(Acquire) != want { if t0.elapsed().as_micros() > 150 { return (all, 0); } std::hint::spin_loop(); }
+        let (ids, by) = unsafe { std::ptr::read_volatile(&(h.ids, h.above)) };
+        for (&id, &v) in ids.iter().zip(&by) {
+            let e = target * EXPERTS + id as usize % EXPERTS;
+            match all[..n].iter_mut().find(|x| x.1 == e) { Some(x) => x.0 = x.0.max(v), None => { all[n] = (v, e); n += 1; } }
+        }
+    }
+    all[..n].sort_by(|a, b| b.0.total_cmp(&a.0));
+    (all, n)
+}
+/// Starts to read the experts that the layers after `mi` will probably need and that are only on the SSD. `busy`: those in use now.
+/// The guess for the next layer is read first, as it always was: nothing of that layer is given up for it, unless that leaves no
+/// place at all (a class that is a single layer has nothing else in RAM: Flash-Next's widest experts are in blk.2 only); then the
+/// guessed experts in use and the guessed ones themselves still stay, and the coldest of the others may go. The guess two layers
+/// ahead is read only while few guesses wait (the workers have time) and into places guesses may take.
 fn look_ahead(svc: &Service, st: &crate::store::Store, mails: usize, mi: usize, want: u32, batch: usize, busy: &dyn Fn(usize) -> bool) {
-    let (all, n) = likely(mails, mi, want, batch, &|e, v| v >= ABOVE && !st.has(e) && !st.coming(e));
-    if n == 0 { return; }
-    let g = svc.cache.lock().unwrap();
-    let list: Vec<usize> = all[..n].iter().map(|x| x.1).filter(|&e| g.0.table[e] == -1).collect();
-    read_in(&g.0, st, &svc.fetch, &list, false, &|e| e / EXPERTS == mi + 1 || busy(e));
+    if HINT == 0 { return; }
+    let (near, nn) = hint_list(mails, mi, want, batch, HINT, mi + 1);
+    let (far, nf) = if HINT2 > 0 && mi + 2 < MOE { hint_list(mails, mi, want, batch, HINT2, mi + 2) } else { ([(0f32, 0usize); VT * 10], 0) };
+    if nn == 0 && nf == 0 { return; }
+    let mut g = svc.cache.lock().unwrap();
+    let g = &mut *g;
+    let named: Vec<usize> = near[..nn].iter().chain(far[..nf].iter()).map(|x| x.1).collect();
+    let list: Vec<usize> = near[..nn].iter().filter(|x| x.0 >= ABOVE && g.0.table[x.1] == -1).map(|x| x.1).collect();
+    if !list.is_empty() {
+        let whole = |e: usize| e / EXPERTS == mi + 1 || busy(e) || named.contains(&e);
+        let left = read_in(&mut g.0, st, &svc.fetch, &list, false, &whole, true);
+        if !left.is_empty() { read_in(&mut g.0, st, &svc.fetch, &left, false, &|e| busy(e) || named.contains(&e), true); }
+    }
+    if HINT2 > 0 && nf > 0 && g.0.spec.len() < SPEC && svc.fetch.backlog() < GUESS_QUEUE {
+        let far_ids: Vec<usize> = far[..nf].iter().filter(|x| x.0 >= ABOVE2 && g.0.table[x.1] == -1).map(|x| x.1).take(FAR_MAX).collect();
+        if !far_ids.is_empty() { read_in(&mut g.0, st, &svc.fetch, &far_ids, false, &|e| busy(e) || named.contains(&e), true); }
+    }
 }
 /// Experts of a prompt that come from the SSD: those of layer `lay` / EXPERTS that are on their way or there, those that wait for a place,
 /// and those that the copy queue reads or has read, with what says so.
@@ -2537,7 +2626,7 @@ mod tests {
     }
     #[test] fn draft_experts_give_way_last() {
         let main = MOE * EXPERTS;
-        let mut c = Cache { table: vec![-1; ALL], slots: vec![-2, 0, 1, main as i32, main as i32 + 1], heat: vec![0.0; ALL], prior: vec![0.0; ALL], last: vec![0; ALL], pass: 1, stage: vec![], staged: vec![], ahead: vec![], lone: 1..2 };
+        let mut c = Cache { table: vec![-1; ALL], slots: vec![-2, 0, 1, main as i32, main as i32 + 1], heat: vec![0.0; ALL], prior: vec![0.0; ALL], last: vec![0; ALL], pass: 1, stage: vec![], staged: vec![], ahead: vec![], spec: vec![], lone: 1..2 };
         c.heat[1] = 0.9; // busy, but the only one of the model that may go
         c.heat[main] = 0.2;
         assert_eq!(c.idlest().unwrap().0, 2);

@@ -1334,12 +1334,12 @@ struct Hint { volatile u32 seq; u32 ids[LOOK]; f32 above[LOOK]; };
 static_assert(sizeof(Mail) <= HINT && HINT + sizeof(Hint) <= 16384);
 // `logits`: this layer's, `was`: what the guess before took them for, `bias`: the usual difference, a running average. `now` and `next` are
 // the same for the layer to come.
-struct LookArgs { const f32* logits; const f32* was; f32* bias; const f32* now; const f32* next; u8* mail; u32 seq; f32 rate; };
+struct LookArgs { const f32* logits; const f32* was; f32* bias; const f32* now; const f32* next; u8* mail; u32 seq; f32 rate; u32 hoff; };
 KERNEL WG(32) void d_look(LookArgs a) {
     constexpr int N = EXPERTS / 32;
     const int lane = tid(), t = gid();
     const f32* now = a.now + t * EXPERTS;
-    Hint* hint = (Hint*)(a.mail + t * 16384 + HINT);
+    Hint* hint = (Hint*)(a.mail + t * 16384 + a.hoff);
     f32 key[N], sum = 0, sq = 0, best[LOOK + 1];
     u32 ids[LOOK + 1];
 #pragma unroll

@@ -1,5 +1,8 @@
 // Experts that fit into neither VRAM nor RAM stay in the model file on the SSD. This brings them into RAM when one is needed, with the
 // loader's own code, so the bytes are the same. The file is only ever read.
+//
+// Needed reads come first (`ask` with `first`), guessed reads (the experts a forecast named for a layer to come) go last. A needed
+// expert whose pieces are still queued as guesses is promoted to the front (`promote`).
 use crate::gguf::{Aligned, Gguf};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
@@ -13,13 +16,25 @@ pub const PATIENCE: std::time::Duration = std::time::Duration::from_millis(1200)
 #[derive(Default)]
 pub struct Fetch { queue: Mutex<VecDeque<(u32, u8)>>, wake: Condvar, pub bad: AtomicBool, pub count: AtomicU64 }
 impl Fetch {
-    /// `first`: before everything else that waits.
+    /// `first`: before everything else that waits: a needed read. Otherwise a guess.
     pub fn ask(&self, e: usize, parts: std::ops::Range<u8>, first: bool) {
         let mut q = self.queue.lock().unwrap();
         for p in parts { if first { q.push_front((e as u32, p)) } else { q.push_back((e as u32, p)) } }
         drop(q);
         self.count.fetch_add(1, Relaxed);
         self.wake.notify_all();
+    }
+    /// Reads still waiting in the queue.
+    pub fn backlog(&self) -> usize { self.queue.lock().unwrap().len() }
+    /// A needed expert whose pieces are still queued as guesses: they go before every other read.
+    pub fn promote(&self, e: usize) {
+        let e = e as u32;
+        let mut q = self.queue.lock().unwrap();
+        if q.len() <= 1 || !q.iter().any(|x| x.0 == e) { return; }
+        let mut mine = VecDeque::new();
+        let mut keep: VecDeque<_> = q.drain(..).filter(|x| if x.0 == e { mine.push_back(*x); false } else { true }).collect();
+        while let Some(x) = mine.pop_back() { keep.push_front(x); }
+        *q = keep;
     }
     fn next(&self) -> (u32, u8) {
         let mut q = self.queue.lock().unwrap();

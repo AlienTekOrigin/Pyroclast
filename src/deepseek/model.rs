@@ -423,6 +423,8 @@ impl Model {
         self.store.loaded(id, kind.size(), std::ptr::null_mut(), s);
         Ok(())
     }
+    /// The same: these models fetch an expert in one set of pieces.
+    pub fn load_piece(&self, g: &Gguf, id: usize, part: usize, buf: &mut Aligned, s: &Stream) -> Result<(), String> { self.load_part(g, id, part, buf, s) }
     pub fn all(&self) -> usize { MOE * EXPERTS }
     pub fn moe_blocks(&self) -> Vec<usize> { (0..BLOCKS).collect() }
     pub fn code(&self) -> &'static [u8] { hip::gpu().deepseek() }

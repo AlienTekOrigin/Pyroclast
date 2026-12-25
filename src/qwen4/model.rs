@@ -652,6 +652,9 @@ impl Model {
         let (t, all) = (std::time::Instant::now(), direct.len());
         let (sizes, class) = (self.places(), if NEXT { (0..all).map(|e| self.class(e)).collect() } else { vec![] });
         let group = if NEXT { sizes.group() * if places < all { 1 } else { 8 } } else if places < all { 64 } else { EXPERTS };
+        // Flash-Next reads a fetched expert in 3 pieces (its gate, up and down) times the pieces a matrix is split into: half
+        // matrices make one fetch finish sooner (two workers repack them side by side) and use the same bytes.
+        let parts = if NEXT { 6 } else { 3 };
         self.store = Store::sized(sizes, class, places, group, 3, direct, skip.contains(&true))?;
         mem::told(self.store.sizes.at(self.store.locked), self.store.places - self.store.locked, t);
         if self.mixed() {
@@ -695,12 +698,46 @@ impl Model {
         let s = self.s;
         let moes = self.blocks.iter().map(|b| &b.moe).chain(self.draft.iter().map(|d| &d.moe));
         for (q, &(p, each)) in moes.zip(&self.store.apart) { if each > 0 { s.copy_h2d(q.s2.w + (H * M / 32 * 34) as Ptr, p, each * EXPERTS); s.sync(); } }
+        // the loading of held experts takes 3 pieces each (gate, up, down); experts fetched from the SSD may take more (see load_piece)
+        if NEXT && parts != 3 { self.store.set_pieces(parts); }
         Ok(())
     }
     /// Loads part `which` of expert `id` into its place in RAM, by itself.
     pub fn load_part(&self, g: &Gguf, id: usize, which: usize, buf: &mut Aligned, s: &Stream) -> Result<(), String> {
         let j = Job::Experts { name: self.names[id / EXPERTS * 3 + which].clone(), b: id / EXPERTS, e0: id % EXPERTS, e1: id % EXPERTS + 1, which };
         run(g, &j, buf, std::ptr::null_mut(), s, &self.store, [0; 3], &Mutex::new(vec![]), (self.four, self.nv, self.iq), &self.kinds)
+    }
+    /// Loads `part` of expert `id` into its place in RAM, by itself: Flash-Next may read a matrix in pieces (half matrices, or
+    /// thirds), which land in the same place as one read of the whole would. Everything else: see `load_part`.
+    pub fn load_piece(&self, g: &Gguf, id: usize, part: usize, buf: &mut Aligned, s: &Stream) -> Result<(), String> {
+        let total = self.store.pieces[0] as usize;
+        if !NEXT || !self.four || total <= 3 { return self.load_part(g, id, part, buf, s); }
+        let (k, which, sub) = (total / 3, part / (total / 3), part % (total / 3));
+        let (b, e) = (id / EXPERTS, id % EXPERTS);
+        let name = &self.names[b * 3 + which];
+        let t = g.tensor(name)?;
+        let n = H * M;
+        let nblk = n / 256;
+        let (b0, b1) = (sub * nblk / k, (sub + 1) * nblk / k);
+        let d = g.read(t, e * n + b0 * 256, (b1 - b0) * 256, buf)?;
+        let kind = self.kinds[b] as usize;
+        let ty = if which < 2 { kq::KINDS[kind].0 } else { kq::KINDS[kind].1 };
+        let more = self.store.apart.get(b).map_or(std::ptr::null_mut(), |&(p, each)| p.wrapping_add(e * each));
+        let to = kq::parts_of(self.store.load_to(b * EXPERTS + e), more, kind, which == 2);
+        for (j, x) in d.chunks_exact(t.bytes_of(256)).enumerate() {
+            let wi = (b0 + j) * 256;
+            let block = if t.ty == ty { kq::read(ty, x) } else {
+                // the draft head as other files have it: rounded, its guesses are all checked
+                let own;
+                let x = if t.ty == gguf::Q4_0 { own = as_q8(t, x); &own } else { x };
+                let mut w = [0f32; 256];
+                for (w, x) in w.chunks_exact_mut(32).zip(x.chunks_exact(34)) { let sc = f16_to_f32(u16::from_le_bytes([x[0], x[1]])); for j in 0..32 { w[j] = x[2 + j] as i8 as f32 * sc; } }
+                kq::round(ty, &w)
+            };
+            unsafe { kq::store(ty, &block, to, kq::pair(which, wi), |q| kq::seat(which, wi + q * 32)) };
+        }
+        self.store.loaded(b * EXPERTS + e, kq::used(kind), std::ptr::null_mut(), s);
+        Ok(())
     }
     /// How many experts there are, the draft head's included.
     pub fn all(&self) -> usize { (MOE + self.draft.is_some() as usize) * EXPERTS }

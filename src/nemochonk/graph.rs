@@ -22,6 +22,7 @@ const WARM: usize = 0;
 const WARMED: f32 = 1.0;
 fn touch(_: &Model, _: usize, _: usize, _: usize) { unreachable!() }
 const HINT: usize = 0; // where in a mail the guess at the next layer's experts is; 0: there is none
+const HINT2: usize = 0; // a guess two layers ahead: not here
 const SSD_CHUNK: usize = 8192; // the longest chunk of a prompt if some experts stay on the SSD
 const MAX_PARTS: usize = 12; // of the staging ring while a prompt is read
 const ABATCH: usize = 128; // prompt tokens per attention batch

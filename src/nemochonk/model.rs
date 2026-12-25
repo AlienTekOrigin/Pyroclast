@@ -299,6 +299,8 @@ impl Model {
         self.store.loaded(id, SLOT, std::ptr::null_mut(), s);
         Ok(())
     }
+    /// The same: these models fetch an expert in one set of pieces.
+    pub fn load_piece(&self, g: &Gguf, id: usize, part: usize, buf: &mut Aligned, s: &Stream) -> Result<(), String> { self.load_part(g, id, part, buf, s) }
     /// How many experts there are, the draft head's included.
     pub fn all(&self) -> usize { (MOE + self.draft.is_some() as usize) * EXPERTS }
     pub fn moe_blocks(&self) -> Vec<usize> { self.blocks.iter().enumerate().filter(|b| matches!(b.1.ffn, Ffn::Moe(_))).map(|b| b.0).collect() }

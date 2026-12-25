@@ -73,8 +73,10 @@ const WARMED: f32 = if NEXT { 0.43 } else { 1.0 };
 const TURNS: bool = false; // the threads calculate one expert after the other
 /// Behind the table of experts: for every layer how much its router's values usually differ from the guess, the guessed values of two
 /// layers in turns.
-const FORESEEN: usize = if NEXT { MOE * EXPERTS * 4 + 2 * VT * EXPERTS * 4 } else { 0 };
+const FORESEEN: usize = if NEXT { MOE * EXPERTS * 4 + 3 * VT * EXPERTS * 4 } else { 0 };
 const HINT: usize = if NEXT { 12288 } else { 0 }; // where in a mail the guess at the next layer's experts is; 0: there is none
+/// Where the guess at the layer after it is kept (two layers ahead, `HINT2`).
+const HINT2: usize = if HINT > 0 { HINT + 128 } else { 0 };
 const SSD_CHUNK: usize = 8192; // the longest chunk of a prompt if some experts stay on the SSD
 const MAX_PARTS: usize = if NEXT { 20 } else { PARTS }; // of the staging ring while a prompt is read: few experts are missing per layer of the 35B, more parts only take slots away
 const ABATCH: usize = 128; // prompt tokens per attention batch
@@ -136,7 +138,7 @@ const STATE: usize = PAST + 9 * WIDE * 4;
 #[repr(C)] #[derive(Clone, Copy)] struct PGdn { x: Ptr, c: Ptr, conv: Ptr, a: Ptr, dt: Ptr, norm: Ptr, conv_in: Ptr, conv_out: Ptr, ssm_in: Ptr, ssm_out: Ptr, o: Ptr, prep: Ptr, t: i32, eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct FfnAA { router: Ptr, sh: Ptr, gate: Ptr, x: Ptr, logits: Ptr, sy: Ptr, sg: Ptr, rscale: f32, sscale: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct RouteA { logits: Ptr, x: Ptr, table: Ptr, route: Ptr, mail: Ptr, seq: u32, batch: u32 }
-#[repr(C)] #[derive(Clone, Copy)] struct LookA { logits: Ptr, was: Ptr, bias: Ptr, now: Ptr, next: Ptr, mail: Ptr, seq: u32, rate: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct LookA { logits: Ptr, was: Ptr, bias: Ptr, now: Ptr, next: Ptr, mail: Ptr, seq: u32, rate: f32, hoff: u32 }
 #[repr(C)] #[derive(Clone, Copy)] struct FfnA { arena: Ptr, route: Ptr, x: Ptr, ey: Ptr, sh: Ptr, sy: Ptr, sg: Ptr, us: Ptr, part: Ptr, scale: f32, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct RouteShareA { r: RouteA, cpu: f32, gpu: f32, begin: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct FfnBothA { f: FfnA, ram: Ptr }
@@ -1955,8 +1957,21 @@ impl Engine {
         s.launch(k.d_enter, (n as u32, 1), GH, &EnterA { st: sc.st, norm: x.fmix.norm, xn: sc.xn, eps: self.m.eps, ..EnterA::default() });
         self.mix(&x.fmix, sc.xa, n);
         s.launch(kt.d_ffn_a[n - 1], ((EXPERTS / 4) as u32, 1), HG, &FfnAA { router: q.router.w, sh: q.s1.w, gate: q.gate, x: sc.xa, logits: now, sy: sc.sy, sg: sc.sg, rscale: q.router.scale, sscale: q.s1.scale });
-        s.launch(k.d_look, (n as u32, 1), 32, &LookA { logits: sc.logits, was: if b > 0 { was } else { 0 }, bias, now, next, mail: p(self.mails) + (b * VT * MAIL) as Ptr, seq, rate: 0.03 });
+        s.launch(k.d_look, (n as u32, 1), 32, &LookA { logits: sc.logits, was: if b > 0 { was } else { 0 }, bias, now, next, mail: p(self.mails) + (b * VT * MAIL) as Ptr, seq, rate: 0.03, hoff: HINT as u32 });
+        // The layer after that (two ahead, Flash-Next only): its router on the same stream, with its own running bias.
+        // Only a guess for reading ahead; nothing is calculated with it. Its raw values go to a buffer of their own, so the
+        // two guesses of a pass keep apart.
+        if let Some(x2) = self.m.blocks.get(b + 2).filter(|_| HINT2 > 0) {
+            let (q2, far) = (&x2.moe, self.far_now());
+            let (bias2, _) = self.foreseen(b + 2);
+            s.launch(k.d_enter, (n as u32, 1), GH, &EnterA { st: sc.st, norm: x2.fmix.norm, xn: sc.xn, eps: self.m.eps, ..EnterA::default() });
+            self.mix(&x2.fmix, sc.xa, n);
+            s.launch(kt.d_ffn_a[n - 1], ((EXPERTS / 4) as u32, 1), HG, &FfnAA { router: q2.router.w, sh: q2.s1.w, gate: q2.gate, x: sc.xa, logits: far, sy: sc.sy, sg: sc.sg, rscale: q2.router.scale, sscale: q2.s1.scale });
+            s.launch(k.d_look, (n as u32, 1), 32, &LookA { logits: sc.logits, was: 0, bias: bias2, now: far, next: bias2, mail: p(self.mails) + (b * VT * MAIL) as Ptr, seq, rate: 0.0, hoff: HINT2 as u32 });
+        }
     }
+    /// Where the guess two layers ahead keeps its raw router values.
+    fn far_now(&self) -> Ptr { self.table + (ALL * 4) as Ptr + ((MOE + 2 * VT) * EXPERTS * 4) as Ptr }
     /// The kernels that read experts from page-locked RAM: the same bits as from VRAM, how long they take, and d_route_share's choice.
     fn share_test(&self) -> Result<String, String> {
         let (mut tried, mut bad) = (0, 0);

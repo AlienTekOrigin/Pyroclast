@@ -40,6 +40,7 @@ const KV_IDX_BLOCK: usize = KV_LAYERS * KV_IDX_LAYER;
 const KV_KV_LAYER: usize = KV_POS * (2 * 256) * 2;
 const KV_KV_BLOCK: usize = KV_LAYERS * KV_KV_LAYER;
 const TOPN: usize = 2048;
+const DOTS: usize = 8; // keys per group of a_dot while writing: a wave reads its keys one after another, so short rows of them wait less
 const SHARES: bool = false; // no kernels for it
 const DRAFT_WORTH: f32 = 0.5; // a draft expert in VRAM only makes a guess better, a main one saves the CPU its work
 const DRAFT_LEAVES: bool = false;
@@ -506,6 +507,16 @@ pub fn spill_test() -> Result<(), String> {
     s.launch(k("a_dot_s"), g, 32, &a_s);
     s.sync();
     check("a_dot", dots_n, dots_s, at * AH * TOPN * 4)?;
+    // the same in the groups used while writing
+    let gd = (groups(TOPN, DOTS), at as u32);
+    s.zero(dots_s, at * AH * TOPN * 4);
+    s.launch(k("a_dot"), gd, 32, &AttnA { chunk: DOTS as i32, dots: dots_s, ..a_n });
+    s.sync();
+    check("a_dot, small groups", dots_n, dots_s, at * AH * TOPN * 4)?;
+    s.zero(dots_s, at * AH * TOPN * 4);
+    s.launch(k("a_dot_s"), gd, 32, &AttnAS { chunk: DOTS as i32, ..a_s });
+    s.sync();
+    check("a_dot_s, small groups", dots_n, dots_s, at * AH * TOPN * 4)?;
     let a_nw = AttnA { dots: dw_a, ..a_n };
     let a_sw = AttnAS { dots: dw_a, ..a_s };
     s.zero(part_n, at * chunks * AH * AD * 4);
@@ -684,14 +695,16 @@ impl Engine {
                         t.list = sc.list;
                     }
                     let g = groups(end.min(TOPN), 32);
+                    // a_dot's results do not depend on its chunk; a_val's do, its chunks are sums of their own
+                    let (gd, dot) = (groups(end.min(TOPN), DOTS), AttnA { chunk: DOTS as i32, ..t });
                     if let Some(sk) = self.sk {
                         let ts = self.spill_args(t);
-                        s.launch(sk.a_dot_s, (g, tn), 32, &ts);
+                        s.launch(sk.a_dot_s, (gd, tn), 32, &self.spill_args(dot));
                         s.launch(k.a_soft, (16, tn), 256, &t);
                         s.launch(sk.a_val_s, (g, tn), 32, &ts);
                         s.launch(k.d_attn_sum, (16, tn), 256, &t);
                     } else {
-                        s.launch(k.a_dot, (g, tn), 32, &t);
+                        s.launch(k.a_dot, (gd, tn), 32, &dot);
                         s.launch(k.a_soft, (16, tn), 256, &t);
                         s.launch(k.a_val, (g, tn), 32, &t);
                         s.launch(k.d_attn_sum, (16, tn), 256, &t);
@@ -750,7 +763,7 @@ impl Engine {
         let keys = (at + n).min(SEEN);
         let a = AttnA { q: row(sc.aq, 4096), pos: keys as i32 - 1, t: 1, ..self.draft_attn(d, 0, 1) };
         let g = groups(keys, 32);
-        s.launch(k.a_dot, (g, 1), 32, &a);
+        s.launch(k.a_dot, (groups(keys, DOTS), 1), 32, &AttnA { chunk: DOTS as i32, ..a });
         s.launch(k.a_soft, (16, 1), 256, &a);
         s.launch(k.a_val, (g, 1), 32, &a);
         s.launch(k.d_attn_sum, (16, 1), 256, &a);

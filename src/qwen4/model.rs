@@ -112,7 +112,7 @@ impl Model {
     pub fn usual() -> Option<Vec<f32>> { super::sizes::USAGE.map(|u| u.iter().map(|&x| (x as f32 / 255.0).powi(2)).collect()) }
     pub fn timed(&self) -> Option<(f64, f64)> { if self.iq { Some(iq::TIMED) } else if self.nv { None } else if self.four { Some(kq::TIMED) } else { Some(experts::TIMED) } }
     /// Bytes of expert `id`, at most a slot.
-    pub fn size(&self, id: usize) -> usize { if self.four { kq::used(self.kinds[id / EXPERTS] as usize) } else { self.slot() } }
+    pub fn size(&self, id: usize) -> usize { if self.iq { iq::slot_of(self.kinds[id / EXPERTS] as usize) } else if self.four { kq::used(self.kinds[id / EXPERTS] as usize) } else { self.slot() } }
     pub fn expert(&self, id: usize) -> *const u8 { self.store.at(id) }
     /// Tokens that one `maths::expert` call may carry: i-quants decode a weight piece once and share it across all rows.
     pub fn expert_chunk(&self) -> usize { if self.iq { 512 } else { 32 } }
@@ -772,7 +772,7 @@ impl Model {
         fix(&mut head_mix.up);
         ple.table = grams_dev;
         let apart: usize = if mixed { kinds.iter().map(|&k| EXPERTS * kq::apart(k as usize)).sum() } else { 0 };
-        let classes = if NEXT { if iq { (vec![0; BLOCKS + draft.is_some() as usize], Sizes::one(iq::SLOT)) } else { Sizes::of(&kinds.iter().map(|&k| kq::used(k as usize)).collect::<Vec<_>>()) } } else { (vec![0; BLOCKS + 1], Sizes::one(slot(four, sort, nv, iq))) };
+        let classes = if NEXT { if iq { Sizes::of(&kinds.iter().map(|&k| iq::slot_of(k as usize)).collect::<Vec<_>>()) } else { Sizes::of(&kinds.iter().map(|&k| kq::used(k as usize)).collect::<Vec<_>>()) } } else { (vec![0; BLOCKS + 1], Sizes::one(slot(four, sort, nv, iq))) };
         let eps = match g.meta.get("qwen4exp.attention.layer_norm_rms_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-6 };
         Ok(Model { blocks, ple, head_mix, head, rot, store: Store::none(), classes, names: vec![], source: None, later, host: n + table + apart, four, s: l.s, sort, nv, iq, kinds, embed_dev, eps, ctx: (g.int("qwen4exp.context_length").unwrap_or(1 << 20) as usize).min(1 << 20), vram, draft, rows })
     }

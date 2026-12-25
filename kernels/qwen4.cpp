@@ -55,7 +55,8 @@ DEV constexpr u32 iq_size(u32 n) { return n / 4 + n / 8 + n / 16 + n / 64; }
 #define IQ_DOWN iq_size(X1)
 #ifdef NEXT
 #define IQ_DOWN_BYTES (H * (XM / 32) * 18)
-#define SLOT_BYTES (iq_size(X1) + IQ_DOWN_BYTES)
+// With classes, the GPU's table gives a slot's page and the sizes differ by layer. Sizes::of rounds every slot to pages.
+#define SLOT_BYTES 4096u
 #else
 #define SLOT_BYTES (iq_size(X1) + iq_size(X2))
 #endif

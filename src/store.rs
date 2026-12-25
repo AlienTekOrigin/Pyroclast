@@ -18,9 +18,10 @@ pub struct Sizes { /// places of the largest size before the pattern begins
     lead: usize, /// (class, offset) of the places of the pattern
     unit: Vec<(u8, usize)>, /// bytes of the pattern
     bytes: usize, /// bytes of a place, by class
-    size: Vec<usize> }
+    size: Vec<usize>, /// the GPU's table gives pages, even where all places are alike
+    pages: bool }
 impl Sizes {
-    pub fn one(slot: usize) -> Sizes { Sizes { lead: 0, unit: vec![(0, 0)], bytes: slot, size: vec![slot] } }
+    pub fn one(slot: usize) -> Sizes { Sizes { lead: 0, unit: vec![(0, 0)], bytes: slot, size: vec![slot], pages: false } }
     /// For layers whose experts take so many bytes: the class of each layer, and the sizes. The pattern has one place for each layer.
     pub fn of(layers: &[usize]) -> (Vec<u8>, Sizes) {
         const FEW: usize = 4; // classes with fewer layers than this join the next larger one
@@ -39,7 +40,7 @@ impl Sizes {
             unit.push((c as u8, at));
             at += size[c];
         }
-        (class, Sizes { lead: 0, unit, bytes: at, size })
+        (class, Sizes { lead: 0, unit, bytes: at, size, pages: true })
     }
     /// The same with `n` places before the pattern that have room for any expert. Places that are all alike need none.
     pub fn after(self, n: usize) -> Sizes { Sizes { lead: if self.classes() == 1 { 0 } else { n }, ..self } }
@@ -55,8 +56,8 @@ impl Sizes {
     pub fn of_class(&self, class: u8) -> usize { self.size[class as usize] }
     pub fn large(&self) -> usize { *self.size.last().unwrap() }
     pub fn mean(&self) -> usize { self.bytes / self.unit.len() }
-    /// What the GPU's table has for place `s`: its number, or if there are classes, where it begins, in pages.
-    pub fn number(&self, s: usize) -> i32 { if self.classes() == 1 { s as i32 } else { (self.at(s) / 4096) as i32 } }
+    /// What the GPU's table has for place `s`: its number, or where it begins, in pages.
+    pub fn number(&self, s: usize) -> i32 { if self.classes() == 1 && !self.pages { s as i32 } else { (self.at(s) / 4096) as i32 } }
     /// Places in so many bytes.
     pub fn fit(&self, bytes: usize) -> usize {
         let Some(bytes) = bytes.checked_sub(self.lead * self.large()) else { return bytes / self.large() };

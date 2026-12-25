@@ -11,7 +11,9 @@
 
 | Version | In short | Speed on this PC |
 | --- | --- | --- |
-| **0.5.9** | [better guesses and fewer instructions for DeepSeek](../bench-results/v0.5.9/README.md) | writes DeepSeek V4.1 Flash 5% faster |
+| **0.5.11** | [Muse Glimmer in 3 bits](../MODELS.md#the-3-bit-file), for cards with 16 GB; [faster in long chats](../bench-results/v0.5.11/README.md) | writes Muse Glimmer INT4 23 to 26% faster after 59,000 tokens, reads it 2 to 5% faster |
+| 0.5.10 | the Responses API and [fixes](../bench-results/v0.5.10/README.md) | the same |
+| 0.5.9 | [better guesses and fewer instructions for DeepSeek](../bench-results/v0.5.9/README.md) | writes DeepSeek V4.1 Flash 5% faster |
 | 0.5.8 | [the next layer's experts are read early](../bench-results/v0.5.8/README.md) | writes Qwen3.8-Flash-Next 12% faster, reads it 2 to 8% faster |
 | 0.5.7 | [Qwen3.8-Flash-Next](../MODELS.md#qwen38-flash-next) and [DeepSeek V4.1 Flash](../MODELS.md#deepseek-v41-flash); longer chats | the same for the older models |
 | 0.5.5 | [the processor sees new words at once](../bench-results/v0.5.5/README.md) | writes 2 to 6% faster (NemoChonk and Qwen4) |
@@ -40,7 +42,8 @@ for the models that were there before, so they were not measured. 0.5.3 runs the
 What 0.5.4 does faster, repeating code, is no part of BetterBench: see [Copying code](../bench-results/2026-12-23-copies/README.md).
 
 0.5.5 was not run with Muse Glimmer, because nothing changes for it. 0.5.7 was run with its two new models only, 0.5.8 with
-Qwen3.8-Flash-Next only, and 0.5.9 with DeepSeek only: the older ones run the same code on the graphics card as in 0.5.5 and write the same texts.
+Qwen3.8-Flash-Next only, 0.5.9 with DeepSeek only, and 0.5.11 with the three files of Muse Glimmer only: the others run the same code on the graphics card as in 0.5.5 and write the same texts. The Unbound file of Muse Glimmer seems to write 3% slower with 0.5.11,
+but that is chance: with the same text [a pass takes as long as before](../bench-results/v0.5.11/README.md).
 
 <!-- versions: filled in by tools/readme_art.py -->
 
@@ -104,7 +107,8 @@ BetterBench was not run with 0.5.3: writing, reading and first token are those o
 
 | Version | Writes | Reads 2K | Reads 8K | Reads 16K | Reads 32K | First token |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **0.5.4** | 170.7 (0%) | 1,452 (−2%) | 1,500 (0%) | 1,468 (0%) | 1,392 (0%) | 162 ms |
+| **0.5.11** | 165.9 (−3%) | 1,491 (+3%) | 1,533 (+2%) | 1,522 (+4%) | 1,457 (+5%) | 152 ms |
+| 0.5.4 | 170.7 (0%) | 1,452 (−2%) | 1,500 (0%) | 1,468 (0%) | 1,392 (0%) | 162 ms |
 | 0.5.2 | 171.0 (+2%) | 1,479 (−1%) | 1,499 (−2%) | 1,475 (−2%) | 1,398 (−2%) | 159 ms |
 | 0.3.0 | 167.2 (+2%) | 1,496 (+1%) | 1,536 (+3%) | 1,504 (+1%) | 1,423 (+3%) | 161 ms |
 | 0.2.2 | 163.9 | 1,479 | 1,493 | 1,493 | 1,383 | 163 ms |
@@ -120,7 +124,7 @@ BetterBench was not run with 0.5.3: writing, reading and first token are those o
 
 | Version | Writes | Reads 2K | Reads 8K | Reads 16K | Reads 32K | First token |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **0.5.9** | 47.5 | 639 | 1,342 | 1,715 | 1,878 | 863 ms |
+| **0.5.9** | 47.5 (+5%) | 639 (+3%) | 1,342 (+2%) | 1,715 (+1%) | 1,878 (+1%) | 863 ms |
 | 0.5.7 | 45.2 | 620 | 1,318 | 1,690 | 1,861 | 868 ms |
 
 **Qwen4 35B-A3B Unbound**
@@ -135,8 +139,15 @@ BetterBench was not run with 0.5.3: writing, reading and first token are those o
 
 | Version | Writes | Reads 2K | Reads 8K | Reads 16K | Reads 32K | First token |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **0.5.4** | 206.7 (−2%) | 1,463 (−1%) | 1,501 (−1%) | 1,466 (−1%) | 1,388 (−1%) | 160 ms |
+| **0.5.11** | 207.5 (0%) | 1,493 (+2%) | 1,546 (+3%) | 1,524 (+4%) | 1,461 (+5%) | 154 ms |
+| 0.5.4 | 206.7 (−2%) | 1,463 (−1%) | 1,501 (−1%) | 1,466 (−1%) | 1,388 (−1%) | 160 ms |
 | 0.5.2 | 211.0 | 1,473 | 1,509 | 1,478 | 1,402 | 156 ms |
+
+**Muse Glimmer 30B, 3-bit**
+
+| Version | Writes | Reads 2K | Reads 8K | Reads 16K | Reads 32K | First token |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **0.5.11** | 226.8 | 1,467 | 1,488 | 1,472 | 1,409 | 159 ms |
 
 <!-- end of versions -->
 

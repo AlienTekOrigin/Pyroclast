@@ -26,7 +26,7 @@ MODELS = {
                        writing=[("not pinned", NEXT / "avalon-nopin-writing.json"), ("defaults", NEXT / "avalon-writing.json")], reading=[("not pinned", NEXT / "avalon-nopin-reading.json"), ("defaults", NEXT / "avalon-reading.json")]),
 }
 # models that were not compared with another engine: only in the tables of the versions page
-ALSO = {"qwen4-unbound": "Qwen4 35B-A3B Unbound", "muse-int4": "Muse Glimmer 30B, INT4"}
+ALSO = {"qwen4-unbound": "Qwen4 35B-A3B Unbound", "muse-int4": "Muse Glimmer 30B, INT4", "muse-3bit": "Muse Glimmer 30B, 3-bit"}
 # models without a comparison with another engine on this PC: a page of their own, and a row in the charts without a speedup
 SOLO = {"deepseek": dict(name="DeepSeek V4.1 Flash", title="DeepSeek V4.1 Flash, 2-bit", page="deepseek", banner="DeepSeek V4.1 Flash", why="Avalon cannot run it")}
 NEW = max((v for v in VERSIONS if (v / "nemochonk-reading.json").exists()), key=VERSIONS.index)  # the newest that ran with the older models; one that only adds models has no such runs
@@ -249,7 +249,7 @@ def version_tables(cells):
         for i, v in reversed(list(enumerate(VERSIONS))):
             if m not in cells[v]: continue
             now = [cells[v][m][0][1], *(cells[v][m][1][d] for d in sorted(cells[v][m][1]))]
-            old = cells[VERSIONS[i - 1]].get(m) if i else None
+            old = next((cells[x][m] for x in reversed(VERSIONS[:i]) if m in cells[x]), None)
             was = [old[0][1], *(old[1][d] for d in sorted(old[1]))] if old else [None] * len(now)
             shown = [(f"{a:.1f}" if j == 0 else f"{a:,.0f}") + (f" ({change(a, b)})" if b else "") for j, (a, b) in enumerate(zip(now, was))]
             o.append(f"| {'**' + number(v) + '**' if v == max((x for x in VERSIONS if m in cells[x]), key=VERSIONS.index) else number(v)} | " + " | ".join(shown) + f" | {cells[v][m][0][2]:.0f} ms |")

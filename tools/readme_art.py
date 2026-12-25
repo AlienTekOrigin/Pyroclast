@@ -7,13 +7,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 RESULTS = ROOT / "docs/bench-results"
 VERSIONS = sorted((d for d in RESULTS.iterdir() if re.fullmatch(r"v\d+\.\d+\.\d+", d.name)), key=lambda d: [int(x) for x in d.name[1:].split(".")])
-SAME_PC, QWEN, QWEN3, MUSE, NEXT, MUSE3 = (RESULTS / d for d in ("2026-12-20-betterbench-same-pc", "2026-12-21-betterbench-qwen4-4bit-8bit", "2026-12-22-qwen4-3bit", "2026-12-22-betterbench-muse", "2026-12-24-flash-next-avalon", "2026-12-25-muse-3bit-avalon"))
+QWEN, QWEN3, MUSE, NEXT, MUSE3 = (RESULTS / d for d in ("2026-12-21-betterbench-qwen4-4bit-8bit", "2026-12-22-qwen4-3bit", "2026-12-22-betterbench-muse", "2026-12-24-flash-next-avalon", "2026-12-25-muse-3bit-avalon"))
+VALINOR = RESULTS / "2026-12-25-nemochonk-valinor"
 # name: as short as possible; image and page: docs/img/IMAGE-*.svg, docs/benchmarks/PAGE.md; writing, reading: the other engine's setups, name and saved
 # run; banner: what the banner says, or None; first: Pyroclast's runs until a version has its own
 MODELS = {
-    "nemochonk": dict(name="NemoChonk 95B", title="NemoChonk Nano 95B", quant="MXFP4", image="nemochonk", page="nemochonk", rival="Avalon-TP", banner="NemoChonk Nano 95B",
-                      writing=[("DFlash2 drafts", SAME_PC / "avalon-tp-dflash2-writing.json"), ("MTP drafts", SAME_PC / "avalon-tp-mtp-writing.json")],
-                      reading=[("16,384-token blocks", SAME_PC / "avalon-tp-dflash2-ub16384-reading.json"), ("4,096-token blocks", SAME_PC / "avalon-tp-dflash2-reading.json")]),
+    "nemochonk": dict(name="NemoChonk 95B", title="NemoChonk Nano 95B", quant="MXFP4", image="nemochonk", page="nemochonk", rival="Valinor", banner="NemoChonk Nano 95B",
+                      writing=[("DFlash2 drafts", VALINOR / "nemochonk-dflash2-writing.json"), ("MTP drafts", VALINOR / "nemochonk-mtp-writing.json")],
+                      reading=[("DFlash2 drafts", VALINOR / "nemochonk-dflash2-reading.json"), ("MTP drafts", VALINOR / "nemochonk-mtp-reading.json")]),
     "qwen4-4bit": dict(name="Qwen4 4-bit", title="Qwen4 35B-A3B, 4-bit", quant="UD-Q4_K_XL", image="qwen4-4bit", page="qwen4", rival="Avalon", banner="Qwen4 35B-A3B",
                        writing=[("", QWEN / "avalon-4bit-writing.json")], reading=[("", QWEN / "avalon-4bit-reading.json")]),
     "qwen4-8bit": dict(name="Qwen4 8-bit", title="Qwen4 35B-A3B, 8-bit", quant="UD-Q8_K_XL", image="qwen4", page="qwen4", rival="Avalon", banner=None,

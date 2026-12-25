@@ -53,6 +53,17 @@ const RING: usize = 9; // recurrent states: one before and one after every token
 const FEW_STATES: usize = RING; // the same on every card
 const ONE_STATE: bool = false;
 const ROOMY: usize = 0;
+/// Workgroups of `d_merge_ahead` that read the next projection while the pass waits for the CPU. More keep VRAM busier, but have more reads
+/// on their way when the CPU's answer comes, and the pass waits for those.
+const FETCHERS: u32 = 32;
+/// Whether they are launched: only where the Infinity Cache holds the projection (60.5 MB) and the 11 MB of other weights that are read before it.
+/// With 64 MB or less the rows read first would be gone again when they are needed, and reading fewer has not been tried. HIP does not
+/// tell the size, so this goes by AMD's table: of the gfx1100 cards those with 20 or 24 GB have 80 or 96 MB, with 48 GB 96, but with 16 or 32 GB 64.
+/// RDNA 2 (gfx1030) has 128 MB, but nobody has measured it there. Only the RX 7900 XTX is tested.
+fn reads_ahead() -> bool {
+    let (g, gib) = (hip::gpu(), hip::gpu().total as f64 / (1u64 << 30) as f64);
+    g.chip == "gfx1100" && ((18.0..28.0).contains(&gib) || gib > 40.0)
+}
 const CONV: usize = 16896 * 3 * 4;
 const SSM: usize = 24 * 64 * 128 * 4;
 const STATE: usize = 32 * (CONV + SSM);
@@ -64,6 +75,7 @@ const STATE: usize = 32 * (CONV + SSM);
 #[repr(C)] #[derive(Clone, Copy)] struct RouteA { logits: Ptr, bias: Ptr, lat: Ptr, table: Ptr, route: Ptr, mail: Ptr, seq: u32, batch: u32 }
 #[repr(C)] #[derive(Clone, Copy)] struct FfnA { sw: Ptr, ss: Ptr, sx: Ptr, sy: Ptr, arena: Ptr, route: Ptr, ex: Ptr, ey: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct Merge { route: Ptr, part: Ptr, flag: Ptr, cpu: Ptr, norm: Ptr, out: Ptr, seq: u32, eps: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct MergeAhead { m: Merge, w: Ptr, s: Ptr, stop: Ptr, rows: i32, batch: u32, groups: u32, pad: u32 }
 #[repr(C)] #[derive(Clone, Copy)] struct GdpA { x: Ptr, conv: Ptr, a: Ptr, dt: Ptr, norm: Ptr, out: Ptr, st: [Ptr; RING], c: Ptr, s: Ptr, ring: i32, t: i32, eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct GdpBeside { g: GdpA, f: FfnA }
 #[repr(C)] #[derive(Clone, Copy)] struct PrepBeside { a: AttnA, f: FfnA }
@@ -91,7 +103,7 @@ impl SpillKernels {
 
 kernels! {
     d_few d_wide p_wide d_embed d_route d_table
-    d_merge d_gdp p_gemm p_gemm_act p_gate p_route p_expert1 p_expert2 p_expert1_wide p_expert2_wide p_merge p_conv p_gdp p_gdp_blocks p_gdp_scan p_gdp_exact p_attn_exact p_gdp_norm d_attn_prep p_attn_prep d_idx_norm
+    d_merge d_merge_ahead d_gdp p_gemm p_gemm_act p_gate p_route p_expert1 p_expert2 p_expert1_wide p_expert2_wide p_merge p_conv p_gdp p_gdp_blocks p_gdp_scan p_gdp_exact p_attn_exact p_gdp_norm d_attn_prep p_attn_prep d_idx_norm
     p_idx_norm p_idx_score p_idx_tiles p_dot_tiles t_row a_dot a_soft a_val d_attn_sum p_attn_sum t_hist t_pick t_count t_emit v_put s_adjust s_max s_gum s_sum s_pick d_token
     d_copy d_flag d_stamp m_norm m_norm_many m_norm_half m_sum m_pick
 }
@@ -115,7 +127,7 @@ fn prompt_kind() -> Prompt {
 const BLOCK: usize = 24 * 4768 * 2;
 
 /// `pyroclast beside-test`: the experts' first layers inside the launches of the mixer, alone on made-up weights, against the
-/// separate launches: the bits must be equal.
+/// separate launches: the bits must be equal. Then `d_merge_ahead`, whose answer comes while it reads, against `d_merge`.
 pub fn beside_test() -> Result<(), String> {
     let module = Module::load(hip::gpu().nemochonk())?;
     let s = Stream::new();
@@ -174,6 +186,27 @@ pub fn beside_test() -> Result<(), String> {
                 if new { if want == all { line += "  same bits"; } else { line += "  DIFFERENT"; bad.push(format!("{t} tokens, recurrence {gdp}")); } } else { want = all; }
             }
             println!("{line}");
+        }
+    }
+    let (flag, stop, sum) = (hip::host_alloc(64, true) as *mut u32, hip::malloc(256), hip::malloc(VT * L * 4));
+    for t in 1..=VT {
+        for waits in [false, true] {
+            // the last token waits, and of the others every second
+            let r: Vec<u32> = (0..VT).flat_map(|i| { let cold = waits && i % 2 == (t - 1) % 2; let mut r = vec![0u32; 31]; r[0] = cold as u32; for k in 0..KX { r[11 + k] = (0.1f32 + k as f32 / 100.0).to_bits(); } if cold { r[21] = u32::MAX; } r }).collect();
+            let m = Merge { route: up(r.as_ptr() as _, r.len() * 4), part: df, flag: p(flag), cpu: df, norm: df, out: sum, seq: 1, eps: 1e-6 };
+            let read = |p: Ptr, n: usize| { let mut v = vec![0u32; n]; s.copy_d2h(v.as_mut_ptr() as _, p, n * 4); s.sync(); v };
+            s.zero(stop, 256);
+            unsafe { flag.write_volatile(1); }
+            s.launch(module.get("d_merge"), (t as u32, 1), 256, &m);
+            let want = read(sum, t * L);
+            s.zero(sum, VT * L * 4);
+            s.sync();
+            unsafe { flag.write_volatile(0); }
+            s.launch(module.get("d_merge_ahead"), (t as u32 + FETCHERS, 1), 256, &MergeAhead { m, w: dw, s: ds, stop, rows: I as i32, batch: t as u32, groups: FETCHERS, pad: 0 });
+            s.record(Event::new());                            // hands it to the GPU
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            unsafe { flag.write_volatile(1); }
+            if read(sum, t * L) != want || want.iter().all(|v| *v == 0) || read(stop, 1)[0] != waits as u32 { bad.push(format!("merge and reading ahead, {t} tokens, waits {waits}")); }
         }
     }
     if bad.is_empty() { println!("beside-test: PASS"); Ok(()) } else { Err(format!("beside-test: {}", bad.join(", "))) }
@@ -656,6 +689,7 @@ impl Engine {
         let (r1, r2) = self.next_reads(&m, 0);
         self.wide(k.d_wide, n, None, r1, r2);
         let mut gi = 0;
+        let ahead = reads_ahead();
         // the routed experts' first layers run in the mixer's launches, see `beside` in nemochonk.cpp
         let beside = FfnA { sw: 0, ss: 0, sx: 0, sy: 0, arena: self.arena, route: sc.route, ex: sc.lat, ey: sc.hid + (VT * I * 4) as Ptr };
         for (b, blk) in m.blocks.iter().enumerate() {
@@ -729,7 +763,12 @@ impl Engine {
                     s.launch(kt.d_ffn1[i], (if moe { 1024 } else { 1024 + groups(n * 640, 3) }, 1), 96, &f);
                     s.launch(kt.d_ffn2[i], (768 + tn * 60, 1), 128, &FfnA { sw: q.s2.w, ss: q.s2.s, sx: sc.hid, sy: sc.us, ex: eh, ey: sc.part, ..f });
                     let seq = seq_of(step, q.mi);
-                    s.launch(k.d_merge, (tn, 1), 256, &Merge { route: sc.route, part: sc.part, flag: p(self.reply_flags) + (q.mi * 64) as Ptr, cpu: p(self.replies) + (q.mi * VT * L * 4) as Ptr, norm: q.norm, out: sc.conv, seq, eps });
+                    let merge = Merge { route: sc.route, part: sc.part, flag: p(self.reply_flags) + (q.mi * 64) as Ptr, cpu: p(self.replies) + (q.mi * VT * L * 4) as Ptr, norm: q.norm, out: sc.conv, seq, eps };
+                    match m.blocks.get(b + 1) {
+                        // the word at 192 of `token` is nobody else's
+                        Some(Block { mixer: Mixer::Gdp(g), .. }) if ahead => s.launch(k.d_merge_ahead, (tn + FETCHERS, 1), 256, &MergeAhead { m: merge, w: g.proj.w, s: g.proj.s, stop: sc.token + 192, rows: g.proj.n as i32, batch: tn, groups: FETCHERS, pad: 0 }),
+                        _ => s.launch(k.d_merge, (tn, 1), 256, &merge),
+                    }
                     self.gemv(&q.up, sc.conv, sc.uu, n);
                     self.wide(k.d_wide, n, Some((sc.us, sc.uu, &blk.fwrite)), r1, r2);
                 }

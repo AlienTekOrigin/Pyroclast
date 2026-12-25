@@ -132,6 +132,34 @@ fn is_k(t: &Tensor) -> bool { matches!(t.ty, gguf::Q4_K | gguf::Q5_K | gguf::Q6_
 /// Which way the experts of a file with i-quants are read, see iq.rs. Those of another kind of file, which only a draft head may
 /// have, are rounded into IQ3_S's codebook.
 fn form(t: &Tensor) -> usize { iq::form(t.ty).unwrap_or(iq::FOUR) }
+/// Which iq kind the experts of block `b` have. Flash-Next's draft head has them in Q8_0: its gate and up are rounded into IQ3_S's
+/// codebook (form FOUR) and its down into the compact IQ4_NL that fills the slot (see `run`).
+fn iq_kind(b: usize, g: &Tensor, u: &Tensor, d: &Tensor) -> Result<u8, String> {
+    if form(g) != form(u) { return Err(format!("block {b}: the experts' gate and up are of types {} and {}, whose indices are read differently", g.ty, u.ty)); }
+    if NEXT {
+        if b == BLOCKS && [g.ty, u.ty, d.ty] == [gguf::Q8_0; 3] { return Ok(iq::kind(form(g), iq::DOWN_IQ4_NL)); }
+        let down = match d.ty { gguf::IQ4_NL => iq::DOWN_IQ4_NL, gguf::Q2_0 => iq::DOWN_Q2_0, _ => return Err(format!("block {b}: unsupported Flash-Next down expert type {}", d.ty)) };
+        return Ok(iq::kind(form(g), down));
+    }
+    Ok(iq::kind(form(g), form(d)))
+}
+/// 32 weights as an IQ4_NL block: an f16 scale then 16 bytes, each with weights j and j + 16 as nibbles of kq::STEPS.
+fn iq4nl(w: &[f32; 32]) -> [u8; 18] {
+    let s = gguf::f32_to_f16(w.iter().fold(0f32, |a, x| a.max(x.abs())) / 120.0);
+    let mut out = [0u8; 18];
+    out[..2].copy_from_slice(&s.to_le_bytes());
+    let d = f16_to_f32(s);
+    if d == 0.0 { return out; }
+    let mut q = [0u8; 32];
+    for (i, &x) in w.iter().enumerate() {
+        let t = x / d;
+        let (mut best, mut bi) = (f32::INFINITY, 0u8);
+        for (k, &step) in kq::STEPS.iter().enumerate() { let e = (t - step as f32).abs(); if e < best { best = e; bi = k as u8; } }
+        q[i] = bi;
+    }
+    for j in 0..16 { out[2 + j] = q[j] | (q[16 + j] << 4); }
+    out
+}
 /// Accepted table types: the build's native one plus Q8_0 and BF16.
 fn ple_ty_ok(ty: u32, four: bool, nv: bool) -> Result<PleKind, String> {
     let (native, name) = if nv { (gguf::F8, "F8") } else if four { (gguf::IQ4_NL, "IQ4_NL") } else { (gguf::Q8_0, "Q8_0") };
@@ -434,38 +462,46 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
             let d = g.read(t, e0 * n, (e1 - e0) * n, buf)?;
             if iq {
                 if NEXT && *which == 2 {
-                    let iq4 = t.ty == gguf::IQ4_NL;
-                    if !iq4 && t.ty != gguf::Q2_0 { return Err(format!("block {b}: unsupported Flash-Next down expert type {}", t.ty)); }
+                    // the draft head as other files have it: its Q8_0 down is packed into the compact IQ4_NL that fills the slot
+                    if !matches!(t.ty, gguf::IQ4_NL | gguf::Q2_0 | gguf::Q8_0) { return Err(format!("block {b}: unsupported Flash-Next down expert type {}", t.ty)); }
+                    let q8 = t.ty == gguf::Q8_0;
+                    let compact = t.ty == gguf::Q2_0;
                     let rb = t.bytes_of(M);
-                    let eb = rb * H;
-                    let nb = if iq4 { M / 32 } else { M / 64 };
-                    let row_bytes = if iq4 { 36 } else { 18 };
-                    let mut tiled = vec![0u8; eb];
+                    let eb = rb * H; // bytes of one expert in the file
+                    let out = if compact { H * (M / 64) * 18 } else { iq::DOWN_NL_SIZE };
+                    let mut tiled = vec![0u8; out];
                     for e in *e0..*e1 {
                         let src = &d[(e - *e0) * eb..];
                         tiled.fill(0);
-                        if iq4 {
-                            for row in 0..H {
-                                let rt = row / 256; let rr = row % 256;
-                                for c32 in 0..nb {
-                                    let t = c32 / 2; let sub = c32 % 2;
-                                    let so = (row * nb + c32) * 18;
-                                    let dof = ((rt * 10 + t) * 256 + rr) * 36 + sub * 18;
+                        for row in 0..H {
+                            let rt = row / 256; let rr = row % 256;
+                            if q8 {
+                                for c32 in 0..M / 32 {
+                                    let so = (row * (M / 32) + c32) * 34;
+                                    let blk = &src[so..so + 34];
+                                    let sc = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                                    let mut w = [0f32; 32];
+                                    for (j, x) in w.iter_mut().enumerate() { *x = blk[2 + j] as i8 as f32 * sc; }
+                                    let q = iq4nl(&w);
+                                    let dof = ((rt * (M / 64) + c32 / 2) * 256 + rr) * 36 + (c32 % 2) * 18;
+                                    tiled[dof..dof + 18].copy_from_slice(&q);
+                                }
+                            } else if compact {
+                                for c in 0..M / 64 {
+                                    let so = (row * (M / 64) + c) * 18;
+                                    let dof = ((rt * (M / 64) + c) * 256 + rr) * 18;
                                     tiled[dof..dof + 18].copy_from_slice(&src[so..so + 18]);
                                 }
-                            }
-                        } else {
-                            for row in 0..H {
-                                let rt = row / 256; let rr = row % 256;
-                                for c in 0..nb {
-                                    let so = (row * nb + c) * 18;
-                                    let dof = ((rt * 10 + c) * 256 + rr) * 18;
+                            } else {
+                                for c32 in 0..M / 32 {
+                                    let so = (row * (M / 32) + c32) * 18;
+                                    let dof = ((rt * (M / 64) + c32 / 2) * 256 + rr) * 36 + (c32 % 2) * 18;
                                     tiled[dof..dof + 18].copy_from_slice(&src[so..so + 18]);
                                 }
                             }
                         }
                         let dst = store.load_to(b * EXPERTS + e);
-                        unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), dst.add(iq::DOWN_AT), eb); }
+                        unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), dst.add(iq::DOWN_AT), out); }
                         store.loaded(b * EXPERTS + e, iq::slot_of(kinds[*b] as usize), stage, s);
                     }
                     return Ok(());
@@ -734,7 +770,7 @@ impl Model {
         fix(&mut head_mix.up);
         ple.table = grams_dev;
         let apart: usize = if mixed { kinds.iter().map(|&k| EXPERTS * kq::apart(k as usize)).sum() } else { 0 };
-        let classes = if NEXT { if iq { (vec![0; BLOCKS], Sizes::one(iq::SLOT)) } else { Sizes::of(&kinds.iter().map(|&k| kq::used(k as usize)).collect::<Vec<_>>()) } } else { (vec![0; BLOCKS + 1], Sizes::one(slot(four, sort, nv, iq))) };
+        let classes = if NEXT { if iq { (vec![0; BLOCKS + draft.is_some() as usize], Sizes::one(iq::SLOT)) } else { Sizes::of(&kinds.iter().map(|&k| kq::used(k as usize)).collect::<Vec<_>>()) } } else { (vec![0; BLOCKS + 1], Sizes::one(slot(four, sort, nv, iq))) };
         let eps = match g.meta.get("qwen4exp.attention.layer_norm_rms_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-6 };
         Ok(Model { blocks, ple, head_mix, head, rot, store: Store::none(), classes, names: vec![], source: None, later, host: n + table + apart, four, s: l.s, sort, nv, iq, kinds, embed_dev, eps, ctx: (g.int("qwen4exp.context_length").unwrap_or(1 << 20) as usize).min(1 << 20), vram, draft, rows })
     }
@@ -833,13 +869,7 @@ impl Loader<'_> {
         if self.iq {
             let t = |t: &str| self.g.tensor(&format!("blk.{b}.ffn_{t}_exps.weight"));
             let (g, u, d) = (t("gate")?, t("up")?, t("down")?);
-            // gate and up are one matrix here
-            if form(g) != form(u) { return Err(format!("block {b}: the experts' gate and up are of types {} and {}, whose indices are read differently", g.ty, u.ty)); }
-            if NEXT {
-                let down = match d.ty { gguf::IQ4_NL => iq::DOWN_IQ4_NL, gguf::Q2_0 => iq::DOWN_Q2_0, _ => return Err(format!("block {b}: unsupported Flash-Next down expert type {}", d.ty)) };
-                return Ok(iq::kind(form(g), down));
-            }
-            return Ok(iq::kind(form(g), form(d)));
+            return iq_kind(b, g, u, d);
         }
         let ty = |t: &str| self.g.tensor(&format!("blk.{b}.ffn_{t}_exps.weight")).map(|t| t.ty);
         let (g, u, d) = (ty("gate")?, ty("up")?, ty("down")?);
@@ -861,7 +891,8 @@ impl Loader<'_> {
             if self.iq {
                 // the draft head may be that of a file of another kind: `run` rounds its experts
                 let dims = if which < 2 { [H, M, EXPERTS] } else { [M, H, EXPERTS] };
-                let ok = if NEXT && which == 2 { matches!(x.ty, gguf::IQ4_NL | gguf::Q2_0) } else if NEXT && which < 2 { iq::form(x.ty).is_some() || matches!(x.ty, gguf::IQ4_XS | gguf::Q2_0) } else { iq::form(x.ty).is_some() || b == BLOCKS && (x.ty == gguf::Q8_0 || is_k(x)) };
+                let draft = b == BLOCKS && x.ty == gguf::Q8_0;
+                let ok = if NEXT && which == 2 { matches!(x.ty, gguf::IQ4_NL | gguf::Q2_0) || draft } else if NEXT && which < 2 { iq::form(x.ty).is_some() || matches!(x.ty, gguf::IQ4_XS | gguf::Q2_0) || draft } else { iq::form(x.ty).is_some() || b == BLOCKS && (x.ty == gguf::Q8_0 || is_k(x)) };
                 if !ok || x.dims != dims { return Err(format!("{name}: expected experts in i-quants {dims:?}, found type {} {:?}", x.ty, x.dims)); }
             } else if self.nv {
                 // the draft head may be that of a file of another kind: `run` rounds its experts to NVFP4
@@ -902,6 +933,40 @@ mod tests {
                 assert!(e.contains("allowed types") && e.contains("Q8_0") && e.contains("BF16"), "{e}");
             }
         }
+    }
+
+    #[test]
+    fn draft_q8_experts_have_compact_iq4nl_kind() {
+        let t = |name: &str, ty, dims| Tensor { name: name.into(), ty, dims, file: 0, off: 0 };
+        let (g, u, d) = (t("g", gguf::Q8_0, vec![H, M, EXPERTS]), t("u", gguf::Q8_0, vec![H, M, EXPERTS]), t("d", gguf::Q8_0, vec![M, H, EXPERTS]));
+        let k = iq_kind(BLOCKS, &g, &u, &d).unwrap();
+        if NEXT {
+            assert_eq!(k, iq::kind(iq::FOUR, iq::DOWN_IQ4_NL));
+            assert_eq!((k % 3, k / 3), (iq::FOUR as u8, iq::DOWN_IQ4_NL as u8));
+            let d4 = t("d", gguf::IQ4_NL, vec![M, H, EXPERTS]);
+            assert_eq!(iq_kind(0, &g, &u, &d4).unwrap(), iq::kind(iq::FOUR, iq::DOWN_IQ4_NL));
+            let d2 = t("d", gguf::Q2_0, vec![M, H, EXPERTS]);
+            assert_eq!(iq_kind(0, &g, &u, &d2).unwrap(), iq::kind(iq::FOUR, iq::DOWN_Q2_0));
+        } else {
+            assert_eq!(k, iq::kind(iq::FOUR, iq::FOUR));
+        }
+    }
+
+    #[test]
+    fn iq4nl_blocks_hold_weights_nearly() {
+        assert_eq!(iq4nl(&[0.0; 32]), [0u8; 18]);
+        let mut w = [0f32; 32];
+        for (i, x) in w.iter_mut().enumerate() { *x = ((i as f32 * 7.3) % 11.0 - 5.0) * 0.003; }
+        let b = iq4nl(&w);
+        let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+        let (mut err, mut all) = (0f64, 0f64);
+        for i in 0..32 {
+            let code = if i < 16 { b[2 + i] & 15 } else { b[2 + i - 16] >> 4 } as usize;
+            let v = d * kq::STEPS[code] as f32;
+            err += ((v - w[i]) as f64).powi(2);
+            all += (w[i] as f64).powi(2);
+        }
+        assert!((err / all).sqrt() < 0.15, "IQ4_NL off by {}", (err / all).sqrt());
     }
 
     #[test]

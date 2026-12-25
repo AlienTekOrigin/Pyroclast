@@ -103,7 +103,7 @@ BetterBench was not run with 0.5.3: writing, reading and first token are those o
 | 0.5.4 | 291.5 (−3%) | 5,527 (−3%) | 6,848 (−1%) | 7,176 (−1%) | 7,075 (−1%) | 130 ms |
 | 0.5.2 | 301.6 | 5,711 | 6,893 | 7,252 | 7,122 | 132 ms |
 
-**Muse Glimmer 30B**
+**Muse Glimmer 4-bit**
 
 | Version | Writes | Reads 2K | Reads 8K | Reads 16K | Reads 32K | First token |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -112,6 +112,12 @@ BetterBench was not run with 0.5.3: writing, reading and first token are those o
 | 0.5.2 | 171.0 (+2%) | 1,479 (−1%) | 1,499 (−2%) | 1,475 (−2%) | 1,398 (−2%) | 159 ms |
 | 0.3.0 | 167.2 (+2%) | 1,496 (+1%) | 1,536 (+3%) | 1,504 (+1%) | 1,423 (+3%) | 161 ms |
 | 0.2.2 | 163.9 | 1,479 | 1,493 | 1,493 | 1,383 | 163 ms |
+
+**Muse Glimmer 3-bit**
+
+| Version | Writes | Reads 2K | Reads 8K | Reads 16K | Reads 32K | First token |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **0.5.11** | 240.3 | 1,535 | 1,534 | 1,503 | 1,435 | 141 ms |
 
 **Qwen3.8-Flash-Next**
 
@@ -143,12 +149,6 @@ BetterBench was not run with 0.5.3: writing, reading and first token are those o
 | **0.5.11** | 197.6 (−4%) | 1,620 (+11%) | 1,651 (+10%) | 1,631 (+11%) | 1,562 (+13%) | 153 ms |
 | 0.5.4 | 206.7 (−2%) | 1,463 (−1%) | 1,501 (−1%) | 1,466 (−1%) | 1,388 (−1%) | 160 ms |
 | 0.5.2 | 211.0 | 1,473 | 1,509 | 1,478 | 1,402 | 156 ms |
-
-**Muse Glimmer 30B, 3-bit**
-
-| Version | Writes | Reads 2K | Reads 8K | Reads 16K | Reads 32K | First token |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **0.5.11** | 240.3 | 1,535 | 1,534 | 1,503 | 1,435 | 141 ms |
 
 <!-- end of versions -->
 

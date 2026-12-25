@@ -32,7 +32,8 @@ const EARLY: usize = MIX + SUMS + 2 * H * 4;
 /// The threads calculate all experts of a layer in turns: some come from RAM, others from the caches, and so both are busy.
 const TURNS: bool = true;
 const HINT: usize = 20992; // where in a mail the guess at the next layer's experts is; 0: there is none
-const HINT2: usize = 0; // a guess two layers ahead: not here
+const HINT2: usize = 0; // guesses two and three layers ahead: not here
+const HINT3: usize = 0;
 const SSD_CHUNK: usize = 16384; // the longest chunk of a prompt if some experts stay on the SSD
 const MAX_PARTS: usize = 20; // of the staging ring while a prompt is read
 const ABATCH: usize = 128; // prompt tokens per attention batch

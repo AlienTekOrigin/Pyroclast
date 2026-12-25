@@ -654,7 +654,7 @@ impl Model {
         let group = if NEXT { sizes.group() * if places < all { 1 } else { 8 } } else if places < all { 64 } else { EXPERTS };
         // Flash-Next reads a fetched expert in 3 pieces (its gate, up and down) times the pieces a matrix is split into: half
         // matrices make one fetch finish sooner (two workers repack them side by side) and use the same bytes.
-        let parts = if NEXT { 6 } else { 3 };
+        let parts = if NEXT { 12 } else { 3 };
         self.store = Store::sized(sizes, class, places, group, 3, direct, skip.contains(&true))?;
         mem::told(self.store.sizes.at(self.store.locked), self.store.places - self.store.locked, t);
         if self.mixed() {

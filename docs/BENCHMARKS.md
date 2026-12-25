@@ -20,7 +20,7 @@ a run behind it does not go in this file or in the README.
 | [Qwen4 35B-A3B, 3-bit](benchmarks/qwen4.md) | Avalon | 305 tok/s | 1.80x | 7,201 tok/s | 1.10x to 1.93x | 127 ms, instead of 154 |
 | [Muse Glimmer 1.5 30B](benchmarks/muse.md) | Avalon | 165 tok/s | 1.96x | 1,603 tok/s | 1.37x to 1.60x | 162 ms, instead of 349 |
 | [Qwen3.8-Flash-Next, 4-bit](benchmarks/flash-next.md) | Avalon | 90 tok/s | 1.31x | 3,260 tok/s | 1.01x to 3.21x | 496 ms, instead of 1027 |
-| [DeepSeek V4.1 Flash, 2-bit](benchmarks/deepseek.md) | Avalon cannot run it | 47 tok/s | | 1,878 tok/s | | 863 ms |
+| [DeepSeek V4.1 Flash, 2-bit](benchmarks/deepseek.md) | Avalon cannot run it | 48 tok/s | | 2,176 tok/s | | 854 ms |
 
 <!-- end of summary -->
 

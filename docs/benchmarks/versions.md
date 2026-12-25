@@ -11,7 +11,7 @@
 
 | Version | In short | Speed on this PC |
 | --- | --- | --- |
-| **0.5.11** | [Muse Glimmer in 3 bits](../MODELS.md#the-3-bit-file), for cards with 16 GB; [faster in long chats](../bench-results/v0.5.11/README.md) | writes Muse Glimmer INT4 23 to 26% faster after 59,000 tokens, reads it 2 to 5% faster |
+| **0.5.11** | [Muse Glimmer in 3 bits](../MODELS.md#the-3-bit-file), for cards with 16 GB; [faster in long chats](../bench-results/v0.5.11/README.md); DeepSeek's attention on the matrix units | writes Muse Glimmer INT4 23 to 26% faster after 59,000 tokens and reads it 10 to 13% faster; reads long prompts with DeepSeek 8 to 16% faster |
 | 0.5.10 | the Responses API and [fixes](../bench-results/v0.5.10/README.md) | the same |
 | 0.5.9 | [better guesses and fewer instructions for DeepSeek](../bench-results/v0.5.9/README.md) | writes DeepSeek V4.1 Flash 5% faster |
 | 0.5.8 | [the next layer's experts are read early](../bench-results/v0.5.8/README.md) | writes Qwen3.8-Flash-Next 12% faster, reads it 2 to 8% faster |
@@ -42,7 +42,7 @@ for the models that were there before, so they were not measured. 0.5.3 runs the
 What 0.5.4 does faster, repeating code, is no part of BetterBench: see [Copying code](../bench-results/2026-12-23-copies/README.md).
 
 0.5.5 was not run with Muse Glimmer, because nothing changes for it. 0.5.7 was run with its two new models only, 0.5.8 with
-Qwen3.8-Flash-Next only, 0.5.9 with DeepSeek only, and 0.5.11 with the three files of Muse Glimmer only: the others run the same code on the graphics card as in 0.5.5 and write the same texts. The Unbound file of Muse Glimmer seems to write 3% slower with 0.5.11,
+Qwen3.8-Flash-Next only, 0.5.9 with DeepSeek only, and 0.5.11 with the three files of Muse Glimmer and with DeepSeek only: the others run the same code on the graphics card as in 0.5.5 and write the same texts. The Unbound and INT4 files of Muse Glimmer seem to write 3 and 4% slower with 0.5.11,
 but that is chance: with the same text [a pass takes as long as before](../bench-results/v0.5.11/README.md).
 
 <!-- versions: filled in by tools/readme_art.py -->
@@ -124,7 +124,8 @@ BetterBench was not run with 0.5.3: writing, reading and first token are those o
 
 | Version | Writes | Reads 2K | Reads 8K | Reads 16K | Reads 32K | First token |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **0.5.9** | 47.5 (+5%) | 639 (+3%) | 1,342 (+2%) | 1,715 (+1%) | 1,878 (+1%) | 863 ms |
+| **0.5.11** | 47.6 (0%) | 628 (−2%) | 1,449 (+8%) | 1,942 (+13%) | 2,176 (+16%) | 854 ms |
+| 0.5.9 | 47.5 (+5%) | 639 (+3%) | 1,342 (+2%) | 1,715 (+1%) | 1,878 (+1%) | 863 ms |
 | 0.5.7 | 45.2 | 620 | 1,318 | 1,690 | 1,861 | 868 ms |
 
 **Qwen4 35B-A3B Unbound**

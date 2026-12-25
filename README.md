@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/img/hero.svg" width="880" alt="Pyroclast: large AI models on one Radeon graphics card. Measured on an RX 7900 XTX. NemoChonk Nano 95B: writes 196 and reads up to 5,295 tokens per second, first token after 169 ms; Qwen4 35B-A3B: writes 298 and reads up to 7,126 tokens per second, first token after 136 ms; Muse Glimmer 1.5 30B: writes 166 and reads up to 1,533 tokens per second, first token after 152 ms; Qwen3.8-Flash-Next: writes 90 and reads up to 3,260 tokens per second, first token after 496 ms; DeepSeek V4.1 Flash in 2 bits: writes 47 and reads up to 1,878 tokens per second, first token after 863 ms">
+  <img src="docs/img/hero.svg" width="880" alt="Pyroclast: large AI models on one Radeon graphics card. Measured on an RX 7900 XTX. NemoChonk Nano 95B: writes 196 and reads up to 5,295 tokens per second, first token after 169 ms; Qwen4 35B-A3B: writes 298 and reads up to 7,126 tokens per second, first token after 136 ms; Muse Glimmer 1.5 30B: writes 165 and reads up to 1,603 tokens per second, first token after 162 ms; Qwen3.8-Flash-Next: writes 90 and reads up to 3,260 tokens per second, first token after 496 ms; DeepSeek V4.1 Flash in 2 bits: writes 48 and reads up to 2,176 tokens per second, first token after 854 ms">
 </p>
 
 <p align="center">
@@ -34,8 +34,8 @@ model it supports. Chat apps and coding tools connect to it as they would to Ope
 | **[Qwen4 35B-A3B, 8-bit](docs/MODELS.md#qwen4-35b-a3b)** | 58 GiB | 53 GiB of RAM, or 32 GB and an SSD | 602,112 tokens | `--model qwen4` |
 | **[Qwen4 35B-A3B Unbound](docs/MODELS.md#qwen4-35b-a3b-unbound)** 🆕 | 34 GiB | 31 GiB of RAM, or 32 GB and an SSD | 577,536 tokens | `--model qwen4-unbound` |
 | **[Muse Glimmer 1.5 30B](docs/MODELS.md#muse-glimmer-15-30b)** 🆕 | 19 GiB | a 24 GB card | 80,000 tokens or more | `--model muse` |
-| **[Muse Glimmer 1.5 30B, INT4](docs/MODELS.md#the-int4-files)** 🆕 | 15 GiB | a 24 GB card, or 20 GB (simulated) | 378,880 tokens, about 56,000 with 20 GB | `--model muse-int4` |
-| **[Muse Glimmer 1.5 30B, 3-bit](docs/MODELS.md#the-3-bit-file)** 🆕 | 12 GiB | a 16 GB card (simulated) | 771,072 tokens, about 127,000 with 16 GB | `--model muse-3bit` |
+| **[Muse Glimmer 1.5 30B, INT4](docs/MODELS.md#the-int4-files)** 🆕 | 15 GiB | a 24 GB card, or 20 GB (simulated) | 369,664 tokens, about 57,000 with 20 GB | `--model muse-int4` |
+| **[Muse Glimmer 1.5 30B, 3-bit](docs/MODELS.md#the-3-bit-file)** 🆕 | 12 GiB | a 16 GB card (simulated) | 761,856 tokens, about 127,000 with 16 GB | `--model muse-3bit` |
 | **[Qwen3.8-Flash-Next](docs/MODELS.md#qwen38-flash-next)** 🆕 | 107 GiB | 96 GB of RAM, a 24 GB card and an SSD | 262,144 tokens | `--model flash-next` |
 | **[DeepSeek V4.1 Flash, 2-bit](docs/MODELS.md#deepseek-v41-flash)** 🆕 | 241 GiB | 96 GB of RAM, a 24 GB card and a fast SSD | 1,048,576 tokens | `--model deepseek` |
 

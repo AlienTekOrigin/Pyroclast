@@ -16,8 +16,8 @@ One model runs at a time. Every model needs its own GPU code, so models and file
 | **Qwen4 35B-A3B, 8-bit** | 602,112 tokens | 32,000 | 53 GiB of RAM, or [32 GB and an SSD](HARDWARE.md#nemochonk-and-8-bit-qwen4-with-32-gb-of-ram) | `--model qwen4` |
 | **Qwen4 35B-A3B Unbound** | 577,536 tokens | 32,000 | 31 GiB of RAM | `--model qwen4-unbound` |
 | **Muse Glimmer 1.5 30B** | 80,000 to 100,000 tokens on a 24 GB card | 32,000 | a 24 GB graphics card | `--model muse` |
-| **Muse Glimmer 1.5 30B, INT4** | 378,880 tokens on a 24 GB card, about 56,000 with 20 GB | 59,000 | a 20 GB graphics card (simulated) | `--model muse-int4` |
-| **Muse Glimmer 1.5 30B, 3-bit** | 771,072 tokens on a 24 GB card, about 127,000 with 16 GB | 59,000 | a 16 GB graphics card (simulated) | `--model muse-3bit` |
+| **Muse Glimmer 1.5 30B, INT4** | 369,664 tokens on a 24 GB card, about 57,000 with 20 GB | 59,000 | a 20 GB graphics card (simulated) | `--model muse-int4` |
+| **Muse Glimmer 1.5 30B, 3-bit** | 761,856 tokens on a 24 GB card, about 127,000 with 16 GB | 59,000 | a 16 GB graphics card (simulated) | `--model muse-3bit` |
 | **Qwen3.8-Flash-Next** | 262,144 tokens | 151,045 | 96 GB of RAM, a 24 GB graphics card and an SSD | `--model flash-next` |
 | **DeepSeek V4.1 Flash, 2-bit** | 1,048,576 tokens | 553,455 | 96 GB of RAM, a 24 GB graphics card and a fast SSD with 242 GiB of room | `--model deepseek` |
 
@@ -300,7 +300,7 @@ hf download meta-models/Muse-Glimmer-1.5-30B-GGUF dflash-Muse-Glimmer-1.5-30B-IN
 
 | Graphics card | Draft model | Longest chat |
 | --- | --- | ---: |
-| 24 GB | yes | 771,072 tokens |
+| 24 GB | yes | 761,856 tokens |
 | 16 GB | yes | 126,976 tokens |
 | 12 GB, with `--reserve 2` | no: `--draft off` | 25,600 tokens |
 

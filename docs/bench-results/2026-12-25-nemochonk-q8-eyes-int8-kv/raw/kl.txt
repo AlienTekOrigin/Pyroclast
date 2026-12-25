@@ -1,0 +1,16 @@
+Logits of NemoChonk with --kv int8 against --kv f16 (pyroclast logits, both modes), KL divergence of int8 from f16 per position.
+Text: README.md followed by docs/MODELS.md of this branch, 11,153 tokens, of which the first 6,000 were used.
+
+positions 3000-3099, prompt         mean KL 0.00058 median 0.00007 worst 0.0061 (next 0.0054) same top 100 of 100
+positions 3000-3099, token by token mean KL 0.00069 median 0.00012 worst 0.0068 (next 0.0060) same top 99 of 100
+positions 5000-5099, prompt         mean KL 0.00167 median 0.00045 worst 0.0150 (next 0.0149) same top 96 of 100
+positions 5000-5099, token by token mean KL 0.00134 median 0.00038 worst 0.0220 (next 0.0093) same top 97 of 100
+positions 5900-5999, prompt         mean KL 0.01323 median 0.00012 worst 1.2575 (next 0.0066) same top 98 of 100
+positions 5900-5999, token by token mean KL 0.01155                worst 1.0616                same top 99 of 100
+
+For comparison, positions 5900-5999:
+f16 prompt against f16 token by token:   mean KL 0.00083 worst 0.0179 same top 99 of 100
+int8 prompt against int8 token by token: mean KL 0.00072 worst 0.0210
+
+The worst position (5908) ends a table's header line "| --- | --- | ---"; the text goes on with ":", as in the same table
+about 3,000 tokens before. f16 says ":" (p 0.68), int8 " |\n" (p 0.93). Both int8 paths agree there.

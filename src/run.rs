@@ -16,8 +16,8 @@ pub struct Sampling { pub temp: f32, pub top_p: f32, pub min_p: f32, pub top_k: 
 pub struct Penalty { pub repeat: f32, pub window: usize, pub frequency: f32, pub presence: f32 }
 impl Default for Penalty { fn default() -> Penalty { Penalty { repeat: 1.0, window: 64, frequency: 0.0, presence: 0.0 } } }
 
-/// How keys and values are kept (--kv): as f16, which is exact, or at 8.25 or 4.5 bits per element for more context (Qwen4 only;
-/// see src/qwen4/kvq.rs).
+/// How keys and values are kept (--kv): as f16, which is exact, or at 8.25 or 4.5 bits per element for more context (Qwen4; NemoChonk
+/// f16 or 8.25 bits; see src/qwen4/kvq.rs).
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub enum Kv { #[default] F16, Nvfp4, Q4, Int8 }
 impl Kv {

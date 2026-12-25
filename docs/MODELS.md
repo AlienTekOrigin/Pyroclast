@@ -75,10 +75,20 @@ hf download AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF mmproj-NemoChonk-N
 | Attention and all other large layers | Q8_0 (8-bit) | about 5% |
 | Routing and normalization | 32- and 16-bit | under 0.1% |
 | Draft head (guesses ahead), separate file | Q8_0 and MXFP4 | 3.3 GiB |
-| Picture reader, separate file | BF16 (16-bit) | 3.1 GiB |
+| Picture reader, separate file | BF16 (16-bit), or Q8_0 (8-bit) | 3.1 or 1.7 GiB |
 
 It also runs from Unsloth's UD-Q4_K_XL file (`--model` with its folder; tested by [noctrex](https://github.com/noctrex)) and from the official MXFP4 file of ggml-org
 (by [kpolo528491](https://github.com/kpolo528491)).
+
+- **A picture reader in Q8_0** (`mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`, 1.7 GiB) works too. Its weights stay in 8 bits on the card and are
+  calculated as they are, not rounded to 16 bits: the products are off by at most 1.2e-5 of their mean size, as against 7 to 8.5e-3 if the weights were rounded to bf16.
+- **`--kv int8`, which is not exact,** keeps the keys and values of the context in 8 bits, with the rounding Qwen4 uses (the indexer's keys and the draft head stay in 16 bits).
+  A position takes 784 instead of 1,280 bytes per attention layer, so a chat of a million tokens takes 6.1 instead of 10 GiB of graphics memory, and more experts stay there.
+  On 300 positions of text, the most likely next token was the same as with 16 bits 294 times when read as a prompt and 295 times token by token. Mostly the difference is
+  as small as with Qwen4, but at one position it no longer copied a table's heading from 3,000 tokens before (with its 8 attention layers
+  and a single head for keys and values, this model probably feels 8 bits more). On a 24 GB card the whole context fits without it; leave it off unless the card is small.
+
+[Checks and numbers](bench-results/2026-12-25-nemochonk-q8-eyes-int8-kv/README.md) (one Linux PC with an RX 7900 XTX, not tried on Windows)
 
 ## Qwen4 35B-A3B
 

@@ -1,0 +1,19 @@
+  writing, decode: 0 of 51380224 bytes differ from kvq.rs; queries and the indexer's weights the same bits; keys and values off by 1.36 % of their size
+  writing, prompts: 0 of 51380224 bytes differ from kvq.rs; queries and the indexer's weights the same bits; keys and values off by 1.36 % of their size
+  writing, decode beside the experts: 0 of 51380224 bytes differ from kvq.rs; queries and the indexer's weights the same bits; keys and values off by 1.36 % of their size
+  reading, chosen positions: queries x keys, a_dot_i, off by 8.12e-8
+  reading, chosen positions: queries x keys, p_dot_tiles_i, off by 5.78e-8
+  speed, 40 tokens x 2048 chosen positions: a_dot 0.183 ms, a_dot_i 0.187 ms | p_dot_tiles 0.322 ms, p_dot_tiles_i 0.269 ms | a_val 0.061 ms, a_val_i 0.067 ms
+  reading, chosen positions: attention, a_dot_i + a_soft + a_val_i off by 3.75e-7, p_attn_exact_i (f16) by 2.09e-4
+  reading, first positions: queries x keys, a_dot_i, off by 8.15e-8
+  reading, first positions: queries x keys, p_dot_tiles_i, off by 5.82e-8
+  reading, first positions: attention, a_dot_i + a_soft + a_val_i off by 3.25e-7, p_attn_exact_i (f16) by 2.10e-4
+  the indexer's scores: 10 of 10 kernels give the bits of the f16 ones
+kv-test (NemoChonk): PASS
+  decode, int8: 0 of 5636096 bytes differ from kvq.rs; on these numbers keys are off by 1.1 %, values by 1.5 % of their size
+  decode, nvfp4: 0 of 3670016 bytes differ from kvq.rs; on these numbers keys are off by 9.4 %, values by 9.7 % of their size
+  decode, q4_0: 0 of 3670016 bytes differ from kvq.rs; on these numbers keys are off by 13.0 %, values by 18.5 % of their size
+  prompts, int8: 0 of 5636096 bytes differ from kvq.rs; on these numbers keys are off by 1.1 %, values by 1.5 % of their size
+  prompts, nvfp4: 0 of 3670016 bytes differ from kvq.rs; on these numbers keys are off by 9.4 %, values by 9.7 % of their size
+  prompts, q4_0: 0 of 3670016 bytes differ from kvq.rs; on these numbers keys are off by 13.0 %, values by 18.5 % of their size
+kv-test: PASS

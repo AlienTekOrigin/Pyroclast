@@ -1,7 +1,8 @@
 """Pyroclast's live display: what the engine is doing, what holds it back, and good-to-know numbers.
 
-Opened by pyroclast.ps1 (Windows) or pyroclast.sh (Linux) when Pyroclast starts (PYROCLAST_MONITOR=0 switches that off). It only reads: the server's /health, /stats
-and /metrics (port 8083), the logs, and the sensors of the system and the graphics driver. Closing it (or Q) does not stop Pyroclast; when Pyroclast stops, it closes by itself.
+Opened by pyroclast.ps1 (Windows) or pyroclast.sh (Linux) when Pyroclast starts (PYROCLAST_MONITOR=0 switches that off). It needs no arguments: it finds the
+running server with its port, address and model by itself. It only reads: the server's /health, /stats and /metrics, the logs, and the sensors of the system and
+the graphics driver. Closing it (or Q) does not stop Pyroclast; when Pyroclast stops, it closes by itself.
 Only the settings page (S) changes something: it writes settings.json, which those scripts read, and restarts the model when told to.
 Needs Python with psutil.
 """
@@ -14,7 +15,7 @@ else: import fcntl, select, termios, tty
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOGS = os.path.join(HERE, "..", "logs")
-PORT = 8083
+PORT = 8083  # the usual one; find_server() sets URL to where the server really is
 URL = f"http://127.0.0.1:{PORT}"
 W, H = 108, 39
 GIB = 2 ** 30
@@ -89,21 +90,45 @@ class State:
 
 
 S = State()
+WEB = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never ask a proxy for our own server
 
 
 def get(path, timeout=5):
-    try: return urllib.request.urlopen(URL + path, timeout=timeout).read().decode("utf8", "replace")
+    try: return WEB.open(URL + path, timeout=timeout).read().decode("utf8", "replace")
     except urllib.error.HTTPError as e: return e.read().decode("utf8", "replace")  # while loading, /health answers with 503
 
 
+def option(line, name, default=None):
+    """The value of an option in a command line, written as --option VALUE or --option=VALUE."""
+    for i, x in enumerate(line):
+        if x == name and i + 1 < len(line): return line[i + 1]
+        if x.startswith(name + "="): return x[len(name) + 1:]
+    return default
+
+
+def note():
+    """What start.py wrote down about the last start."""
+    try:
+        with open(os.path.join(LOGS, "start.json"), encoding="utf8") as f: n = json.load(f)
+        return n if isinstance(n, dict) else {}
+    except (OSError, ValueError): return {}
+
+
 def find_server():
-    """The Pyroclast that serves on our port (benchmarks run others)."""
+    """The Pyroclast that serves, on any port and address. If there are several: the one our script started, then the one on the usual port."""
+    global URL
+    found = []
     for p in psutil.process_iter(["name"]):
         if (p.info["name"] or "").lower() not in ("pyroclast.exe", "pyroclast"): continue
         try: line = p.cmdline()
         except psutil.Error: continue
-        port = line[line.index("--port") + 1] if "--port" in line[:-1] else str(PORT)
-        if "serve" in line and port == str(PORT): return p
+        if "serve" not in line: continue
+        bind = option(line, "--bind", "127.0.0.1"); host = "127.0.0.1" if bind in ("0.0.0.0", "::", "localhost") else bind
+        found.append((p, f"http://{host}:{option(line, '--port', PORT)}"))
+    if not found: return None
+    ours = note().get("pid")
+    p, URL = min(found, key=lambda x: (x[0].pid != ours, not x[1].endswith(f":{PORT}")))
+    return p
 
 
 def watch_server():
@@ -430,7 +455,7 @@ class Screen:
         if st != "writing": s.shown.pop("w", None)
         extra = {"writing": f"{S.total - S.first:,} tokens in {span(now - S.began)}", "reading": f"for {now - S.began:.1f} s", "loading": f"{S.stage}, {span(now - S.seen)}",
                  "idle": f"running for {span(now - S.seen)}, {S.requests:,} answer{'s' * (S.requests != 1)}"}.get(st, "") + (f", {S.active - 1} more waiting" if S.active > 1 else "")
-        low = S.model.lower(); name = "NemoChonk Nano 95B" if "nemochonk" in low else "Qwen4 35B-A3B Unbound" if "qwen4-35b-a3b-unbound" in low else "Qwen4 35B-A3B" if "qwen4-35b" in low else "Muse Glimmer 1.5 30B" if "muse" in low else "Qwen3.8-Flash-Next" if "flash-next" in low else "DeepSeek V4.1 Flash" if "deepseek" in low else S.model
+        low = S.model.lower(); name = "NemoChonk Nano 95B" if "nemochonk" in low else "Qwen4 35B-A3B Unbound" if "qwen4-35b-a3b-unbound" in low else "Qwen4 35B-A3B" if "qwen4-35b" in low else "Muse Glimmer 1.5 30B" if "muse" in low else "Qwen3.8-Flash-Next" if "flash-next" in low else "DeepSeek V4.1 Flash" if "deepseek" in low else os.path.basename(S.model).removesuffix(".gguf")
         quant = "8-bit" if "q8" in low else "4-bit" if "q4" in low or "fp4" in low else ""
         about = " · ".join(x for x in (quant, f"{S.ctx // 1024}K tokens of chat" if S.ctx else "", "reads pictures" if S.pictures else "") if x)
         lastr = c(TEXT, f"{S.read[0]:,} tokens at ") + c(NAME, f"{S.read[0] / max(.001, S.read[2]):,.0f} tok/s", True) if S.read else c(TEXT, "nothing yet")
@@ -482,6 +507,7 @@ class Screen:
 # ---------------------------------------------------------------- the settings
 SCRIPT, SAVED, EXE = (os.path.normpath(os.path.join(HERE if WIN else os.path.realpath(HERE), "..", *p)) for p in
                       (("pyroclast.ps1" if WIN else "pyroclast.sh",), ("settings.json",), ("target", "release", "pyroclast.exe" if WIN else "pyroclast")))
+# Only nicer names. A model that is not listed here works too, and gets all the options.
 NAMES = {"nemochonk": "NemoChonk Nano 95B", "qwen4": "Qwen4 35B-A3B, 8-bit", "qwen4-4bit": "Qwen4 35B-A3B, 4-bit", "qwen4-3bit": "Qwen4 35B-A3B, 3-bit", "qwen4-unbound": "Qwen4 35B-A3B Unbound", "muse": "Muse Glimmer 1.5 30B", "muse-int4": "Muse Glimmer 1.5 30B, INT4", "flash-next": "Qwen3.8-Flash-Next", "deepseek": "DeepSeek V4.1 Flash"}
 def gib(*n): return [(str(x), f"{x} GiB") for x in n]
 def plain(*n): return [(str(x), str(x)) for x in n]
@@ -541,12 +567,13 @@ def save_settings(key, chosen):
 def what_runs():
     """The name with which our script started the model that runs, or None."""
     try:
+        key = option(S.proc.cmdline(), "--model")
         if not WIN:  # many start it themselves here, with options that a restart would lose: only what pyroclast.sh started counts
-            with open(os.path.join(LOGS, "start.json"), encoding="utf8") as f:
-                if json.load(f)["pid"] != S.pid: return None
-        line = S.proc.cmdline(); key = line[line.index("--model") + 1]
-        return key if key in NAMES and os.path.normcase(S.proc.exe().replace(" (deleted)", "")) == os.path.normcase(EXE) else None
-    except (AttributeError, ValueError, IndexError, KeyError, TypeError, OSError, psutil.Error): return None
+            n = note()
+            if n["pid"] != S.pid: return None
+            key = n.get("name") or key
+        return key if key and os.path.normcase(S.proc.exe().replace(" (deleted)", "")) == os.path.normcase(EXE) else None
+    except (AttributeError, KeyError, TypeError, OSError, psutil.Error): return None
 
 
 def restart(key):
@@ -563,7 +590,7 @@ def restart(key):
 
 class Settings:
     """The page behind the key S. Nothing changes before Enter; then the model is started again, and if that fails, once more with what worked before."""
-    def __init__(s): s.key = None; s.rows = []; s.at = 0; s.old = {}; s.new = {}; s.sure = s.working = False; s.began = 0; s.said = (DIM, "")
+    def __init__(s): s.key = None; s.rows = []; s.at = 0; s.old = {}; s.new = {}; s.fixed = {}; s.sure = s.working = False; s.began = 0; s.said = (DIM, "")
 
     def open(s):
         if s.working: return
@@ -571,7 +598,9 @@ class Settings:
         if key != s.key: s.at = 0
         s.key = key; s.old = load_settings().get(key, {}); s.new = dict(s.old)
         cores = psutil.cpu_count(logical=False) or 16; low = {"threads": cores, "card": S.card - 1, "ram": S.ram.total / GIB if S.ram else 999}
-        s.rows = [(o, n, [v for v in vals if v[0] is None or o not in low or float(v[0]) <= low[o]], why) for o, n, who, vals, why in OPTIONS if key and key[0] in who]
+        args = [] if WIN or not key else note().get("args", [])
+        s.fixed = {o: v for o, *_ in OPTIONS if (v := option(args, "--" + o)) is not None}  # the command line wins over settings.json
+        s.rows = [(o, n, [v for v in vals if v[0] is None or o not in low or float(v[0]) <= low[o]], why) for o, n, who, vals, why in OPTIONS if key and (key not in NAMES or key[0] in who)]
 
     def value(s, o, vals, d):
         v = d.get(o); return next((t for x, t in vals if x == v), str(v))
@@ -581,6 +610,7 @@ class Settings:
         o, _, vals, _ = s.rows[s.at]
         if k != "enter": s.sure = False; s.said = (DIM, "")
         if k in ("up", "down"): s.at = (s.at + (1 if k == "down" else -1)) % len(s.rows)
+        elif k in ("left", "right") and o in s.fixed: s.said = (WARN, "This was set on the command line. Start without that option to change it here.")
         elif k in ("left", "right"):
             have = [x for x, _ in vals]; now = s.new.get(o); i = have.index(now) if now in have else 0
             v = have[(i + (1 if k == "right" else -1)) % len(have)]
@@ -611,11 +641,12 @@ class Settings:
         else:
             lines = []
             for i, (o, name, vals, _) in enumerate(s.rows):
-                here, was, now = i == s.at, s.value(o, vals, s.old), s.value(o, vals, s.new); idle = o == "kv-window" and "kv-spill" not in s.new
+                here, was, now = i == s.at, s.value(o, vals, s.old), s.value(o, vals, s.new); idle = o == "kv-window" and "kv-spill" not in s.new and "kv-spill" not in s.fixed
                 col = DIM if idle else WARN if "not exact" in now else FLAME if o in s.new else TEXT
                 mark = c(WARN, f"was: {was}") if now != was else c(DIM, "needs old chat parts in RAM") if idle and o in s.new else c(TITLE, "chosen by you") if o in s.new else ""
+                if o in s.fixed: col, now, mark = TEXT, os.path.basename(s.value(o, vals, s.fixed))[:26], c(DIM, "set on the command line")
                 lines.append(c(FLAME, "► " if here else "  ") + c(NAME if here else DIM if idle else TEXT, f"{name:<26}", here) + (c(FLAME, "◄ ") if here else "  ") + c(col, now, here) + (c(FLAME, " ►") if here else "") + " " * max(1, 28 - len(now) - (2 if here else 0)) + mark)
-            out += panel(f"Settings for {NAMES[s.key]}", lines, W, right=c(DIM, "kept for each model"))
+            out += panel(f"Settings for {NAMES.get(s.key, os.path.basename(s.key))}", lines, W, right=c(DIM, "kept for each model"))
             out += panel(s.rows[s.at][1], [c(TEXT, x) for x in (textwrap.wrap(s.rows[s.at][3], W - 6) + ["", "", ""])[:3]], W)
         col, said = s.said; wait = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(t * 10) % 10] + " " if s.working else ""
         if s.working: said += f", {time.time() - s.began:.0f} s"
@@ -742,7 +773,7 @@ def open_window():
 
 
 def main():
-    if "--open" in sys.argv: return open_window() if WIN else open_terminal()
+    if "--open" in sys.argv: return open_window() if WIN else open_terminal()  # only our scripts use this
     if not (one := only_one()): return None if WIN else print("The live display is open already.")  # it picks up the new Pyroclast
     psutil.Process().nice(psutil.BELOW_NORMAL_PRIORITY_CLASS if WIN else 5)
     if WIN: set_up_window(); place_window(int(sys.argv[1]) if len(sys.argv) > 1 else 0); return watch()

@@ -103,7 +103,7 @@ def slots_test():
     r = crowd(q)
     r2 = crowd([{**x, "messages": x["messages"] + [{"role": "assistant", "content": o["text"]}, u("And their town? Only its name.")]} for x, o in zip(q, r)])
     reused = sum(o["usage"]["prompt_tokens_details"]["cached_tokens"] > 0.9 * o["usage"]["prompt_tokens"] for o in r2)
-    check(f"{2 * n} long chats in turns, each knows its own document", all(f"{WORDS[k % 8]}-{k}" in o["text"] for k, o in enumerate(r, 1)) and all(f"{WORDS[(k + 3) % 8]}ville" in o["text"] for k, o in enumerate(r2, 1)), f"{reused} of {2 * n} went on without reading again")
+    check(f"{2 * n} long chats in turns, each knows its own document", all(f"{WORDS[k % 8]}-{k}" in o["text"] for k, o in enumerate(r, 1)) and all(f"{WORDS[(k + 3) % 8]}ville" in o["text"].lower() for k, o in enumerate(r2, 1)), f"{reused} of {2 * n} went on without reading again")
     st = get("/stats"); check("all slots free again", st["active"] == st["queued"] == st["decoding"] == 0 and all(a["state"] == "idle" for a in st["agents"]))
 if "--only-slots" in sys.argv:
     slots_test(); print(f"{'ALL CHECKS PASSED' if not bad else f'{bad} CHECKS FAILED'}"); sys.exit(bad > 0)

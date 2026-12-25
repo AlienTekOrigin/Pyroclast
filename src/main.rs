@@ -55,6 +55,7 @@ Common: --model nemochonk|qwen4|muse|DIR  --ple FILE (Qwen4: n-gram table from a
         --gpu N (which graphics card, if there are several)  --card GIB (use no more VRAM than a card of this size has)  --ram GIB (use no more RAM than this)
         --ssd auto|on|off (whether the rarest experts may stay on the SSD: if they fit nowhere else, for a longer context too, or never)
         --prefetch auto|on|off (whether experts to come are guessed and read from the SSD ahead of time; auto: whenever experts are on the SSD)
+        --prefetch-lead N (how many layers ahead the guesses reach: 1, 2 or 3; default 3)
         --repack auto|on|off (whether SSD experts are repacked once into a cache in ~/.cache/pyroclast, so a fetch is a read not a conversion; auto: whenever experts are on the SSD)
         --table auto|ram|disk (Qwen4: whether its word table for the layers lies in RAM or stays on the SSD)
         --threads N (default: the processor's cores, at most 16)  --simd avx2|avx512 (default: the best the processor has)
@@ -261,8 +262,10 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     if !kv_spill_gib.is_finite() || kv_spill_gib < 0.0 { return Err("--kv-spill must be non-negative and finite".into()); }
     let ssd = match a.str("ssd").unwrap_or("auto") { "auto" => None, "on" => Some(true), "off" => Some(false), x => return Err(format!("--ssd {x}: it is auto, on or off")) };
     let prefetch = match a.str("prefetch").unwrap_or("auto") { "auto" => None, "on" => Some(true), "off" => Some(false), x => return Err(format!("--prefetch {x}: it is auto, on or off")) };
+    let prefetch_lead = a.num("prefetch-lead", 3usize)?;
+    if !(1..=3).contains(&prefetch_lead) { return Err(format!("--prefetch-lead {prefetch_lead}: it is 1, 2 or 3")); }
     let repack = match a.str("repack").unwrap_or("auto") { "auto" => None, "on" => Some(true), "off" => Some(false), x => return Err(format!("--repack {x}: it is auto, on or off")) };
-    let opt = Options { ssd, prefetch, repack, ram, cpu_pace, prefill_cpu_cost, prefill_cpu_cost_1k,
+    let opt = Options { ssd, prefetch, prefetch_lead, repack, ram, cpu_pace, prefill_cpu_cost, prefill_cpu_cost_1k,
         chunk: a.num("chunk", 16384usize)?.clamp(256, 16384).next_multiple_of(128), reserve, card: (card * (1u64 << 30) as f64) as usize, threads: a.num("threads", if cpu::cores().is_empty() { 16 } else { cpu::cores().len() })?.clamp(1, 16), ctx: a.num("ctx", LONGEST)?, ctx_asked: a.str("ctx").is_some() || deepseek /* its context is small: a million tokens cost 0.5% of the places for experts */,
         swaps: a.num("swaps", busy)?, belt: a.str("belt").map(|_| a.num("belt", 1)).transpose()?, guess: a.num("guess", if deepseek { deepseek::args::GT } else { 3 })?, copy: a.num("copy", if tk.family == tok::Family::Muse { 15 } else { 7 })?, bar: a.num("bar", if deepseek || matches!(m, Loaded::F(_)) { 0.45 } else { 0.35 })?, memory: a.num("memory", 160.0)?, checkpoints: a.num("checkpoints", 16)?, park: (a.num("park", 8.0f64)? * (1u64 << 30) as f64) as usize, kv: a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?, profile: Some(g.dir.join(if qwen { "qwen4.eprof" } else if deepseek { "deepseek.eprof" } else { "nemochonk.eprof" })),
         kv_spill: (kv_spill_gib * (1u64 << 30) as f64) as usize, kv_window: a.num("kv-window", 0usize)?,

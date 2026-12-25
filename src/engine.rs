@@ -1425,6 +1425,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         let (svc, pool, m) = (self.svc.clone(), self.pool.clone(), self.m.clone());
         let (mails, replies, flags) = (self.mails as usize, self.replies as usize, self.reply_flags as usize);
         let prefetch = self.opt.prefetch != Some(false);
+        let lead = self.opt.prefetch_lead;
         std::thread::Builder::new().name("cold experts".into()).spawn(move || {
             cpu::pin(0);
             let mut step = 0u64; // layers answered, as a sequence counter
@@ -1511,7 +1512,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                     // While the others calculate, one thread starts to read what the next layer will probably need from the SSD. The
                     // whole team waits for it, so nothing that it is reading can lose its place.
                     let now = |e: usize| of[..nu].iter().any(|o| o.0 == e);
-                    let look = || { if prefetch { look_ahead(&svc, &m.store, mails, mi, want, batch, &now) } };
+                    let look = || { if prefetch { look_ahead(&svc, &m.store, mails, mi, want, batch, &now, lead) } };
                     let ahead = HINT > 0 && m.store.on_ssd && mi + 1 < MOE;
                     if ahead && late == nu { look(); }                    for (from, nu, wait) in [(0, nu - late, false), (nu - late, late, true)] {
                     if nu == 0 { continue; }
@@ -1564,7 +1565,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                     unsafe { (*((flags + mi * 64) as *const AtomicU32)).store(want, Release); }
                     st.cpu_us += t0.elapsed().as_micros() as u64;
                 }
-                else if HINT > 0 && m.store.on_ssd && prefetch && mi + 1 < MOE { look_ahead(&svc, &m.store, mails, mi, want, batch, &|_| false); }
+                else if HINT > 0 && m.store.on_ssd && prefetch && mi + 1 < MOE { look_ahead(&svc, &m.store, mails, mi, want, batch, &|_| false, lead); }
                 reply[mi] = now.elapsed().as_secs_f64();
                 colds[mi] = nc as u32;
                 st.lookups += (KX * batch) as u64;
@@ -2409,10 +2410,10 @@ fn hint_at(mails: usize, layer: usize, batch: usize, hoff: usize, target: usize,
 /// their layer did not pick them). For the next layer nothing of it is given up, unless that leaves no place at all (a class that
 /// is a single layer has nothing else in RAM: Flash-Next's widest experts are in blk.2 only); then the guessed experts in use and
 /// the guessed ones themselves still stay, and the coldest of the others may go.
-fn look_ahead(svc: &Service, st: &crate::store::Store, mails: usize, mi: usize, want: u32, batch: usize, busy: &dyn Fn(usize) -> bool) {
+fn look_ahead(svc: &Service, st: &crate::store::Store, mails: usize, mi: usize, want: u32, batch: usize, busy: &dyn Fn(usize) -> bool, max_lead: usize) {
     if HINT == 0 || !st.on_ssd { return; }
     let offs = [HINT, HINT2, HINT3];
-    let leads = 1 + offs[1..].iter().filter(|&&o| o > 0).count();
+    let leads = (1 + offs[1..].iter().filter(|&&o| o > 0).count()).min(max_lead.max(1));
     let mut cands: Vec<Vec<(f32, usize)>> = vec![vec![]; leads];
     for t in 1..=leads {
         if mi + t >= MOE { break; }

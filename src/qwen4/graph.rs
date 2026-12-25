@@ -1963,6 +1963,7 @@ impl Engine {
         // bias. Only guesses for reading ahead; nothing is calculated with them. Their raw values go to buffers of their own, so
         // the guesses of a pass keep apart.
         for d in 2..=3usize {
+            if d > self.opt.prefetch_lead { break; }
             let off = if d == 2 { HINT2 } else { HINT3 };
             if off == 0 { break; }
             let Some(xd) = self.m.blocks.get(b + d) else { break };

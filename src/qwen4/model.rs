@@ -16,6 +16,7 @@ use std::sync::Mutex;
 
 pub use super::sizes::{AH, ATTN, BLOCKS, EXPERTS, H, HG, HV, JOIN, KX, LOW, NEXT, PLE_SIZE, PLE_W};
 use super::sizes::{NAME, PLE_FROM, PLE_ROWS};
+use std::os::unix::fs::FileExt;
 pub const WIDE: usize = 4 * H; // the four residual streams
 pub const VOCAB: usize = 248320;
 pub const MOE: usize = BLOCKS;
@@ -67,6 +68,17 @@ pub struct Ple { pub kv: Mat, pub nk: Ptr, pub nq: Ptr, pub nc: Ptr, pub conv: P
     pub table: Ptr, /// what an FP8 table's values are multiplied by
     pub scale: f32, pub kind: PleKind }
 
+/// A pre-repacked copy of the experts that stay on the SSD, in the layout of their places in RAM: a fetch is then a read, not a
+/// conversion (repacking Q4_K/Q5_1 into a slot costs a thread some 0.5 ms per expert).
+pub struct Sidecar { pub file: std::fs::File, pub offs: Vec<u64> } // offs[e]: 0, or file offset + 1
+#[repr(C)] struct StatVfs { f_bsize: u64, f_frsize: u64, f_blocks: u64, f_bfree: u64, f_bavail: u64, rest: [u64; 8] }
+extern "C" { fn statvfs(path: *const i8, buf: *mut StatVfs) -> i32; }
+fn free_bytes(p: &std::path::Path) -> Option<u64> {
+    let c = std::ffi::CString::new(p.to_string_lossy().as_bytes()).ok()?;
+    let mut st = unsafe { std::mem::zeroed::<StatVfs>() };
+    if unsafe { statvfs(c.as_ptr(), &mut st) } != 0 { return None; }
+    Some(st.f_bavail.saturating_mul(st.f_frsize))
+}
 pub struct Model {
     pub blocks: Vec<Block>,
     pub ple: Ple,
@@ -91,6 +103,7 @@ pub struct Model {
     pub vram: usize,
     pub draft: Option<Draft>,
     pub rows: Option<Rows>,   // the n-gram table, if it stays on the SSD
+    pub sidecar: Option<Sidecar>, // repacked copies of the SSD experts, if there is a cache file
 }
 /// The draft head ("MTP"): one more attention + MoE block that guesses the next token from the model's four residual streams.
 pub struct Draft { pub ne: Ptr, pub nh: Ptr, pub join: Mat, pub amix: Mix, pub attn: Attn, pub fmix: Mix, pub moe: Moe, pub head_mix: Mix }
@@ -644,11 +657,11 @@ impl Model {
         let apart: usize = if mixed { kinds.iter().map(|&k| EXPERTS * kq::apart(k as usize)).sum() } else { 0 };
         let classes = if NEXT { Sizes::of(&kinds.iter().map(|&k| kq::used(k as usize)).collect::<Vec<_>>()) } else { (vec![0; BLOCKS + 1], Sizes::one(slot(four, sort, nv, iq))) };
         let eps = match g.meta.get("qwen4exp.attention.layer_norm_rms_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-6 };
-        Ok(Model { blocks, ple, head_mix, head, rot, store: Store::none(), classes, names: vec![], source: None, later, host: n + table + apart, four, s: l.s, sort, nv, iq, kinds, embed_dev, eps, ctx: (g.int("qwen4exp.context_length").unwrap_or(1 << 20) as usize).min(1 << 20), vram, draft, rows })
+        Ok(Model { blocks, ple, head_mix, head, rot, store: Store::none(), classes, names: vec![], source: None, later, host: n + table + apart, four, s: l.s, sort, nv, iq, kinds, embed_dev, eps, ctx: (g.int("qwen4exp.context_length").unwrap_or(1 << 20) as usize).min(1 << 20), vram, draft, rows, sidecar: None })
     }
     /// Loads the experts into `places` places in RAM; the ones with an address in `direct` end up there, in VRAM, and only there.
     /// Those in `skip` stay on the SSD.
-    pub fn load_experts(&mut self, g: &Gguf, draft: Option<&Gguf>, threads: usize, places: usize, direct: Vec<Ptr>, skip: &[bool]) -> Result<(), String> {
+    pub fn load_experts(&mut self, g: &Gguf, draft: Option<&Gguf>, threads: usize, places: usize, direct: Vec<Ptr>, skip: &[bool], repack: Option<std::path::PathBuf>) -> Result<(), String> {
         let (t, all) = (std::time::Instant::now(), direct.len());
         let (sizes, class) = (self.places(), if NEXT { (0..all).map(|e| self.class(e)).collect() } else { vec![] });
         let group = if NEXT { sizes.group() * if places < all { 1 } else { 8 } } else if places < all { 64 } else { EXPERTS };
@@ -700,6 +713,9 @@ impl Model {
         for (q, &(p, each)) in moes.zip(&self.store.apart) { if each > 0 { s.copy_h2d(q.s2.w + (H * M / 32 * 34) as Ptr, p, each * EXPERTS); s.sync(); } }
         // the loading of held experts takes 3 pieces each (gate, up, down); experts fetched from the SSD may take more (see load_piece)
         if NEXT && parts != 3 { self.store.set_pieces(parts); }
+        if NEXT && self.store.on_ssd {
+            if let Some(dir) = repack { self.setup_sidecar(g, skip, threads, &dir)?; }
+        }
         Ok(())
     }
     /// Loads part `which` of expert `id` into its place in RAM, by itself.
@@ -707,23 +723,18 @@ impl Model {
         let j = Job::Experts { name: self.names[id / EXPERTS * 3 + which].clone(), b: id / EXPERTS, e0: id % EXPERTS, e1: id % EXPERTS + 1, which };
         run(g, &j, buf, std::ptr::null_mut(), s, &self.store, [0; 3], &Mutex::new(vec![]), (self.four, self.nv, self.iq), &self.kinds)
     }
-    /// Loads `part` of expert `id` into its place in RAM, by itself: Flash-Next may read a matrix in pieces (half matrices, or
-    /// thirds), which land in the same place as one read of the whole would. Everything else: see `load_part`.
-    pub fn load_piece(&self, g: &Gguf, id: usize, part: usize, buf: &mut Aligned, s: &Stream) -> Result<(), String> {
-        let total = self.store.pieces[0] as usize;
-        if !NEXT || !self.four || total <= 3 { return self.load_part(g, id, part, buf, s); }
-        let (k, which, sub) = (total / 3, part / (total / 3), part % (total / 3));
-        let (b, e) = (id / EXPERTS, id % EXPERTS);
+    /// Repacks blocks `blocks` (of 256 weights each) of matrix `which` (0 gate, 1 up, 2 down) of expert `b * EXPERTS + e` into `base`,
+    /// the start of its slot (in RAM or in a sidecar buffer): the same bytes `Job::Experts` puts into a place.
+    fn repack_matrix(&self, g: &Gguf, b: usize, e: usize, which: usize, base: *mut u8, buf: &mut Aligned, blocks: std::ops::Range<usize>) -> Result<(), String> {
         let name = &self.names[b * 3 + which];
         let t = g.tensor(name)?;
         let n = H * M;
-        let nblk = n / 256;
-        let (b0, b1) = (sub * nblk / k, (sub + 1) * nblk / k);
+        let (b0, b1) = (blocks.start, blocks.end);
         let d = g.read(t, e * n + b0 * 256, (b1 - b0) * 256, buf)?;
         let kind = self.kinds[b] as usize;
         let ty = if which < 2 { kq::KINDS[kind].0 } else { kq::KINDS[kind].1 };
         let more = self.store.apart.get(b).map_or(std::ptr::null_mut(), |&(p, each)| p.wrapping_add(e * each));
-        let to = kq::parts_of(self.store.load_to(b * EXPERTS + e), more, kind, which == 2);
+        let to = kq::parts_of(base, more, kind, which == 2);
         for (j, x) in d.chunks_exact(t.bytes_of(256)).enumerate() {
             let wi = (b0 + j) * 256;
             let block = if t.ty == ty { kq::read(ty, x) } else {
@@ -736,7 +747,180 @@ impl Model {
             };
             unsafe { kq::store(ty, &block, to, kq::pair(which, wi), |q| kq::seat(which, wi + q * 32)) };
         }
+        Ok(())
+    }
+    /// Loads `part` of expert `id` into its place in RAM, by itself: Flash-Next may read a matrix in pieces (a third, half or a
+    /// quarter), which land in the same place as one read of the whole would. When the expert has a copy in the sidecar (already
+    /// repacked), its pages are read straight into the place: no conversion. Everything else: see `load_part`.
+    pub fn load_piece(&self, g: &Gguf, id: usize, part: usize, buf: &mut Aligned, s: &Stream) -> Result<(), String> {
+        let total = self.store.pieces[0] as usize;
+        if !NEXT || !self.four { return self.load_part(g, id, part, buf, s); }
+        let (b, e) = (id / EXPERTS, id % EXPERTS);
+        let kind = self.kinds[b] as usize;
+        let blob = kq::used(kind).next_multiple_of(4096);
+        if let Some(sc) = &self.sidecar {
+            if let Some(&o) = sc.offs.get(b * EXPERTS + e) {
+                if o != 0 && blob <= self.store.sizes.of_class(self.store.class(b * EXPERTS + e)) {
+                    let pages = blob / 4096;
+                    let (p0, p1) = (part * pages / total, (part + 1) * pages / total);
+                    let (bo, n) = (p0 * 4096, (p1 - p0) * 4096);
+                    let place = self.store.load_to(b * EXPERTS + e);
+                    let dst = unsafe { std::slice::from_raw_parts_mut(place.add(bo), n) };
+                    let mut got = 0;
+                    while got < n {
+                        let r = sc.file.read_at(&mut dst[got..], (o - 1) + (bo + got) as u64).map_err(|er| format!("sidecar read: {er}"))?;
+                        if r == 0 { return Err("sidecar: the file ends early".into()); }
+                        got += r;
+                    }
+                    self.store.loaded(b * EXPERTS + e, kq::used(kind), std::ptr::null_mut(), s);
+                    return Ok(());
+                }
+            }
+        }
+        if total <= 3 { return self.load_part(g, id, part, buf, s); }
+        let (k, which, sub) = (total / 3, part / (total / 3), part % (total / 3));
+        let nblk = H * M / 256;
+        let base = self.store.load_to(b * EXPERTS + e);
+        self.repack_matrix(g, b, e, which, base, buf, (sub * nblk / k)..((sub + 1) * nblk / k))?;
         self.store.loaded(b * EXPERTS + e, kq::used(kind), std::ptr::null_mut(), s);
+        Ok(())
+    }
+    /// Builds (or extends) the sidecar of repacked SSD experts: a cache in `dir`, keyed by the model files and its expert kinds.
+    /// Never fails the load: what does not fit or cannot be written is simply fetched as before.
+    fn setup_sidecar(&mut self, g: &Gguf, skip: &[bool], threads: usize, dir: &std::path::Path) -> Result<(), String> {
+        let n = MOE * EXPERTS;
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mut feed = |b: &[u8]| for &x in b { h ^= x as u64; h = h.wrapping_mul(0x100000001b3); };
+        for p in &g.paths {
+            feed(p.to_string_lossy().as_bytes());
+            if let Ok(m) = std::fs::metadata(p) { feed(&m.len().to_le_bytes()); }
+        }
+        feed(&(n as u64).to_le_bytes());
+        feed(&self.kinds);
+        let dir = dir.join(format!("{h:016x}"));
+        if let Err(e) = std::fs::create_dir_all(&dir) { eprintln!("  repack cache: cannot make {}: {e}; fetching by repacking each time", dir.display()); return Ok(()); }
+        let (ipath, dpath) = (dir.join("index.bin"), dir.join("data.bin"));
+        const MAGIC: &[u8; 8] = b"PRQ4RPK1";
+        let mut offs = vec![0u64; n];
+        if let Ok(ix) = std::fs::read(&ipath) {
+            if ix.len() == 16 + n * 8 && &ix[..8] == MAGIC && u64::from_le_bytes(ix[8..16].try_into().unwrap()) == n as u64 {
+                for i in 0..n { offs[i] = u64::from_le_bytes(ix[16 + i * 8..24 + i * 8].try_into().unwrap()); }
+            }
+        }
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).write(true).create(true).custom_flags(0x4000).open(&dpath)
+                .or_else(|_| std::fs::OpenOptions::new().read(true).write(true).create(true).open(&dpath))
+        };
+        let file = match file {
+            Ok(f) => f, Err(e) => { eprintln!("  repack cache: cannot open {}: {e}; fetching by repacking each time", dpath.display()); return Ok(()); }
+        };
+        let mut data_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        // keep only entries whose bytes are all there and aligned
+        let mut max_end = 0u64;
+        for e in 0..n {
+            let o = offs[e];
+            if o == 0 { continue; }
+            let at = o - 1;
+            let blob = kq::used(self.kinds[e / EXPERTS] as usize).next_multiple_of(4096) as u64;
+            if at % 4096 != 0 || at.saturating_add(blob) > data_len { offs[e] = 0; } else { max_end = max_end.max(at + blob); }
+        }
+        if data_len > max_end { let _ = file.set_len(max_end); data_len = max_end; }
+        // every SSD expert that has no entry yet
+        let missing: Vec<usize> = (0..n).filter(|&e| skip.get(e).copied().unwrap_or(false) && offs[e] == 0).collect();
+        if !missing.is_empty() {
+            let avail = free_bytes(&dir).unwrap_or(0);
+            let mut budget = avail.saturating_sub(8 << 30);
+            let mut todo = Vec::with_capacity(missing.len());
+            for e in missing {
+                let blob = kq::used(self.kinds[e / EXPERTS] as usize).next_multiple_of(4096) as u64;
+                if blob > budget { break; }
+                budget -= blob;
+                todo.push(e);
+            }
+            if todo.len() < (0..n).filter(|&e| skip.get(e).copied().unwrap_or(false)).count() {
+                if todo.is_empty() { eprintln!("  repack cache: no room for it (free {:.1} GiB); fetching by repacking each time", avail as f64 / (1u64 << 30) as f64); }
+                else { eprintln!("  repack cache: room for {} experts only (free {:.1} GiB); the rest is repacked on each fetch", todo.len(), avail as f64 / (1u64 << 30) as f64); }
+            }
+            if !todo.is_empty() {
+                let total = todo.len();
+                let t0 = std::time::Instant::now();
+                let workers = threads.clamp(1, 16);
+                let (next, err) = (std::sync::atomic::AtomicUsize::new(0), std::sync::Mutex::new(None::<String>));
+                let (done, end_off) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicU64::new(data_len));
+                println!("  repacking {total} SSD experts into {} (once; {:.1} GiB): a fetch is then a read, not a conversion", dpath.display(), todo.iter().map(|&e| kq::used(self.kinds[e / EXPERTS] as usize).next_multiple_of(4096) as u64).sum::<u64>() as f64 / (1u64 << 30) as f64);
+                let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Aligned, usize)>(workers * 2);
+                let me = &*self;
+                std::thread::scope(|sc| {
+                    for _ in 0..workers {
+                        let tx = tx.clone();
+                        let (next_r, todo_r, err_r) = (&next, &todo, &err);
+                        sc.spawn(move || {
+                            let work = || -> Result<(), String> {
+                                let (g, mut rd, mut blob) = (g.twin()?, Aligned::new(), Aligned::new());
+                                loop {
+                                    let i = next_r.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    let Some(&e) = todo_r.get(i) else { break; };
+                                    let b = e / EXPERTS;
+                                    let pus = kq::used(me.kinds[b] as usize);
+                                    let padded = pus.next_multiple_of(4096);
+                                    blob.reserve(padded);
+                                    let base = blob.slice().as_mut_ptr();
+                                    for which in 0..3 { me.repack_matrix(&g, b, e % EXPERTS, which, base, &mut rd, 0..(H * M / 256))?; }
+                                    blob.slice()[pus..padded].fill(0);
+                                    tx.send((e, blob, padded)).map_err(|_| "repack cache: writer gone".to_string())?;
+                                    blob = Aligned::new();
+                                }
+                                Ok(())
+                            };
+                            if let Err(e) = work() { let mut er = err_r.lock().unwrap(); if er.is_none() { *er = Some(e); } }
+                        });
+                    }
+                    drop(tx);
+                    let (offs_w, err_w, done_w, end_w) = (&mut offs, &err, &done, &end_off);
+                    let fw = &file;
+                    sc.spawn(move || {
+                        let mut off = data_len;
+                        for (e, mut blob, padded) in rx {
+                            let data = &mut blob.slice()[..padded];
+                            let mut pos = 0usize;
+                            let mut r = Ok(());
+                            while pos < padded {
+                                match fw.write_at(&data[pos..], off + pos as u64) {
+                                    Ok(0) => { r = Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "short write")); break; }
+                                    Ok(n) => pos += n,
+                                    Err(er) => { r = Err(er); break; }
+                                }
+                            }
+                            if let Err(er) = r { let mut e = err_w.lock().unwrap(); if e.is_none() { *e = Some(format!("repack cache write: {er}")); } break; }
+                            offs_w[e] = off + 1;
+                            off += padded as u64;
+                            let d = done_w.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                            if d % 2048 == 0 { eprintln!("  repack cache: {d}/{total} experts, {:.1} s", t0.elapsed().as_secs_f64()); }
+                        }
+                        end_w.store(off, std::sync::atomic::Ordering::Relaxed);
+                    });
+                });
+                let end = end_off.load(std::sync::atomic::Ordering::Relaxed);
+                let done = done.load(std::sync::atomic::Ordering::Relaxed);
+                if let Some(e) = err.into_inner().unwrap() {
+                    eprintln!("  repack cache: stopped after {done} of {total}: {e}; the rest is repacked on each fetch");
+                }
+                let _ = file.set_len(end);
+                let _ = file.sync_all();
+                let covered = (0..n).filter(|&e| skip.get(e).copied().unwrap_or(false) && offs[e] != 0).count();
+                let ssd_n = (0..n).filter(|&e| skip.get(e).copied().unwrap_or(false)).count();
+                println!("  repack cache: {done} experts repacked in {:.1} s; {covered} of {ssd_n} SSD experts have a copy", t0.elapsed().as_secs_f64());
+                let mut ix = Vec::with_capacity(16 + n * 8);
+                ix.extend_from_slice(MAGIC);
+                ix.extend_from_slice(&(n as u64).to_le_bytes());
+                for o in &offs { ix.extend_from_slice(&o.to_le_bytes()); }
+                let tmp = ipath.with_extension("tmp");
+                let _ = std::fs::write(&tmp, &ix).and_then(|_| std::fs::rename(&tmp, &ipath));
+            }
+        }
+        let file = crate::gguf::open_raw(&dpath).map_err(|e| format!("repack cache {}: {e}", dpath.display()))?;
+        self.sidecar = Some(Sidecar { file, offs });
         Ok(())
     }
     /// How many experts there are, the draft head's included.

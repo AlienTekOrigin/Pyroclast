@@ -412,7 +412,7 @@ pub fn besides(c: usize, marks: usize) -> usize { c * (KX * 17 + XI * 6 + XO * 4
 
 impl Engine {
     /// `load` loads the experts, see `Model::load_experts`.
-    pub fn new(mut m: Model, mut opt: Options, load: &dyn Fn(&mut Model, usize, Vec<Ptr>, &[bool]) -> Result<(), String>) -> Result<Engine, String> {
+    pub fn new(mut m: Model, mut opt: Options, load: &dyn Fn(&mut Model, usize, Vec<Ptr>, &[bool], Option<std::path::PathBuf>) -> Result<(), String>) -> Result<Engine, String> {
         if hip::gpu().rdna4() || hip::gpu().rdna2() { crate::probe::matrix_units()?; } // rather no answer than a wrong one
         let module = Module::load(m.code())?;
         let (k, kt) = (Kernels::new(&module), Batched::new(&module));
@@ -524,7 +524,10 @@ impl Engine {
         }
         held = m.all() - skip.iter().filter(|&&s| s).count();
         for &(e, s) in &first { direct[e] = arena + sizes.at(s) as Ptr; }
-        load(&mut m, places, direct, &skip)?;
+        let repack_dir = if opt.repack != Some(false) {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache").join("pyroclast"))
+        } else { None };
+        load(&mut m, places, direct, &skip, repack_dir)?;
         if held < m.all() { eprintln!("  the {} rarest of {} experts stay on the SSD", m.all() - held, m.all()); }
         if alone > 0 { eprintln!("  RAM is short: {alone} experts stay in VRAM only, {} others take {:.1} GiB of RAM", held - alone, m.places().at(places) as f64 / g); }
         let mut cache = Cache { table: vec![-1; ALL], slots: vec![-1; n_slots], heat: vec![0.0; ALL], prior, last: vec![0; ALL], pass: 1, stage: vec![vec![]; PARTS], staged: vec![vec![-1; STAGE]; PARTS], ahead: vec![], spec: vec![], lone: lone.clone() };

@@ -59,7 +59,8 @@ struct Job { begun: Vec<u32>, schemas: Vec<(String, J)>, ids: Vec<u32>, base: us
 enum Event { Piece(Piece), Done(Report), Failed(String) }
 #[derive(Clone)]
 /// drafted/accepted: tokens guessed ahead and kept (MTP head and repeated text together), llama.cpp's draft_n / draft_n_accepted.
-struct Report { finish: &'static str, prompt: usize, cached: usize, written: usize, thought: usize, drafted: usize, accepted: usize, read_ms: f64, write_ms: f64 }
+/// experts/there: experts the answer needed while it was written, and how many of them were in VRAM.
+struct Report { finish: &'static str, prompt: usize, cached: usize, written: usize, thought: usize, drafted: usize, accepted: usize, experts: u64, there: u64, read_ms: f64, write_ms: f64 }
 impl Report {
     fn usage(&self) -> String {
         format!("{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}", self.prompt, self.written, self.prompt + self.written, self.cached)
@@ -67,8 +68,8 @@ impl Report {
     fn timings(&self) -> String {
         let rate = |n: usize, ms: f64| if ms > 0.0 { n as f64 / ms * 1000.0 } else { 0.0 };
         let read = self.prompt - self.cached;
-        format!("{{\"cache_n\":{},\"prompt_n\":{read},\"prompt_ms\":{:.1},\"prompt_per_second\":{:.1},\"predicted_n\":{},\"predicted_ms\":{:.1},\"predicted_per_second\":{:.1},\"draft_n\":{},\"draft_n_accepted\":{}}}",
-            self.cached, self.read_ms, rate(read, self.read_ms), self.written, self.write_ms, rate(self.written.saturating_sub(1), self.write_ms), self.drafted, self.accepted)
+        format!("{{\"cache_n\":{},\"prompt_n\":{read},\"prompt_ms\":{:.1},\"prompt_per_second\":{:.1},\"predicted_n\":{},\"predicted_ms\":{:.1},\"predicted_per_second\":{:.1},\"draft_n\":{},\"draft_n_accepted\":{},\"expert_n\":{},\"expert_n_vram\":{}}}",
+            self.cached, self.read_ms, rate(read, self.read_ms), self.written, self.write_ms, rate(self.written.saturating_sub(1), self.write_ms), self.drafted, self.accepted, self.experts, self.there)
     }
 }
 
@@ -155,7 +156,8 @@ impl Server {
             if a.ended && job.start == prompt::Start::Text { self.shared.memory.lock().unwrap().add(prompt::meaning(&said.0, &said.1, said.2.iter().map(|c| (c.0.as_str(), c.1.clone()))), wrote); }
             let finish = if !over { "length" } else if a.calls > 0 { "tool_calls" } else { "stop" };
             let s = e.stats();
-            let r = Report { finish, prompt: job.ids.len(), cached, written: n, thought, drafted: s.guesses.saturating_sub(before.guesses) as usize, accepted: s.right.saturating_sub(before.right) as usize, read_ms, write_ms: first.elapsed().as_secs_f64() * 1000.0 };
+            let looked = s.lookups.saturating_sub(before.lookups);
+            let r = Report { finish, prompt: job.ids.len(), cached, written: n, thought, drafted: s.guesses.saturating_sub(before.guesses) as usize, accepted: s.right.saturating_sub(before.right) as usize, experts: looked, there: looked.saturating_sub(s.cold.saturating_sub(before.cold)), read_ms, write_ms: first.elapsed().as_secs_f64() * 1000.0 };
             *self.shared.last.lock().unwrap() = r.timings();
             self.shared.pp_tokens.fetch_add((r.prompt - r.cached) as u64, Relaxed);
             self.shared.pp_us.fetch_add((r.read_ms * 1000.0) as u64, Relaxed);
@@ -525,10 +527,11 @@ mod tests {
 
     #[test]
     fn timings_carries_draft_tokens() {
-        let r = Report { finish: "stop", prompt: 100, cached: 40, written: 30, thought: 0, drafted: 12, accepted: 7, read_ms: 50.0, write_ms: 200.0 };
+        let r = Report { finish: "stop", prompt: 100, cached: 40, written: 30, thought: 0, drafted: 12, accepted: 7, experts: 400, there: 390, read_ms: 50.0, write_ms: 200.0 };
         let t = r.timings();
         assert!(t.contains("\"draft_n\":12"), "{t}");
         assert!(t.contains("\"draft_n_accepted\":7"), "{t}");
+        assert!(t.contains("\"expert_n\":400,\"expert_n_vram\":390"), "{t}");
         assert!(t.contains("\"predicted_per_second\""), "{t}");
     }
 

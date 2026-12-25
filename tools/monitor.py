@@ -195,23 +195,30 @@ def watch_logs():
 
 # ---------------------------------------------------------------- the PC's sensors
 class Sensors:
-    """AMD's driver library (ADL): load, clocks, temperatures and power of the first card that answers."""
+    """AMD's driver library (ADL): load, clocks, temperatures and power of the card with the most memory (many processors have a small one of their own, often listed first)."""
     WHAT = dict(clock=1, memclock=2, temp=8, memtemp=9, fan=14, load=19, hot=27, power=73, asic=23)
 
     def __init__(s):
-        s.ok = False; s.keep = []
+        s.ok = False; s.keep = []; s.at = 0
         try:
             s.d = C.WinDLL("atiadlxx.dll")
             def alloc(n): b = C.create_string_buffer(n); s.keep.append(b); return C.addressof(b)
             s.alloc = C.CFUNCTYPE(C.c_void_p, C.c_int)(alloc); s.ctx = C.c_void_p()
             s.ok = s.d.ADL2_Main_Control_Create(s.alloc, 1, C.byref(s.ctx)) == 0
+            class Memory(C.Structure): _fields_ = [("size", C.c_longlong), ("type", C.c_char * 256), ("rest", C.c_longlong * 4)]
+            n, best = C.c_int(), 0
+            if s.ok: s.d.ADL2_Adapter_NumberOfAdapters_Get(s.ctx, C.byref(n))
+            for i in range(n.value):
+                x = Memory()
+                if s.d.ADL2_Adapter_MemoryInfo2_Get(s.ctx, i, C.byref(x)) == 0 and x.size > best: s.at, best = i, x.size
+            if best: S.card = round(best / GIB)
         except (OSError, AttributeError): pass
 
     def read(s):
         if not s.ok: return {}
         class Log(C.Structure): _fields_ = [("size", C.c_int), ("s", C.c_int * 512)]
         l = Log(); l.size = C.sizeof(l)
-        if s.d.ADL2_New_QueryPMLogData_Get(s.ctx, 0, C.byref(l)) != 0: return {}
+        if s.d.ADL2_New_QueryPMLogData_Get(s.ctx, s.at, C.byref(l)) != 0: return {}
         return {k: l.s[2 * i + 1] for k, i in s.WHAT.items() if l.s[2 * i]}
 
 

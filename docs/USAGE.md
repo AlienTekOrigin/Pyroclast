@@ -86,7 +86,8 @@ switches it off.
 
 ```sh
 ./pyroclast.sh start qwen4-4bit     # Linux; the other names: nemochonk, qwen4, qwen4-3bit, qwen4-unbound, flash-next, deepseek, muse, muse-int4
-./pyroclast.sh stop                 # also: status, restart
+./pyroclast.sh start --model /models/x.gguf --port 8080 --kv int8   # any model name or file, and any option of the engine
+./pyroclast.sh stop                 # also: status, restart (with the model and options of the last start)
 ```
 
 On Linux the window is a terminal of 108 x 39 characters with true colour. Without a desktop, for example over SSH, run `python3 tools/monitor.py` in a second terminal. The Linux version has not been tried with a real graphics card yet.
@@ -101,7 +102,7 @@ Press **S** in the live display to change how a model starts: longest chat, grap
 what it does. **Enter** saves them for this model and restarts it, which takes 10 to 30 seconds; if it does not start, the settings before come back. They also count when opencode starts the model.
 **R** sets everything back to automatic.
 
-They are kept in `settings.json` beside `pyroclast.ps1` and `pyroclast.sh`, which pass them on as the options below. Pyroclast must have been started by one of these scripts. Options that open Pyroclast to a network
+They are kept in `settings.json` beside `pyroclast.ps1` and `pyroclast.sh`, which pass them on as the options below; options given to `pyroclast.sh` win over them. Pyroclast must have been started by one of these scripts. Options that open Pyroclast to a network
 are left out on purpose: they are only for the command line.
 
 ## Start options

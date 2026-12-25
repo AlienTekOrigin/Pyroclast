@@ -17,6 +17,9 @@ pub const DSA: [usize; 8] = [3, 7, 12, 17, 22, 27, 32, 36];
 const NO_FFN: [usize; 8] = [2, 6, 11, 16, 21, 26, 31, 35];
 const DENSE: [usize; 4] = [0, 1, 38, 39];
 pub const GDIM: usize = 18528;
+/// For every expert, layer by layer: 255 times the root of the share of words that choose it, counted in 50 answers about many things in
+/// twelve languages. So that the busy ones are in VRAM before the first word.
+static USAGE: &[u8; MOE * EXPERTS] = include_bytes!("usage.bin");
 /// The keep16 cut: some quants (unsloth's) keep tensors this small at F32; mat() converts them instead of refusing.
 const KEEP16: usize = 65_536;
 
@@ -312,7 +315,7 @@ impl Model {
     pub fn mark(&self) -> u32 { 0 }
     pub fn cost(&self) -> (f64, f64) { super::experts::COST }
     /// How often each expert is used, if that is known before the first word.
-    pub fn usual() -> Option<Vec<f32>> { None }
+    pub fn usual() -> Option<Vec<f32>> { Some(USAGE.iter().map(|&x| (x as f32 / 255.0).powi(2)).collect()) }
     pub fn timed(&self) -> Option<(f64, f64)> { Some(super::experts::TIMED) }
     pub fn weights(&self, id: usize) -> *const u8 { self.expert(id) }
     pub fn expert(&self, id: usize) -> *const u8 { self.store.at(id) }

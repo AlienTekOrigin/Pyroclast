@@ -308,7 +308,7 @@ fn attention(l: &mut Lab) {
         l.run("p_attn", (16, T), 160, &AttnArgs { q: dq, win, end, list: if search { lists } else { 0 }, blocks: if later { blocks } else { 0 }, sink: ds, turns: pt, o: half, src: if src > 3 { -1 } else { src as i32 }, pos: pos as i32, n0: pos as i32 + 1, div: div as i32, stride: (HEADS * HD) as i32, ring: 255 });
         let same = l.get::<u16>(half, T * HEADS * HD).iter().zip(&got).all(|(h, g)| *h == f32_to_f16(*g as f32));
         l.told(&format!("{what}: attention for prompts"), same, String::new());
-        if !(hip::gpu().rdna2() || hip::gpu().rdna4()) {
+        if !hip::gpu().rdna2() {
             l.run("p_attn_mm", (4, T), 320, &AttnArgs { q: dq, win, end, list: if search { lists } else { 0 }, blocks: if later { blocks } else { 0 }, sink: ds, turns: pt, o: half, src: if src > 3 { -1 } else { src as i32 }, pos: pos as i32, n0: pos as i32 + 1, div: div as i32, stride: (HEADS * HD) as i32, ring: 255 });
             let got: Vec<f64> = l.get::<u16>(half, T * HEADS * HD).iter().map(|h| f16_to_f32(*h) as f64).collect();
             l.few(&format!("{what}: attention for prompts, matrix units"), &got, &want, 5e-4);

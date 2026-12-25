@@ -365,7 +365,8 @@ impl Engine {
     }
     /// Guesses the tokens after `input`, all in one go, and keeps as many as are likely enough to be right together.
     /// Returns where the pass finds [input, guesses], and the guesses with the guesser's own confidence.
-    fn draft(&mut self, input: u32, most: usize) -> (Ptr, Vec<(u32, f32)>) {
+    /// `luck`: what one divides the scores by, or 0 if the model's own draw is another; and the random number of each position's draw.
+    fn draft(&mut self, input: u32, most: usize, luck: (f32, [f32; ROWS])) -> (Ptr, Vec<(u32, f32)>) {
         let m = self.m.clone();
         let d = m.draft.as_ref().unwrap();
         self.stamp("drawing, and between passes");
@@ -400,7 +401,7 @@ impl Engine {
         for i in 0..most {
             let host = self.guess_at(i);
             unsafe { (*(host as *const AtomicU32)).store(u32::MAX, Release); }
-            let a = MarkovArgs { logits: sc.vocab + (i * LOGITS * 4) as Ptr, w2: d.w2, w1: d.w1, conf: d.conf, x: sc.xr + (i * H * 4) as Ptr, token: gid + (i * 4) as Ptr, part: sc.red, host: p(host) };
+            let a = MarkovArgs { logits: sc.vocab + (i * LOGITS * 4) as Ptr, w2: d.w2, w1: d.w1, conf: d.conf, x: sc.xr + (i * H * 4) as Ptr, token: gid + (i * 4) as Ptr, part: sc.red, host: p(host), inv_temp: luck.0, u: luck.1[i] };
             s.launch(k.g_markov, (groups(VOCAB, MROWS), 1), 256, &a);
             s.launch(k.g_best, (1, 1), 256, &a);
         }

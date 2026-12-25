@@ -1575,6 +1575,27 @@ KERNEL WG(256) void m_norm_many(PNormArgs a) { norm_many<f32>(a); }
 KERNEL WG(256) void m_norm_half(PNormArgs a) { norm_many<f16>(a); }
 // The draft head's look at the first rows of the output head, in 4 bits (see `few` in model.rs): the model checks every guess anyway.
 KERNEL WG(32) void d_few(GemvArgs a) { gemv<MX4, 32, 3, 4, 1, false>(a.w, a.s, a.x, gid(), a.rows, [&](int r, f32 v) { a.y[r] = v; }); }
+// The same, and behind those rows the ones of rare words that the chats have shown, straight from the output head in 8 bits: group rows / 4 + i
+// writes the score of word ids[i] to y[rows + i]. The host may exchange a word at any time. Each entry always is a row of the head, so that
+// costs a guess at worst.
+struct FewOwnArgs { const u8* w; const u8* s; const f32* x; f32* y; const u8* head; const u8* scales; const u32* ids; i32 rows, all; };
+KERNEL WG(32) void d_few_own(FewOwnArgs a) {
+    const int g = gid(), own = g - a.rows / 4;
+    if (own < 0) { gemv<MX4, 32, 3, 4, 1, false>(a.w, a.s, a.x, g, a.rows, [&](int r, f32 v) { a.y[r] = v; }); return; }
+    const int id = (int)__builtin_amdgcn_readfirstlane(((const volatile u32*)a.ids)[own]); // one word for all lanes
+    gemv<Q8, 32, 3, 1, 1, false>(a.head, a.scales, a.x, id, a.all, [&](int, f32 v) { a.y[a.rows + own] = v; });
+}
+// m_pick for those scores: from row `few` on, a row stands for the word ids[row - few]. Read once, so that GPU and host get the same one.
+struct PickOwnArgs { GuessArgs g; const u32* ids; i32 few; };
+KERNEL WG(1) void m_pick_own(PickOwnArgs a) {
+    f32 m = -3.4e38f, z = 0; u32 tok = 0;
+    for (int i = 0; i < a.g.n; ++i) { z += a.g.red[i * 4 + 2]; if (a.g.red[i * 4] > m) { m = a.g.red[i * 4]; tok = ((const u32*)a.g.red)[i * 4 + 1]; } }
+    if (tok >= (u32)a.few) tok = host_load(a.ids + (tok - (u32)a.few));
+    *a.g.token = tok;
+    a.g.host[1] = as_u32(1.0f / z);
+    __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "");
+    host_store(a.g.host, tok);
+}
 // Softmax sums of the n groups s_max looked at, for the probability of a guess.
 // For `pyroclast probe`: one MXFP4 expert layer per launch.
 KERNEL WG(32) void x_mx1(GemvArgs a) { gemv<MX4, 8, 3, 16, 1, true>(a.w, a.s, a.x, gid(), a.rows, [&](int r, f32 v) { a.y[r] = v; }); }

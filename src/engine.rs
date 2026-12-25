@@ -305,7 +305,7 @@ pub struct Engine {
     opt: Options,
     pcie: f64, // microseconds to bring one expert into VRAM
     times: [f64; 6], // prefill: wait for routing, plan, launch, cpu, sync, total
-    #[allow(dead_code)] near: Near, // only Qwen4 has something in it
+    #[allow(dead_code)] near: Near, // Qwen4: rows of its table; NemoChonk: rare words that its draft head may guess
 }
 unsafe impl Send for Engine {}
 
@@ -1758,8 +1758,10 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         self.restored();
         (self.pairs, self.last_n) = (0, 0); // the draft head starts afresh: that costs a few guesses, no correctness
     }
+    /// Back to an empty context. Only measurements and checks call this; the server goes from chat to chat with `prepare`.
     pub fn reset(&mut self) {
         self.main.sync();
+        self.forget();
         self.main.zero(self.state[self.ring], STATE);
         self.main.sync();
         self.tokens.clear();
@@ -2450,12 +2452,13 @@ impl Runs {
 /// Finds where the last few tokens occurred before and proposes what followed. Free to ask, often right in code, quotes,
 /// edits and tables. Keeps track of how often guesses come true, by length of the match, and only proposes those that pay.
 /// `said` is the chat, `ready` its files the way the model would write them (source.rs); each has four rates of its own.
+/// `heard`: how much of `said` and of `ready` NemoChonk's draft head has looked through for rare words (`Near::hear` in its graph.rs).
 #[derive(Default)]
-pub(crate) struct Lookup { said: Runs, ready: Runs, pub(crate) rate: [f32; 8], pub(crate) class: usize }
+pub(crate) struct Lookup { said: Runs, ready: Runs, pub(crate) rate: [f32; 8], pub(crate) class: usize, heard: [usize; 2] }
 impl Lookup {
     pub(crate) fn start(&mut self, tokens: &[u32], next: u32) {
         let same = self.said.text.iter().zip(tokens).take_while(|(a, b)| a == b).count();
-        if same < self.said.text.len() { self.said = Runs::default(); }
+        if same < self.said.text.len() { self.said = Runs::default(); self.heard[0] = self.heard[0].min(same); }
         if self.rate[3] == 0.0 { self.rate = [0.35, 0.5, 0.7, 0.85, 0.35, 0.5, 0.7, 0.85]; }
         for i in self.said.text.len()..tokens.len() { self.said.push(tokens[i]); }
         self.said.push(next);
@@ -2463,7 +2466,7 @@ impl Lookup {
     /// The texts to copy from in the next answer besides the chat itself. No guess goes past the end of one: u32::MAX is no word.
     pub(crate) fn sources(&mut self, all: Vec<Vec<u32>>) {
         let all: Vec<u32> = all.into_iter().flat_map(|s| s.into_iter().chain([u32::MAX])).collect();
-        if !all.starts_with(&self.ready.text) { self.ready = Runs::default(); }
+        if !all.starts_with(&self.ready.text) { self.ready = Runs::default(); self.heard[1] = 0; }
         for i in self.ready.text.len()..all.len() { self.ready.push(all[i]); }
     }
     pub(crate) fn push(&mut self, t: u32) { self.said.push(t); }

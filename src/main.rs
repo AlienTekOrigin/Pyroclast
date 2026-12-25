@@ -15,6 +15,7 @@ mod probe;
 mod prompt;
 mod qwen4;
 mod flash;
+mod responses;
 mod rows;
 mod run;
 mod server;

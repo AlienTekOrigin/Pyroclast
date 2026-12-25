@@ -9,22 +9,22 @@ RESULTS = ROOT / "docs/bench-results"
 VERSIONS = sorted((d for d in RESULTS.iterdir() if re.fullmatch(r"v\d+\.\d+\.\d+", d.name)), key=lambda d: [int(x) for x in d.name[1:].split(".")])
 SAME_PC, QWEN, QWEN3, MUSE, NEXT, MUSE3 = (RESULTS / d for d in ("2026-12-20-betterbench-same-pc", "2026-12-21-betterbench-qwen4-4bit-8bit", "2026-12-22-qwen4-3bit", "2026-12-22-betterbench-muse", "2026-12-24-flash-next-avalon", "2026-12-25-muse-3bit-avalon"))
 # name: as short as possible; image and page: docs/img/IMAGE-*.svg, docs/benchmarks/PAGE.md; writing, reading: the other engine's setups, name and saved
-# run; tops: where the axes of the two charts end; banner: what the banner says, or None; first: Pyroclast's runs until a version has its own
+# run; banner: what the banner says, or None; first: Pyroclast's runs until a version has its own
 MODELS = {
-    "nemochonk": dict(name="NemoChonk 95B", title="NemoChonk Nano 95B", quant="MXFP4", image="nemochonk", page="nemochonk", rival="Avalon-TP", tops=(250, 5000), banner="NemoChonk Nano 95B",
+    "nemochonk": dict(name="NemoChonk 95B", title="NemoChonk Nano 95B", quant="MXFP4", image="nemochonk", page="nemochonk", rival="Avalon-TP", banner="NemoChonk Nano 95B",
                       writing=[("DFlash2 drafts", SAME_PC / "avalon-tp-dflash2-writing.json"), ("MTP drafts", SAME_PC / "avalon-tp-mtp-writing.json")],
                       reading=[("16,384-token blocks", SAME_PC / "avalon-tp-dflash2-ub16384-reading.json"), ("4,096-token blocks", SAME_PC / "avalon-tp-dflash2-reading.json")]),
-    "qwen4-4bit": dict(name="Qwen4 4-bit", title="Qwen4 35B-A3B, 4-bit", quant="UD-Q4_K_XL", image="qwen4-4bit", page="qwen4", rival="Avalon", tops=(350, 7000), banner="Qwen4 35B-A3B",
+    "qwen4-4bit": dict(name="Qwen4 4-bit", title="Qwen4 35B-A3B, 4-bit", quant="UD-Q4_K_XL", image="qwen4-4bit", page="qwen4", rival="Avalon", banner="Qwen4 35B-A3B",
                        writing=[("", QWEN / "avalon-4bit-writing.json")], reading=[("", QWEN / "avalon-4bit-reading.json")]),
-    "qwen4-8bit": dict(name="Qwen4 8-bit", title="Qwen4 35B-A3B, 8-bit", quant="UD-Q8_K_XL", image="qwen4", page="qwen4", rival="Avalon", tops=(250, 7000), banner=None,
+    "qwen4-8bit": dict(name="Qwen4 8-bit", title="Qwen4 35B-A3B, 8-bit", quant="UD-Q8_K_XL", image="qwen4", page="qwen4", rival="Avalon", banner=None,
                        writing=[("", QWEN / "avalon-8bit-writing.json")], reading=[("", QWEN / "avalon-8bit-reading.json")]),
-    "qwen4-3bit": dict(name="Qwen4 3-bit", title="Qwen4 35B-A3B, 3-bit", quant="UD-Q3_K_XL", image="qwen4-3bit", page="qwen4", rival="Avalon", tops=(350, 7000), banner=None,
+    "qwen4-3bit": dict(name="Qwen4 3-bit", title="Qwen4 35B-A3B, 3-bit", quant="UD-Q3_K_XL", image="qwen4-3bit", page="qwen4", rival="Avalon", banner=None,
                        writing=[("", QWEN3 / "avalon-writing.json")], reading=[("", QWEN3 / "avalon-reading.json")], first=QWEN3 / "pyroclast"),
-    "muse": dict(name="Muse Glimmer 4-bit", title="Muse Glimmer 1.5 30B, 4-bit", quant="Q4_K_M", image="muse", page="muse", rival="Avalon", tops=(250, 2000), banner="Muse Glimmer 1.5 30B",
+    "muse": dict(name="Muse Glimmer 4-bit", title="Muse Glimmer 1.5 30B, 4-bit", quant="Q4_K_M", image="muse", page="muse", rival="Avalon", banner="Muse Glimmer 1.5 30B",
                  writing=[("", MUSE / "avalon-writing.json")], reading=[("", MUSE / "avalon-reading.json")], first=MUSE / "pyroclast"),
-    "muse-3bit": dict(name="Muse Glimmer 3-bit", title="Muse Glimmer 1.5 30B, 3-bit", quant="GSQ-RCO IQ3_XXS", image="muse-3bit", page="muse", rival="Avalon", tops=(300, 2000), banner=None,
+    "muse-3bit": dict(name="Muse Glimmer 3-bit", title="Muse Glimmer 1.5 30B, 3-bit", quant="GSQ-RCO IQ3_XXS", image="muse-3bit", page="muse", rival="Avalon", banner=None,
                       writing=[("", MUSE3 / "avalon-writing.json")], reading=[("", MUSE3 / "avalon-reading.json")]),
-    "flash-next": dict(name="Qwen3.8-Flash-Next", title="Qwen3.8-Flash-Next, 4-bit", quant="UD-Q4_K_XL", image="flash-next", page="flash-next", rival="Avalon", tops=(120, 4000), banner="Qwen3.8-Flash-Next",
+    "flash-next": dict(name="Qwen3.8-Flash-Next", title="Qwen3.8-Flash-Next, 4-bit", quant="UD-Q4_K_XL", image="flash-next", page="flash-next", rival="Avalon", banner="Qwen3.8-Flash-Next",
                        writing=[("not pinned", NEXT / "avalon-nopin-writing.json"), ("defaults", NEXT / "avalon-writing.json")], reading=[("not pinned", NEXT / "avalon-nopin-reading.json"), ("defaults", NEXT / "avalon-reading.json")]),
 }
 # models that were not compared with another engine: only in the tables of the versions page
@@ -52,6 +52,11 @@ def change(new, old):
     """In whole percent, with a real minus sign."""
     c = round((new / old - 1) * 100)
     return f"+{c}%" if c > 0 else f"\u2212{-c}%" if c < 0 else "0%"
+
+
+def top(rows, step):
+    """Where the axis ends: at the first line beyond the longest bar."""
+    return int(-(-max(max(r[1:]) for r in rows) * 1.005 // step) * step)
 
 
 ROW = 56  # of the chart with one row per model
@@ -99,6 +104,10 @@ class Board:
         for v in range(0, top + 1, step):
             s.o.append(f'<path d="M{x0 + v * scale:.1f} {y0 - 8}V{bottom}" stroke="{s.m["line"]}"/>')
             s.o.append(f'<text x="{x0 + v * scale:.1f}" y="{bottom + 19}" font-size="12" fill="{s.m["soft"]}" text-anchor="middle">{v:,}</text>')
+        # the names beside the first bars repeat the legend: only if all of them end before the last column
+        shows = lambda v: f"{v:,.1f}" if top < 1000 else f"{v:,}"
+        beside = lambda v: x0 + v * scale + 16 + len(shows(v)) * 7.2
+        named = all(beside(v) + len(series[i]) * 6.4 < right - 62 for i, v in enumerate(rows[0][1:]))
         for r, (name, *vals) in enumerate(rows):
             summary = last and r == len(rows) - 1
             if summary or (versions and r and r % versions == 0): s.o.append(f'<path d="M{x + 24} {ys[r] - 15.5}H{right}" stroke="{s.m["soft"]}" stroke-opacity=".5"/>')
@@ -106,10 +115,10 @@ class Board:
             s.text(x + 24, mid, name, 14, weight=600 if summary else 400)
             s.text(right, mid + 1, change(vals[0], vals[1]) if versions else f"{vals[0] / max(vals[1:]):.2f}x", 17, weight=600, end=True)
             for i, v in enumerate(vals):
-                yb, l, shown = ys[r] + i * (bar + gap), v * scale, f"{v:,.1f}" if top < 1000 else f"{v:,}"
+                yb, l = ys[r] + i * (bar + gap), v * scale
                 s.o.append(f'<path d="M{x0:.1f} {yb}h{l - 4:.1f}a4 4 0 0 1 4 4v{bar - 8}a4 4 0 0 1 -4 4h-{l - 4:.1f}z" fill="{colours[i]}"/>')
-                s.text(x0 + l + 8, yb + 11.5, shown, 13, i > 0, 400 if i else 600, halo=True)
-                if r == 0: s.text(x0 + l + 16 + len(shown) * 7.2, yb + 11.5, series[i], 12, True, halo=True)
+                s.text(x0 + l + 8, yb + 11.5, shows(v), 13, i > 0, 400 if i else 600, halo=True)
+                if r == 0 and named: s.text(beside(v), yb + 11.5, series[i], 12, True, halo=True)
         return bottom + 38 - y
 
     def pairs(s, x, y, w, title, note, rows, top):
@@ -212,7 +221,6 @@ def progress(new, cells):
     first = lambda m: (cells[new][m][0][2], cells[old][m][0][2])
     before, code = coding(new)
     label = f"Pyroclast {number(new)} against {told}. " + (f"Coding answers, against {before}: " + ", ".join(f"{n} {change(a, b)}" for n, a, b in code) + ". " if code else "") + (f"Reading and writing in BetterBench, against the run of {number(old)}, which is as fast as {told}. " if lent else "") + "Reading, average of four prompt lengths: " + ", ".join(f"{NAMES[m]} {change(gain(m), 1)}" for m in NAMES) + ". Writing: " + ", ".join(f"{n} {change(a, b)}" for n, a, b in write) + "."
-    top = lambda rows, step: int(-(-max(max(r[1:]) for r in rows) * 1.02 // step) * step)
     for mode in BOARD:
         b, x, w = Board(880, mode), 20, 840
         against = f"{before} when writing code, vs {told} otherwise" if code and before != told else told
@@ -469,11 +477,12 @@ def compare(key, W, R):
     rivals = m["rival"] + ": " + " and ".join(f"{v:.1f}" for v in total[2:]) + " tok/s"
     stats = [("Writing speed, weighted average", f"{total[1]:.1f} tok/s", rivals), ("Writing speedup", f"{rate(total):.2f}x", f"{span(rows)} across the 8 tasks"),
              ("Reading speedup", span(depths), f"Peak {peak:,.0f} tok/s at {max(R[0], key=R[0].get) // 1000}K tokens")]
+    grid = 1000 if top(depths, 500) > 2000 else 500
     names = lambda kind: ["Pyroclast"] + [m["rival"] + (f" \u00b7 {n}" if n else "") for n, _ in m[kind]]
     several = max(len(m["writing"]), len(m["reading"])) > 1
     board(m["image"], (f"{m['title']}: Pyroclast vs {m['rival']}", f"{m['quant']} \u00b7 one RX 7900 XTX \u00b7 results from BetterBench"), stats,
-          ("Writing", "Tokens per second \u00b7 median of 5 passes \u00b7 temperature 0.7 \u00b7 higher is better", names("writing"), rows + [total], m["tops"][0], 50),
-          ("Reading", "Prompt tokens per second \u00b7 median of 8 prompts \u00b7 nothing reused \u00b7 higher is better", names("reading"), depths, m["tops"][1], 1000 if m["tops"][1] > 2000 else 500),
+          ("Writing", "Tokens per second \u00b7 median of 5 passes \u00b7 temperature 0.7 \u00b7 higher is better", names("writing"), rows + [total], top(rows + [total], 50), 50),
+          ("Reading", "Prompt tokens per second \u00b7 median of 8 prompts \u00b7 nothing reused \u00b7 higher is better", names("reading"), depths, top(depths, grid), grid),
           f"Speedup = Pyroclast divided by {'the faster of the two ' + m['rival'] + ' setups in that row' if several else m['rival']}." + (" Below 1x, the other engine is faster." if min(map(rate, rows + depths)) < 1.02 else ""),
           f"{m['title']}, Pyroclast against {m['rival']}: {total[1]:.1f} tokens per second writing, {rate(total):.2f} times as fast; reading {span(depths)} as fast. All numbers are in the tables of docs/benchmarks.")
     head = lambda first, kind: [f"| {first} | " + " | ".join(n.replace(" \u00b7 ", "<br>") for n in names(kind)) + f" | Speedup{'<br>over the faster one' if several else ''} |", "| --- |" + " ---: |" * (len(m[kind]) + 2)]

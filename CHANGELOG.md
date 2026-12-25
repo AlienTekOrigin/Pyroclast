@@ -17,7 +17,7 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
 - RDNA 2 on Linux: prompts [could hang](https://github.com/AlienTekOrigin/Pyroclast/issues/32). Pyroclast now uses a single hardware queue there, with which ten of ten runs of the person who reported it finished.
 - If the driver gives up at the start after much RAM was page-locked, the message [says what helps](https://github.com/AlienTekOrigin/Pyroclast/issues/48).
 
-[Reports from owners](docs/HARDWARE.md#graphics-cards) of an RX 7800 XT and an RX 9060 XT, the first RDNA 4 card to run a model. The code for the graphics card is the same as in 0.5.9, and so are the speeds.
+[Reports from owners](docs/HARDWARE.md#graphics-cards) of an RX 7800 XT and an RX 9060 XT, the first RDNA 4 card to run a model. The code for the graphics card is the same as in 0.5.9, and so are the speeds. [Checks](docs/bench-results/v0.5.10/README.md).
 
 ## 0.5.9 - 2026-12-24
 

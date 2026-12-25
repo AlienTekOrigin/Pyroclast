@@ -273,7 +273,7 @@ pub unsafe fn layer2(e: *const u8, kind: usize, mid: *const f32, q: usize, out: 
     if NEXT { return legacy_layer2(unsafe { e.add(DOWN_AT) }, kind / 3, mid, q, out); }
     for b in (q * H / PIECES..(q + 1) * H / PIECES).step_by(32) { rows32::<{ M / 32 }>(down(e, kind), b, mid, &mut *(out.add(b) as *mut [f32; 32])); }
 }
-/// One whole expert for up to 32 tokens. `x[t]` and `out[t]` are 2048 floats each.
+/// One whole expert for any number of tokens. `x[t]` and `out[t]` are 2048 floats each.
 pub unsafe fn expert(e: *const u8, kind: usize, x: &[*const f32], out: &[*mut f32], tmp: &mut Vec<f32>) {
     tmp.resize(x.len() * 3 * M, 0.0);
     let base = tmp.as_mut_ptr();
@@ -602,25 +602,68 @@ pub mod tests {
             }
         }
     }
-    /// Microseconds one expert takes from RAM with 1 and with 32 tokens, for both compact down formats.
+    #[test] fn legacy_gemm_many_tokens() {
+        let mut seed = 43u32;
+        let mut next = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed >> 8 };
+        let tokens = 40;
+        let avx2_ok = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c");
+        let wide_ok = is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512dq") && is_x86_feature_detected!("avx512vl") && is_x86_feature_detected!("f16c");
+        for form in [DOWN_IQ4_NL, DOWN_Q2_0] {
+            let buf = made_up_down(form, &mut next);
+            let xs: Vec<Vec<f32>> = (0..tokens).map(|_| (0..M).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect()).collect();
+            let xp: Vec<*const f32> = xs.iter().map(|x| x.as_ptr()).collect();
+            for wide_isa in [false, true] {
+                if (wide_isa && !wide_ok) || (!wide_isa && !avx2_ok) { continue; }
+                let mut many = vec![vec![0f32; H]; tokens];
+                let yp: Vec<*mut f32> = many.iter_mut().map(|y| y.as_mut_ptr()).collect();
+                let mut few = vec![vec![0f32; H]; 32];
+                let yp32: Vec<*mut f32> = few.iter_mut().map(|y| y.as_mut_ptr()).collect();
+                unsafe {
+                    if wide_isa {
+                        if form == DOWN_IQ4_NL { avx512::legacy_gemm::<3>(buf.as_ptr(), H, &xp, &yp); avx512::legacy_gemm::<3>(buf.as_ptr(), H, &xp[..32], &yp32); }
+                        else { avx512::legacy_gemm::<4>(buf.as_ptr(), H, &xp, &yp); avx512::legacy_gemm::<4>(buf.as_ptr(), H, &xp[..32], &yp32); }
+                    } else if form == DOWN_IQ4_NL { avx2::legacy_gemm::<3>(buf.as_ptr(), H, &xp, &yp); avx2::legacy_gemm::<3>(buf.as_ptr(), H, &xp[..32], &yp32); }
+                    else { avx2::legacy_gemm::<4>(buf.as_ptr(), H, &xp, &yp); avx2::legacy_gemm::<4>(buf.as_ptr(), H, &xp[..32], &yp32); }
+                }
+                for t in 0..32 {
+                    for r in 0..H { assert_eq!(many[t][r].to_bits(), few[t][r].to_bits(), "form {form}, token {t}, row {r}: 40-token and 32-token runs differ"); }
+                }
+                for t in 0..tokens {
+                    let dot: Vec<f32> = (0..H).map(|r| unsafe {
+                        if wide_isa {
+                            if form == DOWN_IQ4_NL { avx512::legacy_dot::<3>(buf.as_ptr(), r, xs[t].as_ptr()) } else { avx512::legacy_dot::<4>(buf.as_ptr(), r, xs[t].as_ptr()) }
+                        } else if form == DOWN_IQ4_NL { avx2::legacy_dot::<3>(buf.as_ptr(), r, xs[t].as_ptr()) } else { avx2::legacy_dot::<4>(buf.as_ptr(), r, xs[t].as_ptr()) }
+                    }).collect();
+                    let top = dot.iter().fold(0f32, |a, b| a.max(b.abs())) as f64;
+                    assert!(top > 1e-6, "the made-up down matrix says nothing");
+                    for r in 0..H {
+                        let g = many[t][r] as f64;
+                        let w = dot[r] as f64;
+                        assert!((g - w).abs() <= top * 1e-3, "form {form}, token {t}, row {r}: gemm {g:e} vs dot {w:e} (top {top:e})");
+                    }
+                }
+            }
+        }
+    }
+    /// Microseconds one expert takes from RAM with 1, 32 and 320 tokens, for both compact down formats.
     /// `cargo test --release flash::iq::tests::speed_legacy -- --ignored --nocapture`
     #[test] #[ignore] fn speed_legacy() {
         if !NEXT { return; }
         let mut seed = 17u32;
         let mut next = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed >> 8 };
         let (mut slot, _) = made_up_expert(IQ3_S, IQ3_S, &mut next);
-        let xs: Vec<Vec<f32>> = (0..32).map(|_| (0..H).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect()).collect();
-        let mut outs = vec![vec![0f32; H]; 32];
+        let xs: Vec<Vec<f32>> = (0..320).map(|_| (0..H).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect()).collect();
+        let mut outs = vec![vec![0f32; H]; 320];
         for down_form in [DOWN_IQ4_NL, DOWN_Q2_0] {
             let down = made_up_down(down_form, &mut next);
             slot[DOWN_AT..DOWN_AT + DOWN_NL_SIZE].copy_from_slice(&down);
             let k = kind(form(IQ3_S).unwrap(), down_form) as usize;
-            for n in [1usize, 32] {
+            for n in [1usize, 32, 320] {
                 let xp: Vec<*const f32> = xs[..n].iter().map(|x| x.as_ptr()).collect();
                 let yp: Vec<*mut f32> = outs[..n].iter_mut().map(|y| y.as_mut_ptr()).collect();
                 let mut tmp = vec![];
                 unsafe { expert(slot.as_ptr(), k, &xp, &yp, &mut tmp); }
-                let reps = if n == 1 { 20 } else { 5 };
+                let reps = if n == 1 { 20 } else if n == 32 { 5 } else { 2 };
                 let t0 = std::time::Instant::now();
                 for _ in 0..reps { unsafe { expert(slot.as_ptr(), k, &xp, &yp, &mut tmp); } }
                 let us = t0.elapsed().as_secs_f64() * 1e6 / reps as f64;

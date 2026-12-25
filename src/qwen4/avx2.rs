@@ -303,14 +303,18 @@ pub unsafe fn i_rows32<const KB: usize>(m: iq::Matrix, q: usize, x: *const f32, 
     }
     for r in 0..32 { out[r] = sum16(a[r]); }
 }
-/// Y[t][r] = W[r] . X[t] for up to 32 tokens: a piece of NR rows x 64 columns is decoded once into L1 and meets all of them.
+/// Y[t][r] = W[r] . X[t] for any number of tokens: a piece of NR rows x 64 columns is decoded once into L1 and meets all of them.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn i_gemm<const KB: usize>(m: iq::Matrix, x: &[*const f32], rows: usize, y: &[*mut f32]) {
+    assert!(y.len() == x.len());
     let mut piece = Piece([0.0; NR * 64]);
     let g = iq::tables();
+    let blocks = x.len().div_ceil(32);
+    let zero_row: [[__m256; 2]; NR] = [[_mm256_setzero_ps(); 2]; NR];
+    let mut acc: Vec<[[__m256; 2]; NR]> = vec![zero_row; blocks * 32];
     for q in (0..rows).step_by(NR) {
-        let mut a: Sums = [[[_mm256_setzero_ps(); 2]; NR]; 32];
+        acc.fill(zero_row);
         for c in (0..KB).step_by(2) {
             let at = place(q, c, KB);
             if c + 2 < KB { i_ahead(m, at, NR); }
@@ -319,9 +323,17 @@ pub unsafe fn i_gemm<const KB: usize>(m: iq::Matrix, x: &[*const f32], rows: usi
                 let v = i_block(m, g, at + b, m.unit(q + b / 2, c, KB));
                 for i in 0..4 { _mm256_store_ps(pp.add(b * 32 + i * 8), v[i]); }
             }
-            meet(&piece, x, c * 32, &mut a);
+            for (blk, chunk) in acc.chunks_mut(32).enumerate() {
+                let start = blk * 32;
+                let end = (start + 32).min(x.len());
+                meet(&piece, &x[start..end], c * 32, &mut *(chunk.as_mut_ptr() as *mut Sums));
+            }
         }
-        for (t, yt) in y.iter().enumerate() { for r in 0..NR { *yt.add(q + r) = sum16(a[t][r]); } }
+        for blk in 0..blocks {
+            let start = blk * 32;
+            let end = (start + 32).min(x.len());
+            for (i, yt) in y[start..end].iter().enumerate() { for r in 0..NR { *yt.add(q + r) = sum16(acc[start + i][r]); } }
+        }
     }
 }
 
@@ -416,13 +428,16 @@ unsafe fn q2_half(code: *const u8) -> [__m256; 4] {
 /// Y[t][r] = down row r . x[t] for every row r and token t: a piece of NR rows x 64 columns is decoded once into L1 and meets all of them.
 #[target_feature(enable = "avx2,fma,f16c")]
 pub unsafe fn legacy_gemm<const FORM: usize>(e: *const u8, rows: usize, x: &[*const f32], y: &[*mut f32]) {
-    assert!(x.len() <= 32 && y.len() == x.len());
+    assert!(y.len() == x.len());
     let mut piece = Piece([0.0; NR * 64]);
     let pp = piece.0.as_mut_ptr();
     let steps = _mm_loadu_si128(STEPS.as_ptr() as *const __m128i);
     let mask = _mm_set1_epi8(0x0f);
+    let blocks = x.len().div_ceil(32);
+    let zero_row: [[__m256; 2]; NR] = [[_mm256_setzero_ps(); 2]; NR];
+    let mut acc: Vec<[[__m256; 2]; NR]> = vec![zero_row; blocks * 32];
     for q in (0..rows).step_by(NR) {
-        let mut a: Sums = [[[_mm256_setzero_ps(); 2]; NR]; 32];
+        acc.fill(zero_row);
         let (rt, rr0) = (q / 256, q % 256);
         for t in 0..M / 64 {
             for i in 0..NR {
@@ -454,9 +469,17 @@ pub unsafe fn legacy_gemm<const FORM: usize>(e: *const u8, rows: usize, x: &[*co
                     }
                 }
             }
-            meet(&piece, x, t * 64, &mut a);
+            for (blk, chunk) in acc.chunks_mut(32).enumerate() {
+                let start = blk * 32;
+                let end = (start + 32).min(x.len());
+                meet(&piece, &x[start..end], t * 64, &mut *(chunk.as_mut_ptr() as *mut Sums));
+            }
         }
-        for (tok, yt) in y.iter().enumerate() { for i in 0..NR { *yt.add(q + i) = sum16(a[tok][i]); } }
+        for blk in 0..blocks {
+            let start = blk * 32;
+            let end = (start + 32).min(x.len());
+            for (i, yt) in y[start..end].iter().enumerate() { for r in 0..NR { *yt.add(q + r) = sum16(acc[start + i][r]); } }
+        }
     }
 }
 

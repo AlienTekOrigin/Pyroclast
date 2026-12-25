@@ -59,7 +59,8 @@ def finished(l):
     if not l or l == X.last: return
     first, X.last = X.last is None and S.state == "loading", l
     r = dict(at=time.time(), prompt=l["cache_n"] + l["prompt_n"], reused=l["cache_n"], output=l["predicted_n"], tps=l["predicted_per_second"], read_tps=l["prompt_per_second"],
-             seconds=(l["prompt_ms"] + l["predicted_ms"]) / 1000, drafted=l["draft_n"], accepted=l["draft_n_accepted"])
+             seconds=(l["prompt_ms"] + l["predicted_ms"]) / 1000, drafted=l["draft_n"], accepted=l["draft_n_accepted"], experts=l.get("expert_n", 0), there=l.get("expert_n_vram", 0))
+    if r["experts"]: S.hit = r["there"] / r["experts"]
     S.read = (l["prompt_n"], r["prompt"], l["prompt_ms"] / 1000); S.write = (r["output"], r["tps"])
     if not first: X.requests.appendleft(r)  # one from before the start: nobody knows when it was
 
@@ -98,8 +99,12 @@ def state_line(w):
     return fit(s, max(0, w - len(right) - 1)) + " " + c(TEXT, right)
 
 
-def request_row(r):
-    return c(TEXT, time.strftime("%H:%M:%S", time.localtime(r["at"]))) + c(TEXT, f"{r['prompt']:>9,}{r['reused']:>9,}{r['output']:>8,}") + c(NAME, f"{r['tps']:>8.1f}", True) + c(TEXT, f"{r['seconds']:>8.1f} s")
+def request_row(r, wide):
+    """Without a request the heading. A narrow terminal has no room for all columns."""
+    share = lambda a, b: f"{a / b:.0%}" if b else "-"
+    if not r: return c(DIM, f"{'TIME':<8}{'PROMPT':>9}" + f"{'REUSED':>9}" * wide + f"{'OUTPUT':>8}{'TOK/S':>8}" + f"{'DURATION':>10}" * wide + f"{'VRAM HIT':>10}{'DRAFT OK':>10}")
+    return c(TEXT, time.strftime("%H:%M:%S", time.localtime(r["at"])) + f"{r['prompt']:>9,}" + f"{r['reused']:>9,}" * wide + f"{r['output']:>8,}") + c(NAME, f"{r['tps']:>8.1f}", True) \
+        + c(TEXT, f"{r['seconds']:>8.1f} s" * wide + f"{share(r['there'], r['experts']):>10}{share(r['accepted'], r['drafted']):>10}")
 
 
 def view_overview(w, h):
@@ -117,12 +122,12 @@ def view_overview(w, h):
     for r in rows: out += [" ".join(x) for x in zip(*r)]
     room = h - len(out)
     if room >= 15: out += ["", c(FLAME, "Writing speed", True) + c(DIM, f"  last {span(min(len(X.chart), w - 6))}, ") + c(EMBER, "░") + c(DIM, " reading")] + m.chart(X.chart, w - 6, 4); room -= 6
-    half = w - 53; used = X.requests[0]["prompt"] + X.requests[0]["output"] if X.requests else 0
+    wide = w >= 105; half = w - (73 if wide else 54); used = X.requests[0]["prompt"] + X.requests[0]["output"] if X.requests else 0
     left = [c(FLAME, "Last chat", True) + c(TEXT, f"  {count(used)} of {count(S.ctx)}" if S.ctx else "  -"), bar(used / S.ctx if S.ctx else 0, half - 2, FLAME),
             c(FLAME, "Experts in VRAM" if w >= 90 else "Experts", True) + c(TEXT, f"  {S.fit:,} of {S.experts:,}" if S.experts else "  the whole model" if S.ready else "  -"), bar(S.fit / S.experts if S.experts else float(S.ready), half - 2, EMBER)]
     kept, read = S.m.get("prompt_tokens_cached_total", 0), S.m.get("prompt_tokens_total", 0)
     left += [c(FLAME, "Prompts remembered", True) + c(TEXT, f"  {kept / (kept + read):.0%}" if kept + read else "  -"), bar(kept / (kept + read) if kept + read else 0, half - 2, RUST)]
-    right = [c(FLAME, "Recent requests", True), c(DIM, f"{'TIME':<8}{'PROMPT':>9}{'REUSED':>9}{'OUTPUT':>8}{'TOK/S':>8}{'DURATION':>10}")] + [request_row(r) for r in list(X.requests)[:max(0, room - 2)]]
+    right = [c(FLAME, "Recent requests", True), request_row(None, wide)] + [request_row(r, wide) for r in list(X.requests)[:max(0, room - 2)]]
     if not X.requests: right.append(c(DIM, "none since this was opened"))
     n = min(room, max(len(left), len(right)))
     return out + [fit(a, half) + " " + b for a, b in zip((left + [""] * n)[:n], (right + [""] * n)[:n])]

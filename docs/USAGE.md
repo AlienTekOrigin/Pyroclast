@@ -115,7 +115,7 @@ Pyroclast by itself; `--port 9931` names one. It only reads: it changes nothing,
 
 | View | Shows |
 | --- | --- |
-| 1 Overview | state, speed, graphics card, memory, recent requests |
+| 1 Overview | state, speed, graphics card, memory, recent requests: how many of the experts an answer needed were in VRAM (VRAM HIT) and how many of the tokens guessed ahead were right (DRAFT OK) |
 | 2 Requests | the requests since the terminal UI was opened |
 | 3 Engine | model, version, experts on the card, tokens and speeds since the start, the options it was started with |
 | 4 Logs | the logs of Pyroclast |
@@ -123,7 +123,7 @@ Pyroclast by itself; `--port 9931` names one. It only reads: it changes nothing,
 
 **1** to **5** or left/right change the view, up/down scroll or choose, **space** freezes the picture, **q** closes it.
 
-The logs and the share of experts on the card are only there if Pyroclast was started by `pyroclast.ps1` or `pyroclast.sh`.
+The logs and the tokens per pass are only there if Pyroclast was started by `pyroclast.ps1` or `pyroclast.sh`.
 
 ## Start options
 

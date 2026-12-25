@@ -312,6 +312,7 @@ move $to\MTP\*.gguf $to
 - **With 24 GB** of graphics memory, 4,336 of its experts are on the card.
 - **Exactness:** in a text of 4,000 tokens the distance from a full-precision calculation (mean KL divergence, last 500 positions) is 0.003. For Qwen4 35B-A3B it is
   [0.005 to 0.007](QUALITY.md), on other texts.
+- **Swift 1.5 GSQ-RCO IQ3_S:** `ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF` is supported as a Flash-Next file. Give `--model` the folder or the first shard (`...-00001-of-00002.gguf`). Its mixed expert types (IQ2_S, IQ3_S, IQ3_XXS and IQ4_XS up; IQ4_NL and Q2_0 down) are read losslessly into the larger GPU/CPU expert slot, and dense K/BF16 projections are converted to Q8_0/BF16. The `qwen4fi` kernel variant handles prompts and decode on gfx1100/gfx1030-family cards, with AVX2/AVX-512 i-quant CPU experts. The word table stays in its native IQ4_NL format. The model name advertises the file name, so use `--name Qwen3.8-Flash-Next` if a launcher expects that prefix.
 - Other sizes from that page do not work.
 
 Numbers and checks: [0.5.8](bench-results/v0.5.8/README.md) · [0.5.7](bench-results/v0.5.7/README.md)

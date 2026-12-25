@@ -171,6 +171,8 @@ pub fn run_jobs(g: &Gguf, mut jobs: Vec<Job>, threads: usize) -> Result<(), Stri
 }
 
 impl Model {
+    /// Tokens that one `maths::expert` call may carry.
+    pub fn expert_chunk(&self) -> usize { 32 }
     pub fn load(g: &Gguf, threads: usize) -> Result<Model, String> {
         for (k, want) in [("block_count", LAYERS), ("embedding_length", H), ("feed_forward_length", MIDDLE), ("attention.head_count", HEADS), ("attention.head_count_kv", KEYH), ("attention.key_length", HD), ("attention.sliding_window", WINDOW)] {
             let found = g.int(&format!("muse-glimmer.{k}"));

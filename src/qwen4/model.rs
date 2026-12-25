@@ -107,17 +107,19 @@ impl Model {
     pub fn class(&self, id: usize) -> u8 { self.classes.0[id / EXPERTS] }
     /// Microseconds a thread pool needs for one expert from RAM, and for one token of one expert.
     pub fn cost(&self) -> (f64, f64) { if self.iq { iq::COST } else if self.nv { nv::COST } else if self.four { kq::COST } else { experts::COST } }
-    /// Nobody has timed NVFP4 experts or experts in i-quants on that PC yet.
+    /// Nobody has timed NVFP4 experts on that PC yet.
     /// How often each expert is used, if that is known before the first word.
     pub fn usual() -> Option<Vec<f32>> { super::sizes::USAGE.map(|u| u.iter().map(|&x| (x as f32 / 255.0).powi(2)).collect()) }
-    pub fn timed(&self) -> Option<(f64, f64)> { if self.nv || self.iq { None } else if self.four { Some(kq::TIMED) } else { Some(experts::TIMED) } }
+    pub fn timed(&self) -> Option<(f64, f64)> { if self.iq { Some(iq::TIMED) } else if self.nv { None } else if self.four { Some(kq::TIMED) } else { Some(experts::TIMED) } }
     /// Bytes of expert `id`, at most a slot.
-    pub fn size(&self, id: usize) -> usize { if self.four { kq::used(self.kinds[id / EXPERTS] as usize) } else { self.slot() } }
+    pub fn size(&self, id: usize) -> usize { if self.iq { iq::slot_of(self.kinds[id / EXPERTS] as usize) } else if self.four { kq::used(self.kinds[id / EXPERTS] as usize) } else { self.slot() } }
     pub fn expert(&self, id: usize) -> *const u8 { self.store.at(id) }
+    /// Tokens that one `maths::expert` call may carry: i-quants decode a weight piece once and share it across all rows.
+    pub fn expert_chunk(&self) -> usize { if self.iq { 512 } else { 32 } }
     pub fn weights(&self, id: usize) -> maths::E { maths::E { p: self.expert(id), kind: if self.iq { maths::IQ + self.kinds[id / EXPERTS] as usize } else if self.nv { maths::NV } else if self.four { self.kinds[id / EXPERTS] as usize + 1 } else { 0 }, more: self.store.apart.get(id / EXPERTS).map_or(std::ptr::null(), |&(p, each)| p.wrapping_add(id % EXPERTS * each)) } }
     /// What the experts of a token read in block `b`: first and second matrix.
     pub fn experts_bytes(&self, b: usize) -> (usize, usize) {
-        if self.iq { return (KX * iq::size(iq::N1), KX * iq::size(iq::N2)); }
+        if self.iq { return if NEXT { let down = if self.kinds[b] / 3 == iq::DOWN_Q2_0 as u8 { H * (M / 64) * 18 } else { iq::DOWN_NL_SIZE }; (KX * iq::size(iq::N1), KX * down) } else { (KX * iq::size(iq::N1), KX * iq::size(iq::N2)) }; }
         if self.nv { return (KX * nv::size(nv::N1), KX * nv::size(nv::N2)); }
         let (a, d) = if self.four { kq::KINDS[self.kinds[b] as usize] } else { return (KX * (W1 + S1), KX * (W2 + W2 / 16)) };
         (KX * kq::size(a, kq::N1), KX * if NEXT { kq::tight(d, kq::N2) } else { kq::size(d, kq::N2) })
@@ -127,11 +129,39 @@ impl Model {
 
 fn slot(four: bool, sort: Sort, nv: bool, iq: bool) -> usize { if iq { iq::SLOT } else if nv { nv::SLOT } else if four { sort.slot() } else { experts::SLOT } }
 /// The kernels for a file.
-pub fn code(four: bool, sort: Sort, nv: bool, iq: bool) -> &'static [u8] { let g = hip::gpu(); if iq { g.qwen4i() } else if nv { g.qwen4n() } else if four { sort.code() } else { g.qwen4() } }
+pub fn code(four: bool, sort: Sort, nv: bool, iq: bool) -> &'static [u8] { let g = hip::gpu(); if iq { if NEXT { g.qwen4fi() } else { g.qwen4i() } } else if nv { g.qwen4n() } else if four { sort.code() } else { g.qwen4() } }
 fn is_k(t: &Tensor) -> bool { matches!(t.ty, gguf::Q4_K | gguf::Q5_K | gguf::Q6_K | gguf::IQ4_XS) }
 /// Which way the experts of a file with i-quants are read, see iq.rs. Those of another kind of file, which only a draft head may
 /// have, are rounded into IQ3_S's codebook.
 fn form(t: &Tensor) -> usize { iq::form(t.ty).unwrap_or(iq::FOUR) }
+/// Which iq kind the experts of block `b` have. Flash-Next's draft head has them in Q8_0: its gate and up are rounded into IQ3_S's
+/// codebook (form FOUR) and its down into the compact IQ4_NL that fills the slot (see `run`).
+fn iq_kind(b: usize, g: &Tensor, u: &Tensor, d: &Tensor) -> Result<u8, String> {
+    if form(g) != form(u) { return Err(format!("block {b}: the experts' gate and up are of types {} and {}, whose indices are read differently", g.ty, u.ty)); }
+    if NEXT {
+        if b == BLOCKS && [g.ty, u.ty, d.ty] == [gguf::Q8_0; 3] { return Ok(iq::kind(form(g), iq::DOWN_IQ4_NL)); }
+        let down = match d.ty { gguf::IQ4_NL => iq::DOWN_IQ4_NL, gguf::Q2_0 => iq::DOWN_Q2_0, _ => return Err(format!("block {b}: unsupported Flash-Next down expert type {}", d.ty)) };
+        return Ok(iq::kind(form(g), down));
+    }
+    Ok(iq::kind(form(g), form(d)))
+}
+/// 32 weights as an IQ4_NL block: an f16 scale then 16 bytes, each with weights j and j + 16 as nibbles of kq::STEPS.
+fn iq4nl(w: &[f32; 32]) -> [u8; 18] {
+    let s = gguf::f32_to_f16(w.iter().fold(0f32, |a, x| a.max(x.abs())) / 120.0);
+    let mut out = [0u8; 18];
+    out[..2].copy_from_slice(&s.to_le_bytes());
+    let d = f16_to_f32(s);
+    if d == 0.0 { return out; }
+    let mut q = [0u8; 32];
+    for (i, &x) in w.iter().enumerate() {
+        let t = x / d;
+        let (mut best, mut bi) = (f32::INFINITY, 0u8);
+        for (k, &step) in kq::STEPS.iter().enumerate() { let e = (t - step as f32).abs(); if e < best { best = e; bi = k as u8; } }
+        q[i] = bi;
+    }
+    for j in 0..16 { out[2 + j] = q[j] | (q[16 + j] << 4); }
+    out
+}
 /// Accepted table types: the build's native one plus Q8_0 and BF16.
 fn ple_ty_ok(ty: u32, four: bool, nv: bool) -> Result<PleKind, String> {
     let (native, name) = if nv { (gguf::F8, "F8") } else if four { (gguf::IQ4_NL, "IQ4_NL") } else { (gguf::Q8_0, "Q8_0") };
@@ -148,12 +178,39 @@ fn from_q8(d: &[u8]) -> Vec<f32> { d.chunks_exact(34).flat_map(|c| { let s = f16
 /// Values of a tensor in a K format as Q8_0 blocks: rounds, so only for the draft head, whose guesses are all checked. Q4_0 fits exactly.
 fn as_q8(t: &Tensor, d: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(d.len() * 2);
-    if t.ty == gguf::Q4_0 {
-        for b in d.chunks_exact(18) { out.extend(&b[..2]); out.extend((0..32).map(|i| (b[2 + i % 16] >> (i / 16 * 4) & 15).wrapping_sub(8))); }
+    if t.ty == gguf::Q4_0 || t.ty == gguf::IQ4_NL {
+        for b in d.chunks_exact(18) {
+            out.extend(&b[..2]);
+            if t.ty == gguf::Q4_0 {
+                out.extend((0..32).map(|i| (b[2 + i % 16] >> (i / 16 * 4) & 15).wrapping_sub(8)));
+            } else {
+                let step = |i: usize| kq::STEPS[if i < 16 { b[2 + i] & 15 } else { b[2 + i - 16] >> 4 } as usize] as u8;
+                for i in 0..32 { out.push(step(i)); }
+            }
+        }
+        return out;
+    }
+    if t.ty == gguf::Q2_0 {
+        for b in d.chunks_exact(18) {
+            for half in 0..2 {
+                out.extend(&b[..2]);
+                for i in 0..32 {
+                    let j = half * 32 + i;
+                    let q = (b[2 + j / 4] >> (j % 4 * 2)) & 3;
+                    out.push(q.wrapping_sub(1));
+                }
+            }
+        }
         return out;
     }
     for b in d.chunks_exact(t.bytes_of(256)) {
-        for w in kq::values(t.ty, b).chunks_exact(32) {
+        let vals: Vec<f32> = match t.ty {
+            gguf::BF16 => b.chunks_exact(2).map(|c| gguf::bf16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect(),
+            gguf::F16 => b.chunks_exact(2).map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect(),
+            gguf::F32 => b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
+            _ => kq::values(t.ty, b),
+        };
+        for w in vals.chunks_exact(32) {
             let s = gguf::f32_to_f16(w.iter().fold(0f32, |a, x| a.max(x.abs())) / 127.0);
             let up = f16_to_f32(s).recip();
             out.extend(s.to_le_bytes());
@@ -204,7 +261,8 @@ impl Loader<'_> {
         Ok(self.dev(&v))
     }
     /// Whether a tensor can go into a matrix of 8 bits.
-    fn eight(&self, t: &Tensor) -> bool { t.ty == gguf::Q8_0 || !self.exact && (is_k(t) || t.ty == gguf::Q4_0) }
+    fn eight(&self, t: &Tensor) -> bool { t.ty == gguf::Q8_0 || !self.exact && (is_k(t) || matches!(t.ty, gguf::Q4_0 | gguf::IQ4_NL | gguf::Q2_0)) }
+    fn q8able(&self, t: &Tensor) -> bool { self.eight(t) || !self.exact && matches!(t.ty, gguf::BF16 | gguf::F16 | gguf::F32) }
     /// Tensors one under the other, 8 bits if the file has them so, else f16; one alone in a K format or IQ4_XS stays as it is.
     fn dense(&mut self, parts: &[(String, usize)], k: usize) -> Result<Mat, String> {
         let t = self.g.tensor(&parts[0].0)?;
@@ -239,7 +297,7 @@ impl Loader<'_> {
         let mut at = 0;
         for (name, rows) in parts {
             let t = self.g.tensor(name)?;
-            if !self.eight(t) || t.dims != [k, *rows] { return Err(format!("{name}: expected Q8_0 {k} x {rows}, found type {} {:?}", t.ty, t.dims)); }
+            if !self.q8able(t) || t.dims != [k, *rows] { return Err(format!("{name}: expected Q8_0 {k} x {rows}, found type {} {:?}", t.ty, t.dims)); }
             let step = (8 << 20) / k;
             for from in (0..*rows).step_by(step) { self.jobs.push(Job::Q8 { name: name.clone(), from, rows: step.min(rows - from), to: m, at, order: Order::Plain }); }
             at += rows;
@@ -405,6 +463,51 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
             let t = g.tensor(name)?;
             let d = g.read(t, e0 * n, (e1 - e0) * n, buf)?;
             if iq {
+                if NEXT && *which == 2 {
+                    // the draft head as other files have it: its Q8_0 down is packed into the compact IQ4_NL that fills the slot
+                    if !matches!(t.ty, gguf::IQ4_NL | gguf::Q2_0 | gguf::Q8_0) { return Err(format!("block {b}: unsupported Flash-Next down expert type {}", t.ty)); }
+                    let q8 = t.ty == gguf::Q8_0;
+                    let compact = t.ty == gguf::Q2_0;
+                    let rb = t.bytes_of(M);
+                    let eb = rb * H; // bytes of one expert in the file
+                    let out = if compact { H * (M / 64) * 18 } else { iq::DOWN_NL_SIZE };
+                    let mut tiled = vec![0u8; out];
+                    for e in *e0..*e1 {
+                        let src = &d[(e - *e0) * eb..];
+                        tiled.fill(0);
+                        for row in 0..H {
+                            let rt = row / 256; let rr = row % 256;
+                            if q8 {
+                                for c32 in 0..M / 32 {
+                                    let so = (row * (M / 32) + c32) * 34;
+                                    let blk = &src[so..so + 34];
+                                    let sc = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                                    let mut w = [0f32; 32];
+                                    for (j, x) in w.iter_mut().enumerate() { *x = blk[2 + j] as i8 as f32 * sc; }
+                                    let q = iq4nl(&w);
+                                    let dof = ((rt * (M / 64) + c32 / 2) * 256 + rr) * 36 + (c32 % 2) * 18;
+                                    tiled[dof..dof + 18].copy_from_slice(&q);
+                                }
+                            } else if compact {
+                                for c in 0..M / 64 {
+                                    let so = (row * (M / 64) + c) * 18;
+                                    let dof = ((rt * (M / 64) + c) * 256 + rr) * 18;
+                                    tiled[dof..dof + 18].copy_from_slice(&src[so..so + 18]);
+                                }
+                            } else {
+                                for c32 in 0..M / 32 {
+                                    let so = (row * (M / 32) + c32) * 18;
+                                    let dof = ((rt * (M / 64) + c32 / 2) * 256 + rr) * 36 + (c32 % 2) * 18;
+                                    tiled[dof..dof + 18].copy_from_slice(&src[so..so + 18]);
+                                }
+                            }
+                        }
+                        let dst = store.load_to(b * EXPERTS + e);
+                        unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), dst.add(iq::DOWN_AT), out); }
+                        store.loaded(b * EXPERTS + e, iq::slot_of(kinds[*b] as usize), stage, s);
+                    }
+                    return Ok(());
+                }
                 let (k, at, all) = if *which < 2 { (H, 0, iq::N1) } else { (M, iq::DOWN_AT, iq::N2) };
                 let mut w = [0f32; 256];
                 for (i, x) in d.chunks_exact(t.bytes_of(256)).enumerate() {
@@ -419,7 +522,7 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
                     let to = unsafe { iq::parts(store.load_to(b * EXPERTS + e).add(at), all) };
                     unsafe { iq::store(&block, to, q * (k / 256) + c / 8, |j| place(q, c + j, k / 32)) };
                 }
-                for e in *e0..*e1 { store.loaded(b * EXPERTS + e, iq::SLOT, stage, s); }
+                for e in *e0..*e1 { store.loaded(b * EXPERTS + e, iq::slot_of(kinds[*b] as usize), stage, s); }
                 return Ok(());
             }
             if nv {
@@ -497,7 +600,19 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
             let t = g.tensor(name)?;
             let k = t.dims[0];
             let d = g.read(t, from * k, rows * k, buf)?;
-            unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), (host[*to] as *mut u8).add(t.bytes_of(from * k)), d.len()) };
+            unsafe {
+                if *to == 1 && NEXT && iq && t.ty != gguf::BF16 {
+                    let out = (host[*to] as *mut u8).add(from * k * 2) as *mut u16;
+                    let mut idx = 0usize;
+                    for b in d.chunks_exact(t.bytes_of(256)) {
+                        for x in kq::values(t.ty, b) {
+                            *out.add(idx) = ((x.to_bits() + 0x8000) >> 16) as u16; idx += 1;
+                        }
+                    }
+                } else {
+                    std::ptr::copy_nonoverlapping(d.as_ptr(), (host[*to] as *mut u8).add(t.bytes_of(from * k)), d.len());
+                }
+            }
         }
     }
     Ok(())
@@ -542,7 +657,15 @@ impl Model {
     }
     /// Whether the experts are i-quants (GSQ-RCO): both matrices of an expert of block 0. A 3-bit file may have IQ3_S for gate and up
     /// too, but its down is always Q4_K.
-    fn iquants(g: &Gguf) -> bool { ["gate", "down"].iter().all(|m| g.tensor(&format!("blk.0.ffn_{m}_exps.weight")).is_ok_and(|t| iq::form(t.ty).is_some())) }
+    fn iquants(g: &Gguf) -> bool {
+        if NEXT {
+            let gate = g.tensor("blk.0.ffn_gate_exps.weight").ok();
+            let down = g.tensor("blk.0.ffn_down_exps.weight").ok();
+            return gate.is_some_and(|t| iq::form(t.ty).is_some() || t.ty == gguf::IQ4_XS)
+                && down.is_some_and(|t| iq::form(t.ty).is_some() || matches!(t.ty, gguf::IQ4_NL | gguf::Q2_0 | gguf::Q8_0));
+        }
+        ["gate", "down"].iter().all(|m| g.tensor(&format!("blk.0.ffn_{m}_exps.weight")).is_ok_and(|t| iq::form(t.ty).is_some()))
+    }
     /// Bytes: of the n-gram table, of an expert and of all of them in RAM, the draft head's included if there is one, and of what always lies in VRAM.
     pub fn sizes(g: &Gguf, draft: bool) -> Result<(usize, usize, usize, usize), String> {
         let (four, nv, iq, _) = Self::formats(g)?;
@@ -551,7 +674,14 @@ impl Model {
         let apart = Self::apart(g, draft);
         let other: usize = g.tensors.values().filter(|t| !t.name.contains("_exps") && !t.name.ends_with("token_embd.weight")).map(|t| t.bytes_of(t.count())).sum();
         let ty = |b: usize, m: &str| g.tensor(&format!("blk.{b}.ffn_{m}_exps.weight")).map_or(u32::MAX, |t| t.ty);
-        let experts = if NEXT { (0..MOE + draft as usize).map(|b| EXPERTS * kq::used(Sort::Next.find(ty(b, "gate"), ty(b, "down")).unwrap_or(kq::NEXT)).next_multiple_of(4096)).sum() } else { (MOE + draft as usize) * EXPERTS * one };
+        let experts = if NEXT { if iq {
+            (0..MOE + draft as usize).map(|b| {
+                let (g, d) = (ty(b, "gate"), ty(b, "down"));
+                let up = iq::form(g).unwrap_or(iq::FOUR);
+                let down = match d { gguf::IQ4_NL => iq::DOWN_IQ4_NL, gguf::Q2_0 => iq::DOWN_Q2_0, _ => iq::DOWN_IQ4_NL };
+                EXPERTS * iq::slot_of(iq::kind(up, down) as usize).next_multiple_of(4096)
+            }).sum()
+        } else { (0..MOE + draft as usize).map(|b| EXPERTS * kq::used(Sort::Next.find(ty(b, "gate"), ty(b, "down")).unwrap_or(kq::NEXT)).next_multiple_of(4096)).sum() } } else { (MOE + draft as usize) * EXPERTS * one };
         Ok((t.bytes_of(t.count()), one, experts + apart, other + apart))
     }
     /// The n-gram table where it lies in the file.
@@ -571,7 +701,7 @@ impl Model {
         let (four, nv, iq, ple_kind) = Self::formats(g)?;
         let (table_t, sort) = (g.tensor("per_layer_token_embd.weight")?, Self::sort(g));
         let mixed = four && sort == Sort::Mixed;
-        let mut l = Loader { g, jobs: vec![], v: Vram::new(), s: Stream::new(), halves: 0, exact: true, four, sort, nv, iq, kinds: vec![] };
+        let mut l = Loader { g, jobs: vec![], v: Vram::new(), s: Stream::new(), halves: 0, exact: !(iq && NEXT), four, sort, nv, iq, kinds: vec![] };
         let mut blocks = vec![];
         for b in 0..BLOCKS {
             let n = |s: &str| format!("blk.{b}.{s}.weight");
@@ -618,7 +748,7 @@ impl Model {
         let block = if small { 18 } else { 34 };
         let t = g.tensor("token_embd.weight")?;
         let ty = if iq { gguf::BF16 } else if small { gguf::IQ4_NL } else { gguf::Q8_0 };
-        if t.ty != ty || t.dims != [H, VOCAB] { return Err(format!("token_embd.weight: expected type {ty}, {H} x {VOCAB}, found type {} {:?}", t.ty, t.dims)); }
+        if t.dims != [H, VOCAB] || !(t.ty == ty || (NEXT && iq && matches!(t.ty, gguf::IQ4_XS | gguf::Q4_K | gguf::Q5_K | gguf::Q6_K))) { return Err(format!("token_embd.weight: expected type {ty}, {H} x {VOCAB}, found type {} {:?}", t.ty, t.dims)); }
         for from in (0..VOCAB).step_by(4096) { l.jobs.push(Job::Table { name: "token_embd.weight", from, rows: 4096.min(VOCAB - from), to: 1 }); }
         if rows.is_none() { for from in (0..PLE_ROWS).step_by(65536) { l.jobs.push(Job::Table { name: "per_layer_token_embd.weight", from, rows: 65536.min(PLE_ROWS - from), to: 2 }); } }
         let t = std::time::Instant::now();
@@ -642,7 +772,7 @@ impl Model {
         fix(&mut head_mix.up);
         ple.table = grams_dev;
         let apart: usize = if mixed { kinds.iter().map(|&k| EXPERTS * kq::apart(k as usize)).sum() } else { 0 };
-        let classes = if NEXT { Sizes::of(&kinds.iter().map(|&k| kq::used(k as usize)).collect::<Vec<_>>()) } else { (vec![0; BLOCKS + 1], Sizes::one(slot(four, sort, nv, iq))) };
+        let classes = if NEXT { if iq { Sizes::of(&kinds.iter().map(|&k| iq::slot_of(k as usize)).collect::<Vec<_>>()) } else { Sizes::of(&kinds.iter().map(|&k| kq::used(k as usize)).collect::<Vec<_>>()) } } else { (vec![0; BLOCKS + 1], Sizes::one(slot(four, sort, nv, iq))) };
         let eps = match g.meta.get("qwen4exp.attention.layer_norm_rms_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-6 };
         Ok(Model { blocks, ple, head_mix, head, rot, store: Store::none(), classes, names: vec![], source: None, later, host: n + table + apart, four, s: l.s, sort, nv, iq, kinds, embed_dev, eps, ctx: (g.int("qwen4exp.context_length").unwrap_or(1 << 20) as usize).min(1 << 20), vram, draft, rows })
     }
@@ -741,9 +871,7 @@ impl Loader<'_> {
         if self.iq {
             let t = |t: &str| self.g.tensor(&format!("blk.{b}.ffn_{t}_exps.weight"));
             let (g, u, d) = (t("gate")?, t("up")?, t("down")?);
-            // gate and up are one matrix here
-            if form(g) != form(u) { return Err(format!("block {b}: the experts' gate and up are of types {} and {}, whose indices are read differently", g.ty, u.ty)); }
-            return Ok(iq::kind(form(g), form(d)));
+            return iq_kind(b, g, u, d);
         }
         let ty = |t: &str| self.g.tensor(&format!("blk.{b}.ffn_{t}_exps.weight")).map(|t| t.ty);
         let (g, u, d) = (ty("gate")?, ty("up")?, ty("down")?);
@@ -765,7 +893,9 @@ impl Loader<'_> {
             if self.iq {
                 // the draft head may be that of a file of another kind: `run` rounds its experts
                 let dims = if which < 2 { [H, M, EXPERTS] } else { [M, H, EXPERTS] };
-                if !(iq::form(x.ty).is_some() || b == BLOCKS && (x.ty == gguf::Q8_0 || is_k(x))) || x.dims != dims { return Err(format!("{name}: expected experts in i-quants {dims:?}, found type {} {:?}", x.ty, x.dims)); }
+                let draft = b == BLOCKS && x.ty == gguf::Q8_0;
+                let ok = if NEXT && which == 2 { matches!(x.ty, gguf::IQ4_NL | gguf::Q2_0) || draft } else if NEXT && which < 2 { iq::form(x.ty).is_some() || matches!(x.ty, gguf::IQ4_XS | gguf::Q2_0) || draft } else { iq::form(x.ty).is_some() || b == BLOCKS && (x.ty == gguf::Q8_0 || is_k(x)) };
+                if !ok || x.dims != dims { return Err(format!("{name}: expected experts in i-quants {dims:?}, found type {} {:?}", x.ty, x.dims)); }
             } else if self.nv {
                 // the draft head may be that of a file of another kind: `run` rounds its experts to NVFP4
                 let dims = if which < 2 { [H, M, EXPERTS] } else { [M, H, EXPERTS] };
@@ -780,7 +910,7 @@ impl Loader<'_> {
     /// The shared expert's gate and up, laid out like a routed expert's.
     fn pair(&mut self, gate: &str, up: &str) -> Result<Mat, String> {
         if self.four || self.nv || self.iq {
-            for name in [gate, up] { let t = self.g.tensor(name)?; if !self.eight(t) || t.dims != [H, M] { return Err(format!("{name}: expected Q8_0 {H} x {M}, found type {} {:?}", t.ty, t.dims)); } }
+            for name in [gate, up] { let t = self.g.tensor(name)?; if !self.q8able(t) || t.dims != [H, M] { return Err(format!("{name}: expected Q8_0 {H} x {M}, found type {} {:?}", t.ty, t.dims)); } }
             let w = self.v.get(2 * M * H / 32 * 34);
             let to = Mat { w, s: w + (2 * M * H) as Ptr, k: H, n: 2 * M, scale: 1.0, k6: false, kq: 0 };
             self.jobs.push(Job::Pair { gate: gate.into(), up: up.into(), to });
@@ -808,6 +938,40 @@ mod tests {
     }
 
     #[test]
+    fn draft_q8_experts_have_compact_iq4nl_kind() {
+        let t = |name: &str, ty, dims| Tensor { name: name.into(), ty, dims, file: 0, off: 0 };
+        let (g, u, d) = (t("g", gguf::Q8_0, vec![H, M, EXPERTS]), t("u", gguf::Q8_0, vec![H, M, EXPERTS]), t("d", gguf::Q8_0, vec![M, H, EXPERTS]));
+        let k = iq_kind(BLOCKS, &g, &u, &d).unwrap();
+        if NEXT {
+            assert_eq!(k, iq::kind(iq::FOUR, iq::DOWN_IQ4_NL));
+            assert_eq!((k % 3, k / 3), (iq::FOUR as u8, iq::DOWN_IQ4_NL as u8));
+            let d4 = t("d", gguf::IQ4_NL, vec![M, H, EXPERTS]);
+            assert_eq!(iq_kind(0, &g, &u, &d4).unwrap(), iq::kind(iq::FOUR, iq::DOWN_IQ4_NL));
+            let d2 = t("d", gguf::Q2_0, vec![M, H, EXPERTS]);
+            assert_eq!(iq_kind(0, &g, &u, &d2).unwrap(), iq::kind(iq::FOUR, iq::DOWN_Q2_0));
+        } else {
+            assert_eq!(k, iq::kind(iq::FOUR, iq::FOUR));
+        }
+    }
+
+    #[test]
+    fn iq4nl_blocks_hold_weights_nearly() {
+        assert_eq!(iq4nl(&[0.0; 32]), [0u8; 18]);
+        let mut w = [0f32; 32];
+        for (i, x) in w.iter_mut().enumerate() { *x = ((i as f32 * 7.3) % 11.0 - 5.0) * 0.003; }
+        let b = iq4nl(&w);
+        let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+        let (mut err, mut all) = (0f64, 0f64);
+        for i in 0..32 {
+            let code = if i < 16 { b[2 + i] & 15 } else { b[2 + i - 16] >> 4 } as usize;
+            let v = d * kq::STEPS[code] as f32;
+            err += ((v - w[i]) as f64).powi(2);
+            all += (w[i] as f64).powi(2);
+        }
+        assert!((err / all).sqrt() < 0.15, "IQ4_NL off by {}", (err / all).sqrt());
+    }
+
+    #[test]
     fn ple_table_bytes() {
         let t = |ty| gguf::Tensor { name: "per_layer_token_embd.weight".into(), ty, dims: vec![PLE_W, PLE_ROWS], file: 0, off: 0 };
         let row = |ty| t(ty).bytes_of(PLE_W);
@@ -818,3 +982,49 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod legacy_tests {
+    use super::*;
+    #[test]
+    fn legacy_expert_blocks_become_q8() {
+        use crate::gguf::{Tensor, IQ4_NL, Q2_0};
+        let mut b = [0u8; 18];
+        b[..2].copy_from_slice(&gguf::f32_to_f16(0.01).to_le_bytes());
+        for i in 0..16 { b[2 + i] = (i as u8 & 15) | (((15 - i as u8) & 15) << 4); }
+        let t = |ty| Tensor { name: "x".into(), ty, dims: vec![32, 1], file: 0, off: 0 };
+        let q = as_q8(&t(IQ4_NL), &b);
+        assert_eq!(q.len(), 34);
+        for i in 0..32 {
+            let n = if i < 16 { b[2 + i] & 15 } else { b[2 + i - 16] >> 4 } as usize;
+            assert_eq!(q[2 + i], kq::STEPS[n] as u8);
+        }
+        let mut b2 = [0u8; 18];
+        b2[..2].copy_from_slice(&gguf::f32_to_f16(0.02).to_le_bytes());
+        for i in 0..16 { b2[2 + i] = (i as u8 & 3) | ((((i + 1) as u8) & 3) << 2) | ((((i + 2) as u8) & 3) << 4) | ((((i + 3) as u8) & 3) << 6); }
+        let q2 = as_q8(&t(Q2_0), &b2);
+        assert_eq!(q2.len(), 68);
+        for half in 0..2 {
+            for i in 0..32 {
+                let j = half * 32 + i;
+                let v = ((b2[2 + j / 4] >> (j % 4 * 2)) & 3).wrapping_sub(1);
+                assert_eq!(q2[half * 34 + 2 + i], v);
+            }
+        }
+    }
+    #[test]
+    fn classes_for_iq_layer_sizes() {
+        let (small, large) = if NEXT {
+            let (s, l) = (iq::slot_of(iq::kind(iq::FOUR, iq::DOWN_Q2_0) as usize), iq::slot_of(iq::kind(iq::FOUR, iq::DOWN_IQ4_NL) as usize));
+            assert!(s < l && s % 4096 == 0);
+            (s, l)
+        } else { (iq::SLOT - 4096, iq::SLOT) };
+        let mut layers = vec![large; 8];
+        for i in 0..4 { layers[i] = small; }
+        let (class, sizes) = Sizes::of(&layers);
+        assert_eq!(sizes.classes(), 2);
+        assert_eq!(class.len(), layers.len());
+        for (i, &size) in layers.iter().enumerate() { assert!(sizes.of_class(class[i]) >= size); }
+        for p in 0..64 { assert_eq!(sizes.fit(sizes.at(p)), p); assert_eq!(sizes.class(sizes.fit(sizes.at(p))), sizes.class(p)); assert!(sizes.at(p) % 4096 == 0); }
+    }
+}

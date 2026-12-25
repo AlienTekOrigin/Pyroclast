@@ -183,6 +183,44 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                 for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
             }
 #endif
+        } else if constexpr (FMT == IQ4NL || FMT == Q20) { // compact GSQ-RCO down experts, row after row
+#pragma unroll
+            for (int q = l; q < NN * (KS / 32); q += NT) {
+                const int r = q / (KS / 32), off = (q % (KS / 32)) * 32, row = row0 + r;
+                f16x8 e[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) e[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
+                if (row < rows) {
+                    const int rt = row0 >> 8, t = (k0 + off) >> 6, sub = ((k0 + off) & 32) >> 5;
+                    if constexpr (FMT == IQ4NL) {
+                        const u8* b = w + (((rt * (K / 64) + t) * 256 + r) * 36 + sub * 18);
+                        const f16 sc = *(const f16*)b;
+#pragma unroll
+                        for (int i = 0; i < 4; ++i)
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) {
+                                const int idx = i * 8 + j;
+                                const u32 byte = b[2 + (idx & 15)];
+                                const u32 nib = idx < 16 ? (byte & 15) : (byte >> 4);
+                                e[i][j] = (f16)(legacy_nl(nib) * (f32)sc);
+                            }
+                    } else {
+                        const u8* b = w + (((rt * (K / 64) + t) * 256 + r) * 18);
+                        const f16 sc = *(const f16*)b;
+                        const int part = (k0 + off) & 63;
+#pragma unroll
+                        for (int i = 0; i < 4; ++i)
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) {
+                                const int idx = part + i * 8 + j;
+                                const u32 qv = (b[2 + (idx >> 2)] >> ((idx & 3) * 2)) & 3;
+                                e[i][j] = (f16)((f32)((i32)qv - 1) * (f32)sc);
+                            }
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
+            }
         } else if constexpr (FMT == BFW) {                 // bf16 weights, times 16: f16 then holds all but the tiniest exactly
 #pragma unroll
             for (int q = l; q < NN * (KS / 8); q += NT) {

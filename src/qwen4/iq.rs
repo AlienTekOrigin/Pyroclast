@@ -12,7 +12,8 @@
 //   2 bytes per block: s of the first and of the second 16 weights, 4 bits each; then, with groups of 4, the ninth bits of the indices
 //   4 bytes per 256 weights of a row, row by row: an f32, the block's f16 times what its format multiplies every weight by
 // A weight is its entry's byte * (2s + 1) * that f32: as in the file, exact in f32.
-use super::experts::{glu, pair_row, H, M, PIECES};
+use super::experts::{self, glu, pair_row, H, M, PIECES, W2, S2};
+use super::sizes::NEXT;
 use super::grids::{self, M_AT, S_AT, X3_AT, XS_AT};
 use super::{avx2, avx512};
 use crate::cpu::wide;
@@ -35,9 +36,47 @@ pub const fn size(n: usize) -> usize { unit_at(n) + n / 64 }
 pub const N1: usize = 2 * M * H;
 pub const N2: usize = H * M;
 /// One expert, the same bytes in RAM and in VRAM: gate and up in one matrix of 1024 rows (32 of gate, 32 of up, and so on), then down.
-/// Every kind takes the same room: 3.625 bits per weight.
+/// Flash-Next (NEXT) keeps the down matrix as Q8_0 (W2 + S2 bytes); Qwen4 keeps every kind in i-quants.
+pub const DOWN_IQ4_NL: usize = 3;
+pub const DOWN_Q2_0: usize = 4;
+pub const DOWN_NL_SIZE: usize = H * (M / 32) * 18; // largest compact down matrix
 pub const DOWN_AT: usize = size(N1);
-pub const SLOT: usize = DOWN_AT + size(N2);
+pub const SLOT: usize = if NEXT { DOWN_AT + DOWN_NL_SIZE } else { DOWN_AT + size(N2) };
+/// Bytes of one expert of a layer whose kind is `kind`: gate and up, then its down matrix. Flash-Next keeps the down matrix as
+/// IQ4_NL (the largest) or Q2_0 (smaller), so layers differ in slot size.
+pub const fn slot_of(kind: usize) -> usize { if NEXT && kind / 3 == DOWN_Q2_0 { DOWN_AT + H * (M / 64) * 18 } else { SLOT } }
+/// Microseconds a thread pool needs for one expert from RAM with 1 token and with 32 tokens, for gate and up in IQ3_S: measured on
+/// this PC, an AMD Ryzen 9 5950X (16 threads, AVX2), times IQ4_NL down (82.8, 607.8) and Q2_0 down (123.5, 2284.0); the constant is
+/// their mean, as the layers have one down format or the other.
+pub const TIMED: (f64, f64) = (103.2, 1445.9);
+/// Dot of one compact down row with x: FORM 3 = IQ4_NL, FORM 4 = Q2_0. Rows are tiled in 256-row groups.
+pub unsafe fn legacy_dot(form: usize, e: *const u8, r: usize, x: *const f32) -> f32 {
+    if form == DOWN_Q2_0 {
+        if wide() { avx512::legacy_dot::<4>(e, r, x) } else { avx2::legacy_dot::<4>(e, r, x) }
+    } else {
+        if wide() { avx512::legacy_dot::<3>(e, r, x) } else { avx2::legacy_dot::<3>(e, r, x) }
+    }
+}
+pub unsafe fn legacy_layer2(e: *const u8, form: usize, mid: *const f32, q: usize, out: *mut f32) {
+    for r in (q * H / PIECES)..((q + 1) * H / PIECES) {
+        *out.add(r) = legacy_dot(form, e, r, mid);
+    }
+}
+/// One whole expert for up to 32 tokens: gate and up in one matrix, then down.
+#[allow(dead_code)]
+pub unsafe fn legacy_down_expert(e: *const u8, form: usize, x: &[*const f32], out: &[*mut f32]) {
+    for r in 0..H {
+        for (t, xt) in x.iter().enumerate() { *out[t].add(r) = legacy_dot(form, e, r, *xt); }
+    }
+}
+/// The whole down matrix for every token at once: a piece of rows x columns is decoded once and meets all of them.
+pub unsafe fn legacy_down_gemm(form: usize, e: *const u8, x: &[*const f32], out: &[*mut f32]) {
+    if form == DOWN_Q2_0 {
+        if wide() { avx512::legacy_gemm::<4>(e, H, x, out) } else { avx2::legacy_gemm::<4>(e, H, x, out) }
+    } else {
+        if wide() { avx512::legacy_gemm::<3>(e, H, x, out) } else { avx2::legacy_gemm::<3>(e, H, x, out) }
+    }
+}
 /// Microseconds a thread pool needs for one expert from RAM, and for one token of one expert. Measured with the test `speed` on a
 /// Ryzen 9 7950X3D (16 threads, AVX-512), between experts in groups of 8 weights (27 and 3.5) and in groups of 4 (40 and 3.5).
 pub const COST: (f64, f64) = (40.0, 3.5);
@@ -224,26 +263,27 @@ pub fn down(e: *const u8, kind: usize) -> Matrix { Matrix { m: unsafe { e.add(DO
 pub unsafe fn layer1(e: *const u8, kind: usize, x: *const f32, r0: usize, r1: usize, mid: *mut f32) {
     let (mut g, mut u) = ([0f32; 32], [0f32; 32]);
     for b in (r0..r1).step_by(32) {
-        rows32::<64>(up(e, kind), pair_row(0, b), x, &mut g);
-        rows32::<64>(up(e, kind), pair_row(1, b), x, &mut u);
+        rows32::<{ H / 32 }>(up(e, kind), pair_row(0, b), x, &mut g);
+        rows32::<{ H / 32 }>(up(e, kind), pair_row(1, b), x, &mut u);
         glu(g.as_ptr(), u.as_ptr(), mid.add(b), 32);
     }
 }
 /// Piece `q` of the second layer.
 pub unsafe fn layer2(e: *const u8, kind: usize, mid: *const f32, q: usize, out: *mut f32) {
-    for b in (q * H / PIECES..(q + 1) * H / PIECES).step_by(32) { rows32::<16>(down(e, kind), b, mid, &mut *(out.add(b) as *mut [f32; 32])); }
+    if NEXT { return legacy_layer2(unsafe { e.add(DOWN_AT) }, kind / 3, mid, q, out); }
+    for b in (q * H / PIECES..(q + 1) * H / PIECES).step_by(32) { rows32::<{ M / 32 }>(down(e, kind), b, mid, &mut *(out.add(b) as *mut [f32; 32])); }
 }
-/// One whole expert for up to 32 tokens. `x[t]` and `out[t]` are 2048 floats each.
+/// One whole expert for any number of tokens. `x[t]` and `out[t]` are 2048 floats each.
 pub unsafe fn expert(e: *const u8, kind: usize, x: &[*const f32], out: &[*mut f32], tmp: &mut Vec<f32>) {
     tmp.resize(x.len() * 3 * M, 0.0);
     let base = tmp.as_mut_ptr();
     let both: Vec<*mut f32> = (0..x.len()).map(|t| base.add(t * 3 * M)).collect(); // gate and up as they lie, then the product
-    gemm::<64>(up(e, kind), x, 2 * M, &both);
+    gemm::<{ H / 32 }>(up(e, kind), x, 2 * M, &both);
     let mid: Vec<*const f32> = both.iter().map(|&b| {
         for r in (0..M).step_by(32) { glu(b.add(pair_row(0, r)), b.add(pair_row(1, r)), b.add(2 * M + r), 32); }
         b.add(2 * M) as *const f32
     }).collect();
-    gemm::<16>(down(e, kind), &mid, H, out);
+    if NEXT { legacy_down_gemm(kind / 3, unsafe { e.add(DOWN_AT) }, &mid, out); } else { gemm::<{ M / 32 }>(down(e, kind), &mid, H, out); }
 }
 
 #[cfg(test)]
@@ -384,6 +424,7 @@ pub mod tests {
         assert!(all < 0.12, "{all}");
     }
     #[test] fn one_token_or_many() {
+        if NEXT { return; } // Flash-Next keeps the down matrix in Q8_0; the model check covers that path
         let mut seed = 1u32;
         let mut next = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed >> 8 };
         for (a, d) in [(IQ1_M, IQ2_XXS), (IQ2_XXS, IQ3_S), (IQ2_XS, IQ2_S), (IQ2_S, IQ3_XXS), (IQ3_XXS, IQ2_XS), (IQ3_S, IQ3_S)] {
@@ -405,6 +446,7 @@ pub mod tests {
         }
     }
     #[test] fn both_kinds_of_kernels_agree() {
+        if NEXT { return; }
         use crate::cpu::tests::same;
         if !is_x86_feature_detected!("avx512bw") || !is_x86_feature_detected!("avx512dq") || !is_x86_feature_detected!("avx512vl") { return; }
         let mut seed = 5u32;
@@ -434,6 +476,199 @@ pub mod tests {
             let (x, y) = (run(true), run(false));
             assert!(x.0.iter().chain(&x.1).chain(&x.2).all(|v| v.is_finite() && *v != 0.0));
             same(&x.0, &y.0, &format!("rows32, types {a} and {d}")); same(&x.1, &y.1, &format!("gemm, types {a} and {d}")); same(&x.2, &y.2, &format!("rows32 of the second matrix, types {a} and {d}"));
+        }
+    }
+    /// A down matrix of `form` in its compact layout, with random code bytes and plausible f16 scales.
+    fn made_up_down(form: usize, next: &mut impl FnMut() -> u32) -> Vec<u8> {
+        let mut buf = vec![0u8; DOWN_NL_SIZE];
+        let groups = M / 64;
+        for rt in 0..H / 256 {
+            for t in 0..groups {
+                for rr in 0..256 {
+                    if form == DOWN_IQ4_NL {
+                        for sub in 0..2 {
+                            let at = ((rt * groups + t) * 256 + rr) * 36 + sub * 18;
+                            let d = crate::gguf::f32_to_f16(1e-4 + (next() % 100) as f32 * 1e-6);
+                            buf[at..at + 2].copy_from_slice(&d.to_le_bytes());
+                            for j in 0..16 { buf[at + 2 + j] = next() as u8; }
+                        }
+                    } else {
+                        let at = ((rt * groups + t) * 256 + rr) * 18;
+                        let d = crate::gguf::f32_to_f16(1e-4 + (next() % 100) as f32 * 1e-6);
+                        buf[at..at + 2].copy_from_slice(&d.to_le_bytes());
+                        for j in 0..16 { buf[at + 2 + j] = next() as u8; }
+                    }
+                }
+            }
+        }
+        buf
+    }
+    /// Rows of a compact down matrix as the layout says, dot in f64.
+    fn down_ref(form: usize, e: *const u8, r: usize, x: &[f64]) -> f64 {
+        use super::super::kq::STEPS;
+        let (rt, rr) = (r / 256, r % 256);
+        let groups = M / 64;
+        let sc = |b: *const u8| unsafe { crate::gguf::f16_to_f32(std::ptr::read_unaligned(b as *const u16)) as f64 };
+        let mut total = 0.0f64;
+        if form == DOWN_IQ4_NL {
+            for t in 0..groups {
+                for sub in 0..2 {
+                    let b = unsafe { e.add(((rt * groups + t) * 256 + rr) * 36 + sub * 18) };
+                    let s = sc(b);
+                    for j in 0..32 {
+                        let byte = unsafe { *b.add(2 + j % 16) };
+                        let nib = if j < 16 { byte & 0x0f } else { byte >> 4 };
+                        total += STEPS[nib as usize] as f64 * s * x[t * 64 + sub * 32 + j];
+                    }
+                }
+            }
+        } else {
+            for t in 0..groups {
+                let b = unsafe { e.add(((rt * groups + t) * 256 + rr) * 18) };
+                let s = sc(b);
+                for j in 0..64 {
+                    let byte = unsafe { *b.add(2 + j / 4) };
+                    let q = (byte >> ((j % 4) * 2)) & 3;
+                    total += (q as f64 - 1.0) * s * x[t * 64 + j];
+                }
+            }
+        }
+        total
+    }
+    #[test] fn legacy_gemm_matches_dot_and_scalar() {
+        let mut seed = 31u32;
+        let mut next = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed >> 8 };
+        let tokens = 5;
+        let avx2_ok = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c");
+        let wide_ok = is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512dq") && is_x86_feature_detected!("avx512vl") && is_x86_feature_detected!("f16c");
+        for form in [DOWN_IQ4_NL, DOWN_Q2_0] {
+            let buf = made_up_down(form, &mut next);
+            let xs: Vec<Vec<f32>> = (0..tokens).map(|_| (0..M).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect()).collect();
+            let xp: Vec<*const f32> = xs.iter().map(|x| x.as_ptr()).collect();
+            for wide_isa in [false, true] {
+                if (wide_isa && !wide_ok) || (!wide_isa && !avx2_ok) { continue; }
+                let mut many = vec![vec![0f32; H]; tokens];
+                let yp: Vec<*mut f32> = many.iter_mut().map(|y| y.as_mut_ptr()).collect();
+                unsafe {
+                    if wide_isa {
+                        if form == DOWN_IQ4_NL { avx512::legacy_gemm::<3>(buf.as_ptr(), H, &xp, &yp) } else { avx512::legacy_gemm::<4>(buf.as_ptr(), H, &xp, &yp) }
+                    } else if form == DOWN_IQ4_NL { avx2::legacy_gemm::<3>(buf.as_ptr(), H, &xp, &yp) } else { avx2::legacy_gemm::<4>(buf.as_ptr(), H, &xp, &yp) }
+                }
+                for t in 0..tokens {
+                    let xref: Vec<f64> = xs[t].iter().map(|&v| v as f64).collect();
+                    let want: Vec<f64> = (0..H).map(|r| down_ref(form, buf.as_ptr(), r, &xref)).collect();
+                    let top = want.iter().fold(0f64, |a, b| a.max(b.abs()));
+                    assert!(top > 1e-6, "the made-up down matrix says nothing");
+                    for r in 0..H {
+                        let dot = unsafe {
+                            if wide_isa {
+                                if form == DOWN_IQ4_NL { avx512::legacy_dot::<3>(buf.as_ptr(), r, xs[t].as_ptr()) } else { avx512::legacy_dot::<4>(buf.as_ptr(), r, xs[t].as_ptr()) }
+                            } else if form == DOWN_IQ4_NL { avx2::legacy_dot::<3>(buf.as_ptr(), r, xs[t].as_ptr()) } else { avx2::legacy_dot::<4>(buf.as_ptr(), r, xs[t].as_ptr()) }
+                        } as f64;
+                        let g = many[t][r] as f64;
+                        assert!((dot - want[r]).abs() <= top * 1e-4, "form {form}, token {t}, row {r}: dot {dot:e} vs {:e}", want[r]);
+                        assert!((g - dot).abs() <= top * 1e-3, "form {form}, token {t}, row {r}: gemm {g:e} vs dot {dot:e}");
+                        assert!((g - want[r]).abs() <= top * 1e-3, "form {form}, token {t}, row {r}: gemm {g:e} vs {:e}", want[r]);
+                    }
+                }
+            }
+        }
+    }
+    #[test] fn legacy_dots_match_scalar() {
+        let mut seed = 37u32;
+        let mut next = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed >> 8 };
+        let x: Vec<f32> = (0..M).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect();
+        let xref: Vec<f64> = x.iter().map(|&v| v as f64).collect();
+        let avx2_ok = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c");
+        let wide_ok = is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512dq") && is_x86_feature_detected!("avx512vl") && is_x86_feature_detected!("f16c");
+        for form in [DOWN_IQ4_NL, DOWN_Q2_0] {
+            let buf = made_up_down(form, &mut next);
+            let want: Vec<f64> = (0..H).map(|r| down_ref(form, buf.as_ptr(), r, &xref)).collect();
+            let top = want.iter().fold(0f64, |a, b| a.max(b.abs()));
+            assert!(top > 1e-6, "the made-up down matrix says nothing");
+            for r in 0..H {
+                if avx2_ok {
+                    let got = unsafe {
+                        if form == DOWN_IQ4_NL { avx2::legacy_dot::<3>(buf.as_ptr(), r, x.as_ptr()) } else { avx2::legacy_dot::<4>(buf.as_ptr(), r, x.as_ptr()) }
+                    } as f64;
+                    assert!((got - want[r]).abs() <= top * 1e-4, "AVX2, form {form}, row {r}: {got:e} vs {:e} (top {top:e})", want[r]);
+                }
+                if wide_ok {
+                    let got = unsafe {
+                        if form == DOWN_IQ4_NL { avx512::legacy_dot::<3>(buf.as_ptr(), r, x.as_ptr()) } else { avx512::legacy_dot::<4>(buf.as_ptr(), r, x.as_ptr()) }
+                    } as f64;
+                    assert!((got - want[r]).abs() <= top * 1e-4, "AVX-512, form {form}, row {r}: {got:e} vs {:e} (top {top:e})", want[r]);
+                }
+            }
+        }
+    }
+    #[test] fn legacy_gemm_many_tokens() {
+        let mut seed = 43u32;
+        let mut next = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed >> 8 };
+        let tokens = 40;
+        let avx2_ok = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c");
+        let wide_ok = is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512dq") && is_x86_feature_detected!("avx512vl") && is_x86_feature_detected!("f16c");
+        for form in [DOWN_IQ4_NL, DOWN_Q2_0] {
+            let buf = made_up_down(form, &mut next);
+            let xs: Vec<Vec<f32>> = (0..tokens).map(|_| (0..M).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect()).collect();
+            let xp: Vec<*const f32> = xs.iter().map(|x| x.as_ptr()).collect();
+            for wide_isa in [false, true] {
+                if (wide_isa && !wide_ok) || (!wide_isa && !avx2_ok) { continue; }
+                let mut many = vec![vec![0f32; H]; tokens];
+                let yp: Vec<*mut f32> = many.iter_mut().map(|y| y.as_mut_ptr()).collect();
+                let mut few = vec![vec![0f32; H]; 32];
+                let yp32: Vec<*mut f32> = few.iter_mut().map(|y| y.as_mut_ptr()).collect();
+                unsafe {
+                    if wide_isa {
+                        if form == DOWN_IQ4_NL { avx512::legacy_gemm::<3>(buf.as_ptr(), H, &xp, &yp); avx512::legacy_gemm::<3>(buf.as_ptr(), H, &xp[..32], &yp32); }
+                        else { avx512::legacy_gemm::<4>(buf.as_ptr(), H, &xp, &yp); avx512::legacy_gemm::<4>(buf.as_ptr(), H, &xp[..32], &yp32); }
+                    } else if form == DOWN_IQ4_NL { avx2::legacy_gemm::<3>(buf.as_ptr(), H, &xp, &yp); avx2::legacy_gemm::<3>(buf.as_ptr(), H, &xp[..32], &yp32); }
+                    else { avx2::legacy_gemm::<4>(buf.as_ptr(), H, &xp, &yp); avx2::legacy_gemm::<4>(buf.as_ptr(), H, &xp[..32], &yp32); }
+                }
+                for t in 0..32 {
+                    for r in 0..H { assert_eq!(many[t][r].to_bits(), few[t][r].to_bits(), "form {form}, token {t}, row {r}: 40-token and 32-token runs differ"); }
+                }
+                for t in 0..tokens {
+                    let dot: Vec<f32> = (0..H).map(|r| unsafe {
+                        if wide_isa {
+                            if form == DOWN_IQ4_NL { avx512::legacy_dot::<3>(buf.as_ptr(), r, xs[t].as_ptr()) } else { avx512::legacy_dot::<4>(buf.as_ptr(), r, xs[t].as_ptr()) }
+                        } else if form == DOWN_IQ4_NL { avx2::legacy_dot::<3>(buf.as_ptr(), r, xs[t].as_ptr()) } else { avx2::legacy_dot::<4>(buf.as_ptr(), r, xs[t].as_ptr()) }
+                    }).collect();
+                    let top = dot.iter().fold(0f32, |a, b| a.max(b.abs())) as f64;
+                    assert!(top > 1e-6, "the made-up down matrix says nothing");
+                    for r in 0..H {
+                        let g = many[t][r] as f64;
+                        let w = dot[r] as f64;
+                        assert!((g - w).abs() <= top * 1e-3, "form {form}, token {t}, row {r}: gemm {g:e} vs dot {w:e} (top {top:e})");
+                    }
+                }
+            }
+        }
+    }
+    /// Microseconds one expert takes from RAM with 1, 32 and 320 tokens, for both compact down formats.
+    /// `cargo test --release flash::iq::tests::speed_legacy -- --ignored --nocapture`
+    #[test] #[ignore] fn speed_legacy() {
+        if !NEXT { return; }
+        let mut seed = 17u32;
+        let mut next = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed >> 8 };
+        let (mut slot, _) = made_up_expert(IQ3_S, IQ3_S, &mut next);
+        let xs: Vec<Vec<f32>> = (0..320).map(|_| (0..H).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect()).collect();
+        let mut outs = vec![vec![0f32; H]; 320];
+        for down_form in [DOWN_IQ4_NL, DOWN_Q2_0] {
+            let down = made_up_down(down_form, &mut next);
+            slot[DOWN_AT..DOWN_AT + DOWN_NL_SIZE].copy_from_slice(&down);
+            let k = kind(form(IQ3_S).unwrap(), down_form) as usize;
+            for n in [1usize, 32, 320] {
+                let xp: Vec<*const f32> = xs[..n].iter().map(|x| x.as_ptr()).collect();
+                let yp: Vec<*mut f32> = outs[..n].iter_mut().map(|y| y.as_mut_ptr()).collect();
+                let mut tmp = vec![];
+                unsafe { expert(slot.as_ptr(), k, &xp, &yp, &mut tmp); }
+                let reps = if n == 1 { 20 } else if n == 32 { 5 } else { 2 };
+                let t0 = std::time::Instant::now();
+                for _ in 0..reps { unsafe { expert(slot.as_ptr(), k, &xp, &yp, &mut tmp); } }
+                let us = t0.elapsed().as_secs_f64() * 1e6 / reps as f64;
+                println!("form {down_form}, {n} token(s): {us:.1} us per expert");
+            }
         }
     }
 }

@@ -1,7 +1,7 @@
 // The experts' maths with AVX-512. avx2.rs does the same sums in the same order: change both together.
-use super::experts::{place, TILE};
+use super::experts::{place, M, TILE};
 use super::iq;
-use super::kq::{Matrix, Scales, NL};
+use super::kq::{Matrix, Scales, NL, STEPS};
 use super::nv::UE;
 use crate::gguf::{IQ4_XS, Q5_1, Q5_K, Q6_K, Q8_0};
 use std::arch::x86_64::*;
@@ -300,17 +300,21 @@ pub unsafe fn i_rows32<const KB: usize>(m: iq::Matrix, q: usize, x: *const f32, 
     }
     for r in 0..32 { out[r] = _mm512_reduce_add_ps(a[r]); }
 }
-/// Y[t][r] = W[r] . X[t] for up to 32 tokens: a piece of 16 rows x 64 columns is decoded once into L1 and meets all of them.
+/// Y[t][r] = W[r] . X[t] for any number of tokens: a piece of 16 rows x 64 columns is decoded once into L1 and meets all of them.
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 pub unsafe fn i_gemm<const KB: usize>(m: iq::Matrix, x: &[*const f32], rows: usize, y: &[*mut f32]) {
+    assert!(y.len() == x.len());
     #[repr(align(64))]
     struct Piece([f32; 16 * 64]);
     let mut piece = Piece([0.0; 16 * 64]);
     let pp = piece.0.as_mut_ptr();
     let g = iq::tables();
+    let blocks = x.len().div_ceil(32);
+    let zero_row: [__m512; 16] = [_mm512_setzero_ps(); 16];
+    let mut acc: Vec<[__m512; 16]> = vec![zero_row; blocks * 32];
     for q in (0..rows).step_by(16) {
-        let mut a = [[_mm512_setzero_ps(); 16]; 32];
+        acc.fill(zero_row);
         for c in (0..KB).step_by(2) {
             let at = place(q, c, KB);
             if c + 2 < KB { i_ahead(m, at, 16); }
@@ -319,18 +323,173 @@ pub unsafe fn i_gemm<const KB: usize>(m: iq::Matrix, x: &[*const f32], rows: usi
                 _mm512_store_ps(pp.add(b * 32), lo);
                 _mm512_store_ps(pp.add(b * 32 + 16), hi);
             }
-            for (t, xt) in x.iter().enumerate() {
-                let xp = xt.add(c * 32);
-                let v = [_mm512_loadu_ps(xp), _mm512_loadu_ps(xp.add(16)), _mm512_loadu_ps(xp.add(32)), _mm512_loadu_ps(xp.add(48))];
-                let at = a.get_unchecked_mut(t);
-                for r in 0..16 {
-                    let rp = pp.add(r * 64);
-                    let d = _mm512_fmadd_ps(_mm512_load_ps(rp.add(16)), v[1], _mm512_mul_ps(_mm512_load_ps(rp), v[0]));
-                    let e = _mm512_fmadd_ps(_mm512_load_ps(rp.add(48)), v[3], _mm512_mul_ps(_mm512_load_ps(rp.add(32)), v[2]));
-                    at[r] = _mm512_add_ps(at[r], _mm512_add_ps(d, e));
+            for blk in 0..blocks {
+                let start = blk * 32;
+                let end = (start + 32).min(x.len());
+                for (i, xt) in x[start..end].iter().enumerate() {
+                    let xp = xt.add(c * 32);
+                    let v = [_mm512_loadu_ps(xp), _mm512_loadu_ps(xp.add(16)), _mm512_loadu_ps(xp.add(32)), _mm512_loadu_ps(xp.add(48))];
+                    let at = &mut acc[start + i];
+                    for r in 0..16 {
+                        let rp = pp.add(r * 64);
+                        let d = _mm512_fmadd_ps(_mm512_load_ps(rp.add(16)), v[1], _mm512_mul_ps(_mm512_load_ps(rp), v[0]));
+                        let e = _mm512_fmadd_ps(_mm512_load_ps(rp.add(48)), v[3], _mm512_mul_ps(_mm512_load_ps(rp.add(32)), v[2]));
+                        at[r] = _mm512_add_ps(at[r], _mm512_add_ps(d, e));
+                    }
                 }
             }
         }
-        for (t, yt) in y.iter().enumerate() { for r in 0..16 { *yt.add(q + r) = _mm512_reduce_add_ps(a[t][r]); } }
+        for blk in 0..blocks {
+            let start = blk * 32;
+            let end = (start + 32).min(x.len());
+            for (i, yt) in y[start..end].iter().enumerate() { for r in 0..16 { *yt.add(q + r) = _mm512_reduce_add_ps(acc[start + i][r]); } }
+        }
     }
 }
+
+
+// ---------------------------------------------------------------- compact down formats of Flash-Next GSQ-RCO
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+unsafe fn hsum16(v: __m512) -> f32 { _mm512_reduce_add_ps(v) }
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,f16c")]
+pub unsafe fn legacy_dot<const FORM: usize>(e: *const u8, r: usize, x: *const f32) -> f32 {
+    let rt = r / 256; let rr = r % 256;
+    if FORM == 3 {
+        let steps = _mm_loadu_si128(STEPS.as_ptr() as *const __m128i);
+        let mask = _mm_set1_epi8(0x0f);
+        let mut acc = _mm512_setzero_ps();
+        for t in 0..M / 64 {
+            for sub in 0..2 {
+                let b = e.add(((rt * (M / 64) + t) * 256 + rr) * 36 + sub * 18);
+                let sc = crate::gguf::f16_to_f32(std::ptr::read_unaligned(b as *const u16));
+                let code = _mm_loadu_si128(b.add(2) as *const __m128i);
+                let lo = _mm_shuffle_epi8(steps, _mm_and_si128(code, mask));
+                let hi = _mm_shuffle_epi8(steps, _mm_and_si128(_mm_srli_epi16(code, 4), mask));
+                let xp = x.add(t * 64 + sub * 32);
+                let p0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo));
+                let p1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi));
+                let mut d = _mm512_mul_ps(p0, _mm512_loadu_ps(xp));
+                d = _mm512_fmadd_ps(p1, _mm512_loadu_ps(xp.add(16)), d);
+                acc = _mm512_fmadd_ps(d, _mm512_set1_ps(sc), acc);
+            }
+        }
+        hsum16(acc)
+    } else {
+        let mut acc = _mm512_setzero_ps();
+        for t in 0..M / 64 {
+            let b = e.add(((rt * (M / 64) + t) * 256 + rr) * 18);
+            let sc = crate::gguf::f16_to_f32(std::ptr::read_unaligned(b as *const u16));
+            let xp = x.add(t * 64);
+            let w = q2_block(b.add(2));
+            let mut d = _mm512_mul_ps(w[0], _mm512_loadu_ps(xp));
+            d = _mm512_fmadd_ps(w[1], _mm512_loadu_ps(xp.add(16)), d);
+            d = _mm512_fmadd_ps(w[2], _mm512_loadu_ps(xp.add(32)), d);
+            d = _mm512_fmadd_ps(w[3], _mm512_loadu_ps(xp.add(48)), d);
+            acc = _mm512_fmadd_ps(d, _mm512_set1_ps(sc), acc);
+        }
+        hsum16(acc)
+    }
+}
+/// A Q2_0 block of 64 weights: (code - 1) in column order, as four vectors of f32.
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+unsafe fn q2_block(code: *const u8) -> [__m512; 4] {
+    let v = _mm512_cvtepu8_epi32(_mm_loadu_si128(code as *const __m128i));
+    let mask = _mm512_set1_epi32(3);
+    let s0 = _mm512_and_si512(v, mask);
+    let t = _mm512_srli_epi32::<2>(v);
+    let s1 = _mm512_and_si512(t, mask);
+    let t = _mm512_srli_epi32::<2>(t);
+    let s2 = _mm512_and_si512(t, mask);
+    let s3 = _mm512_srli_epi32::<2>(t);
+    let u01lo = _mm512_unpacklo_epi32(s0, s1);
+    let u23lo = _mm512_unpacklo_epi32(s2, s3);
+    let u01hi = _mm512_unpackhi_epi32(s0, s1);
+    let u23hi = _mm512_unpackhi_epi32(s2, s3);
+    let p0 = _mm512_unpacklo_epi64(u01lo, u23lo);
+    let p1 = _mm512_unpackhi_epi64(u01lo, u23lo);
+    let p2 = _mm512_unpacklo_epi64(u01hi, u23hi);
+    let p3 = _mm512_unpackhi_epi64(u01hi, u23hi);
+    // p0 holds weights 0..3, 16..19, 32..35, 48..51; gather the four vectors in column order
+    let a = _mm512_setr_epi32(0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23);
+    let b = _mm512_setr_epi32(8, 9, 10, 11, 24, 25, 26, 27, 12, 13, 14, 15, 28, 29, 30, 31);
+    let x01 = _mm512_permutex2var_epi32(p0, a, p1);
+    let x23 = _mm512_permutex2var_epi32(p2, a, p3);
+    let x01h = _mm512_permutex2var_epi32(p0, b, p1);
+    let x23h = _mm512_permutex2var_epi32(p2, b, p3);
+    let lo = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23);
+    let hi = _mm512_setr_epi32(8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31);
+    let w0 = _mm512_permutex2var_epi32(x01, lo, x23);
+    let w1 = _mm512_permutex2var_epi32(x01, hi, x23);
+    let w2 = _mm512_permutex2var_epi32(x01h, lo, x23h);
+    let w3 = _mm512_permutex2var_epi32(x01h, hi, x23h);
+    let one = _mm512_set1_epi32(1);
+    let f = |v: __m512i| _mm512_cvtepi32_ps(_mm512_sub_epi32(v, one));
+    [f(w0), f(w1), f(w2), f(w3)]
+}
+/// Y[t][r] = down row r . x[t] for every row r and token t: a piece of 16 rows x 64 columns is decoded once into L1 and meets all of them.
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+pub unsafe fn legacy_gemm<const FORM: usize>(e: *const u8, rows: usize, x: &[*const f32], y: &[*mut f32]) {
+    assert!(y.len() == x.len());
+    #[repr(align(64))]
+    struct Piece([f32; 16 * 64]);
+    let mut piece = Piece([0.0; 16 * 64]);
+    let pp = piece.0.as_mut_ptr();
+    let steps = _mm_loadu_si128(STEPS.as_ptr() as *const __m128i);
+    let mask = _mm_set1_epi8(0x0f);
+    let blocks = x.len().div_ceil(32);
+    let zero_row: [__m512; 16] = [_mm512_setzero_ps(); 16];
+    let mut acc: Vec<[__m512; 16]> = vec![zero_row; blocks * 32];
+    for q in (0..rows).step_by(16) {
+        acc.fill(zero_row);
+        let (rt, rr0) = (q / 256, q % 256);
+        for t in 0..M / 64 {
+            for i in 0..16 {
+                let rr = rr0 + i;
+                let rp = pp.add(i * 64);
+                if FORM == 3 {
+                    let base = e.add(((rt * (M / 64) + t) * 256 + rr) * 36);
+                    for sub in 0..2 {
+                        let b = base.add(sub * 18);
+                        let sc = crate::gguf::f16_to_f32(std::ptr::read_unaligned(b as *const u16));
+                        let code = _mm_loadu_si128(b.add(2) as *const __m128i);
+                        let lo = _mm_shuffle_epi8(steps, _mm_and_si128(code, mask));
+                        let hi = _mm_shuffle_epi8(steps, _mm_and_si128(_mm_srli_epi16::<4>(code), mask));
+                        let f = _mm512_set1_ps(sc);
+                        let dst = rp.add(sub * 32);
+                        _mm512_store_ps(dst, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo)), f));
+                        _mm512_store_ps(dst.add(16), _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi)), f));
+                    }
+                } else {
+                    let b = e.add(((rt * (M / 64) + t) * 256 + rr) * 18);
+                    let sc = crate::gguf::f16_to_f32(std::ptr::read_unaligned(b as *const u16));
+                    let f = _mm512_set1_ps(sc);
+                    let w = q2_block(b.add(2));
+                    for k in 0..4 { _mm512_store_ps(rp.add(k * 16), _mm512_mul_ps(w[k], f)); }
+                }
+            }
+            for blk in 0..blocks {
+                let start = blk * 32;
+                let end = (start + 32).min(x.len());
+                for (i, xt) in x[start..end].iter().enumerate() {
+                    let xp = xt.add(t * 64);
+                    let v = [_mm512_loadu_ps(xp), _mm512_loadu_ps(xp.add(16)), _mm512_loadu_ps(xp.add(32)), _mm512_loadu_ps(xp.add(48))];
+                    let at = &mut acc[start + i];
+                    for r in 0..16 {
+                        let rp = pp.add(r * 64);
+                        let d = _mm512_fmadd_ps(_mm512_load_ps(rp.add(16)), v[1], _mm512_mul_ps(_mm512_load_ps(rp), v[0]));
+                        let e = _mm512_fmadd_ps(_mm512_load_ps(rp.add(48)), v[3], _mm512_mul_ps(_mm512_load_ps(rp.add(32)), v[2]));
+                        at[r] = _mm512_add_ps(at[r], _mm512_add_ps(d, e));
+                    }
+                }
+            }
+        }
+        for blk in 0..blocks {
+            let start = blk * 32;
+            let end = (start + 32).min(x.len());
+            for (i, yt) in y[start..end].iter().enumerate() { for r in 0..16 { *yt.add(q + r) = _mm512_reduce_add_ps(acc[start + i][r]); } }
+        }
+    }
+}
+

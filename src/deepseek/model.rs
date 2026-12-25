@@ -437,6 +437,8 @@ impl Model {
     /// The share of words for which a layer chooses each expert, counted in answers about many things in several languages.
     pub fn usual() -> Option<Vec<f32>> { Some(USAGE[..BLOCKS * EXPERTS].iter().map(share).collect()) }
     pub fn timed(&self) -> Option<(f64, f64)> { None }
+    /// Tokens that one `maths::expert` call may carry.
+    pub fn expert_chunk(&self) -> usize { 32 }
     pub fn weights(&self, id: usize) -> E { E { p: self.expert(id), kind: self.blocks[id / EXPERTS].kind } }
     pub fn expert(&self, id: usize) -> *const u8 { self.store.at(id) }
 }

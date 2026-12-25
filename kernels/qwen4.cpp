@@ -53,7 +53,13 @@ DEV int pair_row(int up, int r) { return (r >> 5) * 64 + up * 32 + (r & 31); }
 // gate and up, kind / 3 for down. The shared experts are 8 bits, their scales right behind the weights.
 DEV constexpr u32 iq_size(u32 n) { return n / 4 + n / 8 + n / 16 + n / 64; }
 #define IQ_DOWN iq_size(X1)
+#ifdef NEXT
+#define IQ_DOWN_BYTES (H * (XM / 32) * 18)
+// With classes, the GPU's table gives a slot's page and the sizes differ by layer. Sizes::of rounds every slot to pages.
+#define SLOT_BYTES 4096u
+#else
 #define SLOT_BYTES (iq_size(X1) + iq_size(X2))
+#endif
 static constexpr int SHARED = Q8;
 DEV const u8* shared_scales(const u8* w, i64 rows, i64 k) { return w + rows * k; }
 #elif defined(K4)
@@ -312,6 +318,81 @@ template <int FORM, int K, int NW, i64 N, class Fin> DEV void tileq(const u8* w,
         return v;
     });
 }
+#ifdef NEXT
+// Compact down matrices of GSQ-RCO Flash-Next files: row-major blocks of 32 (IQ4_NL, 18 bytes) or
+// 64 (Q2_0, 18 bytes) weights, instead of the Q8 tiles above.
+template <int FORM, int K, int NW, class Fin> DEV void tileg(const u8* w, const f32* x, int r0, Fin fin) {
+    constexpr int STEPS = K / 64 / NW;
+    LDS f32 part[NW][64];
+    const int l = tid(), wave = l >> 5, sub = l & 1, row = (l & 31) >> 1;
+    f32 acc[4] = {0, 0, 0, 0};
+#pragma unroll 1
+    for (int st = wave * STEPS; st < (wave + 1) * STEPS; ++st) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int rr = r0 + row + r * 16;
+            f32 d = 0;
+            const int rt = r0 >> 8, rr_in = (r0 & 255) + row + r * 16;
+            if constexpr (FORM == 3) {
+                const u8* b = w + (((rt * (K / 64) + st) * 256 + rr_in) * 36 + sub * 18);
+                const f32 sc = (f32)*(const f16*)b;
+                const f32* xp = x + st * 64 + sub * 32;
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const u32 byte = b[2 + j];
+                    d += legacy_nl(byte & 15) * xp[j];
+                    d += legacy_nl(byte >> 4) * xp[16 + j];
+                }
+                acc[r] += d * sc;
+            } else {
+                const u8* b = w + (((rt * (K / 64) + st) * 256 + rr_in) * 18);
+                const f32 sc = (f32)*(const f16*)b;
+                const f32* xp = x + st * 64 + sub * 32;
+#pragma unroll
+                for (int i = 0; i < 32; ++i) {
+                    const int j = sub * 32 + i;
+                    d += (f32)(((b[2 + j / 4] >> (j % 4 * 2)) & 3) - 1) * xp[i];
+                }
+                acc[r] += d * sc;
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 4; ++r) { const f32 v = lane_sum<2>(acc[r]); if (sub == 0) part[wave][r * 16 + row] = v; }
+    barrier();
+    fin([&](int r) {
+        f32 v = 0;
+#pragma unroll
+        for (int i = 0; i < NW; ++i) v += part[i][r];
+        return v;
+    });
+}
+template <class X> DEV f32 legacy_row_dot(const u8* row, const X* xp, int K, int form) {
+    f32 total = 0;
+    if (form == 3) {
+        for (int c = 0; c < K / 32; ++c) {
+            const u8* b = row + c * 18;
+            const f32 sc = (f32)*(const f16*)b;
+            f32 d = 0;
+            for (int j = 0; j < 16; ++j) {
+                const u32 byte = b[2 + j];
+                d += legacy_nl(byte & 15) * (f32)xp[c * 32 + j];
+                d += legacy_nl(byte >> 4) * (f32)xp[c * 32 + 16 + j];
+            }
+            total += d * sc;
+        }
+    } else {
+        for (int c = 0; c < K / 64; ++c) {
+            const u8* b = row + c * 18;
+            const f32 sc = (f32)*(const f16*)b;
+            f32 d = 0;
+            for (int j = 0; j < 64; ++j) d += (f32)(((b[2 + j / 4] >> (j % 4 * 2)) & 3) - 1) * (f32)xp[c * 64 + j];
+            total += d * sc;
+        }
+    }
+    return total;
+}
+#endif
 #endif
 
 #define PER_T(M) M(1) M(2) M(3) M(4) M(5) M(6)
@@ -1489,11 +1570,17 @@ template <int T, class Args> DEV void ffn2(const Args& a) {
 #ifdef IQ
     WEIGHTS(p, + IQ_DOWN);
     const auto out = [&](auto sum) { if (l < 64) a.part[(i64)e * H + q * 64 + l] = sum(l); };
+#ifdef NEXT
+    if (a.kind / 3 == 3) tileg<3, XM, XM / 128>(p, a.ey + e * XM, q * 64, out);
+    else if (a.kind / 3 == 4) tileg<4, XM, XM / 128>(p, a.ey + e * XM, q * 64, out);
+    else tilev<XM, XM / 128>(p, p + X2, a.ey + e * XM, q * 64, out);
+#else
     switch (a.kind / 3) {
         case 0: tileq<0, XM, XM / 128, X2>(p, a.ey + e * XM, q * 64, out); break;
         case 1: tileq<1, XM, XM / 128, X2>(p, a.ey + e * XM, q * 64, out); break;
         default: tileq<2, XM, XM / 128, X2>(p, a.ey + e * XM, q * 64, out);
     }
+#endif
 #elif defined(NV4)
     WEIGHTS(nv, );
     const f32 fd = ((const f32*)(nv + NV_FACTORS))[2];
@@ -1738,11 +1825,17 @@ KERNEL WG(256) void p_expert2(ExpertArgs a) {
     Acc<4, 4> c;
     const auto x = [&](int t) { return a.inter + (i64)(g.off + t) * XM; };
 #ifdef IQ
+#ifdef NEXT
+    if (a.kind / 3 == 3) gemm<IQ4NL, 2, 4, 4, 4, 64>(m, g.expert + IQ_DOWN, 0, XM, r0, H, g.cnt, x, c);
+    else if (a.kind / 3 == 4) gemm<Q20, 2, 4, 4, 4, 64>(m, g.expert + IQ_DOWN, 0, XM, r0, H, g.cnt, x, c);
+    else gemm<Q8T, 2, 4, 4, 4, 64>(m, g.expert + IQ_DOWN, g.expert + IQ_DOWN + X2, XM, r0, H, g.cnt, x, c);
+#else
     switch (a.kind / 3) {
         case 0: gemm<IQ8T, 2, 4, 4, 4, 64>(m, g.expert + IQ_DOWN, 0, XM, r0, H, g.cnt, x, c); break;
         case 1: gemm<IQ4T, 2, 4, 4, 4, 64>(m, g.expert + IQ_DOWN, 0, XM, r0, H, g.cnt, x, c); break;
         default: gemm<IQ4XT, 2, 4, 4, 4, 64>(m, g.expert + IQ_DOWN, 0, XM, r0, H, g.cnt, x, c);
     }
+#endif
     gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * H + r0 + r] = v; });
 #elif defined(NV4)
     gemm<NV4T, 2, 4, 4, 4, 64>(m, g.expert + NV_DOWN, 0, XM, r0, H, g.cnt, x, c);

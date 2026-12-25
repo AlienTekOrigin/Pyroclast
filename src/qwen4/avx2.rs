@@ -1,8 +1,8 @@
 // The experts' maths with AVX2, for processors without AVX-512. It does the same sums in the same order as avx512.rs, eight numbers
 // at a time instead of sixteen, so the results are the same to the last bit: change both together.
-use super::experts::{place, TILE};
+use super::experts::{place, M, TILE};
 use super::iq;
-use super::kq::{Matrix, Scales, NL};
+use super::kq::{Matrix, Scales, NL, STEPS};
 use super::nv::UE;
 use crate::cpu::sum16;
 use crate::gguf::{IQ4_XS, Q5_1, Q5_K, Q6_K, Q8_0};
@@ -303,14 +303,18 @@ pub unsafe fn i_rows32<const KB: usize>(m: iq::Matrix, q: usize, x: *const f32, 
     }
     for r in 0..32 { out[r] = sum16(a[r]); }
 }
-/// Y[t][r] = W[r] . X[t] for up to 32 tokens: a piece of NR rows x 64 columns is decoded once into L1 and meets all of them.
+/// Y[t][r] = W[r] . X[t] for any number of tokens: a piece of NR rows x 64 columns is decoded once into L1 and meets all of them.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn i_gemm<const KB: usize>(m: iq::Matrix, x: &[*const f32], rows: usize, y: &[*mut f32]) {
+    assert!(y.len() == x.len());
     let mut piece = Piece([0.0; NR * 64]);
     let g = iq::tables();
+    let blocks = x.len().div_ceil(32);
+    let zero_row: [[__m256; 2]; NR] = [[_mm256_setzero_ps(); 2]; NR];
+    let mut acc: Vec<[[__m256; 2]; NR]> = vec![zero_row; blocks * 32];
     for q in (0..rows).step_by(NR) {
-        let mut a: Sums = [[[_mm256_setzero_ps(); 2]; NR]; 32];
+        acc.fill(zero_row);
         for c in (0..KB).step_by(2) {
             let at = place(q, c, KB);
             if c + 2 < KB { i_ahead(m, at, NR); }
@@ -319,8 +323,163 @@ pub unsafe fn i_gemm<const KB: usize>(m: iq::Matrix, x: &[*const f32], rows: usi
                 let v = i_block(m, g, at + b, m.unit(q + b / 2, c, KB));
                 for i in 0..4 { _mm256_store_ps(pp.add(b * 32 + i * 8), v[i]); }
             }
-            meet(&piece, x, c * 32, &mut a);
+            for (blk, chunk) in acc.chunks_mut(32).enumerate() {
+                let start = blk * 32;
+                let end = (start + 32).min(x.len());
+                meet(&piece, &x[start..end], c * 32, &mut *(chunk.as_mut_ptr() as *mut Sums));
+            }
         }
-        for (t, yt) in y.iter().enumerate() { for r in 0..NR { *yt.add(q + r) = sum16(a[t][r]); } }
+        for blk in 0..blocks {
+            let start = blk * 32;
+            let end = (start + 32).min(x.len());
+            for (i, yt) in y[start..end].iter().enumerate() { for r in 0..NR { *yt.add(q + r) = sum16(acc[start + i][r]); } }
+        }
     }
 }
+
+
+// ---------------------------------------------------------------- compact down formats of Flash-Next GSQ-RCO
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn hsum8(v: __m256) -> f32 {
+    let s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    let s = _mm_hadd_ps(s, s);
+    _mm_cvtss_f32(_mm_hadd_ps(s, s))
+}
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn legacy_dot<const FORM: usize>(e: *const u8, r: usize, x: *const f32) -> f32 {
+    let rt = r / 256; let rr = r % 256;
+    if FORM == 3 {
+        let steps = _mm_loadu_si128(STEPS.as_ptr() as *const __m128i);
+        let mask = _mm_set1_epi8(0x0f);
+        let mut acc = _mm256_setzero_ps();
+        for t in 0..M / 64 {
+            for sub in 0..2 {
+                let b = e.add(((rt * (M / 64) + t) * 256 + rr) * 36 + sub * 18);
+                let sc = crate::gguf::f16_to_f32(std::ptr::read_unaligned(b as *const u16));
+                let code = _mm_loadu_si128(b.add(2) as *const __m128i);
+                let lo = _mm_shuffle_epi8(steps, _mm_and_si128(code, mask));
+                let hi = _mm_shuffle_epi8(steps, _mm_and_si128(_mm_srli_epi16(code, 4), mask));
+                let xp = x.add(t * 64 + sub * 32);
+                let p0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo));
+                let p1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(lo)));
+                let p2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi));
+                let p3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(hi)));
+                let mut d = _mm256_mul_ps(p0, _mm256_loadu_ps(xp));
+                d = _mm256_fmadd_ps(p1, _mm256_loadu_ps(xp.add(8)), d);
+                d = _mm256_fmadd_ps(p2, _mm256_loadu_ps(xp.add(16)), d);
+                d = _mm256_fmadd_ps(p3, _mm256_loadu_ps(xp.add(24)), d);
+                acc = _mm256_fmadd_ps(d, _mm256_set1_ps(sc), acc);
+            }
+        }
+        hsum8(acc)
+    } else {
+        let mut acc = _mm256_setzero_ps();
+        for t in 0..M / 64 {
+            let b = e.add(((rt * (M / 64) + t) * 256 + rr) * 18);
+            let sc = crate::gguf::f16_to_f32(std::ptr::read_unaligned(b as *const u16));
+            let xp = x.add(t * 64);
+            let mut d = _mm256_setzero_ps();
+            for half in 0..2 {
+                let w = q2_half(b.add(2 + half * 8));
+                let xh = xp.add(half * 32);
+                let mut p = _mm256_mul_ps(w[0], _mm256_loadu_ps(xh));
+                p = _mm256_fmadd_ps(w[1], _mm256_loadu_ps(xh.add(8)), p);
+                p = _mm256_fmadd_ps(w[2], _mm256_loadu_ps(xh.add(16)), p);
+                p = _mm256_fmadd_ps(w[3], _mm256_loadu_ps(xh.add(24)), p);
+                d = _mm256_add_ps(d, p);
+            }
+            acc = _mm256_fmadd_ps(d, _mm256_set1_ps(sc), acc);
+        }
+        hsum8(acc)
+    }
+}
+/// 32 weights of a Q2_0 block (8 bytes): (code - 1) in column order, as four vectors of f32.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn q2_half(code: *const u8) -> [__m256; 4] {
+    let v = _mm256_cvtepu8_epi32(_mm_loadl_epi64(code as *const __m128i));
+    let mask = _mm256_set1_epi32(3);
+    let s0 = _mm256_and_si256(v, mask);
+    let t = _mm256_srli_epi32::<2>(v);
+    let s1 = _mm256_and_si256(t, mask);
+    let t = _mm256_srli_epi32::<2>(t);
+    let s2 = _mm256_and_si256(t, mask);
+    let s3 = _mm256_srli_epi32::<2>(t);
+    // the four codes of every byte, gathered as weights 0..3, 16..19, ...
+    let u01lo = _mm256_unpacklo_epi32(s0, s1);
+    let u23lo = _mm256_unpacklo_epi32(s2, s3);
+    let u01hi = _mm256_unpackhi_epi32(s0, s1);
+    let u23hi = _mm256_unpackhi_epi32(s2, s3);
+    let p0 = _mm256_unpacklo_epi64(u01lo, u23lo);
+    let p1 = _mm256_unpackhi_epi64(u01lo, u23lo);
+    let p2 = _mm256_unpacklo_epi64(u01hi, u23hi);
+    let p3 = _mm256_unpackhi_epi64(u01hi, u23hi);
+    // 8 weights each, in column order
+    let w0 = _mm256_permute2x128_si256::<0x20>(p0, p1);
+    let w1 = _mm256_permute2x128_si256::<0x20>(p2, p3);
+    let w2 = _mm256_permute2x128_si256::<0x31>(p0, p1);
+    let w3 = _mm256_permute2x128_si256::<0x31>(p2, p3);
+    let one = _mm256_set1_epi32(1);
+    let f = |v: __m256i| _mm256_cvtepi32_ps(_mm256_sub_epi32(v, one));
+    [f(w0), f(w1), f(w2), f(w3)]
+}
+/// Y[t][r] = down row r . x[t] for every row r and token t: a piece of NR rows x 64 columns is decoded once into L1 and meets all of them.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn legacy_gemm<const FORM: usize>(e: *const u8, rows: usize, x: &[*const f32], y: &[*mut f32]) {
+    assert!(y.len() == x.len());
+    let mut piece = Piece([0.0; NR * 64]);
+    let pp = piece.0.as_mut_ptr();
+    let steps = _mm_loadu_si128(STEPS.as_ptr() as *const __m128i);
+    let mask = _mm_set1_epi8(0x0f);
+    let blocks = x.len().div_ceil(32);
+    let zero_row: [[__m256; 2]; NR] = [[_mm256_setzero_ps(); 2]; NR];
+    let mut acc: Vec<[[__m256; 2]; NR]> = vec![zero_row; blocks * 32];
+    for q in (0..rows).step_by(NR) {
+        acc.fill(zero_row);
+        let (rt, rr0) = (q / 256, q % 256);
+        for t in 0..M / 64 {
+            for i in 0..NR {
+                let rr = rr0 + i;
+                let rp = pp.add(i * 64);
+                if FORM == 3 {
+                    let base = e.add(((rt * (M / 64) + t) * 256 + rr) * 36);
+                    for sub in 0..2 {
+                        let b = base.add(sub * 18);
+                        let sc = crate::gguf::f16_to_f32(std::ptr::read_unaligned(b as *const u16));
+                        let code = _mm_loadu_si128(b.add(2) as *const __m128i);
+                        let lo = _mm_shuffle_epi8(steps, _mm_and_si128(code, mask));
+                        let hi = _mm_shuffle_epi8(steps, _mm_and_si128(_mm_srli_epi16::<4>(code), mask));
+                        let f = _mm256_set1_ps(sc);
+                        let dst = rp.add(sub * 32);
+                        _mm256_store_ps(dst, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)), f));
+                        _mm256_store_ps(dst.add(8), _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(lo))), f));
+                        _mm256_store_ps(dst.add(16), _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)), f));
+                        _mm256_store_ps(dst.add(24), _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(hi))), f));
+                    }
+                } else {
+                    let b = e.add(((rt * (M / 64) + t) * 256 + rr) * 18);
+                    let sc = crate::gguf::f16_to_f32(std::ptr::read_unaligned(b as *const u16));
+                    let f = _mm256_set1_ps(sc);
+                    for half in 0..2 {
+                        let w = q2_half(b.add(2 + half * 8));
+                        let dst = rp.add(half * 32);
+                        for k in 0..4 { _mm256_store_ps(dst.add(k * 8), _mm256_mul_ps(w[k], f)); }
+                    }
+                }
+            }
+            for (blk, chunk) in acc.chunks_mut(32).enumerate() {
+                let start = blk * 32;
+                let end = (start + 32).min(x.len());
+                meet(&piece, &x[start..end], t * 64, &mut *(chunk.as_mut_ptr() as *mut Sums));
+            }
+        }
+        for blk in 0..blocks {
+            let start = blk * 32;
+            let end = (start + 32).min(x.len());
+            for (i, yt) in y[start..end].iter().enumerate() { for r in 0..NR { *yt.add(q + r) = sum16(acc[start + i][r]); } }
+        }
+    }
+}
+

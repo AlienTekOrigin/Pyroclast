@@ -92,7 +92,7 @@ switches it off.
 
 On Linux the window is a terminal of 108 x 39 characters with true colour. Without a desktop, for example over SSH, run `python3 tools/monitor.py` in a second terminal. The Linux version has not been tried with a real graphics card yet.
 
-If you start Pyroclast yourself (`pyroclast.exe`, `run.sh`), `python tools/monitor.py` opens it. The last speeds and the share of experts on the card are missing then: they come from the logs that the script writes.
+If you start Pyroclast yourself (`pyroclast.exe`, `run.sh`), `python tools/monitor.py` opens it; it finds the server on any port and address. The last speeds and the share of experts on the card are missing then: they come from the logs that the script writes.
 
 ### Settings
 
@@ -102,7 +102,7 @@ Press **S** in the live display to change how a model starts: longest chat, grap
 what it does. **Enter** saves them for this model and restarts it, which takes 10 to 30 seconds; if it does not start, the settings before come back. They also count when opencode starts the model.
 **R** sets everything back to automatic.
 
-They are kept in `settings.json` beside `pyroclast.ps1` and `pyroclast.sh`, which pass them on as the options below; options given to `pyroclast.sh` win over them. Pyroclast must have been started by one of these scripts. Options that open Pyroclast to a network
+They are kept in `settings.json` beside `pyroclast.ps1` and `pyroclast.sh`, which pass them on as the options below; options given to `pyroclast.sh` win over them, and the settings page shows them as set on the command line. Pyroclast must have been started by one of these scripts. Options that open Pyroclast to a network
 are left out on purpose: they are only for the command line.
 
 ## Start options

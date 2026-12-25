@@ -17,6 +17,7 @@ LOGS = os.path.join(HERE, "..", "logs")
 PORT = 8083
 URL = f"http://127.0.0.1:{PORT}"
 W, H = 108, 39
+PLAIN_H = H  # with several agents (--slots) the window grows by a panel for them
 GIB = 2 ** 30
 MOVER = "Windows" if WIN else "the driver"  # who moves graphics memory to RAM when the card is full
 
@@ -79,12 +80,20 @@ class State:
         s.state = "loading"; s.active = 0; s.began = 0.0; s.first = 0; s.marks = deque(maxlen=40); s.total = 0; s.m = {}
         s.at = {}; s.requests = 0; s.read = s.write = s.hit = s.step = None; s.read_speed = s.peak = s.wh = 0.0; s.weights = 0.0
         s.dedicated = s.shared = s.shared_low = None; s.dedicated_top = 0
+        s.slots = 1; s.queued = 0; s.agents = []; s.pace = {}
 
     def speed(s):
         """Tokens per second over the last 1.5 seconds."""
         k = list(s.marks)
         if len(k) < 2: return 0.0
         a = next((x for x in k[:-1] if k[-1][0] - x[0] <= 1.6), k[-2]); dt = k[-1][0] - a[0]
+        return max(0.0, (k[-1][1] - a[1]) / dt) if dt > 0 else 0.0
+
+    def agent_speed(s, i):
+        """Tokens per second of one agent over the last 1.5 seconds."""
+        k = s.pace.get(i) or []
+        if len(k) < 2: return 0.0
+        a = next((x for x in list(k)[:-1] if k[-1][0] - x[0] <= 1.6), k[-2]); dt = k[-1][0] - a[0]
         return max(0.0, (k[-1][1] - a[1]) / dt) if dt > 0 else 0.0
 
 
@@ -128,6 +137,12 @@ def watch_engine():
                 S.ready = h.get("status") == "ok"
             if S.ready:
                 s = json.loads(get("/stats")); S.active, S.total = s["active"], s["tokens_total"]
+                S.slots, S.queued, agents = s.get("slots", 1), s.get("queued", 0), s.get("agents", [])
+                for a in agents:
+                    k = S.pace.setdefault(a["slot"], deque(maxlen=40))
+                    if a["state"] != "writing" or k and k[-1][1] > a["written"]: k.clear()
+                    if a["state"] == "writing": k.append((s["now"], a["written"]))
+                S.agents = agents
                 new = "writing" if s["decoding"] else "reading" if s["active"] else "idle"
                 if new != S.state:
                     if new != "idle" and not (new == "reading" and S.state == "writing" and S.active > 1): S.began = time.time()
@@ -407,6 +422,34 @@ def chart(hist, w, h):
     return out
 
 
+# one colour per agent, all from the same fire
+AGENTS = [FLAME, (255, 214, 90), (240, 110, 60), (255, 190, 140), (214, 142, 40), (255, 122, 92), (236, 200, 160), (196, 88, 44)]
+
+
+def agent_rows(): return 0 if S.slots < 2 else S.slots if S.slots <= 8 else -(-S.slots // 2)
+
+
+def agents_panel(s, t):
+    """A lane for every slot: what its agent is doing, how fast it gets its words, and how long its chat is."""
+    lanes, n = [], agent_rows(); wide = S.slots <= 8; w = W - 4 if wide else W // 2 - 3
+    speeds = {a["slot"]: s.ease(f"agent{a['slot']}", S.agent_speed(a["slot"]), .4) for a in S.agents}; top = max([40.0] + list(speeds.values()))
+    for i in range(S.slots):
+        a = next((a for a in S.agents if a["slot"] == i), dict(state="idle", prompt=0, read=0, written=0)); st = a["state"]; col = AGENTS[i % len(AGENTS)]; size = 34 if wide else 12
+        if st == "writing":
+            dot, what, b, right = c(mix(col, NAME, .3 + .3 * math.sin(t * 5 + i)), "●"), c(col, "writing", True), bar(speeds[i] / top, size, col), c(NAME, f"{speeds[i]:>4.0f} tok/s", True)
+            more = f"{count(a['written'])} tokens written, chat of {count(a['prompt'] + a['written'])}"
+        elif st == "reading":
+            part = a["read"] / max(1, a["prompt"]); dot, what, b, right = c(EMBER, "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(t * 10 + i) % 10]), c(EMBER, "reading", True), bar(part, size, EMBER), c(NAME, f"{part:>9.0%} ", True)
+            more = f"{count(a['read'])} of {count(a['prompt'])} tokens of its prompt"
+        elif st == "waiting": dot, what, b, right, more = c(WARN, "◌"), c(WARN, "paused "), bar(0, size, col), " " * 10, "its chat waits in RAM until there is room on the card"
+        else: dot, what, b, right, more = c(LINE, "○"), c(DIM, "free   "), bar(0, size, col), " " * 10, f"last answer {count(a['written'])} tokens" if a["written"] else "no agent yet"
+        lanes.append(fit(dot + c(TEXT if st != "idle" else DIM, f" Agent {i + 1:<2} ") + what + "  " + b + " " + right + ("   " + c(DIM, more) if wide else ""), w))
+    if not wide: lanes = [fit(a, w) + "  " + b for a, b in zip(lanes[:n], lanes[n:] + [""])]
+    busy = sum(a["state"] != "idle" for a in S.agents); total = S.speed() if S.state == "writing" else 0
+    head = c(NAME, f"{busy} of {S.slots}", True) + c(DIM, " at work") + (c(DIM, " · ") + c(NAME, f"{s.ease('all', total):.0f} tok/s", True) + c(DIM, " in all") if total else "") + (c(DIM, " · ") + c(WARN, f"{S.queued} in line", True) if S.queued else "")
+    return panel("Agents", lanes, W, right=head)
+
+
 class Screen:
     def __init__(s): s.shown = {}; s.hist = deque(maxlen=98); s.sampled = 0; s.lines = []
 
@@ -424,12 +467,12 @@ class Screen:
         colour = {"writing": FLAME, "reading": EMBER, "idle": TITLE, "loading": WARN}.get(st, DIM); pulse = mix(colour, NAME, .3 + .3 * math.sin(t * 5)) if live else colour
         said = {"writing": "WRITING", "reading": "READING THE PROMPT", "idle": "READY", "loading": "STARTING", "stopped": "STOPPED"}[st]
         num, unit = "-", ""
-        if st == "writing": num, unit = f"{s.ease('w', speed):.0f}", "tokens per second, right now"
+        if st == "writing": num, unit = f"{s.ease('w', speed):.0f}", "tokens per second, right now" + (", all agents" if S.slots > 1 else "")
         elif st == "reading" and S.read_speed: num, unit = f"{S.read_speed:,.0f}", "tokens per second, last long prompt"
         elif st == "idle" and S.write: num, unit = f"{S.write[1]:.0f}", "tokens per second, last answer"
         if st != "writing": s.shown.pop("w", None)
         extra = {"writing": f"{S.total - S.first:,} tokens in {span(now - S.began)}", "reading": f"for {now - S.began:.1f} s", "loading": f"{S.stage}, {span(now - S.seen)}",
-                 "idle": f"running for {span(now - S.seen)}, {S.requests:,} answer{'s' * (S.requests != 1)}"}.get(st, "") + (f", {S.active - 1} more waiting" if S.active > 1 else "")
+                 "idle": f"running for {span(now - S.seen)}, {S.requests:,} answer{'s' * (S.requests != 1)}"}.get(st, "") + (f", {S.active - 1} more waiting" if S.active > 1 and S.slots < 2 else "")
         low = S.model.lower(); name = "NemoChonk Nano 95B" if "nemochonk" in low else "Qwen4 35B-A3B Unbound" if "qwen4-35b-a3b-unbound" in low else "Qwen4 35B-A3B" if "qwen4-35b" in low else "Muse Glimmer 1.5 30B" if "muse" in low else "Qwen3.8-Flash-Next" if "flash-next" in low else "DeepSeek V4.1 Flash" if "deepseek" in low else S.model
         quant = "8-bit" if "q8" in low else "4-bit" if "q4" in low or "fp4" in low else ""
         about = " · ".join(x for x in (quant, f"{S.ctx // 1024}K tokens of chat" if S.ctx else "", "reads pictures" if S.pictures else "") if x)
@@ -439,6 +482,8 @@ class Screen:
         side = [c(pulse, f"{spin} {said}", True) + "  " + c(DIM, unit), c(TEXT, extra), c(TITLE, name, True) + "  " + c(DIM, about), c(DIM, "last read   ") + lastr,
                 c(DIM, "last write  ") + lastw]
         out += [" " + fit(a, 40) + " " + b for a, b in zip(big(num, colour if live else TITLE) if num != "-" else glow(t), side)] + [""]
+        # ---- the agents
+        if S.slots > 1: out += agents_panel(s, t)
         # ---- speed of the last minute
         out += panel("Writing speed, last minute", chart(s.hist, W - 10, 4), W, right=c(EMBER, "░") + c(DIM, " reading a prompt"))
         # ---- what holds it back
@@ -750,12 +795,23 @@ def main():
     with Terminal() as t: watch(t)
 
 
+def resize(terminal, screen):
+    """As many lines as the picture needs now."""
+    global H
+    want = PLAIN_H + (agent_rows() + 2 if S.slots > 1 else 0)
+    if want == H: return
+    H = want; screen.lines = []
+    if terminal: terminal.send(f"\x1b[8;{H};{W}t\x1b[2J")
+    else: sys.stdout.buffer.write(b"\x1b[?1049l"); sys.stdout.buffer.flush(); set_up_window(); place_window(0)  # Windows resizes only the ordinary screen
+
+
 def watch(terminal=None):
     for f in (watch_server, watch_engine, watch_logs, watch_pc): threading.Thread(target=f, daemon=True).start()
     s, page, shown, t0, bad = Screen(), Settings(), False, time.time(), 0
     while True:
         a = time.time()
         try:
+            if S.pid: resize(terminal, s)
             picture = page.frame(a - t0) if shown else s.frame(a - t0)
             if not terminal or terminal.fits(s): s.paint(picture)
             bad = 0

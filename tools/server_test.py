@@ -31,6 +31,83 @@ u = lambda t: {"role": "user", "content": t}
 T = [{"type": "function", "function": {"name": "get_weather", "description": "Current weather of a city", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}},
      {"type": "function", "function": {"name": "write_file", "description": "Writes a text file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}}]
 
+WORDS = ["amber", "birch", "cobalt", "dune", "ember", "fjord", "garnet", "hazel"]
+def slots_test():
+    """Only with --slots: several chats at once."""
+    n = get("/props")["total_slots"]
+    if n < 2: return
+    def crowd(jobs):
+        """Runs them all at the same time; each gets (its result, when its first words came, when it was through)."""
+        res = [None] * len(jobs)
+        def run(i):
+            r = urllib.request.Request(B + "/v1/chat/completions", json.dumps({"temperature": 0, **jobs[i], "stream": True, "stream_options": {"include_usage": True}}).encode(), {"Content-Type": "application/json"})
+            o = {"text": "", "calls": [], "first": None, "timings": None, "usage": None}
+            for l in urllib.request.urlopen(r, timeout=300):
+                if not l.startswith(b"data: {"): continue
+                c = json.loads(l[6:]); o["timings"] = c.get("timings") or o["timings"]; o["usage"] = c.get("usage") or o["usage"]
+                for x in c["choices"]:
+                    d = x["delta"]
+                    if d.get("content") or d.get("reasoning_content") or d.get("tool_calls"): o["first"] = o["first"] or time.time()
+                    o["text"] += d.get("content") or ""; o["calls"] += d.get("tool_calls") or []
+            o["end"] = time.time(); res[i] = o
+        ts = [threading.Thread(target=run, args=(i,)) for i in range(len(jobs))]
+        [t.start() for t in ts]; [t.join() for t in ts]
+        return res
+    quiet = {"reasoning_effort": "none"}
+    count = lambda i, k=120: {"messages": [u(f"Count from {i * 1000 + 1} to {i * 1000 + k}, separated by single spaces, nothing else.")], "max_tokens": 1500, **quiet}
+    right = lambda o, i, k=120: o["text"].split() == [str(i * 1000 + j) for j in range(1, k + 1)]
+    r = crowd([count(i) for i in range(1, n + 1)])
+    both = min(o["end"] for o in r) - max(o["first"] for o in r)
+    check(f"{n} answers at the same time, none mixed up", all(right(o, i + 1) for i, o in enumerate(r)) and both > 0.5, f"all of them wrote together for {both:.1f} s")
+    # one more than there are slots: it waits, and the numbers say so
+    seen = []; stop = threading.Event()
+    def watch():
+        while not stop.is_set(): seen.append(get("/stats")); time.sleep(0.05)
+    w = threading.Thread(target=watch); w.start(); r = crowd([count(i) for i in range(1, n + 2)]); stop.set(); w.join()
+    full = [x for x in seen if x["queued"] == 1 and sum(a["state"] != "idle" for a in x["agents"]) == n]
+    check("one more than there are slots waits its turn", all(right(o, i + 1) for i, o in enumerate(r)) and full and max(x["decoding"] for x in seen) <= n and len(seen[0]["agents"]) == n, f"{len(full)} of {len(seen)} looks saw it in the queue")
+    # tools and schemas beside plain text
+    towns = ["Oslo", "Lima", "Rome", "Cairo"]
+    jobs = [{"messages": [u(f"What is the weather in {t}? Use the tool.")], "tools": T} for t in towns[:max(1, n - 1)]] + [count(7)]
+    r = crowd(jobs)
+    check("tool calls beside other answers", [json.loads(o["calls"][0]["function"]["arguments"]).get("city") if o["calls"] else None for o in r[:-1]] == towns[:max(1, n - 1)] and right(r[-1], 7) and not r[-1]["calls"])
+    # a short question while a long prompt is read, and answers go on meanwhile
+    long = "".join(f"Line {i}: value {i * 7919 % 10007}.\n" for i in range(4000))
+    res = {}
+    a = threading.Thread(target=lambda: res.__setitem__("long", crowd([{"messages": [u("Notes.\nThe password is violet-harbour-52.\n" + long + "What is the password? Only the password.")], **quiet}])[0])); a.start(); time.sleep(0.6)
+    o = crowd([count(3, 20)])[0]; a.join()
+    check("a short question does not wait for a long prompt", right(o, 3, 20) and "violet-harbour-52" in res["long"]["text"], f"done {res['long']['end'] - o['end']:.1f} s before the long one, {res['long']['usage']['prompt_tokens']} tokens")
+    # one client leaves, the others do not notice; every slot once
+    ok = []
+    for gone in range(n):
+        res = {}
+        ts = [threading.Thread(target=lambda i=i: res.__setitem__(i, crowd([count(i + 1, 60)])[0])) for i in range(n) if i != gone]
+        k = http.client.HTTPConnection("127.0.0.1", 8083)
+        for i in range(n):
+            if i == gone: k.request("POST", "/v1/chat/completions", json.dumps({"messages": [u("Write a very long novel.")], "stream": True}), {"Content-Type": "application/json"})
+            else: ts[i - (i > gone)].start()
+            time.sleep(0.12)
+        time.sleep(0.3); k.sock.shutdown(socket.SHUT_RDWR); k.close(); [t.join() for t in ts]
+        t = time.time()
+        while get("/stats")["active"] and time.time() - t < 20: time.sleep(0.05)
+        ok.append(all(right(res[i], i + 1, 60) for i in res) and time.time() - t < 2)
+    check("a client that leaves disturbs no other, whichever slot it had", all(ok), str(ok))
+    # chats with the same long beginning: read once, though they come together
+    shared = {"role": "system", "content": "Rules of the house:\n" + "".join(f"Rule {i}: never say {i * 57 % 9973}.\n" for i in range(900)) + "".join(f"The password for guest {i} is {w}-{i * 7}.\n" for i, w in enumerate(WORDS))}
+    r = crowd([{"messages": [shared, u(f"I am guest {i % 8}. What is my password? Only the password.")], **quiet} for i in range(n)])
+    new = sorted(o["usage"]["prompt_tokens"] - o["usage"]["prompt_tokens_details"]["cached_tokens"] for o in r)
+    check("agents with the same instructions read them once", all(f"{WORDS[i % 8]}-{i % 8 * 7}" in o["text"] for i, o in enumerate(r)) and new[-1] > 5000 and (n < 3 or new[-2] < 3000), f"newly read: {new}")
+    # more chats than slots, in turns
+    doc2 = lambda k: f"Notes of group {k}. Their password is {WORDS[k % 8]}-{k}, their town is {WORDS[(k + 3) % 8]}ville.\n" + "".join(f"Item {i}: code {k}{i * 7919 % 10007}.\n" for i in range(500))
+    q = [{"messages": [u(doc2(k) + "What is their password? Only the password.")], **quiet} for k in range(1, 2 * n + 1)]
+    r = crowd(q)
+    r2 = crowd([{**x, "messages": x["messages"] + [{"role": "assistant", "content": o["text"]}, u("And their town? Only its name.")]} for x, o in zip(q, r)])
+    reused = sum(o["usage"]["prompt_tokens_details"]["cached_tokens"] > 0.9 * o["usage"]["prompt_tokens"] for o in r2)
+    check(f"{2 * n} long chats in turns, each knows its own document", all(f"{WORDS[k % 8]}-{k}" in o["text"] for k, o in enumerate(r, 1)) and all(f"{WORDS[(k + 3) % 8]}ville" in o["text"] for k, o in enumerate(r2, 1)), f"{reused} of {2 * n} went on without reading again")
+    st = get("/stats"); check("all slots free again", st["active"] == st["queued"] == st["decoding"] == 0 and all(a["state"] == "idle" for a in st["agents"]))
+if "--only-slots" in sys.argv:
+    slots_test(); print(f"{'ALL CHECKS PASSED' if not bad else f'{bad} CHECKS FAILED'}"); sys.exit(bad > 0)
+
 # what the plugin and the launchers look at
 h, h2 = get("/health"), get("/health", 8082)
 arch = h2["arch"]  # the test runs against every model
@@ -225,11 +302,12 @@ check("same text after a switch as without one", (a2["text"], a2["think"]) == (a
 want = f"1{650 * 7919 % 10007}"
 check("the restored chat knows its own document", want in a2["text"] + a2["think"], f"code {want}")
 
-# several at once: they wait for each other
+# several at once: with one slot they wait for each other
 res = {}
 ts = [threading.Thread(target=lambda i=i: res.__setitem__(i, post({"messages": [u(f"Repeat exactly: token-{i}-{i * 37}")], "temperature": 0, "reasoning_effort": "none"})[1]["choices"][0]["message"]["content"])) for i in range(4)]
 [t.start() for t in ts]; [t.join() for t in ts]
 check("four requests at once, answers not mixed up", all(f"token-{i}-{i * 37}" in res[i] for i in range(4)))
 check("idle again", get("/stats")["active"] == 0 and get("/stats")["decoding"] == 0)
+slots_test()
 print(f"{'ALL CHECKS PASSED' if not bad else f'{bad} CHECKS FAILED'}")
 sys.exit(bad > 0)

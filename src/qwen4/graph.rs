@@ -113,6 +113,8 @@ const RING: usize = VT + 1; // recurrent states: one before and one after every 
 const FEW_STATES: usize = 5; // on cards under ROOMY: four tokens per pass, for 130 MB more of experts and context
 const ROOMY: usize = 22 << 30;
 const ONE_STATE: bool = false;
+const TOGETHER: bool = false; // one pass serves one chat: several take turns
+const SHOWN: usize = WIDE * 4; // bytes per token of what the draft head sees of the model
 const GDNS: usize = BLOCKS - ATTN;
 const PREP: usize = 4096 + 2 * HV; // floats per token from p_gdn_prep; kernels know this number too
 const BLOCK: usize = (98304 + HV * 3200) * 2; // bytes per 16 tokens from p_gdn_blocks; kernels know this number too
@@ -1660,6 +1662,11 @@ struct Scratch {
     join: Ptr, dst: Ptr, dkv: Ptr, // draft head: input, its own four streams, keys and values
 }
 
+/// What each chat has of its own besides its state: the draft head's keys and values, and the list of its tokens for the n-grams.
+#[derive(Default)]
+struct Own { dkv: Ptr, past: Ptr }
+impl Own { fn new(v: &mut Vram) -> Own { Own { dkv: v.get((KV_POS + SEEN) * 1024), past: v.get((1 << 20) * 4 + 4096) } } }
+
 impl Scratch {
     /// The buffers whose size is always the same.
     fn fixed(v: &mut Vram) -> Scratch {
@@ -1872,10 +1879,16 @@ impl Engine {
         }
     }
 
+    fn swap_own(&mut self, o: &mut Own) {
+        std::mem::swap(&mut self.small.dkv, &mut o.dkv);
+        std::mem::swap(&mut self.small.past, &mut o.past);
+        (self.sc.dkv, self.sc.past) = (self.small.dkv, self.small.past);
+    }
+    fn past(&self, o: &Own) -> Ptr { o.past }
     /// Where a pass leaves what the draft head wants to see of the model: the four streams after the last block.
     fn for_draft(&self) -> Ptr { self.sc.st }
     /// The 40 blocks for `n` tokens; their final hidden states land in sc.xa.
-    fn graph(&self, ids: Ptr, pos: usize, n: usize) {
+    fn graph(&self, ids: Ptr, pos: usize, n: usize, _: Option<&Rows>) {
         let m = self.m.clone();
         let (k, kt, s, sc) = (self.k, self.kt, self.main, &self.sc);
         let (step, eps, i, tn) = (self.step, m.eps, n - 1, n as u32);

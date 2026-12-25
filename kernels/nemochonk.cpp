@@ -359,84 +359,29 @@ struct GdpArgs {
     const f32* x; const f32* conv; const f32* a_neg; const f32* dt_bias; const f32* norm; f32* out;
     u8* st[RING]; u64 c_off, s_off; i32 ring, T; f32 eps;
 };
-DEV void gdp(const GdpArgs& a) {
-    LDS f32 c[704];                                        // q 128 | k 3 x 128 | v 3 x 64
-    LDS f32 o[DV];
-    const int h = gid(), l = tid(), wave = l >> 5, lane = l & 31;
-    int chan[3]; f32 s0[3], s1[3], s2[3], w[3][4];
-    const f32* conv_in = (const f32*)(a.st[a.ring] + a.c_off);
-#pragma unroll
-    for (int j = 0; j < 3; ++j) {
-        const int i = l + j * 256;
-        if (i >= 704) break;
-        int ch;
-        if (i < 128) ch = GQ + h * DK + i;
-        else if (i < 512) ch = GK + (((i - 128) >> 7) * HEADS + h) * DK + ((i - 128) & 127);
-        else ch = GV + (((i - 512) >> 6) * HEADS + h) * DV + ((i - 512) & 63);
-        chan[j] = ch;
-        const f32* p = conv_in + ch * 3;
-        s0[j] = p[0]; s1[j] = p[1]; s2[j] = p[2];
-#pragma unroll
-        for (int q = 0; q < 4; ++q) w[j][q] = a.conv[ch * 4 + q];
-    }
-    const i64 base = ((i64)h * DV + wave * 8) * DK + lane * 4;
-    f32x4 s[8];
-    const f32* ssm_in = (const f32*)(a.st[a.ring] + a.s_off);
-#pragma unroll
-    for (int r = 0; r < 8; ++r) s[r] = *(const f32x4*)(ssm_in + base + r * DK);
-#pragma unroll 1
-    for (int t = 0; t < a.T; ++t) {
-        const f32* xt = a.x + (i64)t * GDIM;
-        u8* next = a.st[(a.ring + 1 + t) % RING];
-        f32* conv_out = (f32*)(next + a.c_off);
-        f32* ssm_out = (f32*)(next + a.s_off);
-#pragma unroll
-        for (int j = 0; j < 3; ++j) {
-            const int i = l + j * 256;
-            if (i >= 704) break;
-            const f32 x = xt[chan[j]];
-            c[i] = silu(s0[j] * w[j][0] + s1[j] * w[j][1] + s2[j] * w[j][2] + x * w[j][3]);
-            s0[j] = s1[j]; s1[j] = s2[j]; s2[j] = x;
-            f32* d = conv_out + chan[j] * 3;
-            d[0] = s0[j]; d[1] = s1[j]; d[2] = x;
-        }
-        barrier();
-        const f32 decay = __ocml_exp_f32(a.a_neg[h] * softplus(xt[GALPHA + h] + a.dt_bias[h]));
-#pragma unroll
-        for (int r = 0; r < 8; ++r) s[r] *= decay;
-#pragma unroll
-        for (int u = 0; u < HH; ++u) {
-            const f32* kp = c + 128 + u * 128 + lane * 4;
-            f32x4 k = {kp[0], kp[1], kp[2], kp[3]};
-            k *= rsqrt(lane_sum<32>(k.x * k.x + k.y * k.y + k.z * k.z + k.w * k.w) + 1e-6f);
-            const f32 beta = sigmoid(xt[GBETA + u * HEADS + h]);
-#pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                const f32 mem = lane_sum<32>(s[r].x * k.x + s[r].y * k.y + s[r].z * k.z + s[r].w * k.w);
-                s[r] += k * ((c[512 + u * 64 + wave * 8 + r] - mem) * beta);
-            }
-        }
-        const f32* qp = c + lane * 4;
-        f32x4 q = {qp[0], qp[1], qp[2], qp[3]};
-        q *= rsqrt(lane_sum<32>(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w) + 1e-6f) * 0.08838834764831845f; // 1/sqrt(128)
-#pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            const f32 y = lane_sum<32>(s[r].x * q.x + s[r].y * q.y + s[r].z * q.z + s[r].w * q.w);
-            if (lane == 0) o[wave * 8 + r] = y;
-            *(f32x4*)(ssm_out + base + r * DK) = s[r];
-        }
-        barrier();
-        if (wave == 0) {
-            const int d0 = h * DV + lane * 2;
-            const f32 g0 = o[lane * 2] * silu(xt[GGATE + d0]), g1 = o[lane * 2 + 1] * silu(xt[GGATE + d0 + 1]);
-            const f32 n = rsqrt(lane_sum<32>(g0 * g0 + g1 * g1) / DV + a.eps);
-            f32* out = a.out + (i64)t * HEADS * DV;
-            out[d0] = g0 * n * a.norm[d0];
-            out[d0 + 1] = g1 * n * a.norm[d0 + 1];
-        }
-    }
-}
+#define GDP_NAME gdp(const GdpArgs& a)
+#define GDP_HEAD gid()
+#define GDP_FROM a.st[a.ring]
+#define GDP_TO(t) a.st[(a.ring + 1 + t) % RING]
+#include "gdp.h"
 KERNEL WG(256) void d_gdp(GdpArgs a) { gdp(a); }
+// A pass for several chats: the rows first[c] to first[c + 1] - 1 belong to chat c. `from`: a chat's state before its first row; `to`:
+// where the state after each row goes. 24 groups per chat. The maths is the same, and so are the bits.
+#define MOST_ROWS 8                                        // VT in graph.rs
+struct Chats { i32 first[MOST_ROWS + 1], chats; u8* from[MOST_ROWS]; u8* to[MOST_ROWS]; };
+struct GdpChatsArgs { GdpArgs g; Chats c; };
+#define GDP_NAME gdp_of(const GdpArgs& a, const Chats& all, int who)
+#define GDP_HEAD (gid() % HEADS)
+#define GDP_FROM all.from[who]
+#define GDP_TO(t) all.to[all.first[who] + t]
+#include "gdp.h"
+DEV void gdp_chats(const GdpArgs& g, const Chats& c) {
+    const int who = gid() / HEADS, r0 = c.first[who];
+    GdpArgs a = g;
+    a.x += (i64)r0 * GDIM; a.out += (i64)r0 * HEADS * DV; a.T = c.first[who + 1] - r0;
+    gdp_of(a, c, who);
+}
+KERNEL WG(256) void c_gdp(GdpChatsArgs a) { gdp_chats(a.g, a.c); }
 
 // 128 tokens x 128 rows per group; shape picked by measurement
 KERNEL WG(128) void p_gemm(GemmArgs a) { dense_gemm<Q8, false, 2, 2, 4, 4, 32>(a); }
@@ -916,6 +861,14 @@ struct AttnArgs {
     i32 layer, pos, T, chunk, stride; f32 eps;             // pos = position of the first token of this batch
 };
 DEV int keys_of(const AttnArgs& a, int t) { const int n = a.pos + t + 1; return n < TOPN ? n : TOPN; }
+// The same for the rows of several chats. A row that sees no more than TOPN positions has no list.
+struct AttnChatsArgs { AttnArgs a; u8* kv[MOST_ROWS]; i32 pos[MOST_ROWS]; };
+DEV AttnArgs of_row(const AttnChatsArgs& c, int t) {
+    AttnArgs a = c.a;
+    a.kv = c.kv[t]; a.pos = c.pos[t] - t;
+    if (c.pos[t] < TOPN) a.list = nullptr;
+    return a;
+}
 
 // Splits the fused projection: scaled queries out, K / V / layer-normed indexer key into the cache.
 template <class F> DEV void attn_prep(const AttnArgs& a) {
@@ -938,6 +891,7 @@ template <class F> DEV void attn_prep(const AttnArgs& a) {
     kv_i(a.kv, a.layer, pos)[l] = (f16)((v - mean) * rsqrt((var > 0 ? var : 0) + a.eps) * a.nw[l] + a.nb[l]);
 }
 KERNEL WG(256) void d_attn_prep(AttnArgs a) { attn_prep<f32>(a); }
+KERNEL WG(256) void c_attn_prep(AttnChatsArgs a) { attn_prep<f32>(of_row(a, gid())); }
 
 // The experts are chosen before the block's mixer runs, and their first layers need nothing from it. So they go into those of
 // its launches that would leave most of the GPU idle: GDP (24 groups) and the attention's preparation (one per token).
@@ -952,10 +906,16 @@ template <int T> DEV void beside(const FfnArgs& a, int first) {
 }
 struct GdpBesideArgs { GdpArgs g; FfnArgs f; };
 struct PrepBesideArgs { AttnArgs a; FfnArgs f; };
+struct GdpBesideChatsArgs { GdpArgs g; FfnArgs f; Chats c; };
+struct PrepBesideChatsArgs { AttnChatsArgs a; FfnArgs f; };
 #define BESIDE(T)                                                                                                       \
     KERNEL WG(256) void d_gdp_beside_t##T(GdpBesideArgs a) { if (gid() < HEADS) gdp(a.g); else beside<T>(a.f, HEADS); }  \
     KERNEL WG(256) void d_prep_beside_t##T(PrepBesideArgs a) { if (gid() < T) attn_prep<f32>(a.a); else beside<T>(a.f, T); }
 PER_T(BESIDE)
+#define BESIDE_CHATS(T)                                                                                                 \
+    KERNEL WG(256) void c_gdp_beside_t##T(GdpBesideChatsArgs a) { const int n = a.c.chats * HEADS; if (gid() < n) gdp_chats(a.g, a.c); else beside<T>(a.f, n); }  \
+    KERNEL WG(256) void c_prep_beside_t##T(PrepBesideChatsArgs a) { if (gid() < T) attn_prep<f32>(of_row(a.a, gid())); else beside<T>(a.f, T); }
+PER_T(BESIDE_CHATS)
 KERNEL WG(256) void p_attn_prep(AttnArgs a) { attn_prep<f16>(a); }
 
 // LayerNorm of the block input for the indexer query.
@@ -1054,36 +1014,6 @@ template <int T> DEV void idx_scores(const AttnArgs& a) {
 PER_T(IDX)
 KERNEL WG(32) void p_idx_score(AttnArgs a) { idx_score<f16>(a); }
 
-// q . k for `chunk` keys and all 16 heads. list == null: every position so far.
-KERNEL WG(32) void a_dot(AttnArgs a) {
-    const int t = gidy(), lane = tid(), n = keys_of(a, t), i0 = gid() * a.chunk;
-    if (i0 >= n) return;
-    f32 q[AH][8];
-#pragma unroll
-    for (int h = 0; h < AH; ++h) {
-        const f32x4* p = (const f32x4*)(a.q + ((i64)t * AH + h) * AD + lane * 8);
-        const f32x4 u = p[0], v = p[1];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) { q[h][i] = u[i]; q[h][4 + i] = v[i]; }
-    }
-    const int i1 = i0 + a.chunk < n ? i0 + a.chunk : n;
-    f32* out = a.dots + (i64)t * AH * TOPN;
-#pragma unroll 4
-    for (int i = i0; i < i1; ++i) {
-        const u32 p = a.list ? a.list[(i64)t * TOPN + i] : i;
-        const f16x8 k = *(const f16x8*)(kv_k(a.kv, a.layer, p) + lane * 8);
-        f32 mine = 0;
-#pragma unroll
-        for (int h = 0; h < AH; ++h) {
-            f32 d = 0;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) d += q[h][j] * (f32)k[j];
-            d = lane_sum<32>(d);
-            if (lane == h) mine = d;
-        }
-        if (lane < AH) out[lane * TOPN + i] = mine;
-    }
-}
 // The two for prompts on the matrix units. Queries and keys are f16 as they come out of the projections, so every product is exact.
 // Scores of 16 keys for up to 128 tokens. x = indexer queries [T][4][128].
 KERNEL WG(32) void p_idx_tiles(AttnArgs a) {
@@ -1142,55 +1072,13 @@ KERNEL WG(32) void p_dot_tiles(AttnArgs a) {
     }
 }
 #include "search.h"
-// Softmax of one head's row, in place.
-KERNEL WG(256) void a_soft(AttnArgs a) {
-    LDS f32 r[8];
-    const int h = gid(), t = gidy(), l = tid(), n = keys_of(a, t);
-    f32* p = a.dots + ((i64)t * AH + h) * TOPN;
-    f32 v[8], m = -3.4e38f;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) { const int j = l + i * 256; v[i] = j < n ? p[j] : -3.4e38f; m = v[i] > m ? v[i] : m; }
-    auto mx = [&](u32 o) { const f32 f = as_f32(o); m = f > m ? f : m; };
-    mx(xmask<1>(as_u32(m))); mx(xmask<2>(as_u32(m))); mx(xmask<4>(as_u32(m))); mx(xmask<8>(as_u32(m))); mx(swap16(as_u32(m)));
-    if ((l & 31) == 0) r[l >> 5] = m;
-    barrier();
-#pragma unroll
-    for (int i = 0; i < 8; ++i) m = r[i] > m ? r[i] : m;
-    barrier();
-    f32 s = 0;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) { v[i] = l + i * 256 < n ? __ocml_exp_f32(v[i] - m) : 0.0f; s += v[i]; }
-    s = lane_sum<32>(s);
-    if ((l & 31) == 0) r[l >> 5] = s;
-    barrier();
-    s = 0;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) s += r[i];
-    s = 1.0f / s;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) if (l + i * 256 < n) p[l + i * 256] = v[i] * s;
-}
-// Weighted sum of `chunk` values for all 16 heads into part[t][chunk][head][256].
-KERNEL WG(32) void a_val(AttnArgs a) {
-    const int t = gidy(), lane = tid(), n = keys_of(a, t), g = gid(), i0 = g * a.chunk;
-    const int chunks = (TOPN + a.chunk - 1) / a.chunk;
-    f32x4 acc[AH][2];
-#pragma unroll
-    for (int h = 0; h < AH; ++h) acc[h][0] = acc[h][1] = (f32x4){0, 0, 0, 0};
-    const int i1 = i0 + a.chunk < n ? i0 + a.chunk : n;
-    const f32* dots = a.dots + (i64)t * AH * TOPN;
-#pragma unroll 8
-    for (int i = i0; i < i1; ++i) {
-        const u32 p = a.list ? a.list[(i64)t * TOPN + i] : i;
-        const f16x8 v = *(const f16x8*)(kv_v(a.kv, a.layer, p) + lane * 8);
-        const f32x4 v0 = {(f32)v[0], (f32)v[1], (f32)v[2], (f32)v[3]}, v1 = {(f32)v[4], (f32)v[5], (f32)v[6], (f32)v[7]};
-#pragma unroll
-        for (int h = 0; h < AH; ++h) { const f32 w = dots[h * TOPN + i]; acc[h][0] += v0 * w; acc[h][1] += v1 * w; }
-    }
-    f32* out = a.part + ((i64)t * chunks + g) * AH * AD;
-#pragma unroll
-    for (int h = 0; h < AH; ++h) { f32x4* o = (f32x4*)(out + h * AD + lane * 8); o[0] = acc[h][0]; o[1] = acc[h][1]; }
-}
+// Queries x keys, softmax, and the values' weighted sum: for the rows of one chat, and for those of several.
+#define ATTN_KERNEL(N, NAME) KERNEL WG(N) void a_##NAME(AttnArgs a) {
+#include "attend.h"
+#undef ATTN_KERNEL
+#define ATTN_KERNEL(N, NAME) KERNEL WG(N) void c_##NAME(AttnChatsArgs all) { const AttnArgs a = of_row(all, gidy());
+#include "attend.h"
+#undef ATTN_KERNEL
 template <class F> DEV void attn_sum(const AttnArgs& a) {
     const int t = gidy(), d = gid() * 256 + tid(), n = keys_of(a, t);
     const int chunks = (TOPN + a.chunk - 1) / a.chunk, used = (n + a.chunk - 1) / a.chunk;
@@ -1200,6 +1088,7 @@ template <class F> DEV void attn_sum(const AttnArgs& a) {
     ((F*)a.y)[(i64)t * AH * AD + d] = (F)s;
 }
 KERNEL WG(256) void d_attn_sum(AttnArgs a) { attn_sum<f32>(a); }
+KERNEL WG(256) void c_attn_sum(AttnChatsArgs a) { attn_sum<f32>(of_row(a, gidy())); }
 KERNEL WG(256) void p_attn_sum(AttnArgs a) { attn_sum<f16>(a); }
 
 // The same for the attention of a prompt. One group per head and token.

@@ -36,6 +36,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B or Muse Glimmer 1.5 30B on this PC, with one Radeon (RDNA 2, 3 or 4)
 
   pyroclast serve [--port 8083,8082] [--park 8]                      OpenAI-compatible server (--park: GiB of RAM for conversations set aside)
+                 [--slots 1]                                        chats at once; more requests than that wait in line
                   [--tailscale on|off]                               discover this machine's Tailscale Serve name (default off)
                   [--hosts NAME,NAME]                                names under which a proxy on this PC is reached
                   [--bind ADDR]                                      address to listen on (default 127.0.0.1: this PC only; 0.0.0.0: the network)
@@ -262,7 +263,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let opt = Options { ssd, ram, cpu_pace, prefill_cpu_cost, prefill_cpu_cost_1k,
         chunk: a.num("chunk", 16384usize)?.clamp(256, 16384).next_multiple_of(128), reserve, card: (card * (1u64 << 30) as f64) as usize, threads: a.num("threads", if cpu::cores().is_empty() { 16 } else { cpu::cores().len() })?.clamp(1, 16), ctx: a.num("ctx", LONGEST)?, ctx_asked: a.str("ctx").is_some() || deepseek /* its context is small: a million tokens cost 0.5% of the places for experts */,
         swaps: a.num("swaps", busy)?, belt: a.str("belt").map(|_| a.num("belt", 1)).transpose()?, guess: a.num("guess", if deepseek { deepseek::args::GT } else { 3 })?, copy: a.num("copy", if tk.family == tok::Family::Muse { 15 } else { 7 })?, bar: a.num("bar", if deepseek || matches!(m, Loaded::F(_)) { 0.45 } else { 0.35 })?, memory: a.num("memory", 160.0)?, checkpoints: a.num("checkpoints", 16)?, park: (a.num("park", 8.0f64)? * (1u64 << 30) as f64) as usize, kv: a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?, profile: Some(g.dir.join(if qwen { "qwen4.eprof" } else if deepseek { "deepseek.eprof" } else { "nemochonk.eprof" })),
-        kv_spill: (kv_spill_gib * (1u64 << 30) as f64) as usize, kv_window: a.num("kv-window", 0usize)?,
+        slots: a.num("slots", 1usize)?.clamp(1, server::MOST_SLOTS), kv_spill: (kv_spill_gib * (1u64 << 30) as f64) as usize, kv_window: a.num("kv-window", 0usize)?,
     };
     let chunk = opt.chunk;
     let mut e: Box<dyn Engine> = match m { Loaded::N(m) => Box::new(nemochonk::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::Q(m) => Box::new(qwen4::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::F(m) => Box::new(flash::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::M(m, d) => Box::new(muse::engine::Engine::new(m, d, opt)?), Loaded::D(m) => Box::new(deepseek::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, 16, n, d, k))?) };
@@ -516,12 +517,59 @@ fn check(a: &Args) -> Result<(), String> {
 
 /// Does guessing change the text? Writes the same continuation again and again from one saved state: without guesses, without
 /// guesses once more (the control), and with guesses.
+/// With --slots: as many chats as there are slots, of different lengths and with different ways to draw, each alone (twice) and then all at
+/// once. The experts stay where they are, because the card and the processor round differently.
+fn same_chats(e: &mut dyn run::Engine, ids: &[u32], start: u32, n: usize) -> Result<(), String> {
+    let k = e.slots();
+    e.opt().swaps = 0;
+    // different beginnings; the longest are past the point from which attention chooses what it looks at
+    let prompts: Vec<Vec<u32>> = (0..k).map(|i| { let len = [1000, 2600, 1023, 4100, 1700, 3000, 1300, 2047][i % 8].min(ids.len() / 2); let from = i * 311 % (ids.len() - len); std::iter::once(start).chain(ids[from..from + len].iter().copied()).collect() }).collect();
+    let draws: Vec<Sampling> = (0..k).map(|i| { let (temp, top_p, top_k, repeat) = [(0.0, 1.0, 0, 1.0), (0.7, 0.95, 0, 1.0), (1.0, 1.0, 0, 1.0), (0.8, 0.9, 40, 1.1)][i % 4]; Sampling { temp, top_p, min_p: 0.0, top_k, seed: 7 + i as u64, penalty: run::Penalty { repeat, ..Default::default() } } }).collect();
+    let read = |e: &mut dyn run::Engine, i: usize, busy: &[usize]| -> Result<usize, String> {
+        let (slot, _) = e.seat(&prompts[i], &[], busy).ok_or("no room for all these chats at once")?;
+        while !e.read(&prompts[i], 2048).2 { if !e.settle(&[busy, &[slot]].concat()).contains(&slot) { return Err("no room for all these chats at once".into()); } e.select(slot); }
+        Ok(slot)
+    };
+    // the first time only fills the slots, so that every later run begins in the same way
+    let mut slots = vec![];
+    for i in 0..k { let s = read(e, i, &slots)?; slots.push(s); }
+    let write = |e: &mut dyn run::Engine, who: &[usize]| -> Result<(Vec<Vec<u32>>, f64), String> {
+        for &i in who { let others: Vec<usize> = who.iter().map(|&j| slots[j]).filter(|&s| s != slots[i]).collect(); if read(e, i, &others)? != slots[i] { return Err(format!("chat {i} went to another slot")); } }
+        let mut out = vec![vec![]; k];
+        let mut left = who.to_vec();
+        for &i in who { e.select(slots[i]); e.begin(*prompts[i].last().unwrap(), n, &draws[i]); }
+        let t = Instant::now();
+        while !left.is_empty() {
+            let mut takers: Vec<_> = out.iter_mut().enumerate().filter(|(i, _)| left.contains(i)).map(|(i, o)| (i, move |x: u32| { o.push(x); true })).collect();
+            let mut pens: Vec<run::Pen> = takers.iter_mut().map(|(i, f)| run::Pen { slot: slots[*i], rules: None, f, over: false }).collect();
+            e.write(&mut pens);
+            let over: Vec<usize> = pens.iter().filter(|p| p.over).map(|p| p.slot).collect();
+            for &s in &over { e.finish(s); }
+            left.retain(|&i| !over.contains(&slots[i]));
+        }
+        Ok((out, t.elapsed().as_secs_f64()))
+    };
+    let one = |e: &mut dyn run::Engine| -> Result<(Vec<Vec<u32>>, f64), String> { let (mut all, mut t) = (vec![], 0.0); for i in 0..k { let (mut o, s) = write(e, &[i])?; all.push(std::mem::take(&mut o[i])); t += s; } Ok((all, t)) };
+    let (alone, t1) = one(e)?;
+    let (again, _) = one(e)?;
+    let (all, t2) = write(e, &(0..k).collect::<Vec<_>>())?;
+    let eq = |x: &[u32], y: &[u32]| x.iter().zip(y).take_while(|(a, b)| a == b).count();
+    let mut bad = 0;
+    for i in 0..k {
+        let (c, g) = (eq(&alone[i], &again[i]), eq(&alone[i], &all[i]));
+        bad += (g < n) as usize;
+        println!("chat {i}, {} tokens, temperature {}: control {c}/{n} identical, beside {} others {g}/{n} identical", prompts[i].len(), draws[i].temp, k - 1);
+    }
+    println!("{k} chats one after another {:.0} tok/s, at once {:.0} tok/s", (n * k) as f64 / t1, (n * k) as f64 / t2);
+    if bad > 0 { Err(format!("{bad} of {k} chats got another text")) } else { Ok(()) }
+}
 fn same(a: &Args) -> Result<(), String> {
     let text = match a.str("text") { Some(f) => std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?, None => SAMPLE.concat() };
     let (at, n, swaps): (String, usize, usize) = (a.str("at").unwrap_or("900,5000").into(), a.num("n", 200)?, a.num("swaps", 0)?);
     let (mut e, tk) = load(a)?;
     let (ids, start) = (tk.encode(&text), tk.first());
     // --json any: the text must be a JSON object, which the model has no mind to write here, so the rules get much to do
+    if e.slots() > 1 { return same_chats(&mut *e, &ids, start, n); }
     let words = a.str("json").map(|_| std::sync::Arc::new(grammar::Words::new(std::sync::Arc::new(tk))));
     for f in at.split(',') {
         let from: usize = f.trim().parse().map_err(|_| format!("--at: '{f}' is not a position"))?;
@@ -690,6 +738,7 @@ fn main() {
         Some("tiles-test") => { hip::init(gpu_wanted(&a)?)?; nemochonk::engine::tiles_test() }
         Some("low-test") => { hip::init(gpu_wanted(&a)?)?; here!(low_test(a.pos.get(1).and_then(|n| n.parse().ok()).unwrap_or(200))) }
         Some("beside-test") => { hip::init(gpu_wanted(&a)?)?; nemochonk::engine::beside_test() }
+        Some("chats-test") => { hip::init(gpu_wanted(&a)?)?; nemochonk::engine::chats_test() }
         Some("spill-test") => { hip::init(gpu_wanted(&a)?)?; nemochonk::engine::spill_test()?; here!(spill_test()) }
         Some("choose-test") => { hip::init(gpu_wanted(&a)?)?; here!(choose_test()) }
         Some("search-test") => { hip::init(gpu_wanted(&a)?)?; let p = a.pos.get(1).and_then(|n| n.parse().ok()); for n in p.map_or(vec![1990, 2050, 5003, 16384, 65537, 131070], |p| vec![p]) { here!(search_test(n, a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?))?; } Ok(()) }

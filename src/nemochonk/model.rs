@@ -48,11 +48,14 @@ pub struct Block { pub mixer: Mixer, pub ffn: Ffn, pub aread: ReadOp, pub awrite
 
 /// The draft head ("MTP"): one more attention + MoE block that guesses the next token from the model's last hidden state.
 pub struct Draft { pub e_norm: Ptr, pub h_norm: Ptr, pub join: Mat, pub attn_norm: Ptr, pub attn: Attn, pub ffn_norm: Ptr, pub moe: Moe, pub norm: Ptr,
-    /// Weights and scales of the output head's first `FEW` rows in MXFP4. Only for guesses, which the model checks: half the bits, twice
+    /// On cards with room for it: weights and scales of the output head's first `FEW` rows in MXFP4. Only for guesses, which the model checks: half the bits, twice
     /// the tokens in the same time.
-    pub few: (Ptr, Ptr) }
+    pub few: Option<(Ptr, Ptr)> }
 /// Rows of the output head that the draft head looks at: the most common tokens. With 32,768 in 8 bits 52 guesses in 100 were right, with these 57.
 pub const FEW: usize = 131072;
+/// On smaller cards the draft head looks at so many rows of the output head itself. There the copy's 214 MB are worth more as places for
+/// experts: with 16 GB (simulated) it wrote 142 instead of 146 tok/s.
+pub const SHORT: usize = 32768;
 
 pub struct Model {
     pub draft: Option<Draft>,
@@ -202,7 +205,8 @@ fn run_all(g: &Gguf, mut jobs: Vec<Job>, threads: usize, store: &Store, embed: *
 }
 
 impl Model {
-    pub fn load(g: &Gguf, draft: Option<&Gguf>, threads: usize) -> Result<Model, String> {
+    /// `roomy`: the card has room for `Draft::few`.
+    pub fn load(g: &Gguf, draft: Option<&Gguf>, threads: usize, roomy: bool) -> Result<Model, String> {
         match g.meta.get("general.architecture") {
             Some(gguf::Value::Str(s)) if s == b"nemochonk" => {}
             a => return Err(format!("Pyroclast only runs the nemochonk architecture, this file is {a:?}")),
@@ -263,7 +267,7 @@ impl Model {
         mem::told(host, 0, t);
         let mut later = [l.run(threads, embed)?, vec![]];
         let mut vram = l.v.total;
-        let draft = match draft { None => None, Some(g) => { let (mut d, n, jobs) = Draft::load(g, threads)?; vram += n; later[1] = jobs; d.few = few(&l.s, &head, threads, &mut vram); Some(d) } };
+        let draft = match draft { None => None, Some(g) => { let (mut d, n, jobs) = Draft::load(g, threads)?; vram += n; later[1] = jobs; if roomy { d.few = Some(few(&l.s, &head, threads, &mut vram)); } Some(d) } };
         let eps = match g.meta.get("nemochonk.attention.layer_norm_rms_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-5 };
         let ctx = g.int("nemochonk.context_length").unwrap_or(1 << 20) as usize;
         Ok(Model { draft, blocks, head, head_read, embed_dev, store: Store::none(), names: vec![], source: None, later, host, eps, ctx, vram })
@@ -379,7 +383,7 @@ impl Draft {
         let mut l = Loader { g, jobs: vec![], v: Vram::new(), s: Stream::new() };
         let d = Draft {
             e_norm: l.floats(&n("nextn.enorm"))?, h_norm: l.floats(&n("nextn.hnorm"))?, join: l.mat(&[(n("nextn.eh_proj"), H)], 2 * H)?, attn_norm: l.floats(&n("attn_norm"))?,
-            attn: l.attn(b, 0)?, ffn_norm: l.floats(&n("ffn_norm"))?, moe: l.moe(b, 0, false)?, norm: l.floats(&n("nextn.shared_head_norm"))?, few: (0, 0),
+            attn: l.attn(b, 0)?, ffn_norm: l.floats(&n("ffn_norm"))?, moe: l.moe(b, 0, false)?, norm: l.floats(&n("nextn.shared_head_norm"))?, few: None,
         };
         l.experts(b, MOE)?;
         let later = l.run(threads, std::ptr::null_mut())?;

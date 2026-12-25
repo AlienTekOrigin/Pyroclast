@@ -314,6 +314,8 @@ impl Model {
     /// How often each expert is used, if that is known before the first word.
     pub fn usual() -> Option<Vec<f32>> { None }
     pub fn timed(&self) -> Option<(f64, f64)> { Some(super::experts::TIMED) }
+    /// Tokens that one `maths::expert` call may carry.
+    pub fn expert_chunk(&self) -> usize { 32 }
     pub fn weights(&self, id: usize) -> *const u8 { self.expert(id) }
     pub fn expert(&self, id: usize) -> *const u8 { self.store.at(id) }
 }

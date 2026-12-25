@@ -114,6 +114,8 @@ impl Model {
     /// Bytes of expert `id`, at most a slot.
     pub fn size(&self, id: usize) -> usize { if self.four { kq::used(self.kinds[id / EXPERTS] as usize) } else { self.slot() } }
     pub fn expert(&self, id: usize) -> *const u8 { self.store.at(id) }
+    /// Tokens that one `maths::expert` call may carry: i-quants decode a weight piece once and share it across all rows.
+    pub fn expert_chunk(&self) -> usize { if self.iq { 512 } else { 32 } }
     pub fn weights(&self, id: usize) -> maths::E { maths::E { p: self.expert(id), kind: if self.iq { maths::IQ + self.kinds[id / EXPERTS] as usize } else if self.nv { maths::NV } else if self.four { self.kinds[id / EXPERTS] as usize + 1 } else { 0 }, more: self.store.apart.get(id / EXPERTS).map_or(std::ptr::null(), |&(p, each)| p.wrapping_add(id % EXPERTS * each)) } }
     /// What the experts of a token read in block `b`: first and second matrix.
     pub fn experts_bytes(&self, b: usize) -> (usize, usize) {

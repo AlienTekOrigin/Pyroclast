@@ -2025,7 +2025,10 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         self.pool.run(cold.len(), &|j| unsafe {
             thread_local! { static TMP: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) }; }
             let e = cold[cold.len() - 1 - j];
-            for part in of(e).chunks(32) {
+            // i-quant experts decode their weights a piece at a time and share that across every token in the call,
+            // so the whole prompt chunk goes to one call: the expert is read from RAM once, not once per 32 tokens.
+            let chunk = m.expert_chunk();
+            for part in of(e).chunks(chunk) {
                 let x: Vec<*const f32> = part.iter().map(|&i| (cl as *const f32).add(i as usize / KX * XI)).collect();
                 let y: Vec<*mut f32> = part.iter().map(|&i| (cp as *mut f32).add(at[i as usize] as usize * XO)).collect();
                 TMP.with(|tmp| maths::expert(m.weights(lay + e), &x, &y, &mut tmp.borrow_mut()));

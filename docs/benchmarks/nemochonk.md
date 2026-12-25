@@ -19,26 +19,26 @@ Against [Avalon-TP](https://github.com/chaples55/Avalon-TP) on the same PC, in t
 
 | Task | Pyroclast | Avalon-TP<br>DFlash2 drafts | Avalon-TP<br>MTP drafts | Speedup<br>over the faster one |
 | --- | ---: | ---: | ---: | ---: |
-| Math | 227.3 | 126.7 | 115.7 | 1.79x |
-| JSON | 223.1 | 118.1 | 111.3 | 1.89x |
-| File edit | 219.8 | 125.1 | 113.3 | 1.76x |
-| Summary | 199.5 | 116.6 | 112.4 | 1.71x |
-| Code | 196.6 | 111.9 | 108.1 | 1.76x |
-| Reasoning | 180.7 | 94.6 | 104.5 | 1.73x |
-| Prose | 170.5 | 104.2 | 98.9 | 1.64x |
-| Chat | 166.9 | 82.8 | 85.3 | 1.96x |
-| **Weighted average** | **196.1** | **110.0** | **107.4** | **1.78x** |
+| File edit | 240.1 | 125.1 | 113.3 | 1.92x |
+| Math | 233.7 | 126.7 | 115.7 | 1.85x |
+| JSON | 227.3 | 118.1 | 111.3 | 1.92x |
+| Summary | 222.1 | 116.6 | 112.4 | 1.90x |
+| Code | 211.2 | 111.9 | 108.1 | 1.89x |
+| Reasoning | 180.2 | 94.6 | 104.5 | 1.72x |
+| Chat | 174.0 | 82.8 | 85.3 | 2.04x |
+| Prose | 168.6 | 104.2 | 98.9 | 1.62x |
+| **Weighted average** | **205.0** | **110.0** | **107.4** | **1.86x** |
 
 **Reading** (prompt tokens per second, median of 8, nothing reused from earlier chats)
 
 | Prompt | Pyroclast | Avalon-TP<br>16,384-token blocks | Avalon-TP<br>4,096-token blocks | Speedup<br>over the faster one |
 | --- | ---: | ---: | ---: | ---: |
-| 2K tokens | 4,364 | 721 | 818 | 5.33x |
-| 8K tokens | 5,141 | 1,477 | 1,176 | 3.48x |
-| 16K tokens | 5,295 | 1,814 | 1,330 | 2.92x |
-| 32K tokens | 5,253 | 1,783 | 1,311 | 2.95x |
+| 2K tokens | 4,094 | 721 | 818 | 5.00x |
+| 8K tokens | 5,205 | 1,477 | 1,176 | 3.52x |
+| 16K tokens | 5,397 | 1,814 | 1,330 | 2.98x |
+| 32K tokens | 5,306 | 1,783 | 1,311 | 2.98x |
 
-**Time to the first token:** 169 ms against 867 ms (weighted median).
+**Time to the first token:** 163 ms against 867 ms (weighted median).
 
 <!-- end of nemochonk -->
 
@@ -72,7 +72,7 @@ Measured one by one with an early version.
 
 ## Saved runs
 
-[Pyroclast 0.5.5](../bench-results/v0.5.5/README.md) · [0.5.4](../bench-results/v0.5.4/README.md) · [0.5.2](../bench-results/v0.5.2/README.md) · [0.3.0](../bench-results/v0.3.0/README.md) · [0.2.2](../bench-results/v0.2.2/README.md) · [0.2.0](../bench-results/v0.2.0/README.md) ·
+[Pyroclast 0.5.12](../bench-results/v0.5.12/README.md) · [0.5.5](../bench-results/v0.5.5/README.md) · [0.5.4](../bench-results/v0.5.4/README.md) · [0.5.2](../bench-results/v0.5.2/README.md) · [0.3.0](../bench-results/v0.3.0/README.md) · [0.2.2](../bench-results/v0.2.2/README.md) · [0.2.0](../bench-results/v0.2.0/README.md) ·
 [side by side with Avalon-TP](../bench-results/2026-12-20-betterbench-same-pc/README.md) ·
 [old against new version](../bench-results/2026-12-20-betterbench-faster/README.md) ·
 [what made it faster](../bench-results/2026-12-20-skip-zeros/README.md) ·

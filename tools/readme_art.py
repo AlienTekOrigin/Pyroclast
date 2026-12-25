@@ -34,7 +34,7 @@ SOLO = {"deepseek": dict(name="DeepSeek V4.1 Flash", title="DeepSeek V4.1 Flash,
 NEW = max((v for v in VERSIONS if (v / "nemochonk-reading.json").exists()), key=VERSIONS.index)  # the newest that ran with the older models; one that only adds models has no such runs
 number = lambda d: d.name[1:]
 CODING = RESULTS / "2026-12-23-copies"  # MODEL-VERSION.json: six requests of a coding tool (coding.py), for versions that change how fast code is written
-AGAINST = {"0.5.5": "0.5.3"}  # the version the newest one is compared with, if not the measured one before it
+AGAINST = {"0.5.5": "0.5.3", "0.5.12": "0.5.5"}  # the version the newest one is compared with, if not the measured one before it
 STANDS_IN = {"0.5.3": "0.5.2"}  # versions without a BetterBench run, and the version as fast as them whose run is shown instead; chart and tables say so
 OUT = ROOT / "docs/img"
 FONT = "font-family=\"'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif\""
@@ -231,6 +231,10 @@ def progress(new, cells):
             for i, (n, a, c) in enumerate(code): b.stat(x + i * (cw + 14), 100, cw, 102, f"{n}: code", change(a, c), f"{a:.0f} tokens/s, before {c:.0f}", False)
             down = 16 + b.panel(x, 218, w, "Writing code", "Tokens per second \u00b7 six requests of a coding tool that shows files with line numbers \u00b7 one run each \u00b7 higher is better",
                                 [f"Version {number(new)}", f"Version {before}"], code, top(code, 50), 50, 158, 84, versions=len(code))
+        elif len(NAMES) == 1:
+            m, (_, a, c) = next(iter(NAMES)), write[0]
+            for i, s in enumerate((("Writing", change(a, c), f"{a:.1f} tokens/s, before {c:.1f}"), ("Reading, average of 2K to 32K", change(gain(m), 1), "{:,.0f} tokens/s, before {:,.0f}".format(*(statistics.mean(pair(m, d)[k] for d in depths) for k in (0, 1)))),
+                                   ("First token", f"{first(m)[0]:.0f} ms", f"before {first(m)[1]:.0f} ms"))): b.stat(x + i * (cw + 14), 100, cw, 102, *s, False)
         else:
             for i, m in enumerate(NAMES): b.stat(x + i % 3 * (cw + 14), 100 + i // 3 * 116, cw, 102, f"{NAMES[m]}: reading", change(gain(m), 1), "First token after {:.0f} ms, before {:.0f} ms".format(*first(m)), False)
         names = [f"Version {number(new)}", f"Version {told}" + (f" (run of {number(old)})" if lent else "")]
@@ -248,12 +252,12 @@ def version_tables(cells):
     if number(NEW) in AGAINST:
         (told, old), code = rival(NEW), {n: v for n, *v in coding(NEW)[1]}
         step = lambda a, b, f: f"{b:{f}} \u2192 {a:{f}} ({change(a, b)})"
-        o += [f"**{number(NEW)} against {told}**", "", "| Model | Six coding tasks | Writes | Reads, average of 2K to 32K | First token |", "| --- | ---: | ---: | ---: | ---: |"]
+        o += [f"**{number(NEW)} against {told}**", "", "| Model |" + " Six coding tasks |" * bool(code) + " Writes | Reads, average of 2K to 32K | First token |", "| --- |" + " ---: |" * (4 if code else 3)]
         for m, name in [(m, d["name"]) for m, d in MODELS.items()] + list(ALSO.items()):
             if m not in cells[NEW] or m not in cells[old]: continue
             (_, w, f), r = cells[NEW][m]
             (_, w0, f0), r0 = cells[old][m]
-            o.append(f"| {name} | {step(*code[name], '.0f') if name in code else 'not measured'} | {step(w, w0, '.1f')} | {step(statistics.mean(r.values()), statistics.mean(r0.values()), ',.0f')} | {f0:.0f} \u2192 {f:.0f} ms |")
+            o.append(f"| {name} | " + (f"{step(*code[name], '.0f') if name in code else 'not measured'} | " if code else "") + f"{step(w, w0, '.1f')} | {step(statistics.mean(r.values()), statistics.mean(r0.values()), ',.0f')} | {f0:.0f} \u2192 {f:.0f} ms |")
         o += ["", f"BetterBench was not run with {told}: writing, reading and first token are those of {number(old)}, which is as fast." if told != number(old) else "", ""]
     for m, name in [(m, d["name"]) for m, d in (MODELS | SOLO).items()] + list(ALSO.items()):
         if not any(m in c for c in cells.values()): continue

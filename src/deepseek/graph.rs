@@ -79,7 +79,7 @@ kernels! {
     d_table d_token d_copy d_flag d_stamp s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit m_sum m_pick
     d_embed d_wide d_fin d_engram d_near d_prep d_latent d_find_q d_score d_blocks k_row b_row d_attn d_route d_look d_ffn1 d_ffn2 d_merge
     g_tap g_norm g_qb g_outa g_outb g_attn g_gates g_route g_ffn1 g_meet g_ffn2 g_merge g_markov g_best
-    p_wide p_fin p_near p_prep p_ring p_attn p_mul_q8 p_mul_b p_mul_k p_outa p_route p_shared1 p_expert1 p_expert2 p_merge
+    p_wide p_fin p_near p_prep p_ring p_attn p_attn_mm p_mul_q8 p_mul_b p_mul_k p_outa p_route p_shared1 p_expert1 p_expert2 p_merge
 }
 batch_kernels! { g_main d_in d_qb d_outa d_mul_8192 d_mul_5120 d_mul_6144 d_gates }
 
@@ -592,7 +592,9 @@ impl Engine {
             }
             self.stamp("attention, search");
         }
-        s.launch(k.p_attn, (16, t as u32), 160, &AttnArgs { q: sc.q, win: sc.win, end: self.kv_end, list: if search { picks } else { 0 }, blocks: if search && later { blocks } else { 0 }, sink: blk.sinks, turns, o: sc.o, src, pos: at as i32, n0: at as i32 + 1, div: div as i32, stride: QS as i32, ring });
+        // the matrix units do it with fewer instructions; measured on RDNA 3
+        let (kernel, wide, lanes) = if !(hip::gpu().rdna2() || hip::gpu().rdna4()) { (k.p_attn_mm, 4, 320) } else { (k.p_attn, 16, 160) };
+        s.launch(kernel, (wide, t as u32), lanes, &AttnArgs { q: sc.q, win: sc.win, end: self.kv_end, list: if search { picks } else { 0 }, blocks: if search && later { blocks } else { 0 }, sink: blk.sinks, turns, o: sc.o, src, pos: at as i32, n0: at as i32 + 1, div: div as i32, stride: QS as i32, ring });
         self.stamp("attention");
         self.gemm(k.p_outa, blk.outa.w, (4096, blk.outa.n), sc.o, sc.oa, t, blk.outa.n);
         self.gemm(k.p_mul_k, blk.outb.w, (blk.outb.k, blk.outb.n), sc.oa, sc.u + (o * H * 4) as Ptr, t, H);

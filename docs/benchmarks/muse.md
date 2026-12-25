@@ -19,26 +19,26 @@ Against [Avalon](https://github.com/freriadoc/Avalon), unmodified, on the same P
 
 | Task | Pyroclast | Avalon | Speedup |
 | --- | ---: | ---: | ---: |
-| Summary | 216.5 | 103.3 | 2.10x |
-| File edit | 190.2 | 92.5 | 2.06x |
-| JSON | 179.1 | 93.2 | 1.92x |
-| Math | 177.7 | 84.6 | 2.10x |
-| Code | 156.7 | 78.8 | 1.99x |
-| Chat | 155.9 | 76.0 | 2.05x |
-| Reasoning | 153.3 | 80.1 | 1.91x |
-| Prose | 137.9 | 72.5 | 1.90x |
-| **Weighted average** | **165.9** | **84.1** | **1.97x** |
+| Summary | 211.4 | 103.3 | 2.05x |
+| JSON | 202.2 | 93.2 | 2.17x |
+| File edit | 174.1 | 92.5 | 1.88x |
+| Math | 167.6 | 84.6 | 1.98x |
+| Code | 158.8 | 78.8 | 2.02x |
+| Reasoning | 145.6 | 80.1 | 1.82x |
+| Prose | 129.9 | 72.5 | 1.79x |
+| Chat | 123.0 | 76.0 | 1.62x |
+| **Weighted average** | **165.1** | **84.1** | **1.96x** |
 
 **Reading** (prompt tokens per second, median of 8, nothing reused from earlier chats)
 
 | Prompt | Pyroclast | Avalon | Speedup |
 | --- | ---: | ---: | ---: |
-| 2K tokens | 1,491 | 996 | 1.50x |
-| 8K tokens | 1,533 | 1,142 | 1.34x |
-| 16K tokens | 1,522 | 1,122 | 1.36x |
-| 32K tokens | 1,457 | 1,100 | 1.32x |
+| 2K tokens | 1,595 | 996 | 1.60x |
+| 8K tokens | 1,603 | 1,142 | 1.40x |
+| 16K tokens | 1,586 | 1,122 | 1.41x |
+| 32K tokens | 1,503 | 1,100 | 1.37x |
 
-**Time to the first token:** 152 ms against 349 ms (weighted median).
+**Time to the first token:** 162 ms against 349 ms (weighted median).
 
 <!-- end of muse -->
 

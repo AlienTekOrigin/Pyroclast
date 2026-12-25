@@ -42,6 +42,13 @@ pub const DOWN_Q2_0: usize = 4;
 pub const DOWN_NL_SIZE: usize = H * (M / 32) * 18; // largest compact down matrix
 pub const DOWN_AT: usize = size(N1);
 pub const SLOT: usize = if NEXT { DOWN_AT + DOWN_NL_SIZE } else { DOWN_AT + size(N2) };
+/// Bytes of one expert of a layer whose kind is `kind`: gate and up, then its down matrix. Flash-Next keeps the down matrix as
+/// IQ4_NL (the largest) or Q2_0 (smaller), so layers differ in slot size.
+pub const fn slot_of(kind: usize) -> usize { if NEXT && kind / 3 == DOWN_Q2_0 { DOWN_AT + H * (M / 64) * 18 } else { SLOT } }
+/// Microseconds a thread pool needs for one expert from RAM with 1 token and with 32 tokens, for gate and up in IQ3_S: measured on
+/// this PC, an AMD Ryzen 9 5950X (16 threads, AVX2), times IQ4_NL down (82.8, 607.8) and Q2_0 down (123.5, 2284.0); the constant is
+/// their mean, as the layers have one down format or the other.
+pub const TIMED: (f64, f64) = (103.2, 1445.9);
 /// Dot of one compact down row with x: FORM 3 = IQ4_NL, FORM 4 = Q2_0. Rows are tiled in 256-row groups.
 pub unsafe fn legacy_dot(form: usize, e: *const u8, r: usize, x: *const f32) -> f32 {
     if form == DOWN_Q2_0 {

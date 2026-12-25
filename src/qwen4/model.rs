@@ -107,12 +107,12 @@ impl Model {
     pub fn class(&self, id: usize) -> u8 { self.classes.0[id / EXPERTS] }
     /// Microseconds a thread pool needs for one expert from RAM, and for one token of one expert.
     pub fn cost(&self) -> (f64, f64) { if self.iq { iq::COST } else if self.nv { nv::COST } else if self.four { kq::COST } else { experts::COST } }
-    /// Nobody has timed NVFP4 experts or experts in i-quants on that PC yet.
+    /// Nobody has timed NVFP4 experts on that PC yet.
     /// How often each expert is used, if that is known before the first word.
     pub fn usual() -> Option<Vec<f32>> { super::sizes::USAGE.map(|u| u.iter().map(|&x| (x as f32 / 255.0).powi(2)).collect()) }
-    pub fn timed(&self) -> Option<(f64, f64)> { if self.nv || self.iq { None } else if self.four { Some(kq::TIMED) } else { Some(experts::TIMED) } }
+    pub fn timed(&self) -> Option<(f64, f64)> { if self.iq { Some(iq::TIMED) } else if self.nv { None } else if self.four { Some(kq::TIMED) } else { Some(experts::TIMED) } }
     /// Bytes of expert `id`, at most a slot.
-    pub fn size(&self, id: usize) -> usize { if self.four { kq::used(self.kinds[id / EXPERTS] as usize) } else { self.slot() } }
+    pub fn size(&self, id: usize) -> usize { if self.iq { iq::slot_of(self.kinds[id / EXPERTS] as usize) } else if self.four { kq::used(self.kinds[id / EXPERTS] as usize) } else { self.slot() } }
     pub fn expert(&self, id: usize) -> *const u8 { self.store.at(id) }
     pub fn weights(&self, id: usize) -> maths::E { maths::E { p: self.expert(id), kind: if self.iq { maths::IQ + self.kinds[id / EXPERTS] as usize } else if self.nv { maths::NV } else if self.four { self.kinds[id / EXPERTS] as usize + 1 } else { 0 }, more: self.store.apart.get(id / EXPERTS).map_or(std::ptr::null(), |&(p, each)| p.wrapping_add(id % EXPERTS * each)) } }
     /// What the experts of a token read in block `b`: first and second matrix.
@@ -466,7 +466,7 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
                         }
                         let dst = store.load_to(b * EXPERTS + e);
                         unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), dst.add(iq::DOWN_AT), eb); }
-                        store.loaded(b * EXPERTS + e, iq::SLOT, stage, s);
+                        store.loaded(b * EXPERTS + e, iq::slot_of(kinds[*b] as usize), stage, s);
                     }
                     return Ok(());
                 }
@@ -484,7 +484,7 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
                     let to = unsafe { iq::parts(store.load_to(b * EXPERTS + e).add(at), all) };
                     unsafe { iq::store(&block, to, q * (k / 256) + c / 8, |j| place(q, c + j, k / 32)) };
                 }
-                for e in *e0..*e1 { store.loaded(b * EXPERTS + e, iq::SLOT, stage, s); }
+                for e in *e0..*e1 { store.loaded(b * EXPERTS + e, iq::slot_of(kinds[*b] as usize), stage, s); }
                 return Ok(());
             }
             if nv {
@@ -636,7 +636,14 @@ impl Model {
         let apart = Self::apart(g, draft);
         let other: usize = g.tensors.values().filter(|t| !t.name.contains("_exps") && !t.name.ends_with("token_embd.weight")).map(|t| t.bytes_of(t.count())).sum();
         let ty = |b: usize, m: &str| g.tensor(&format!("blk.{b}.ffn_{m}_exps.weight")).map_or(u32::MAX, |t| t.ty);
-        let experts = if NEXT { if iq { (MOE + draft as usize) * EXPERTS * iq::SLOT } else { (0..MOE + draft as usize).map(|b| EXPERTS * kq::used(Sort::Next.find(ty(b, "gate"), ty(b, "down")).unwrap_or(kq::NEXT)).next_multiple_of(4096)).sum() } } else { (MOE + draft as usize) * EXPERTS * one };
+        let experts = if NEXT { if iq {
+            (0..MOE + draft as usize).map(|b| {
+                let (g, d) = (ty(b, "gate"), ty(b, "down"));
+                let up = iq::form(g).unwrap_or(iq::FOUR);
+                let down = match d { gguf::IQ4_NL => iq::DOWN_IQ4_NL, gguf::Q2_0 => iq::DOWN_Q2_0, _ => iq::DOWN_IQ4_NL };
+                EXPERTS * iq::slot_of(iq::kind(up, down) as usize).next_multiple_of(4096)
+            }).sum()
+        } else { (0..MOE + draft as usize).map(|b| EXPERTS * kq::used(Sort::Next.find(ty(b, "gate"), ty(b, "down")).unwrap_or(kq::NEXT)).next_multiple_of(4096)).sum() } } else { (MOE + draft as usize) * EXPERTS * one };
         Ok((t.bytes_of(t.count()), one, experts + apart, other + apart))
     }
     /// The n-gram table where it lies in the file.
@@ -727,7 +734,7 @@ impl Model {
         fix(&mut head_mix.up);
         ple.table = grams_dev;
         let apart: usize = if mixed { kinds.iter().map(|&k| EXPERTS * kq::apart(k as usize)).sum() } else { 0 };
-        let classes = if NEXT { if iq { (vec![0; BLOCKS], Sizes::one(iq::SLOT)) } else { Sizes::of(&kinds.iter().map(|&k| kq::used(k as usize)).collect::<Vec<_>>()) } } else { (vec![0; BLOCKS + 1], Sizes::one(slot(four, sort, nv, iq))) };
+        let classes = if NEXT { if iq { Sizes::of(&kinds.iter().map(|&k| iq::slot_of(k as usize)).collect::<Vec<_>>()) } else { Sizes::of(&kinds.iter().map(|&k| kq::used(k as usize)).collect::<Vec<_>>()) } } else { (vec![0; BLOCKS + 1], Sizes::one(slot(four, sort, nv, iq))) };
         let eps = match g.meta.get("qwen4exp.attention.layer_norm_rms_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-6 };
         Ok(Model { blocks, ple, head_mix, head, rot, store: Store::none(), classes, names: vec![], source: None, later, host: n + table + apart, four, s: l.s, sort, nv, iq, kinds, embed_dev, eps, ctx: (g.int("qwen4exp.context_length").unwrap_or(1 << 20) as usize).min(1 << 20), vram, draft, rows })
     }
@@ -937,5 +944,20 @@ mod legacy_tests {
                 assert_eq!(q2[half * 34 + 2 + i], v);
             }
         }
+    }
+    #[test]
+    fn classes_for_iq_layer_sizes() {
+        let (small, large) = if NEXT {
+            let (s, l) = (iq::slot_of(iq::kind(iq::FOUR, iq::DOWN_Q2_0) as usize), iq::slot_of(iq::kind(iq::FOUR, iq::DOWN_IQ4_NL) as usize));
+            assert!(s < l && s % 4096 == 0);
+            (s, l)
+        } else { (iq::SLOT - 4096, iq::SLOT) };
+        let mut layers = vec![large; 8];
+        for i in 0..4 { layers[i] = small; }
+        let (class, sizes) = Sizes::of(&layers);
+        assert_eq!(sizes.classes(), 2);
+        assert_eq!(class.len(), layers.len());
+        for (i, &size) in layers.iter().enumerate() { assert!(sizes.of_class(class[i]) >= size); }
+        for p in 0..64 { assert_eq!(sizes.fit(sizes.at(p)), p); assert_eq!(sizes.class(sizes.fit(sizes.at(p))), sizes.class(p)); assert!(sizes.at(p) % 4096 == 0); }
     }
 }

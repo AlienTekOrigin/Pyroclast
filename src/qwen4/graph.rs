@@ -38,6 +38,16 @@ fn code() -> &'static [u8] { if NEXT { hip::gpu().qwen4f() } else { hip::gpu().q
 const AHEAD_TOKENS: usize = if NEXT { usize::MAX } else { 40 }; // of a prompt for every expert that is fetched ahead: the GPU is busy with them in other parts of a layer for as long as the transfer takes; Qwen3.8-Flash-Next has slots of several sizes: there early_from_ram does it
 /// Reads what part `j` of an expert needs into the caches: of `maths::PARTS` in the first layer, then of `maths::PIECES` in the second.
 fn touch(m: &Model, e: usize, p: usize, j: usize) {
+    if m.iq {
+        // An i-quant slot is one compact block per expert: gate and up at 0, then down at iq::DOWN_AT, and the down format sets
+        // the layer's size. Split the whole slot over the j parts, one cache line at a time.
+        let each = maths::PARTS + maths::PIECES;
+        let n = super::iq::slot_of(m.kinds[e / EXPERTS] as usize);
+        let k = j % each;
+        let (a, b) = ((n * k / each) & !63, n * (k + 1) / each);
+        for i in (a..b).step_by(64) { unsafe { std::ptr::read_volatile((p + i) as *const u8) }; }
+        return;
+    }
     use super::kq::{ext_at, sc_at, sup_at, tight_at, up_at, upper, KINDS, N1, N2};
     let kind = m.kinds[e / EXPERTS] as usize;
     let read = |at: usize, n: usize| for i in (at..at + n).step_by(64) { unsafe { std::ptr::read_volatile((p + i) as *const u8) }; };

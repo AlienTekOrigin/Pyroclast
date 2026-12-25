@@ -306,14 +306,18 @@ PER_T(FFN)
 // Sums the experts in rank order (no atomics: the same result every run). If some were cold, waits here, on the GPU,
 // for the CPU's sum; nothing else in the pipeline ever waits for the host.
 struct MergeArgs { const Route* route; const f32* part; const volatile u32* flag; const f32* cpu; const f32* norm; f32* out; u32 seq; f32 eps; };
-KERNEL WG(256) void d_merge(MergeArgs a) {
+// `stop` (in VRAM, or 0) gets `seq` as soon as the CPU's sum is there, for the groups that read ahead meanwhile.
+DEV void merge(const MergeArgs& a, u32* stop) {
     LDS f32 sums[8];
     const int l = tid(), wave = l >> 5, t = gid();
     const Route* route = a.route + t;
     const f32* part = a.part + t * KX * L;
     const bool cold = route->n_cold != 0 && a.flag;       // the draft head has no flag: it goes on without its cold experts
     if (cold) {
-        if (l == 0) while ((i32)(host_load(a.flag) - a.seq) < 0) __builtin_amdgcn_s_sleep(1);
+        if (l == 0) {
+            while ((i32)(host_load(a.flag) - a.seq) < 0) __builtin_amdgcn_s_sleep(1);
+            if (stop) __atomic_store_n(stop, a.seq, __ATOMIC_RELAXED);
+        }
         barrier();
     }
     // Everything is loaded at once, also what an expert outside VRAM left from before, and then added only where it counts:
@@ -348,6 +352,35 @@ KERNEL WG(256) void d_merge(MergeArgs a) {
     s = rsqrt(s / L + a.eps);
 #pragma unroll
     for (int i = 0; i < 3; ++i) a.out[t * L + l + i * 256] = v[i] * s * nm[i];
+}
+KERNEL WG(256) void d_merge(MergeArgs a) { merge(a, 0); }
+
+// The same, and while it waits for the CPU, `groups` more groups read the weights of the next block's first projection (w, s: `rows` rows),
+// from the first row on. What they get done comes out of the Infinity Cache afterwards instead of VRAM. Nothing uses what they read. They
+// end with the matrix, or one round after `stop` says that the CPU's sum is there; if no token waits, at once.
+struct MergeAheadArgs { MergeArgs m; const u8* w; const u8* s; u32* stop; i32 rows; u32 batch, groups, pad; };
+DEV void read_ahead(const MergeAheadArgs& a, int g) {
+    constexpr int ROWS = 16, LINE = 64, W = ROWS * H, S = ROWS * H / 32 * 2;   // a round: bytes of weights, bytes of scales
+    static_assert(W == 3 * 256 * LINE && S <= 256 * LINE);
+    const int l = tid();
+    bool any = false;
+    for (u32 t = 0; t < a.batch; ++t) any |= a.m.route[t].n_cold != 0;
+    if (!any) return;
+#pragma unroll 1
+    for (int c = g; c < a.rows / ROWS; c += a.groups) {
+        // one word per line is enough. No volatile loads: on RDNA 3 they carry the bit that keeps a line out of the Infinity Cache
+        const u8* w = a.w + (i64)c * W + l * LINE;
+        u32 x = 0;
+#pragma unroll
+        for (int i = 0; i < 3; ++i) x ^= *(const u32*)(w + i * 256 * LINE);
+        if (l < S / LINE) x ^= *(const u32*)(a.s + (i64)c * S + l * LINE);
+        const u32 now = __atomic_load_n(a.stop, __ATOMIC_RELAXED);
+        __asm__ volatile("" :: "v"(x));                    // else the compiler drops loads that nobody uses
+        if ((i32)(now - a.m.seq) >= 0) return;
+    }
+}
+KERNEL WG(256) void d_merge_ahead(MergeAheadArgs a) {
+    if (gid() < a.batch) merge(a.m, a.stop); else read_ahead(a, gid() - a.batch);
 }
 
 // ================================================================ GDP (gated delta product), decode
@@ -1542,6 +1575,27 @@ KERNEL WG(256) void m_norm_many(PNormArgs a) { norm_many<f32>(a); }
 KERNEL WG(256) void m_norm_half(PNormArgs a) { norm_many<f16>(a); }
 // The draft head's look at the first rows of the output head, in 4 bits (see `few` in model.rs): the model checks every guess anyway.
 KERNEL WG(32) void d_few(GemvArgs a) { gemv<MX4, 32, 3, 4, 1, false>(a.w, a.s, a.x, gid(), a.rows, [&](int r, f32 v) { a.y[r] = v; }); }
+// The same, and behind those rows the ones of rare words that the chats have shown, straight from the output head in 8 bits: group rows / 4 + i
+// writes the score of word ids[i] to y[rows + i]. The host may exchange a word at any time. Each entry always is a row of the head, so that
+// costs a guess at worst.
+struct FewOwnArgs { const u8* w; const u8* s; const f32* x; f32* y; const u8* head; const u8* scales; const u32* ids; i32 rows, all; };
+KERNEL WG(32) void d_few_own(FewOwnArgs a) {
+    const int g = gid(), own = g - a.rows / 4;
+    if (own < 0) { gemv<MX4, 32, 3, 4, 1, false>(a.w, a.s, a.x, g, a.rows, [&](int r, f32 v) { a.y[r] = v; }); return; }
+    const int id = (int)__builtin_amdgcn_readfirstlane(((const volatile u32*)a.ids)[own]); // one word for all lanes
+    gemv<Q8, 32, 3, 1, 1, false>(a.head, a.scales, a.x, id, a.all, [&](int, f32 v) { a.y[a.rows + own] = v; });
+}
+// m_pick for those scores: from row `few` on, a row stands for the word ids[row - few]. Read once, so that GPU and host get the same one.
+struct PickOwnArgs { GuessArgs g; const u32* ids; i32 few; };
+KERNEL WG(1) void m_pick_own(PickOwnArgs a) {
+    f32 m = -3.4e38f, z = 0; u32 tok = 0;
+    for (int i = 0; i < a.g.n; ++i) { z += a.g.red[i * 4 + 2]; if (a.g.red[i * 4] > m) { m = a.g.red[i * 4]; tok = ((const u32*)a.g.red)[i * 4 + 1]; } }
+    if (tok >= (u32)a.few) tok = host_load(a.ids + (tok - (u32)a.few));
+    *a.g.token = tok;
+    a.g.host[1] = as_u32(1.0f / z);
+    __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "");
+    host_store(a.g.host, tok);
+}
 // Softmax sums of the n groups s_max looked at, for the probability of a guess.
 // For `pyroclast probe`: one MXFP4 expert layer per launch.
 KERNEL WG(32) void x_mx1(GemvArgs a) { gemv<MX4, 8, 3, 16, 1, true>(a.w, a.s, a.x, gid(), a.rows, [&](int r, f32 v) { a.y[r] = v; }); }

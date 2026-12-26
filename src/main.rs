@@ -187,6 +187,9 @@ fn table_on_disk(a: &Args, g: &gguf::Gguf, draft: bool, vram: usize) -> Result<O
 /// --ple: Qwen4's n-gram table from a file of its own, with its scale if it has one.
 fn other_table(g: &mut gguf::Gguf, file: &str) -> Result<(), String> { g.adopt(std::path::Path::new(file), "per_layer_token_embd.weight", "per_layer_token_embd.scale") }
 
+/// Says so if a draft model lies in another folder than the model's, `dir`.
+fn borrowed(dir: &std::path::Path, file: Option<PathBuf>) -> Option<PathBuf> { if let Some(f) = file.as_ref().filter(|f| f.parent() != Some(dir)) { eprintln!("  this model came without a draft model: guessing ahead with {}", f.display()); } file }
+
 fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let t0 = Instant::now();
     cpu::choose(a.str("simd"))?;
@@ -218,7 +221,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
 
     let (m, vram, dg) = if tk.family == tok::Family::Muse {
         // the draft model lies next to the model: dflash-*.gguf or *-dflash.gguf
-        let file = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => std::fs::read_dir(&g.dir).ok().and_then(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| { let n = n.to_string_lossy(); (n.starts_with("dflash-") || n.ends_with("-dflash.gguf")) && n.ends_with(".gguf") }))) };
+        let file = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => borrowed(&g.dir, gguf::draft_near(&g.dir, |n| n.starts_with("dflash-") || n.ends_with("-dflash.gguf"), muse::draft::Draft::fits)) };
         let m = muse::model::Model::load(&g, 16)?;
         let d = file.map(|f| muse::draft::Draft::load(&gguf::Gguf::open_draft(&f)?, 16)).transpose()?;
         let v = m.vram + d.as_ref().map_or(0, |d| d.vram);
@@ -232,7 +235,12 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         (Loaded::D(m), v, None)
     } else if qwen {
         // the draft head lies next to the model: mtp-*.gguf
-        let file = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => std::fs::read_dir(&g.dir).ok().and_then(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| { let n = n.to_string_lossy(); n.starts_with("mtp-") && n.ends_with(".gguf") }))) };
+        let file = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => {
+            let (head, wide) = if is_next(&g) { (flash::model::BLOCKS, flash::model::H) } else { (qwen4::model::BLOCKS, qwen4::model::H) };
+            let head = format!("blk.{head}.nextn.eh_proj.weight");
+            let within = g.tensors.contains_key(&head); // then only a head that lies beside the model comes before the model's own
+            borrowed(&g.dir, gguf::draft_near(&g.dir, |n| n.starts_with("mtp-"), |d| !within && d.tensors.get(&head).is_some_and(|t| t.dims == [2 * wide, wide])))
+        } };
         let dg = file.map(|f| gguf::Gguf::open_draft(&f)).transpose()?;
         // or it is part of the file
         let own = dg.is_none() && a.str("draft") != Some("off") && g.tensors.contains_key(&format!("blk.{}.nextn.eh_proj.weight", if is_next(&g) { flash::model::BLOCKS } else { qwen4::model::BLOCKS }));

@@ -181,6 +181,22 @@ pub fn table_near(dir: &Path) -> Option<PathBuf> {
 /// Files that lie beside a model without being part of it: draft models and picture readers.
 pub fn is_draft(name: &str) -> bool { let n = name.to_lowercase(); n.starts_with("mtp") || n.starts_with("dspark") || n.starts_with("dflash") || n.ends_with("-dflash.gguf") }
 pub fn is_companion(name: &str) -> bool { is_draft(name) || name.to_lowercase().contains("mmproj") }
+/// A draft model for the model in `dir`: a file whose name `is` one, in that folder or, if there is none, in the folder of another model
+/// that lies in the same `models` folder and that `fits`. Finetunes rarely come with one, and that of the model they were made from still
+/// guesses well. What it guesses is checked, so it changes how fast the text comes and not the text.
+pub fn draft_near(dir: &Path, is: impl Fn(&str) -> bool, fits: impl Fn(&Gguf) -> bool) -> Option<PathBuf> {
+    let list = |d: &Path| -> Vec<PathBuf> { let mut v: Vec<PathBuf> = std::fs::read_dir(d).into_iter().flatten().filter_map(|e| e.ok()).map(|e| e.path()).collect(); v.sort(); v };
+    let drafts = |d: &Path| -> Vec<PathBuf> { list(d).into_iter().filter(|p| { let n = name_of(p); n.ends_with(".gguf") && is(&n) }).collect() };
+    if let Some(p) = drafts(dir).into_iter().next() { return Some(p); }
+    let models = dir.ancestors().skip(1).take(3).find(|d| name_of(d).eq_ignore_ascii_case("models")).or(dir.parent())?;
+    let folders: Vec<PathBuf> = list(models).into_iter().filter(|p| p.is_dir()).flat_map(|d| { let inner: Vec<PathBuf> = list(&d).into_iter().filter(|p| p.is_dir()).collect(); std::iter::once(d).chain(inner) }).collect();
+    // the folder whose name begins most like this one's comes first
+    let mine = dir.strip_prefix(models).map_or(String::new(), |p| p.to_string_lossy().to_lowercase());
+    let alike = |d: &Path| d.strip_prefix(models).map_or(0, |p| p.to_string_lossy().to_lowercase().chars().zip(mine.chars()).take_while(|(a, b)| a == b).count());
+    let mut found: Vec<(usize, PathBuf)> = folders.iter().flat_map(|d| { let n = alike(d); drafts(d).into_iter().map(move |p| (n, p)) }).collect();
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
+    found.into_iter().map(|f| f.1).find(|p| Gguf::open(p).is_ok_and(|g| fits(&g)))
+}
 fn name_of(p: &Path) -> String { p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() }
 
 /// The parts of a model given a .gguf file or a folder.

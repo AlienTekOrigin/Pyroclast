@@ -48,6 +48,7 @@ const SPLIT: usize = 8; // DSPLIT in kernels/dflash.h
 #[repr(C)] #[derive(Clone, Copy)] struct FormatMat { w: Ptr, rows: i32, fmt: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Formats { m: [FormatMat; 3], x: Ptr, y: Ptr, t: i32, k: i32, stride: i32, limit: i32, scale: f32, parts: i32, bend: i32, pad: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Embed { table: Ptr, ids: Ptr, h: Ptr, plain: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct EmbedMix { table: Ptr, ids: Ptr, h: Ptr, plain: i32, fmt: i32, rows: i32, pad: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Sums { x: Ptr, sx: Ptr, k: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Bf16Mul { w: Ptr, x: Ptr, y: Ptr, t: i32, k: i32, n: i32, stride: i32, scale: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Turn { y: Ptr, wy: Ptr, h: Ptr, wx: Ptr, x: Ptr, sx: Ptr, tap: Ptr, parts: i32 }
@@ -66,7 +67,7 @@ const SPLIT: usize = 8; // DSPLIT in kernels/dflash.h
 #[repr(C, align(64))] struct Out { seq: AtomicU32, token: u32, overflow: u32, max_logit: f32 }
 
 macro_rules! kernels { ($($n:ident)*) => { struct Kernels { $($n: Kernel,)* } impl Kernels { fn new(m: &Module) -> Kernels { Kernels { $($n: m.get(stringify!($n)),)* } } } } }
-kernels! { d_mul_q8 d_mul_k4 d_mul_k6 d_head d_head_k4 d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_ffn1 p_mul_q8_tall p_mul_k4_tall p_mul_k6_tall p_ffn1_tall d_mix d_mix_ffn d_mix8 d_mix8_ffn p_mix p_mix_ffn m_embed_bf16 p_turn p_attn p_sum m_embed m_embed_k4 m_sums m_turn a_prep a_flash a_sum a_long a_long_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_mul_k4 f_mul_wide_k4 f_ffn_k4 f_head f_head_k4 f_mul_bf16 f_conv f_turn f_prep f_attn f_join f_top f_pick f_score f_score_bf16 d_flag v_put }
+kernels! { d_mul_q8 d_mul_k4 d_mul_k6 d_head d_head_k4 d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_ffn1 p_mul_q8_tall p_mul_k4_tall p_mul_k6_tall p_ffn1_tall d_mix d_mix_ffn d_mix8 d_mix8_ffn p_mix p_mix_ffn m_embed_bf16 m_embed_mix p_turn p_attn p_sum m_embed m_embed_k4 m_sums m_turn a_prep a_flash a_sum a_long a_long_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_mul_k4 f_mul_wide_k4 f_ffn_k4 f_head f_head_k4 f_mul_bf16 f_conv f_turn f_prep f_attn f_join f_top f_pick f_score f_score_bf16 d_flag v_put }
 
 /// No branches: every token follows the one before it.
 const LINE: Tree = Tree { way: [0; WIDEST], depth: [0; WIDEST], on: 0, pad: 0 };
@@ -242,6 +243,7 @@ impl Engine {
     fn sums(&self, x: Ptr, k: usize, n: usize) { self.main.launch(self.k.m_sums, (n as u32, 1), 256, &Sums { x, sx: self.sc.sx, k: k as i32 }); }
     /// Tokens from the RAM table, in the format the model file has.
     fn embed(&self, ids: Ptr, h: Ptr, plain: i32, n: usize) {
+        if self.m.table_mix { return self.main.launch(self.k.m_embed_mix, (n as u32, 1), 256, &EmbedMix { table: self.m.table, ids, h, plain, fmt: super::mixed::kernel_format(self.m.table_ty) as i32, rows: VOCAB as i32, pad: 0 }); }
         let k = match self.m.table_ty { crate::gguf::Q4_K => self.k.m_embed_k4, crate::gguf::BF16 => self.k.m_embed_bf16, _ => self.k.m_embed };
         self.main.launch(k, (n as u32, 1), 256, &Embed { table: self.m.table, ids, h, plain });
     }
@@ -281,7 +283,10 @@ impl Engine {
     // the four products of a block; those of the feed-forward's middle and `down` go by sc.mid
     fn mul_qkgv(&self, b: &Block, sums: bool, n: usize, prompt: bool) {
         let sc = &self.sc;
-        match &b.mats { Mats::Same { qkgv, .. } => self.mul(qkgv, sc.x, if sums && b.mats.sums() { sc.sx } else { 0 }, sc.y, n, 1.0, prompt), Mats::Mixed { qkgv, .. } => self.mix(qkgv, sc.x, sc.y, QKGV, n, 1.0, prompt, false) }
+        match &b.mats { Mats::Same { qkgv, .. } => self.mul(qkgv, sc.x, if sums && b.mats.sums() { sc.sx } else { 0 }, sc.y, n, 1.0, prompt), Mats::Mixed { qkgv, v, .. } => {
+            self.mix(qkgv, sc.x, sc.y, QKGV, n, 1.0, prompt, false);
+            if let Some(v) = v { self.mix(&[*v], sc.x, sc.y + ((QKGV - KEYS) * 4) as Ptr, QKGV, n, 1.0, prompt, false); }
+        } }
     }
     fn mul_out(&self, b: &Block, sums: bool, n: usize, prompt: bool) {
         let sc = &self.sc;
@@ -573,7 +578,7 @@ impl Engine {
         use crate::gguf::{Q4_K, Q8_0};
         let bytes = |m: &Mat| if m.mix { super::mixed::size(m.ty, m.n * m.k) } else { m.n * m.k / 32 * if m.ty == Q8_0 { 34 } else if m.ty == Q4_K { 18 } else { 26 } + if m.ty == Q8_0 { 0 } else { m.n * m.k / 64 } };
         // sizes of a block's four products
-        let sizes = |b: &Block| match &b.mats { Mats::Same { qkgv, out, pair, down } => [bytes(qkgv), bytes(out), bytes(pair), bytes(down)], Mats::Mixed { qkgv, out, pair, down } => [qkgv.iter().map(bytes).sum(), bytes(out), pair.iter().map(bytes).sum(), bytes(down)] };
+        let sizes = |b: &Block| match &b.mats { Mats::Same { qkgv, out, pair, down } => [bytes(qkgv), bytes(out), bytes(pair), bytes(down)], Mats::Mixed { qkgv, v, out, pair, down } => [qkgv.iter().chain(v).map(bytes).sum(), bytes(out), pair.iter().map(bytes).sum(), bytes(down)] };
         for n in [1usize, 7, 16] {
             let pos = self.tokens.len().max(1);
             let guessing = self.flash.is_some().then(|| (self.lap(|e| e.sketch(1000)), self.lap(|e| e.again(0, pos, n))));

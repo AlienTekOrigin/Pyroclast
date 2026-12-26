@@ -27,6 +27,7 @@ use super::experts::{glu, pair_row, H, M, PIECES};
 use super::{avx2, avx512};
 use crate::cpu::wide;
 use crate::gguf::{f16_to_f32, IQ3_S, IQ4_NL, IQ4_XS, Q2_0, Q2_K, Q3_K, Q4_0, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0};
+use std::arch::x86_64::*;
 
 /// Where the parts of a matrix of `n` weights begin (after the low bits, at 0), and its size.
 pub const fn sc_at(n: usize) -> usize { n / 2 }
@@ -80,6 +81,8 @@ pub const SLOT3: usize = used(4);
 /// The numbers of IQ4_XS and of IQ4_NL.
 pub const STEPS: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
 /// The same + 128, as the kernels look them up.
+/// The numbers 0 to 15 or, for IQ4_XS, NL, as floats: 4 bits are looked up at once.
+pub static FOUR: [[f32; 16]; 2] = { let (mut t, mut i) = ([[0.0; 16]; 2], 0); while i < 16 { t[0][i] = i as f32; t[1][i] = (STEPS[i] as i32 + 128) as f32; i += 1; } t };
 pub static NL: [u8; 16] = { let (mut t, mut i) = ([0; 16], 0); while i < 16 { t[i] = (STEPS[i] as i32 + 128) as u8; i += 1; } t };
 /// The groups of four that IQ3_S can have, (|v| - 1) / 2 in 3 bits each. From ggml (iq3s_grid), MIT License, Copyright (c) 2023-2026 The ggml authors.
 #[rustfmt::skip]
@@ -335,6 +338,66 @@ impl<const TY: u32> Matrix<TY> {
         }
     }
 }
+/// `Matrix::scales`, the same numbers eight at a time: they took 40% of the time of `rows32`.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn scales_of<const TY: u32>(m: &Matrix<TY>, q: usize, c: usize, kb: usize, at: usize, rows: usize, s: &mut Scales) {
+    if TY == Q5_1 { return m.scales(q, c, kb, at, rows, s); }
+    let sc = m.m.add(sc_at(m.n) + at * 2);
+    let sup = m.m.add(sup_at(m.n));
+    let one = |v: f32| _mm256_set1_ps(v);
+    let whole = |v: __m256i| _mm256_cvtepi32_ps(v);
+    for r in (0..rows).step_by(4) {
+        let v = _mm_loadu_si128(sc.add(r * 4) as _);
+        let (a, b, la, lb);
+        if TY == Q8_0 || TY == Q4_0 || TY == Q5_0 {
+            a = _mm256_cvtph_ps(v);
+            la = match TY { Q4_0 => _mm256_mul_ps(a, one(8.0)), Q5_0 => _mm256_mul_ps(a, one(16.0)), _ => _mm256_setzero_ps() };
+            (b, lb) = (a, la);
+        } else {
+            let two = |i: usize| (sup.add(((q + r + i) * (kb / 8) + c / 8) * 4) as *const i32).read_unaligned();
+            let p = _mm_setr_epi32(two(0), two(1), two(2), two(3)); // d, l of four rows
+            let p = _mm_shuffle_epi8(p, _mm_setr_epi8(0, 1, 0, 1, 4, 5, 4, 5, 8, 9, 8, 9, 12, 13, 12, 13));
+            let d = _mm256_cvtph_ps(p);
+            let l = || { let p = _mm_setr_epi32(two(0), two(1), two(2), two(3)); _mm256_cvtph_ps(_mm_shuffle_epi8(p, _mm_setr_epi8(2, 3, 2, 3, 6, 7, 6, 7, 10, 11, 10, 11, 14, 15, 14, 15))) };
+            let w = _mm256_cvtepu16_epi32(v); // x | y << 8
+            let (x, y) = (_mm256_and_si256(w, _mm256_set1_epi32(255)), _mm256_srli_epi32::<8>(w));
+            let signed = |v: __m256i| _mm256_srai_epi32::<24>(_mm256_slli_epi32::<24>(v));
+            match TY {
+                Q3_K | Q6_K => {
+                    (a, b) = (_mm256_mul_ps(d, whole(signed(x))), _mm256_mul_ps(d, whole(signed(y))));
+                    let less = one(if TY == Q3_K { 4.0 } else { 32.0 });
+                    (la, lb) = (_mm256_mul_ps(a, less), _mm256_mul_ps(b, less));
+                }
+                Q2_K => {
+                    let (l, f) = (l(), _mm256_set1_epi32(15));
+                    (a, b) = (_mm256_mul_ps(d, whole(_mm256_and_si256(x, f))), _mm256_mul_ps(d, whole(_mm256_and_si256(y, f))));
+                    (la, lb) = (_mm256_mul_ps(l, whole(_mm256_srli_epi32::<4>(x))), _mm256_mul_ps(l, whole(_mm256_srli_epi32::<4>(y))));
+                }
+                IQ3_S => { a = _mm256_mul_ps(d, whole(_mm256_slli_epi32::<1>(x))); la = _mm256_mul_ps(d, whole(_mm256_mullo_epi32(x, _mm256_set1_epi32(15)))); (b, lb) = (a, la); }
+                IQ4_XS => { let x = signed(x); a = _mm256_mul_ps(d, whole(x)); la = _mm256_mul_ps(d, whole(_mm256_slli_epi32::<7>(x))); (b, lb) = (a, la); }
+                _ => { a = _mm256_mul_ps(d, whole(x)); la = _mm256_mul_ps(l(), whole(y)); (b, lb) = (a, la); }
+            }
+        }
+        for (to, v) in [(&mut s.a, a), (&mut s.b, b), (&mut s.la, la), (&mut s.lb, lb)] { _mm256_storeu_ps(to.as_mut_ptr().add(r * 2), v); }
+    }
+}
+/// What is taken off 32 rows for two blocks, `t` the sums of their inputs over every 16 columns.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn less<const TY: u32>(s: &Scales, t: &[f32], off: &mut [f32; 32]) {
+    let one = |v: f32| _mm256_set1_ps(v);
+    let mul = |a: __m256, b: __m256| _mm256_mul_ps(a, b);
+    let add = |a: __m256, b: __m256| _mm256_add_ps(a, b);
+    for r in (0..32).step_by(8) {
+        // the first and the second blocks of eight rows; their order in both is 0 1 4 5 2 3 6 7
+        let two = |v: &[f32; 64]| { let (a, b) = (_mm256_loadu_ps(v.as_ptr().add(r * 2)), _mm256_loadu_ps(v.as_ptr().add(r * 2 + 8))); (_mm256_shuffle_ps::<0x88>(a, b), _mm256_shuffle_ps::<0xDD>(a, b)) };
+        let (i, j) = two(&s.la);
+        let v = if by16(TY) { let (k, l) = two(&s.lb); add(add(add(mul(i, one(t[0])), mul(k, one(t[1]))), mul(j, one(t[2]))), mul(l, one(t[3]))) } else { add(mul(i, one(t[0] + t[1])), mul(j, one(t[2] + t[3]))) };
+        let v = _mm256_castpd_ps(_mm256_permute4x64_pd::<0xD8>(_mm256_castps_pd(v)));
+        _mm256_storeu_ps(off.as_mut_ptr().add(r), add(_mm256_loadu_ps(off.as_ptr().add(r)), v));
+    }
+}
 /// 32 rows from row `q` on, times x. `sums`: the sums of x over every 16 columns.
 pub unsafe fn rows32<const TY: u32, const KB: usize>(m: Matrix<TY>, q: usize, x: *const f32, sums: &[f32], out: &mut [f32; 32]) { if wide() { avx512::k_rows32::<TY, KB>(m, q, x, sums, out) } else { avx2::k_rows32::<TY, KB>(m, q, x, sums, out) } }
 /// Y[t][r] = W[r] . X[t] for up to 32 tokens.
@@ -454,6 +517,35 @@ pub mod tests {
     }
     /// The formats as they really are: the same weights in the 4-bit or 3-bit and in the 8-bit file, side by side in the folder that
     /// PYROCLAST_QWEN4 names. `cargo test real_files -- --ignored`
+    /// Eight at a time or one by one: the same bits.
+    #[test] fn scales_of_all_formats() {
+        fn one<const TY: u32>(next: &mut impl FnMut() -> u64) {
+            const KB: usize = 24;
+            let n = 256 * KB * 32;
+            let mut m: Vec<u8> = (0..size(TY, n)).map(|_| next() as u8).collect();
+            // f16 without infinities
+            for at in (0..n / 16).step_by(2) { if matches!(TY, Q8_0 | Q4_0 | Q5_0) { m[sc_at(n) + at + 1] &= 0xBB; } }
+            for at in (0..n / 64).step_by(2) { m[sup_at(n) + at + 1] &= 0xBB; }
+            let m = Matrix::<TY> { m: m.as_ptr(), n, ext: std::ptr::null() };
+            for (q, c, rows) in [(0, 0, 32), (32, 6, 32), (224, 22, 32), (8, 8, 8), (16, 10, 16)] {
+                let at = crate::qwen4::experts::place(q, c, KB);
+                let (mut a, mut b) = (Scales::new(), Scales::new());
+                unsafe { m.scales(q, c, KB, at, rows, &mut a); scales_of(&m, q, c, KB, at, rows, &mut b); }
+                for (x, y) in [(&a.a, &b.a), (&a.b, &b.b), (&a.la, &b.la), (&a.lb, &b.lb)] { crate::cpu::tests::same(x, y, "scales"); }
+                if rows == 32 {
+                    let t = [0.3f32, -1.7, 0.9, 2.1];
+                    let (mut u, mut v) = ([0.5f32; 32], [0.5f32; 32]);
+                    for r in 0..32 { let (i, j) = (r * 2, r * 2 + 1); u[r] += if by16(TY) { a.la[i] * t[0] + a.lb[i] * t[1] + a.la[j] * t[2] + a.lb[j] * t[3] } else { a.la[i] * (t[0] + t[1]) + a.la[j] * (t[2] + t[3]) }; }
+                    unsafe { less::<TY>(&b, &t, &mut v) };
+                    crate::cpu::tests::same(&u, &v, "less");
+                }
+            }
+        }
+        let mut x = 88172645463325252u64;
+        let mut next = move || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x >> 16 };
+        one::<Q4_K>(&mut next); one::<Q5_K>(&mut next); one::<Q6_K>(&mut next); one::<Q8_0>(&mut next); one::<Q4_0>(&mut next);
+        one::<IQ4_XS>(&mut next); one::<IQ3_S>(&mut next); one::<Q3_K>(&mut next); one::<Q2_K>(&mut next); one::<Q5_0>(&mut next); one::<Q5_1>(&mut next);
+    }
     #[test] #[ignore] fn real_files() {
         use crate::gguf::{Aligned, Gguf, Q8_0};
         let dir = std::path::PathBuf::from(std::env::var("PYROCLAST_QWEN4").expect("PYROCLAST_QWEN4 is not set"));

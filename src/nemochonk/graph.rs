@@ -76,7 +76,8 @@ const STATE: usize = 32 * (CONV + SSM);
 #[repr(C)] #[derive(Clone, Copy)] struct Gemm { w: Ptr, s: Ptr, x: Ptr, y: Ptr, t: i32, k: i32, n: i32, rows: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Gate { gate: Ptr, x: Ptr, y: Ptr, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PRoute { logits: Ptr, bias: Ptr, ids: Ptr, wts: Ptr }
-#[repr(C)] #[derive(Clone, Copy)] struct ExpertA { groups: Ptr, tasks: Ptr, lat: Ptr, inter: Ptr, part: Ptr }
+#[repr(C)] #[derive(Clone, Copy)] struct ExpertA { groups: Ptr, tasks: Ptr, lat: Ptr, inter: Ptr, part: Ptr, /// only for `Model::any`
+    kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PMerge { wts: Ptr, on_gpu: Ptr, part: Ptr, cpu: Ptr, norm: Ptr, out: Ptr, eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PGdp { x: Ptr, c: Ptr, conv: Ptr, a: Ptr, dt: Ptr, norm: Ptr, conv_in: Ptr, conv_out: Ptr, ssm_in: Ptr, ssm_out: Ptr, o: Ptr, t: i32, eps: f32, prep: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct AttnA { x: Ptr, kv: Ptr, q: Ptr, iw: Ptr, nw: Ptr, nb: Ptr, y: Ptr, score: Ptr, list: Ptr, dots: Ptr, part: Ptr, layer: i32, pos: i32, t: i32, chunk: i32, stride: i32, eps: f32 }
@@ -297,9 +298,181 @@ pub fn any_test() -> Result<(), String> {
         s.sync();
         for stream in [0, 2] { told(&format!("words of type {ty}, stream {stream}"), &(0..8).flat_map(|t| y[(t * 3 + stream) * H..][..H].to_vec()).collect::<Vec<_>>(), &want, 1e-6); }
     }
+    any_experts(&s, &module, &mut told)?;
     if fail > 0 { return Err(format!("any-test: {fail} FAIL")); }
     println!("any-test: PASS");
-    any_speed(&s, &module)
+    any_speed(&s, &module)?;
+    expert_speed(&s, &module)
+}
+/// A shared expert's matrix that is all zeros, as the kernels for any formats want it.
+fn no_mat(s: &Stream, k: usize, rows: usize) -> Mat {
+    use super::model::{Part, Parts};
+    let size = Parts::size(crate::gguf::Q8_0, rows * k);
+    let w = hip::malloc(size);
+    s.zero(w, size);
+    let mut p = Parts { n: 1, ..Default::default() };
+    p.p[0] = Part { w, from: 0, rows: rows as i32, ty: crate::gguf::Q8_0 as i32, pad: 0 };
+    p.mat(k, rows, |_| unreachable!())
+}
+/// Experts with made-up weights one after the other, on pages, as they lie in a slot; and their values: first and second matrix.
+fn made_up(kind: usize, n: usize, next: &mut impl FnMut() -> u64) -> (Vec<u8>, Vec<[Vec<f32>; 2]>) {
+    use super::any as mix;
+    let size = mix::used(kind).next_multiple_of(4096);
+    let mut all = vec![0u8; n * size];
+    let [a, b] = mix::types(kind);
+    let v = all.chunks_exact_mut(size).map(|e| {
+        let ((x, v), (y, w)) = (mix::random(a, mix::N, next), mix::random(b, mix::N, next));
+        unsafe { mix::pack_first(a, a, &x, e.as_mut_ptr()); mix::pack_second(b, b, &y, e.as_mut_ptr().add(mix::second_at(kind))); }
+        [v, w]
+    }).collect();
+    (all, v)
+}
+/// The experts' kernels in every format, for writing and for prompts, compared with f64.
+fn any_experts(s: &Stream, module: &Module, told: &mut dyn FnMut(&str, &[f32], &[f64], f64)) -> Result<(), String> {
+    use super::any as mix;
+    use crate::gguf::{f16_to_f32, f32_to_f16};
+    const N: usize = 100; // tokens of a prompt
+    const HAVE: usize = 2; // experts
+    let mut seed = 0xD1B5_4A32_D192_ED03u64;
+    let mut next = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed >> 16 };
+    let up = |v: *const u8, n: usize| { let p = hip::malloc(n); s.copy_h2d(p, v, n); s.sync(); p };
+    let down = |p: Ptr, n: usize| { let mut v = vec![0f32; n]; s.copy_d2h(v.as_mut_ptr() as _, p, n * 4); s.sync(); v };
+    // half of the rows below 0, whatever the weights lean to
+    let xh: Vec<u16> = (0..N).flat_map(|_| { let x: Vec<f32> = (0..L).map(|_| (next() % 20001) as f32 * 1e-4 - 1.0).collect(); let m = x.iter().sum::<f32>() / L as f32; x.into_iter().map(move |v| f32_to_f16(v - m)) }).collect();
+    let xf: Vec<f32> = xh.iter().map(|&h| f16_to_f32(h)).collect();
+    let (dxh, dxf) = (up(xh.as_ptr() as _, xh.len() * 2), up(xf.as_ptr() as _, xf.len() * 4));
+    let act = |v: f64| if v > 0.0 { (16.0 * (v / 16.0).tanh()).powi(2) } else { 0.0 };
+    let times = |w: &[f32], k: usize, x: &[f64]| -> Vec<f64> { w.chunks_exact(k).map(|w| w.iter().zip(x).map(|(a, b)| *a as f64 * *b).sum()).collect() };
+    let (s1, s2) = (no_mat(s, H, I), no_mat(s, I, H));
+    let (sx, sy, su) = (hip::malloc(VT * H * 4), hip::malloc(VT * I * 4), hip::malloc(VT * H * 4));
+    s.zero(sx, VT * H * 4);
+    let (mid, part) = (hip::malloc((VT * KX).max(HAVE * N) * I * 4), hip::malloc((VT * KX).max(N * KX) * L * 4));
+    // which expert each choice of a token means, -1: one on the processor
+    let of = |t: usize, k: usize| if (t + k) % 7 == 3 { -1 } else { ((t * 3 + k) % HAVE) as i32 };
+    for kind in mix::some() {
+        let [a, b] = mix::types(kind);
+        println!("experts of types {a} and {b}");
+        let (bytes, v) = made_up(kind, HAVE, &mut next);
+        let size = bytes.len() / HAVE;
+        let room = hip::malloc(bytes.len() + 4096);
+        let arena = room.next_multiple_of(4096);
+        s.copy_h2d(arena, bytes.as_ptr(), bytes.len());
+        s.sync();
+        // [expert][token]
+        let mut refs: Vec<Vec<(Vec<f64>, Vec<f64>)>> = vec![vec![Default::default(); N]; HAVE];
+        std::thread::scope(|sc| for (e, r) in refs.iter_mut().enumerate() { for (i, r) in r.chunks_mut(N / 10).enumerate() {
+            let (v, xf, times, act) = (&v[e], &xf, &times, &act);
+            sc.spawn(move || for (j, r) in r.iter_mut().enumerate() {
+                let x: Vec<f64> = xf[(i * (N / 10) + j) * L..][..L].iter().map(|&x| x as f64).collect();
+                let m: Vec<f64> = times(&v[0], L, &x).into_iter().map(act).collect();
+                let o = times(&v[1], I, &m);
+                *r = (m, o);
+            });
+        } });
+        let mut before: Vec<f32> = vec![];
+        for t in [1, 3, 4, VT] {
+            let route: Vec<u32> = (0..t).flat_map(|t| { let mut r = [0u32; 31]; for k in 0..KX { let e = of(t, k); r[21 + k] = if e < 0 { u32::MAX } else { (e as usize * size / 4096) as u32 }; } r }).collect();
+            let route = up(route.as_ptr() as _, route.len() * 4);
+            s.zero(mid, VT * KX * I * 4); s.zero(part, VT * KX * L * 4);
+            let f = FfnA { sw: s1.w, ss: s1.s, sx, sy, arena: arena + kind as Ptr, route, ex: dxf, ey: mid };
+            s.launch(module.get(&format!("d_ffn1_t{t}")), (1024 + groups(t * 640, 3), 1), 96, &f);
+            s.launch(module.get(&format!("d_ffn2_t{t}")), (768 + t as u32 * 60, 1), 128, &FfnA { sw: s2.w, ss: s2.s, sx: sy, sy: su, ex: mid, ey: part, ..f });
+            let (m, o) = (down(mid, t * KX * I), down(part, t * KX * L));
+            let want = |second: bool| -> Vec<f64> { (0..t * KX).flat_map(|i| match of(i / KX, i % KX) { -1 => vec![0.0; if second { L } else { I }], e => { let r = &refs[e as usize][i / KX]; if second { r.1.clone() } else { r.0.clone() } } }).collect() };
+            told(&format!("writing, {t} tokens: first matrix"), &m, &want(false), 3e-6);
+            told(&format!("writing, {t} tokens: second matrix"), &o, &want(true), 4e-6);
+            if before.iter().zip(&o).any(|(a, b)| a.to_bits() != b.to_bits()) { told(&format!("writing, {t} tokens, other bits than with fewer"), &[1.0], &[0.0], 0.0); }
+            before = o;
+            hip::free(route);
+        }
+        // prompts: token t's choice k = expert, so tasks are t * KX + k
+        for (name, per, th) in [("", XT.0, XT.1), ("_wide", XT_WIDE.0, XT_WIDE.1)] {
+            let (mut g, mut tasks) = (vec![], vec![]);
+            for e in 0..HAVE { for from in (0..N).step_by(per) {
+                let n = per.min(N - from);
+                g.push((arena + (e * size) as Ptr, tasks.len() as u32, n as u32));
+                tasks.extend((from..from + n).map(|t| (t * KX + e) as u32));
+            } }
+            let (dg, dt) = (up(g.as_ptr() as _, g.len() * 16), up(tasks.as_ptr() as _, tasks.len() * 4));
+            s.zero(part, N * KX * L * 4);
+            let x = ExpertA { groups: dg, tasks: dt, lat: dxh, inter: mid, part, kind: kind as i32 };
+            s.launch(module.get(&format!("p_expert1{name}")), (XG.0, g.len() as u32), th, &x);
+            s.launch(module.get(&format!("p_expert2{name}")), (XG.1, g.len() as u32), th, &x);
+            let mut m = vec![0u16; HAVE * N * I];
+            s.copy_d2h(m.as_mut_ptr() as _, mid, m.len() * 2);
+            s.sync();
+            let o = down(part, N * KX * L);
+            let o: Vec<f32> = (0..HAVE * N).flat_map(|i| o[(i % N * KX + i / N) * L..][..L].to_vec()).collect();
+            let what = if name.is_empty() { "reading" } else { "reading, wide" };
+            told(&format!("{what}: first matrix"), &m.iter().map(|&h| f16_to_f32(h)).collect::<Vec<_>>(), &refs.iter().flatten().flat_map(|r| r.0.clone()).collect::<Vec<_>>(), 2e-3);
+            told(&format!("{what}: second matrix"), &o, &refs.iter().flatten().flat_map(|r| r.1.clone()).collect::<Vec<_>>(), 2e-3);
+            hip::free(dg); hip::free(dt);
+        }
+        hip::free(room);
+    }
+    for p in [dxh, dxf, s1.w, s2.w, sx, sy, su, mid, part] { hip::free(p); }
+    Ok(())
+}
+/// How fast experts of each kind are, against the kernels for MXFP4 files. The weights are zeros, a sixth of the middle numbers is not.
+fn expert_speed(s: &Stream, module: &Module) -> Result<(), String> {
+    use super::any as mix;
+    use crate::gguf::{IQ3_S, IQ4_XS, MXFP4, Q3_K, Q4_K, Q6_K, Q8_0};
+    let own = Module::load(hip::gpu().nemochonk())?;
+    const SLOTS: usize = 128;
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed >> 16 };
+    let up = |v: *const u8, n: usize| { let p = hip::malloc(n); s.copy_h2d(p, v, n); s.sync(); p };
+    let mids: Vec<f32> = (0..VT * KX * I).map(|_| if next() % 6 == 0 { (next() % 1000) as f32 * 1e-3 } else { 0.0 }).collect();
+    let (dm, x) = (up(mids.as_ptr() as _, mids.len() * 4), hip::malloc(VT * I * 4));
+    s.zero(x, VT * I * 4);
+    let (s1, s2) = (no_mat(s, H, I), no_mat(s, I, H));
+    let (sy, ey) = (hip::malloc(VT * I * 4), hip::malloc(VT * KX * I * 4));
+    let (dxh, tasks) = (hip::malloc(2048 * I * 2), up((0..2048u32).collect::<Vec<_>>().as_ptr() as _, 8192));
+    let part = hip::malloc(2048 * L * 4);
+    s.zero(dxh, 2048 * I * 2);
+    println!("microseconds: first matrices (1 token, 4), second (1, 4), 16 groups of a prompt (first, second; the wide ones)");
+    let pairs = [None, Some([MXFP4; 2]), Some([Q8_0; 2]), Some([Q6_K; 2]), Some([Q4_K, Q6_K]), Some([Q4_K; 2]), Some([IQ4_XS; 2]), Some([IQ3_S; 2]), Some([Q3_K; 2]), Some([Q3_K, Q4_K])];
+    for p in pairs {
+        let kind = p.map_or(0, |p| mix::kind(p).unwrap());
+        let size = if p.is_some() { mix::used(kind).next_multiple_of(4096) } else { maths::SLOT };
+        let room = hip::malloc(SLOTS * size + 4096);
+        s.zero(room, SLOTS * size + 4096);
+        let arena = room.next_multiple_of(4096);
+        let module = if p.is_some() { module } else { &own };
+        let routes: Vec<Ptr> = (0..8).map(|_| {
+            let r: Vec<u32> = (0..VT).flat_map(|_| { let mut r = [0u32; 31]; for k in 0..KX { let i = next() as usize % SLOTS; r[21 + k] = if p.is_some() { i * size / 4096 } else { i } as u32; } r }).collect();
+            up(r.as_ptr() as _, r.len() * 4)
+        }).collect();
+        // without lists of parts, what the own kernels read as weights and scales is there too: the same zeros
+        let (a, b) = if p.is_some() { (s1, s2) } else { (Mat { s: s1.w + (I * H) as Ptr, ..s1 }, Mat { s: s2.w + (I * H) as Ptr, ..s2 }) };
+        let time = |f: &dyn Fn(usize)| {
+            let mut best = f64::MAX;
+            for _ in 0..10 { s.sync(); let t0 = Instant::now(); for i in 0..32 { f(i); } s.sync(); best = best.min(t0.elapsed().as_secs_f64() * 1e6 / 32.0); }
+            best
+        };
+        let mut line = format!("  {:16}", p.map_or("MXFP4 kernels".to_string(), |p| format!("types {}, {}", p[0], p[1])));
+        for second in [false, true] { for t in [1, 4] {
+            let k = module.get(&format!("d_ffn{}_t{t}", 1 + second as usize));
+            line += &format!(" {:6.1}", time(&|i| {
+                let f = FfnA { sw: a.w, ss: a.s, sx: x, sy, arena: arena + kind as Ptr, route: routes[i % 8], ex: if second { dm } else { x }, ey };
+                if second { s.launch(k, (768 + t as u32 * 60, 1), 128, &FfnA { sw: b.w, ss: b.s, ..f }) } else { s.launch(k, (1024 + groups(t * 640, 3), 1), 96, &f) }
+            }));
+        } }
+        for (name, per, th) in [("", XT.0, XT.1), ("_wide", XT_WIDE.0, XT_WIDE.1)] {
+            let g: Vec<(Ptr, u32, u32)> = (0..16).map(|i| (arena + ((i * 37 % SLOTS) * size) as Ptr, (i * per) as u32, per as u32)).collect();
+            let dg = up(g.as_ptr() as _, 256);
+            for (which, n) in [(1, XG.0), (2, XG.1)] {
+                let k = module.get(&format!("p_expert{which}{name}"));
+                line += &format!(" {:6.1}", time(&|_| s.launch(k, (n, 16), th, &ExpertA { groups: dg, tasks, lat: dxh, inter: dxh, part, kind: kind as i32 })));
+            }
+            hip::free(dg);
+        }
+        println!("{line}");
+        for r in routes { hip::free(r); }
+        hip::free(room);
+    }
+    for p in [dm, x, s1.w, s2.w, sy, ey, dxh, tasks, part] { hip::free(p); }
+    Ok(())
 }
 /// How fast matrices of each format are read, against the kernels for Q8_0: the output head, and mixers one after the other, which are
 /// small enough that what comes before the first weight counts. The weights are zeros.
@@ -348,22 +521,39 @@ fn any_speed(s: &Stream, module: &Module) -> Result<(), String> {
 /// `pyroclast beside-test`: the experts' first layers inside the launches of the mixer, alone on made-up weights, against the
 /// separate launches: the bits must be equal.
 pub fn beside_test() -> Result<(), String> {
-    let module = Module::load(hip::gpu().nemochonk())?;
+    use super::any as mix;
+    beside_of(None)?;
+    for kind in mix::some() { beside_of(Some(kind))?; }
+    println!("beside-test: PASS");
+    Ok(())
+}
+/// `kind`: experts of any formats, see any.rs.
+fn beside_of(kind: Option<usize>) -> Result<(), String> {
+    let module = Module::load(if kind.is_some() { hip::gpu().nemochonka() } else { hip::gpu().nemochonk() })?;
     let s = Stream::new();
+    if let Some(k) = kind { println!("experts of types {:?}", super::any::types(k)); }
     let mut seed = 0x2545_F491_4F6C_DD1Du64;
     let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
-    const SLOTS: usize = 64;
+    const ALL: usize = 64;
+    let slots = if kind.is_some() { 4 } else { ALL };
     let (nib, scl) = (4096 * 768 / 2, 4096 * 768 / 32);
     let slot = 2 * (nib + scl);
-    let mut arena = vec![0u8; SLOTS * slot];
+    let mut arena = vec![0u8; if kind.is_some() { 0 } else { slots * slot }];
     for (i, b) in arena.chunks_mut(8).enumerate() { let at = i * 8 % (nib + scl); let v = rnd().to_le_bytes(); for (x, v) in b.iter_mut().zip(v) { *x = if at < nib { v } else { 118 + v % 6 }; } }
+    if let Some(k) = kind { arena = made_up(k, slots, &mut rnd).0; }
+    let step = if kind.is_some() { arena.len() / slots / 4096 } else { 1 }; // what a slot's number counts
     let floats: Vec<f32> = (0..1 << 21).map(|_| (rnd() >> 40) as f32 / 8388608.0 - 1.0).collect();
     let below: Vec<f32> = floats.iter().take(64).map(|v| -v.abs() - 0.1).collect();
     let (sw, ss): (Vec<u64>, Vec<u16>) = ((0..I * H / 8).map(|_| rnd()).collect(), (0..I * H / 32).map(|_| crate::gguf::f32_to_f16(1e-3)).collect());
     let up = |v: *const u8, n: usize| { let p = hip::malloc(n); s.copy_h2d(p, v, n); s.sync(); p };
-    let (da, df, db, dw, ds) = (up(arena.as_ptr(), arena.len()), up(floats.as_ptr() as _, floats.len() * 4), up(below.as_ptr() as _, 256), up(sw.as_ptr() as _, I * H), up(ss.as_ptr() as _, ss.len() * 2));
+    let room = hip::malloc(arena.len() + 4096);
+    let da = room.next_multiple_of(4096);
+    s.copy_h2d(da, arena.as_ptr(), arena.len()); s.sync();
+    let da = da + kind.unwrap_or(0) as Ptr;
+    let (df, db, dw, ds) = ( up(floats.as_ptr() as _, floats.len() * 4), up(below.as_ptr() as _, 256), up(sw.as_ptr() as _, I * H), up(ss.as_ptr() as _, ss.len() * 2));
+    let (dw, ds) = if kind.is_some() { let m = no_mat(&s, H, I); (m.w, m.s) } else { (dw, ds) };
     let routes: Vec<Ptr> = (0..6).map(|_| {
-        let r: Vec<u32> = (0..VT).flat_map(|_| { let mut r = vec![0u32; 31]; for k in 0..KX { let v = rnd(); r[21 + k] = if v % 5 == 0 { u32::MAX } else { (v >> 8) as u32 % SLOTS as u32 }; } r }).collect();
+        let r: Vec<u32> = (0..VT).flat_map(|_| { let mut r = vec![0u32; 31]; for k in 0..KX { let v = rnd(); r[21 + k] = if v % 5 == 0 { u32::MAX } else { (v >> 8) as u32 % slots as u32 * step as u32 }; } r }).collect();
         up(r.as_ptr() as _, r.len() * 4)
     }).collect();
     let st: [Ptr; RING] = std::array::from_fn(|_| up(floats.as_ptr() as _, CONV + SSM));
@@ -371,6 +561,7 @@ pub fn beside_test() -> Result<(), String> {
     let mut bad = vec![];
     for gdp in [true, false] {
         for t in 1..=VT {
+            if kind.is_some() && ![1, 3, VT].contains(&t) { continue; }
             let kernel = |n: &str| module.get(&format!("{n}_t{t}"));
             let (mut want, mut line) = (vec![], format!("{} {t} token(s)", if gdp { "recurrence          " } else { "attention, prepare  " }));
             for new in [false, true] {
@@ -407,7 +598,8 @@ pub fn beside_test() -> Result<(), String> {
             println!("{line}");
         }
     }
-    if bad.is_empty() { println!("beside-test: PASS"); Ok(()) } else { Err(format!("beside-test: {}", bad.join(", "))) }
+    for p in st.into_iter().chain(routes).chain([room, df, db, ey, sy, o, kv, q, iw]) { hip::free(p); }
+    if bad.is_empty() { Ok(()) } else { Err(format!("beside-test: {}", bad.join(", "))) }
 }
 
 /// `pyroclast chats-test`: the kernels that serve several chats in one launch, alone on made-up numbers, against a launch per chat: the
@@ -930,7 +1122,9 @@ impl Engine {
         self.main.launch(first, (XG.0, (b.g1 - b.g0) as u32), th, &x);
         self.main.launch(second, (XG.1, (b.g1 - b.g0) as u32), th, &x);
     }
-    fn expert_args(&self, _layer: usize, b: &Batch) -> ExpertA { let sc = &self.sc; ExpertA { groups: sc.groups + (b.g0 * 16) as Ptr, tasks: sc.tasks + (b.t0 * 4) as Ptr, lat: sc.lat, inter: sc.inter, part: sc.part } }
+    fn expert_args(&self, layer: usize, b: &Batch) -> ExpertA { let sc = &self.sc; ExpertA { groups: sc.groups + (b.g0 * 16) as Ptr, tasks: sc.tasks + (b.t0 * 4) as Ptr, lat: sc.lat, inter: sc.inter, part: sc.part, kind: self.m.kind(layer) as i32 } }
+    /// Where the experts are, and what those of a layer are: the kernels for any formats find that in the lower bits.
+    fn arena_of(&self, layer: usize) -> Ptr { debug_assert!(self.arena % 4096 == 0); self.arena + self.m.kind(layer) as Ptr }
     /// How the experts of a prompt chunk of `t` tokens run: tokens per group, threads per group, the two kernels.
     fn expert_shape(&self, t: usize) -> (usize, u32, Kernel, Kernel) {
         if t >= WIDE_FROM { (XT_WIDE.0, XT_WIDE.1, self.k.p_expert1_wide, self.k.p_expert2_wide) } else { (XT.0, XT.1, self.k.p_expert1, self.k.p_expert2) }
@@ -990,12 +1184,13 @@ impl Engine {
         self.wide(k.d_wide, n, None, r1, r2);
         let mut gi = 0;
         // the routed experts' first layers run in the mixer's launches, see `beside` in nemochonk.cpp
-        let beside = FfnA { sw: 0, ss: 0, sx: 0, sy: 0, arena: self.arena, route: sc.route, ex: sc.lat, ey: sc.hid + (VT * I * 4) as Ptr };
+        let mut beside = FfnA { sw: 0, ss: 0, sx: 0, sy: 0, arena: self.arena, route: sc.route, ex: sc.lat, ey: sc.hid + (VT * I * 4) as Ptr };
         let chats = rows.map(|r| ChatsA { first: std::array::from_fn(|i| r.first.get(i).copied().unwrap_or(n) as i32), chats: r.chats() as i32, from: std::array::from_fn(|i| r.from.get(i).copied().unwrap_or(0)), to: r.to });
         for (b, blk) in m.blocks.iter().enumerate() {
             self.hand_over(b);
             let moe = matches!(blk.ffn, Ffn::Moe(_));
             if let Ffn::Moe(q) = &blk.ffn {
+                beside.arena = self.arena_of(q.mi);
                 s.launch(kt.d_router[i], (128 + 192, 1), 96, &Router { gate: q.gate, dw: q.down.w, ds: q.down.s, x: sc.xr, logits: sc.logits, lat: sc.lat });
                 s.launch(k.d_route, (tn, 1), 32, &RouteA {
                     logits: sc.logits, bias: q.bias, lat: sc.lat, table: self.table + (q.mi * EXPERTS * 4) as Ptr, route: sc.route,
@@ -1074,7 +1269,7 @@ impl Engine {
             Ffn::Moe(q) => {
                 self.wide(k.d_wide, n, Some((sc.um, 0, &blk.awrite)), Some((xf, &blk.fread)), None);
                 let eh = sc.hid + (VT * I * 4) as Ptr;
-                let f = FfnA { sw: q.s1.w, ss: q.s1.s, sx: xf, sy: sc.hid, arena: self.arena, route: sc.route, ex: sc.lat, ey: eh };
+                let f = FfnA { sw: q.s1.w, ss: q.s1.s, sx: xf, sy: sc.hid, arena: self.arena_of(q.mi), route: sc.route, ex: sc.lat, ey: eh };
                 s.launch(kt.d_ffn1[i], (if moe { 1024 } else { 1024 + groups(n * 640, 3) }, 1), 96, &f);
                 s.launch(kt.d_ffn2[i], (768 + tn * 60, 1), 128, &FfnA { sw: q.s2.w, ss: q.s2.s, sx: sc.hid, sy: sc.us, ex: eh, ey: sc.part, ..f });
                 let seq = seq_of(step, q.mi);
@@ -1147,7 +1342,7 @@ impl Engine {
         let nm = Norm { x: row(sc.res, H), u1: sc.um, u2: 0, n1: d.ffn_norm, o1: sc.na, n2: 0, o2: 0, xs: H as i32, os: H as i32, eps };
         s.launch(k.m_norm, (1, 1), 256, &nm);
         let eh = sc.hid + (VT * I * 4) as Ptr;
-        let f = FfnA { sw: q.s1.w, ss: q.s1.s, sx: sc.na, sy: sc.hid, arena: self.arena, route: sc.route, ex: sc.lat, ey: eh };
+        let f = FfnA { sw: q.s1.w, ss: q.s1.s, sx: sc.na, sy: sc.hid, arena: self.arena_of(MOE), route: sc.route, ex: sc.lat, ey: eh };
         s.launch(self.kt.d_ffn1[0], (1024 + groups(640, 3), 1), 96, &f);
         s.launch(self.kt.d_ffn2[0], (768 + 60, 1), 128, &FfnA { sw: q.s2.w, ss: q.s2.s, sx: sc.hid, sy: sc.us, ex: eh, ey: sc.part, ..f });
         s.launch(k.d_merge, (1, 1), 256, &Merge { route: sc.route, part: sc.part, flag: 0, cpu: 0, norm: q.norm, out: sc.conv, seq: 0, eps });
@@ -1215,7 +1410,7 @@ impl Engine {
             total += us * per_token as f64;
             println!("{name:28} {us:8.1} us x {per_token:3} = {:7.0} us  {:5.0} GB/s", us * per_token as f64, bytes as f64 / us / 1000.0);
         };
-        let f = FfnA { sw: q.s1.w, ss: q.s1.s, sx: sc.xr, sy: sc.hid, arena: self.arena, route: sc.route, ex: sc.lat, ey: sc.hid + 16384 };
+        let f = FfnA { sw: q.s1.w, ss: q.s1.s, sx: sc.xr, sy: sc.hid, arena: self.arena_of(q.mi), route: sc.route, ex: sc.lat, ey: sc.hid + 16384 };
         let half = (maths::W_NIB + maths::W_SCL) * KX;
         let at = AttnA { x: sc.proj, kv: self.kv_end, q: sc.aq, iw: sc.aiw, nw: a.kw, nb: a.kb, y: sc.o, score: sc.score, list: 0, dots: sc.dots, part: sc.apart, layer: 0, pos: 4095, t: 1, chunk: 32, stride: 4096, eps: 1e-6 };
         t("wide", 69, 0, &|| self.wide(k.d_wide, 1, Some((sc.um, 0, &gb.awrite)), Some((sc.xa, &gb.aread)), Some((sc.xr, &gb.aread))));
@@ -1292,7 +1487,7 @@ impl Engine {
             s.sync();
             {
                 t(name, if wide || each < 128 { 0 } else { 56 }, w.nt as f64 * (2 * I * L) as f64, &|| for b in &w.batches {
-                    let x = ExpertA { groups: sc.groups + (b.g0 * 16) as Ptr, tasks: sc.tasks + (b.t0 * 4) as Ptr, lat: sc.lat, inter: sc.inter, part: sc.part };
+                    let x = ExpertA { groups: sc.groups + (b.g0 * 16) as Ptr, tasks: sc.tasks + (b.t0 * 4) as Ptr, lat: sc.lat, inter: sc.inter, part: sc.part, kind: self.m.kind(0) as i32 };
                     s.launch(shape.2, (XG.0, (b.g1 - b.g0) as u32), shape.1, &x);
                     s.launch(shape.3, (XG.1, (b.g1 - b.g0) as u32), shape.1, &x);
                 });

@@ -200,6 +200,8 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                     for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
                 }
             });
+        } else if constexpr (FMT == ANYC) {                // `at_row`: an XCols of anyx.h, for matrices that lie column by column
+            at_row.template fill<NT, NN, KS>(m, w, k0, row0);
         } else if constexpr (FMT == ANYP) {                // `at_row`: an AnyTile of anyn.h, whose rows may be of several matrices
 #pragma unroll 1
             for (int i = at_row.a; i <= at_row.b; ++i) {

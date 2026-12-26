@@ -231,6 +231,9 @@ KERNEL WG(32) void d_route(RouteArgs a) {
 
 // ================================================================ MoE FFN, decode
 // First layers of the shared expert and of every resident routed expert, side by side in one launch.
+#ifdef ANY
+#include "anyx.h"
+#endif
 struct FfnArgs {
     const u8* sw; const u8* ss; const f32* sx; f32* sy;    // shared expert
     const u8* arena; const Route* route; const f32* ex; f32* ey;
@@ -246,8 +249,12 @@ template <int T> DEV void ffn1(const FfnArgs& a) {
     if (t >= T) return;
     const i32 slot = a.route[t].slots[k];
     if (slot < 0) return;
+#ifdef ANY
+    x_rows(x_slot(a.arena, slot), x_kind(a.arena) & 63, a.ex + t * L, unit % 64, [&](int r, f32 v) { a.ey[e * I + r] = v; });
+#else
     const u8* p = a.arena + (u64)slot * SLOT_BYTES;
     gemv<MX4, 8, 3, 16, 1, true>(p, p + W_NIB, a.ex + t * L, unit % 64, I, [&](int r, f32 v) { a.ey[e * I + r] = v; });
+#endif
 }
 // Rows q * 128 .. + 128 of an expert's second layer, from the columns whose input is not zero: usually one in six. Each of the
 // four waves takes a quarter of the columns. Waiting for memory is what takes long here, so 32 columns are fetched at a time,
@@ -310,7 +317,11 @@ template <int T> DEV void ffn2(const FfnArgs& a) {
     }
     const i32 slot = a.route[t].slots[k];
     if (slot < 0) return;
+#ifdef ANY
+    x_columns(x_slot(a.arena, slot) + x_size(x_kind(a.arena) & 63), x_kind(a.arena) >> 6, a.ex + e * I, g % 6, a.ey + e * L);
+#else
     columns(a.arena + (u64)slot * SLOT_BYTES + W_NIB + W_SCL, a.ex + e * I, g % 6, a.ey + e * L);
+#endif
 }
 #define FFN(T)                                                  \
     KERNEL WG(96) void d_ffn1_t##T(FfnArgs a) { ffn1<T>(a); }   \
@@ -435,22 +446,35 @@ KERNEL WG(32) void p_route(PRouteArgs a) {
 
 // Routed experts in prefill: up to 64 tokens of one expert per group. task = token * 10 + rank.
 struct Group { const u8* expert; u32 off; u32 cnt; };
-struct ExpertArgs { const Group* groups; const u32* tasks; const f16* lat; f16* inter; f32* part; };
+struct ExpertArgs {
+    const Group* groups; const u32* tasks; const f16* lat; f16* inter; f32* part;
+#ifdef ANY
+    i32 kind;                                              // see anyx.h
+#endif
+};
 KERNEL WG(128) void p_expert1(ExpertArgs a) {
     LDS Tile<64, 256, 32> m;
     const Group g = a.groups[gidy()];
     const int r0 = gid() * 256;
     Acc<4, 4> c;
+#ifdef ANY
+    x_expert1<1>(m, g.expert, a.kind, r0, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
+#else
     gemm<MX4, 1, 4, 4, 4, 32>(m, g.expert, g.expert + W_NIB, L, r0, I, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
+#endif
     gemm_out<1>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * I + r0 + r] = (f16)act(v); });
 }
 KERNEL WG(128) void p_expert2(ExpertArgs a) {
     LDS Tile<64, 256, 64> m;
     const Group g = a.groups[gidy()];
     const int r0 = gid() * 256;
-    const u8* w = g.expert + W_NIB + W_SCL;
     Acc<4, 4> c;
+#ifdef ANY
+    x_expert2<1>(m, g.expert, a.kind, r0, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
+#else
+    const u8* w = g.expert + W_NIB + W_SCL;
     gemm<MX4C, 1, 4, 4, 4, 64>(m, w, w + W_NIB, I, r0, L, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
+#endif
     gemm_out<1>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * L + r0 + r] = v; });
 }
 
@@ -460,16 +484,24 @@ KERNEL WG(256) void p_expert1_wide(ExpertArgs a) {
     const Group g = a.groups[gidy()];
     const int r0 = gid() * 256;
     Acc<4, 4> c;
+#ifdef ANY
+    x_expert1<2>(m, g.expert, a.kind, r0, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
+#else
     gemm<MX4, 2, 4, 4, 4, 32>(m, g.expert, g.expert + W_NIB, L, r0, I, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
+#endif
     gemm_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * I + r0 + r] = (f16)act(v); });
 }
 KERNEL WG(256) void p_expert2_wide(ExpertArgs a) {
     LDS Tile<128, 256, 64> m;
     const Group g = a.groups[gidy()];
     const int r0 = gid() * 256;
-    const u8* w = g.expert + W_NIB + W_SCL;
     Acc<4, 4> c;
+#ifdef ANY
+    x_expert2<2>(m, g.expert, a.kind, r0, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
+#else
+    const u8* w = g.expert + W_NIB + W_SCL;
     gemm<MX4C, 2, 4, 4, 4, 64>(m, w, w + W_NIB, I, r0, L, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
+#endif
     gemm_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * L + r0 + r] = v; });
 }
 
@@ -920,8 +952,12 @@ template <int T> DEV void beside(const FfnArgs& a, int first) {
     if (t >= T) return;
     const i32 slot = a.route[t].slots[k];
     if (slot < 0) return;
+#ifdef ANY
+    x_rows(x_slot(a.arena, slot), x_kind(a.arena) & 63, a.ex + t * L, unit % 64, [&](int r, f32 v) { a.ey[e * I + r] = v; });
+#else
     const u8* p = a.arena + (u64)slot * SLOT_BYTES;
     gemv<MX4, 8, 3, 16, 1, true>(p, p + W_NIB, a.ex + t * L, unit % 64, I, [&](int r, f32 v) { a.ey[e * I + r] = v; });
+#endif
 }
 struct GdpBesideArgs { GdpArgs g; FfnArgs f; };
 struct PrepBesideArgs { AttnArgs a; FfnArgs f; };

@@ -52,7 +52,7 @@ const SPLIT: usize = 8; // DSPLIT in kernels/dflash.h
 #[repr(C)] #[derive(Clone, Copy)] struct Bf16Mul { w: Ptr, x: Ptr, y: Ptr, t: i32, k: i32, n: i32, stride: i32, scale: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Turn { y: Ptr, wy: Ptr, h: Ptr, wx: Ptr, x: Ptr, sx: Ptr, tap: Ptr, parts: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Tree { way: [u64; WIDEST], depth: [u8; WIDEST], on: i32, pad: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct Kept { k: Ptr, v: Ptr, ring: i32, width: i32, from: i32, fmt: i32 } // width in bytes; fmt 1: int8
+#[repr(C)] #[derive(Clone, Copy)] struct Kept { k: Ptr, v: Ptr, ring: i32, width: i32, from: i32, fmt: i32 } // width in elements for f16, in bytes for int8
 #[repr(C)] #[derive(Clone, Copy)] struct Move { kept: Ptr, way: u64, pos: i32, n: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Attn { y: Ptr, wq: Ptr, wk: Ptr, turns: Ptr, k: Ptr, v: Ptr, q: Ptr, part: Ptr, dots: Ptr, x: Ptr, sx: Ptr, pos: i32, window: i32, ring: i32, t: i32, tree: Tree }
 #[repr(C)] #[derive(Clone, Copy)] struct Conv { x: Ptr, dyns: Ptr, base: Ptr, o: Ptr }
@@ -215,8 +215,8 @@ impl Engine {
         for (_, x) in kv.iter_mut().enumerate().filter(|x| full(x.0)) { *x = (get(ctx * slot)?, get(ctx * slot)?); }
         let main = Stream::new();
         let mut kept = vec![];
-        let own_keys = kv.iter().enumerate().map(|(i, &x)| (x, if full(i) { ctx } else { ring }, slot, (opt.kv == crate::run::Kv::Int8) as i32));
-        for (x, ring, width, fmt) in own_keys.chain(flash.iter().flat_map(|f: &Flash| f.kv.iter().map(|&x| (x, ring, DSLOT, 0)))) {
+        let own_keys = kv.iter().enumerate().map(|(i, &x)| (x, if full(i) { ctx } else { ring }, if opt.kv == crate::run::Kv::Int8 { slot } else { KEYS }, (opt.kv == crate::run::Kv::Int8) as i32));
+        for (x, ring, width, fmt) in own_keys.chain(flash.iter().flat_map(|f: &Flash| f.kv.iter().map(|&x| (x, ring, DKEYS, 0)))) {
             for from in (0..width).step_by(256) { kept.push(Kept { k: x.0, v: x.1, ring: ring as i32, width: width as i32, from: from as i32, fmt }); }
         }
         let kept_at = get(std::mem::size_of_val(&kept[..]))?;

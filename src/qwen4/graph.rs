@@ -75,9 +75,6 @@ const TURNS: bool = false; // the threads calculate one expert after the other
 /// layers in turns.
 const FORESEEN: usize = if NEXT { MOE * EXPERTS * 4 + 4 * VT * EXPERTS * 4 } else { 0 };
 const HINT: usize = if NEXT { 12288 } else { 0 }; // where in a mail the guess at the next layer's experts is; 0: there is none
-/// Where the guess at the layer after it is kept (two layers ahead, `HINT2`), and at the one after that (`HINT3`).
-const HINT2: usize = if HINT > 0 { HINT + 128 } else { 0 };
-const HINT3: usize = if HINT2 > 0 { HINT2 + 128 } else { 0 };
 const SSD_CHUNK: usize = 8192; // the longest chunk of a prompt if some experts stay on the SSD
 const MAX_PARTS: usize = if NEXT { 20 } else { PARTS }; // of the staging ring while a prompt is read: few experts are missing per layer of the 35B, more parts only take slots away
 const ABATCH: usize = 128; // prompt tokens per attention batch
@@ -1959,24 +1956,7 @@ impl Engine {
         self.mix(&x.fmix, sc.xa, n);
         s.launch(kt.d_ffn_a[n - 1], ((EXPERTS / 4) as u32, 1), HG, &FfnAA { router: q.router.w, sh: q.s1.w, gate: q.gate, x: sc.xa, logits: now, sy: sc.sy, sg: sc.sg, rscale: q.router.scale, sscale: q.s1.scale });
         s.launch(k.d_look, (n as u32, 1), 32, &LookA { logits: sc.logits, was: if b > 0 { was } else { 0 }, bias, now, next, mail: p(self.mails) + (b * VT * MAIL) as Ptr, seq, rate: 0.03, hoff: HINT as u32 });
-        // The layers after that (two and three ahead, Flash-Next only): their routers on the same stream, with their own running
-        // bias. Only guesses for reading ahead; nothing is calculated with them. Their raw values go to buffers of their own, so
-        // the guesses of a pass keep apart.
-        for d in 2..=3usize {
-            if d > self.opt.prefetch_lead { break; }
-            let off = if d == 2 { HINT2 } else { HINT3 };
-            if off == 0 { break; }
-            let Some(xd) = self.m.blocks.get(b + d) else { break };
-            let (qd, raw) = (&xd.moe, self.far_now(d));
-            let (bias_d, _) = self.foreseen(b + d);
-            s.launch(k.d_enter, (n as u32, 1), GH, &EnterA { st: sc.st, norm: xd.fmix.norm, xn: sc.xn, eps: self.m.eps, ..EnterA::default() });
-            self.mix(&xd.fmix, sc.xa, n);
-            s.launch(kt.d_ffn_a[n - 1], ((EXPERTS / 4) as u32, 1), HG, &FfnAA { router: qd.router.w, sh: qd.s1.w, gate: qd.gate, x: sc.xa, logits: raw, sy: sc.sy, sg: sc.sg, rscale: qd.router.scale, sscale: qd.s1.scale });
-            s.launch(k.d_look, (n as u32, 1), 32, &LookA { logits: sc.logits, was: 0, bias: bias_d, now: raw, next: bias_d, mail: p(self.mails) + (b * VT * MAIL) as Ptr, seq, rate: 0.0, hoff: off as u32 });
-        }
     }
-    /// Where a guess `d` layers ahead (2 or 3) keeps its raw router values.
-    fn far_now(&self, d: usize) -> Ptr { self.table + (ALL * 4) as Ptr + ((MOE + (d) * VT) * EXPERTS * 4) as Ptr }
     /// The kernels that read experts from page-locked RAM: the same bits as from VRAM, how long they take, and d_route_share's choice.
     fn share_test(&self) -> Result<String, String> {
         let (mut tried, mut bad) = (0, 0);

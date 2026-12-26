@@ -14,7 +14,7 @@ async function loadShop() {
 /// The downloads move on by themselves while their page is open.
 async function watchJobs() {
   clearTimeout(asking);
-  const wanted = page === "models" || page === "setup";
+  const wanted = page === "get" || page === "setup";
   if (wanted && working()) {
     const before = jobs.filter(j => j.now === "done").length;
     try { jobs = await get("/api/get/jobs"); } catch (e) { /* the next one may work */ }
@@ -89,9 +89,9 @@ function drawShop() {
   if (!shop) return;
   $("offers").replaceChildren(...shop.offers.map(o => offer(o, "offer " + o.id)));
   show($("no-curl"), !shop.curl);
-  // what is missing comes first
-  const none = !scanning && !models.some(m => m.ok), first = $("models").querySelector(".panel:not(#jobs-panel)");
-  if (none && first !== $("get-panel")) $("get-panel").after($("here-panel")); else if (!none && first !== $("here-panel")) $("here-panel").after($("get-panel"));
+  // whoever has all of the tested models comes for the others
+  const [first, last] = shop.offers.every(here) ? ["find-panel", "get-panel"] : ["get-panel", "find-panel"];
+  if ($(first).previousElementSibling === $(last)) $(first).after($(last));
 }
 
 // ---------------------------------------------------------------- finetunes and other files
@@ -138,7 +138,7 @@ function drawSteps() {
   const one = step(1, bad && !bad.length, "Your PC", el("p", "dim", !checked ? "Checking ..." : bad.length ? `${bad.map(c => c.name).join(", ")}: see below what to do.` : "Everything that Pyroclast needs is there."));
   const two = step(2, can.length > 0, "A model", can.length ? el("p", "dim", can.length === 1 ? "One model is on this PC." : `${can.length} models are on this PC.`)
     : jobs.length ? el("div", "jobs") : o ? el("div", "", el("p", "dim", "This one suits your PC:"), offer(o, "step " + o.id)) : el("p", "off", "None of the tested models fits this PC."),
-    can.length || jobs.length ? null : (() => { const a = el("a", "", "See all models"); a.href = "#models"; return el("p", "", a); })());
+    can.length || jobs.length ? null : (() => { const a = el("a", "", "See all models"); a.href = "#get"; return el("p", "", a); })());
   const ready = state && state.engine === "ready", m = can.find(m => jobs.some(j => j.model === m.id)) || can[0];
   const three = step(3, ready, "Start it", ready ? el("p", "dim", `${nameNow()} is running.`) : running() ? el("p", "dim", "It is loading.") : m ? el("p", "buttons", button(`Start ${plain(m)}`, "main", e => act(e.target, async () => { await post("/api/start", { id: m.id }); location.hash = "#status"; })), can.length > 1 ? button("Choose another one", "", () => { location.hash = "#models"; }) : null) : el("p", "dim", "As soon as a model is there."));
   $("steps").replaceChildren(one, two, three);

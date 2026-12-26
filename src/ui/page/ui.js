@@ -35,7 +35,7 @@ async function act(b, go) {
 }
 
 // ---------------------------------------------------------------- pages
-const PAGES = ["status", "chat", "models", "settings", "setup"];
+const PAGES = ["status", "chat", "models", "get", "settings", "setup"];
 let page = "";
 function turn() {
   const want = location.hash.slice(1);
@@ -44,7 +44,8 @@ function turn() {
   for (const a of document.querySelectorAll("nav a")) { if (a.hash === "#" + page) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); }
   show($("strip"), page !== "status");
   window.scrollTo(0, 0);
-  if (page === "models") loadModels().then(loadShop).then(watchJobs);
+  if (page === "models") loadModels();
+  if (page === "get") loadModels().then(loadShop).then(watchJobs);
   if (page === "settings") loadModels().then(drawSettings);
   if (page === "setup") { check(); loadModels().then(loadShop).then(watchJobs); }
   draw();

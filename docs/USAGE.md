@@ -91,7 +91,7 @@ On Windows you can also double-click `open-pyroclast.bat`. It opens `http://127.
 - **Settings:** those of the [live display](#settings), in the same `settings.json`.
 - **Setup:** three steps for a first start (your PC, a model, start it), and a check of the graphics card, driver, HIP library, processor, RAM and room for models. It opens
   by itself as long as there is no model.
-- **Get models** (on the Models page): the tested models with their size and whether they fit your PC, and a search for finetunes and other files on Hugging Face. Of those the first
+- **Get models:** the tested models with their size and whether they fit your PC, and a search for finetunes and other files on Hugging Face. Of those the first
   megabytes are read, and the same check as at a start says whether they can run, before anything large is downloaded. A draft model and a picture reader come along if the
   file has none and there is none on the PC.
 - **Downloads** can be paused, go on after a crash or a restart, and are compared with the checksum on Hugging Face. They need the program `curl`, which is part of Windows 10 and 11.

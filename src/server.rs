@@ -56,8 +56,9 @@ pub(crate) fn route(id: usize, count: usize, ram: bool) {
         if ram { RAM_ROUTES.fetch_add(count as u64, Relaxed); }
     }
 }
-fn monitor_stats() -> String {
-    let cells = ROUTES.iter().map(|n| n.load(Relaxed)).collect::<Vec<_>>();
+/// `experts`: how many the model has, without a draft head.
+fn monitor_stats(experts: usize) -> String {
+    let cells = ROUTES.iter().take(experts.div_ceil(CELL)).map(|n| n.load(Relaxed)).collect::<Vec<_>>();
     let history = HISTORY.lock().unwrap();
     let rows = history.iter().map(String::as_str).collect::<Vec<_>>().join(",");
     format!("{{\"cells\":{cells:?},\"group\":{CELL},\"ram\":{},\"served\":{},\"history\":[{rows}]}}", RAM_ROUTES.load(Relaxed), SERVED.load(Relaxed))
@@ -501,7 +502,7 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
                 reply(&mut s, Some(&rq), code, &b)?
             }
             ("GET", "/monitor") if s.peer_addr()?.ip().is_loopback() => {
-                reply(&mut s, Some(&rq), 200, &monitor_stats())?
+                reply(&mut s, Some(&rq), 200, &monitor_stats(sh.all_experts.load(SeqCst)))?
             }
             ("GET", "/stats") => {
                 let r = *sh.read.lock().unwrap();

@@ -170,7 +170,7 @@ Name the file, `--model path/to/model.gguf`. A file that does not fit says which
 | **Does not work** | IQ1 and IQ2 experts outside of [files with i-quants](#qwen4-files-with-experts-in-i-quants-gsq-rco), experts in 16 bits |
 
 - **As fast as the listed files.** Files that had GPU code of their own before still use it. With `PYROCLAST_ANY=1` they take the general one instead: 4-bit Qwen4 then reads as fast,
-  and a step of writing takes about 1.5% longer.
+  and a step of writing takes about 1.5% longer; 8-bit Qwen4 writes within 1%.
 - **Nothing is rounded, with one exception.** In a few files the small matrices that mix a layer's streams have 4 to 6 bits. They are turned into 16 bits, which rounds as the
   reading of prompts does anyway. A draft head may be rounded too: the model checks its guesses.
 - **Quality and memory** are the file's own: more bits are more exact, and leave room for fewer experts on the card.

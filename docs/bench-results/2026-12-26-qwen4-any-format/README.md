@@ -31,6 +31,9 @@ UD-Q4_K_XL through both (`PYROCLAST_ANY=1` for the general ones):
 | Reads 4,096 tokens, second and third round | 7,165 and 7,127 | 6,903 and 6,946 | 7,166 and 7,245 tok/s |
 | Writes without guesses, mean of six | 161.5 | 149 | 160.7 tok/s |
 
+UD-Q8_K_XL the same way, two runs each in turns, `same --at 900,5000 --n 100`: it writes 99.8 and 100.3 tok/s with its own kernels and 99.3 and 99.8 with the general ones. That
+matters for plain Q8_0 files, which take the general ones: 17 of the files below have all experts in 8 bits but small matrices that the 8-bit kernels do not know.
+
 The first version looked up the format for every block of 32 weights. Now it is chosen once before each loop. With guesses a step takes about 1.5% longer than with the special
 kernels, estimated from steps of different length.
 

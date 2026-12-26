@@ -196,7 +196,7 @@ mod imp {
             let pid: u32 = p.file_name()?.to_str()?.parse().ok()?;
             let line = std::fs::read(p.join("cmdline")).ok()?;
             let words: Vec<String> = line.split(|&b| b == 0).map(|w| String::from_utf8_lossy(w).into_owned()).collect();
-            let ports = words.iter().position(|w| w == "--port").and_then(|i| words.get(i + 1)).cloned().unwrap_or("8083,8082".into());
+            let ports = words.iter().position(|w| w == "--port").and_then(|i| words.get(i + 1)).cloned().unwrap_or("7878,8082".into());
             (words[0].ends_with("pyroclast") && words.iter().any(|w| w == "serve") && ports.split(',').any(|p| p.trim() == port.to_string())).then_some(pid)
         })
     }

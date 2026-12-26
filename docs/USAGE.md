@@ -56,7 +56,7 @@ The settings are kept in `settings.json` beside `pyroclast.ps1` and `pyroclast.s
 | `--port N` | port of the page, 8090 |
 | `--browser off` | does not open the browser |
 | `--models DIR` | looks for models there too |
-| `--engine-port A,B` | ports of the engine, 8083,8082 |
+| `--engine-port A,B` | ports of the engine, 7878,8082 |
 
 On Linux a script starts a model in the background and opens the page:
 
@@ -69,7 +69,7 @@ On Linux a script starts a model in the background and opens the page:
 
 <table>
 <tr><td nowrap><b>opencode</b></td><td>Tested with NemoChonk, including tools and pictures, with Qwen4 and with Muse Glimmer</td></tr>
-<tr><td nowrap><b>Other OpenAI-compatible apps</b></td><td>Should work with the address <code>http://127.0.0.1:8083/v1</code> and any API key</td></tr>
+<tr><td nowrap><b>Other OpenAI-compatible apps</b></td><td>Should work with the address <code>http://127.0.0.1:7878/v1</code> and any API key</td></tr>
 <tr><td><b>Apps that need <code>/v1/completions</code> or embeddings</b></td><td>These endpoints are not offered</td></tr>
 </table>
 
@@ -84,7 +84,7 @@ Add this to `opencode.json` (tested with opencode 2.5.1), then pick the model th
     "pyroclast": {
       "name": "Pyroclast (local)",
       "package": "aisdk:@ai-sdk/openai-compatible",
-      "settings": { "baseURL": "http://127.0.0.1:8083/v1", "timeout": false },
+      "settings": { "baseURL": "http://127.0.0.1:7878/v1", "timeout": false },
       "models": {
         "nemochonk-nano-95b": {
           "modelID": "NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE",
@@ -137,6 +137,11 @@ Add this to `opencode.json` (tested with opencode 2.5.1), then pick the model th
 
 The `context` of Muse Glimmer depends on what else uses the graphics card. Pyroclast prints the real number when it starts; lower the values here if it is smaller.
 
+## The page and two cards
+
+The page starts NemoChonk MXFP4_MOE with `nemo-tp.sh` and Flash-Next AD-Q4_K_M with `qwen-tp.sh`, whichever of the two folders it belongs to; other models start on one card. The engine takes the page's settings after
+those of the script. "Agents at once" and "Old chat parts in RAM" have no effect on two cards. The "Web UI" button of the live display opens the page.
+
 ## Start options
 
 For `pyroclast serve`, `chat` and the other commands. Most of them are also on the page, under [Settings](#settings).
@@ -157,9 +162,9 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | `--ssd` | auto | whether the experts that are needed least may stay on the SSD (NemoChonk and Qwen4). `auto`: only if the model would not start otherwise. `on`: also if the longest chat would be under 65,536 tokens otherwise. `off`: never. The answers are as good either way, but prompts are read slower. [More](HARDWARE.md#nemochonk-and-8-bit-qwen4-with-32-gb-of-ram) |
 | `--table` | auto | Qwen4 only: where its word table for the layers is (4-bit file 10.7 GiB, 8-bit 20.3). `ram`, or `disk`: it stays on the SSD, and only the rows that are needed get read. The answers are the same. `auto` takes the SSD if RAM is so short that Pyroclast would not start or the longest chat would be under 65,536 tokens. [More](HARDWARE.md#qwen4-with-32-gb-of-ram) |
 | `--belt` | auto | how many batches of experts move between RAM and the graphics card at once. More than 1 also lets the card calculate some experts straight from RAM (Qwen4 only). `auto` is 4 where few experts fit on the card, otherwise 1. The answers are as good either way |
-| `--port` | 8083,8082 | ports to listen on |
+| `--port` | 7878,8082 | ports to listen on |
 | `--bind` | 127.0.0.1 | address to listen on. `0.0.0.0` opens Pyroclast to your network: **every device there can use it, without password or encryption** |
-| `--tailscale` | off | `on`: learn this PC's name from Tailscale at the start, so that `tailscale serve --bg 8083`, which you run yourself, can pass requests on. Everyone your tailnet lets in can then use the model |
+| `--tailscale` | off | `on`: learn this PC's name from Tailscale at the start, so that `tailscale serve --bg 7878`, which you run yourself, can pass requests on. Everyone your tailnet lets in can then use the model |
 | `--hosts` | none | names under which a proxy on this PC, such as llama-swap, is reached, separated by commas. Not needed for `localhost` and plain addresses, except if a web page served by the proxy is to use Pyroclast |
 | `--kv` | f16 | Qwen4 only. `int8` keeps the context's keys and values in 8 bits instead of 16, `nvfp4` or `q4_0` in 4, so that 1.7 or 2.6 times as many tokens fit on the card. **Not exact:** [answers can differ](MODELS.md#qwen4-files-with-nvfp4-experts) from those without it |
 | `--model` | nemochonk | `nemochonk`, `qwen4` (8-bit), `qwen4-4bit`, `qwen4-3bit`, `qwen4-unbound`, `flash-next`, `deepseek`, `muse`, `muse-int4`, `muse-3bit`, or a model folder or file |

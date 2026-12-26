@@ -59,7 +59,20 @@
             for (int i = 0; i < 4; ++i) { y[i] = o[lane * 4 + i]; n += y[i] * y[i]; }
             n = rsqrt(lane_sum<32>(n) / (f32)D + a.eps);
 #pragma unroll
+#ifdef GDN_SEND
+            for (int i = 0; i < 4; ++i) {
+                const i64 at = (i64)t * HV * D + h * D + lane * 4 + i;
+                a.out[at] = to->peer[at] = y[i] * n * a.norm[lane * 4 + i] * sigmoid(xt[GZ + h * D + lane * 4 + i]);
+            }
+#else
             for (int i = 0; i < 4; ++i) a.out[(i64)t * HV * D + h * D + lane * 4 + i] = y[i] * n * a.norm[lane * 4 + i] * sigmoid(xt[GZ + h * D + lane * 4 + i]);
+#endif
         }
         barrier();
     }
+#ifdef GDN_SEND
+    if (wave == 0) { // the wave that wrote
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+        if (lane == 0 && (__atomic_fetch_add(to->count, (u64)1, __ATOMIC_ACQ_REL) + 1) % (HV / 2) == 0) host_store(to->flag, to->seq);
+    }
+#endif

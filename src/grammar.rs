@@ -615,7 +615,9 @@ const ROOT: u32 = u32::MAX; // below the lowest open rule
 const DEAD: u32 = 0;
 const UNKNOWN: u32 = u32::MAX;
 /// All the places in the grammar the text so far can stand at.
+#[derive(Clone)]
 struct State { heads: Vec<u32>, next: Box<[u32; 256]>, end: bool }
+#[derive(Clone)]
 struct Machine { ops: Vec<Op>, alts: Vec<Vec<u32>>, sets: Vec<Bytes>, nodes: Vec<(u32, u32)>, node_ids: HashMap<(u32, u32), u32>, states: Vec<State>, ids: HashMap<(Vec<u32>, bool), u32>, start: u32 }
 impl Machine {
     fn new(g: Grammar, root: El) -> Result<Machine, String> {
@@ -723,6 +725,7 @@ enum Phase { /// nothing written yet
     Call, /// Muse: who the message is for, and between two messages
     Head, Next }
 /// What the answer may look like: thoughts first if it likes, then JSON (or a tool call, if there are tools).
+#[derive(Clone)]
 pub struct Rules { m: Machine, at: u32, phase: Phase, tools: bool, words: Arc<Words>, /// Muse: what stands in the head so far, and what may stand there
     head: Vec<u8>, heads: Vec<Vec<u8>>, called: bool, pub redrawn: usize, /// how many tokens a thought may have, and has
     budget: Option<usize>, thought: usize, /// only the thought is limited, not the answer

@@ -20,9 +20,13 @@ template <int P, int Q> struct Acc { f32x8 c[P][Q]; };
 DEV f16x2 i8_pair(u32 b, u32 which) { return __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, b, which)) - (f16)1152; }
 // `len`: columns to multiply, if not all K. `at_row`: which row, counted from row0, is number r of the tile (formats that lie row by row).
 struct SameRow { __attribute__((device, always_inline)) int operator()(int r) const { return r; } };
-template <int FMT, int TW, int NW, int P, int Q, int KS, class XRow, class RowAt = SameRow>
+template <int FMT, int TW, int NW, int P, int Q, int KS, bool SWIZZLE = false, class XRow = void, class RowAt = SameRow>
 DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, int K, int row0, int rows, int cnt, XRow xrow, Acc<P, Q>& acc, int len = 0, RowAt at_row = {}) {
     constexpr int NT = TW * NW * 32, TT = TW * P * 16, NN = NW * Q * 16;
+    // Distribute each token's four 16-byte writes across distinct LDS banks.
+    // XOR only the low row bits, preserving each 16-row WMMA block.
+    static_assert(!SWIZZLE || KS == 32);
+    auto xr = [](int t, int slab) { return SWIZZLE ? t ^ (slab * 2) : t; };
     const int l = tid(), wave = l >> 5, n = l & 15;
     const int t0 = (wave % TW) * P * 16, n0 = (wave / TW) * Q * 16;
 #pragma unroll
@@ -39,7 +43,7 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                 if constexpr (FMT == BF16P) v = xrow(t, k0 + off);
                 else v = *(const f16x8*)(xrow(t) + k0 + off);
             }
-            m.x[off / 8][t] = v;
+            m.x[off / 8][xr(t, off / 8)] = v;
         }
         if constexpr (FMT == Q8 || FMT == Q8T) {
 #pragma unroll
@@ -63,8 +67,8 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                 m.w[off / 8][r] = lo;
                 m.w[off / 8 + 1][r] = hi;
             }
-        } else if constexpr (FMT == K4T || FMT == K5T || FMT == K6T || FMT == I3T || FMT == I4T || FMT == K8T || FMT == K40T || FMT == K51T) { // whole tiles, laid out as for Q8T; s: the upper bits, if they lie apart
-            constexpr int BITS = FMT == K4T ? 4 : FMT == K5T ? 5 : FMT == K6T ? 6 : FMT == I3T ? 3 : FMT == K8T ? 8 : FMT == K40T ? 40 : FMT == K51T ? 51 : 14;
+        } else if constexpr (FMT == K4T || FMT == K5T || FMT == K6T || FMT == I3T || FMT == I4T || FMT == K8T || FMT == K40T || FMT == K51T || FMT == K44T) { // whole tiles, laid out as for Q8T; s: the upper bits, if they lie apart
+            constexpr int BITS = FMT == K4T ? 4 : FMT == K5T ? 5 : FMT == K6T ? 6 : FMT == I3T ? 3 : FMT == K8T ? 8 : FMT == K40T ? 40 : FMT == K51T ? 51 : FMT == K44T ? 44 : 14;
             KParts p = kq_parts(w, (i64)rows * K);
             if (s) p.ext = (const u32*)s;
             if constexpr (BITS == 51) p = q51_parts(w, (i64)rows * K);
@@ -133,7 +137,7 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
 #pragma unroll
                 for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
             }
-#ifdef IQ
+#if defined(IQ) || defined(NEXT)
         } else if constexpr (FMT == IQ8T || FMT == IQ4T || FMT == IQ4XT) { // whole tiles, laid out as for Q8T: see iq_bytes
             constexpr int FORM = FMT == IQ8T ? 0 : FMT == IQ4T ? 1 : 2;
             const IqParts p = iq_parts(w, (i64)rows * K);
@@ -330,14 +334,14 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
 #if RDNA4
             const int half = (l >> 4) & 1;                 // a lane needs only its 8 of the 16 columns
 #pragma unroll
-            for (int j = 0; j < P; ++j) fa[j] = m.x[st * 2 + half][t0 + j * 16 + n];
+            for (int j = 0; j < P; ++j) fa[j] = m.x[st * 2 + half][xr(t0 + j * 16 + n, st * 2 + half)];
 #pragma unroll
             for (int i = 0; i < Q; ++i) fb[i] = m.w[st * 2 + half][n0 + i * 16 + n];
 #else
 #pragma unroll
             for (int j = 0; j < P; ++j) {
-                fa[j].lo = m.x[st * 2][t0 + j * 16 + n];
-                fa[j].hi = m.x[st * 2 + 1][t0 + j * 16 + n];
+                fa[j].lo = m.x[st * 2][xr(t0 + j * 16 + n, st * 2)];
+                fa[j].hi = m.x[st * 2 + 1][xr(t0 + j * 16 + n, st * 2 + 1)];
             }
 #pragma unroll
             for (int i = 0; i < Q; ++i) {

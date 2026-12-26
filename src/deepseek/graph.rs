@@ -162,6 +162,8 @@ struct Near {
 impl Near { fn new(_: &Model, chunk: usize) -> Near { Near { ring: hip::host_alloc(NEAR * VT * NEAR_BYTES, true) as usize, big: hip::host_alloc(chunk * NEAR_BYTES, true) as usize, text: hip::host_alloc(chunk * 4, true) as usize, told: hip::host_alloc(4096, true) as usize, ..Near::default() } } }
 impl Engine {
     fn share_test(&self) -> Result<String, String> { Err("this model has no kernels that read experts from RAM".into()) }
+    fn output_logits(&self, x: Ptr, y: Ptr, n: usize) { self.gemv(&self.m.head, x, y, n); }
+    fn whole_state(&self) {}
     /// The word of the token at position `i` of the sequence, or of `more` behind it.
     fn word_at(&self, more: &[u32], i: isize) -> u32 {
         if i < 0 { return NO_WORD; }
@@ -247,6 +249,8 @@ impl Engine {
     fn window(&self, layer: usize) -> Ptr { self.state[0] + (layer * WINDOW) as Ptr }
     fn pairs_of(&self, source: usize) -> Ptr { self.state[0] + (LAYERS * WINDOW + source * PAIRS) as Ptr }
     /// Where a pass leaves what a guesser wants to see of the model.
+    /// Most guesses in a row.
+    fn deepest(&self) -> usize { DRAFTS }
     fn for_draft(&self) -> Ptr { self.sc.tap }
     /// One pass serves one chat: several take turns.
     fn shares(&self) -> bool { false }
@@ -540,7 +544,7 @@ impl Engine {
             self.stamp("sum of the experts");
         }
         s.sync();
-        if stamps().is_some() { println!("{} experts from the SSD", self.svc.fetch.count.load(Relaxed) - read0); }
+        if stamps() { println!("{} experts from the SSD", self.svc.fetch.count.load(Relaxed) - read0); }
         self.report_stamps(t, host0.elapsed().as_secs_f64());
         let svc = self.svc.clone();
         let g = svc.cache.lock().unwrap();

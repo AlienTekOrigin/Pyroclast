@@ -1,0 +1,55 @@
+{
+  "timestamp": "2026-12-25T17:06:51.991824+00:00",
+  "test": "four-fact needle-in-a-haystack",
+  "context_target_tokens": 128000,
+  "prompt_tokens": 127913,
+  "completion_tokens": 24,
+  "facts": [
+    {
+      "label": "A",
+      "object": "blue lantern",
+      "code": "QUILL731",
+      "approximate_position_percent": 8.0
+    },
+    {
+      "label": "B",
+      "object": "silver compass",
+      "code": "ORBIT482",
+      "approximate_position_percent": 36.0
+    },
+    {
+      "label": "C",
+      "object": "copper key",
+      "code": "CEDAR916",
+      "approximate_position_percent": 64.0
+    },
+    {
+      "label": "D",
+      "object": "velvet ribbon",
+      "code": "APEX264",
+      "approximate_position_percent": 90.0
+    }
+  ],
+  "correct": {
+    "A": true,
+    "B": true,
+    "C": true,
+    "D": true
+  },
+  "score": "4/4",
+  "answer": "A: QUILL731\nB: ORBIT482\nC: CEDAR916\nD: APEX264",
+  "reasoning_content": "",
+  "finish_reason": "stop",
+  "wall_seconds": 21.234,
+  "timings": {
+    "cache_n": 0,
+    "prompt_n": 127913,
+    "prompt_ms": 21041.7,
+    "prompt_per_second": 6079.0,
+    "predicted_n": 24,
+    "predicted_ms": 161.8,
+    "predicted_per_second": 142.2,
+    "draft_n": 17,
+    "draft_n_accepted": 11
+  }
+}

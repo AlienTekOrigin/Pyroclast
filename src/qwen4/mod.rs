@@ -13,6 +13,7 @@ pub mod maths;
 pub mod model;
 pub mod nv;
 pub mod sizes;
+pub mod sketch;
 pub mod engine {
     include!("../engine.rs");
     include!("graph.rs");

@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1120" viewBox="0 0 1440 1120" font-family="Inter,Segoe UI,system-ui,-apple-system,Helvetica Neue,Arial,sans-serif" role="img" aria-label="BetterBench results for Pyroclast two-rank tensor parallelism">
+<rect x="0" y="0" width="1440" height="1120" rx="0" fill="#f1f5f9" stroke="none" stroke-width="1"/>
+<rect x="0" y="0" width="1440" height="154" rx="0" fill="#0f172a" stroke="none" stroke-width="1"/>
+<text x="48" y="55" font-size="34" font-weight="700" fill="#ffffff" text-anchor="start">Pyroclast · two-rank tensor parallelism</text>
+<text x="48" y="91" font-size="19" font-weight="400" fill="#cbd5e1" text-anchor="start">BetterBench quick benchmark · NemoChonk Nano 95B-A7B Preview</text>
+<text x="48" y="123" font-size="15" font-weight="400" fill="#94a3b8" text-anchor="start">Dense TP enabled  •  RX 7900 XTX  •  context 131,072  •  MTP draft head</text>
+<rect x="1120" y="35" width="272" height="76" rx="14" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+<text x="1256" y="65" font-size="13" font-weight="700" fill="#7dd3fc" text-anchor="middle">LIVE SERVER</text>
+<text x="1256" y="94" font-size="18" font-weight="600" fill="#ffffff" text-anchor="middle">127.0.0.1:7878</text>
+<rect x="48" y="182" width="322" height="132" rx="16" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+<text x="70" y="211" font-size="12" font-weight="700" fill="#64748b" text-anchor="start">WEIGHTED DECODE</text>
+<text x="70" y="252" font-size="30" font-weight="700" fill="#0f172a" text-anchor="start">212.0 tok/s</text>
+<text x="70" y="285" font-size="13" font-weight="400" fill="#64748b" text-anchor="start">median task speed, weighted average</text>
+<rect x="390" y="182" width="322" height="132" rx="16" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+<text x="412" y="211" font-size="12" font-weight="700" fill="#64748b" text-anchor="start">WEIGHTED TIME TO FIRST TOKEN</text>
+<text x="412" y="252" font-size="30" font-weight="700" fill="#0f172a" text-anchor="start">104 ms</text>
+<text x="412" y="285" font-size="13" font-weight="400" fill="#64748b" text-anchor="start">weighted across BetterBench task weights</text>
+<rect x="732" y="182" width="322" height="132" rx="16" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+<text x="754" y="211" font-size="12" font-weight="700" fill="#64748b" text-anchor="start">PEAK PREFILL</text>
+<text x="754" y="252" font-size="30" font-weight="700" fill="#0f172a" text-anchor="start">6,635 tok/s</text>
+<text x="754" y="285" font-size="13" font-weight="400" fill="#64748b" text-anchor="start">at 16,000 target prompt tokens</text>
+<rect x="1074" y="182" width="322" height="132" rx="16" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+<text x="1096" y="211" font-size="12" font-weight="700" fill="#64748b" text-anchor="start">MEASUREMENT</text>
+<text x="1096" y="252" font-size="30" font-weight="700" fill="#0f172a" text-anchor="start">8 tasks</text>
+<text x="1096" y="285" font-size="13" font-weight="400" fill="#64748b" text-anchor="start">4 prompt depths · quick run</text>
+<rect x="48" y="342" width="1344" height="438" rx="16" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+<text x="72" y="380" font-size="23" font-weight="700" fill="#0f172a" text-anchor="start">Decode speed by task</text>
+<text x="72" y="407" font-size="14" font-weight="400" fill="#64748b" text-anchor="start">Tokens per second · median of successful passes · higher is better</text>
+<text x="1368" y="380" font-size="12" font-weight="700" fill="#64748b" text-anchor="end">MEDIAN</text>
+<path d="M330.0 436L330.0 732" stroke="#e2e8f0" stroke-width="1" />
+<text x="330.0" y="756" font-size="12" font-weight="400" fill="#64748b" text-anchor="middle">0</text>
+<path d="M485.0 436L485.0 732" stroke="#e2e8f0" stroke-width="1" />
+<text x="485.0" y="756" font-size="12" font-weight="400" fill="#64748b" text-anchor="middle">50</text>
+<path d="M640.0 436L640.0 732" stroke="#e2e8f0" stroke-width="1" />
+<text x="640.0" y="756" font-size="12" font-weight="400" fill="#64748b" text-anchor="middle">100</text>
+<path d="M795.0 436L795.0 732" stroke="#e2e8f0" stroke-width="1" />
+<text x="795.0" y="756" font-size="12" font-weight="400" fill="#64748b" text-anchor="middle">150</text>
+<path d="M950.0 436L950.0 732" stroke="#e2e8f0" stroke-width="1" />
+<text x="950.0" y="756" font-size="12" font-weight="400" fill="#64748b" text-anchor="middle">200</text>
+<path d="M1105.0 436L1105.0 732" stroke="#e2e8f0" stroke-width="1" />
+<text x="1105.0" y="756" font-size="12" font-weight="400" fill="#64748b" text-anchor="middle">250</text>
+<path d="M1260.0 436L1260.0 732" stroke="#e2e8f0" stroke-width="1" />
+<text x="1260.0" y="756" font-size="12" font-weight="400" fill="#64748b" text-anchor="middle">300</text>
+<text x="72" y="459" font-size="15" font-weight="600" fill="#0f172a" text-anchor="start">Json</text>
+<rect x="330" y="445" width="747.3434606017108" height="18" rx="6" fill="#2563eb" stroke="none" stroke-width="1"/>
+<text x="1089.3434606017108" y="460" font-size="14" font-weight="700" fill="#0f172a" text-anchor="start">241.1</text>
+<text x="1278" y="460" font-size="12" font-weight="400" fill="#94a3b8" text-anchor="end">215–270</text>
+<text x="72" y="498" font-size="15" font-weight="600" fill="#0f172a" text-anchor="start">File Edit</text>
+<rect x="330" y="484" width="735.0567991429565" height="18" rx="6" fill="#2563eb" stroke="none" stroke-width="1"/>
+<text x="1077.0567991429566" y="499" font-size="14" font-weight="700" fill="#0f172a" text-anchor="start">237.1</text>
+<text x="1278" y="499" font-size="12" font-weight="400" fill="#94a3b8" text-anchor="end">230–279</text>
+<text x="72" y="537" font-size="15" font-weight="600" fill="#0f172a" text-anchor="start">Math</text>
+<rect x="330" y="523" width="725.0288510523465" height="18" rx="6" fill="#2563eb" stroke="none" stroke-width="1"/>
+<text x="1067.0288510523465" y="538" font-size="14" font-weight="700" fill="#0f172a" text-anchor="start">233.9</text>
+<text x="1278" y="538" font-size="12" font-weight="400" fill="#94a3b8" text-anchor="end">206–254</text>
+<text x="72" y="576" font-size="15" font-weight="600" fill="#0f172a" text-anchor="start">Summarization</text>
+<rect x="330" y="562" width="694.5360159468916" height="18" rx="6" fill="#2563eb" stroke="none" stroke-width="1"/>
+<text x="1036.5360159468914" y="577" font-size="14" font-weight="700" fill="#0f172a" text-anchor="start">224.0</text>
+<text x="1278" y="577" font-size="12" font-weight="400" fill="#94a3b8" text-anchor="end">191–270</text>
+<text x="72" y="615" font-size="15" font-weight="600" fill="#0f172a" text-anchor="start">Code</text>
+<rect x="330" y="601" width="674.4943862370436" height="18" rx="6" fill="#2563eb" stroke="none" stroke-width="1"/>
+<text x="1016.4943862370436" y="616" font-size="14" font-weight="700" fill="#0f172a" text-anchor="start">217.6</text>
+<text x="1278" y="616" font-size="12" font-weight="400" fill="#94a3b8" text-anchor="end">186–250</text>
+<text x="72" y="654" font-size="15" font-weight="600" fill="#0f172a" text-anchor="start">Reasoning</text>
+<rect x="330" y="640" width="587.799658213824" height="18" rx="6" fill="#2563eb" stroke="none" stroke-width="1"/>
+<text x="929.799658213824" y="655" font-size="14" font-weight="700" fill="#0f172a" text-anchor="start">189.6</text>
+<text x="1278" y="655" font-size="12" font-weight="400" fill="#94a3b8" text-anchor="end">171–231</text>
+<text x="72" y="693" font-size="15" font-weight="600" fill="#0f172a" text-anchor="start">Chat</text>
+<rect x="330" y="679" width="557.5547729468133" height="18" rx="6" fill="#2563eb" stroke="none" stroke-width="1"/>
+<text x="899.5547729468133" y="694" font-size="14" font-weight="700" fill="#0f172a" text-anchor="start">179.9</text>
+<text x="1278" y="694" font-size="12" font-weight="400" fill="#94a3b8" text-anchor="end">154–191</text>
+<text x="72" y="732" font-size="15" font-weight="600" fill="#0f172a" text-anchor="start">Prose</text>
+<rect x="330" y="718" width="549.1118893828489" height="18" rx="6" fill="#2563eb" stroke="none" stroke-width="1"/>
+<text x="891.1118893828489" y="733" font-size="14" font-weight="700" fill="#0f172a" text-anchor="start">177.1</text>
+<text x="1278" y="733" font-size="12" font-weight="400" fill="#94a3b8" text-anchor="end">166–204</text>
+<text x="72" y="768" font-size="12" font-weight="400" fill="#64748b" text-anchor="start">Range shows the fastest and slowest successful pass; weighted decode uses BetterBench task weights.</text>
+<rect x="48" y="806" width="1344" height="246" rx="16" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+<text x="72" y="844" font-size="23" font-weight="700" fill="#0f172a" text-anchor="start">Prompt processing (prefill)</text>
+<text x="72" y="871" font-size="14" font-weight="400" fill="#64748b" text-anchor="start">Prompt tokens per second · cached tokens excluded · median of prompts</text>
+<text x="72" y="914" font-size="15" font-weight="600" fill="#0f172a" text-anchor="start">2K tokens</text>
+<rect x="330" y="900" width="623.0834540536878" height="18" rx="6" fill="#0f766e" stroke="none" stroke-width="1"/>
+<text x="965.0834540536878" y="915" font-size="14" font-weight="700" fill="#0f172a" text-anchor="start">5,360 tok/s</text>
+<text x="1278" y="915" font-size="12" font-weight="400" fill="#64748b" text-anchor="end">TTFT 283 ms</text>
+<text x="72" y="948" font-size="15" font-weight="600" fill="#0f172a" text-anchor="start">8K tokens</text>
+<rect x="330" y="934" width="743.8812243972038" height="18" rx="6" fill="#0f766e" stroke="none" stroke-width="1"/>
+<text x="1085.8812243972038" y="949" font-size="14" font-weight="700" fill="#0f172a" text-anchor="start">6,399 tok/s</text>
+<text x="1278" y="949" font-size="12" font-weight="400" fill="#64748b" text-anchor="end">TTFT 938 ms</text>
+<text x="72" y="982" font-size="15" font-weight="600" fill="#0f172a" text-anchor="start">16K tokens</text>
+<rect x="330" y="968" width="771.3220407352666" height="18" rx="6" fill="#0f766e" stroke="none" stroke-width="1"/>
+<text x="1113.3220407352665" y="983" font-size="14" font-weight="700" fill="#0f172a" text-anchor="start">6,635 tok/s</text>
+<text x="1278" y="983" font-size="12" font-weight="400" fill="#64748b" text-anchor="end">TTFT 1798 ms</text>
+<text x="72" y="1016" font-size="15" font-weight="600" fill="#0f172a" text-anchor="start">32K tokens</text>
+<rect x="330" y="1002" width="749.0100701455675" height="18" rx="6" fill="#0f766e" stroke="none" stroke-width="1"/>
+<text x="1091.0100701455676" y="1017" font-size="14" font-weight="700" fill="#0f172a" text-anchor="start">6,443 tok/s</text>
+<text x="1278" y="1017" font-size="12" font-weight="400" fill="#64748b" text-anchor="end">TTFT 3705 ms</text>
+<text x="72" y="1035" font-size="12" font-weight="400" fill="#64748b" text-anchor="start">Target depths are BetterBench corpus depths; actual prompt lengths vary by prompt.</text>
+<text x="48" y="1090" font-size="12" font-weight="400" fill="#64748b" text-anchor="start">Source: /tmp/opencode/betterbench-tp-results.json  •  BetterBench 26.12.2.2  •  generated from raw JSON</text>
+<text x="1392" y="1090" font-size="12" font-weight="600" fill="#64748b" text-anchor="end">Higher is better</text>
+</svg>

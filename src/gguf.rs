@@ -167,7 +167,7 @@ fn ple_only(path: &Path) -> bool {
 }
 
 /// The formats of n-gram tables that some kind of model can use.
-pub fn is_table(ty: u32) -> bool { matches!(ty, IQ4_NL | Q8_0 | BF16 | F8) }
+pub fn is_table(ty: u32) -> bool { matches!(ty, IQ4_NL | Q5_1 | Q8_0 | BF16 | F8) }
 /// Those that Qwen4 35B-A3B can use besides, see qwen4/any.rs.
 pub fn is_more_table(ty: u32) -> bool { matches!(ty, Q4_0 | Q4_1 | Q5_0 | Q5_1 | F16) }
 /// Whether a file is called an n-gram table: some makers write engram, others ngram, which is in both.

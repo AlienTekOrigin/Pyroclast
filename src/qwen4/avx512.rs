@@ -3,7 +3,7 @@ use super::experts::{place, TILE};
 use super::iq;
 use super::kq::{by16, less, scales_of, Matrix, Scales, FOUR};
 use super::nv::UE;
-use crate::gguf::{IQ4_XS, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0};
+use crate::gguf::{IQ4_NL, IQ4_XS, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0};
 use std::arch::x86_64::*;
 
 /// x / (1 + e^-x)
@@ -106,7 +106,7 @@ pub unsafe fn sums(x: *const f32, out: &mut [f32]) { for (i, s) in out.iter_mut(
 unsafe fn k_block<const TY: u32>(low: *const u8, ext: *const u32, k: usize) -> (__m512, __m512) {
     let v = _mm_loadu_si128(low.add(k * 16) as _);
     if !matches!(TY, Q8_0 | Q5_K | Q5_1 | Q5_0 | Q6_K) { // no upper bits: the look-up uses the lower four
-        let (t, v) = (_mm512_loadu_ps(FOUR[(TY == IQ4_XS) as usize].as_ptr()), _mm512_cvtepu8_epi32(v));
+        let (t, v) = (_mm512_loadu_ps(FOUR[(TY == IQ4_XS || TY == IQ4_NL) as usize].as_ptr()), _mm512_cvtepu8_epi32(v));
         return (_mm512_permutexvar_ps(v, t), _mm512_permutexvar_ps(_mm512_srli_epi32::<4>(v), t));
     }
     let f = _mm_set1_epi8(15);

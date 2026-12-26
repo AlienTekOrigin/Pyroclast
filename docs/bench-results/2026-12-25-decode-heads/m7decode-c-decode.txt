@@ -1,0 +1,13 @@
+{'status': 'ok', 'engine': 'pyroclast', 'version': '0.5.5', 'model': 'NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE', 'arch': 'nemochonk', 'shim': 'nemochonk-tools', 'tools': True, 'vision': False, 'max_ctx': 131072, 'vram_experts': 10270, 'total_experts': 14336}
+short 0 0cba76cbd659 {'cache_n': 0, 'prompt_n': 29, 'prompt_ms': 96.5, 'prompt_per_second': 300.5, 'predicted_n': 512, 'predicted_ms': 2539.1, 'predicted_per_second': 201.2, 'draft_n': 442, 'draft_n_accepted': 263}
+short 1 0cba76cbd659 {'cache_n': 27, 'prompt_n': 2, 'prompt_ms': 2.6, 'prompt_per_second': 763.5, 'predicted_n': 512, 'predicted_ms': 2477.5, 'predicted_per_second': 206.3, 'draft_n': 430, 'draft_n_accepted': 258}
+short 2 0cba76cbd659 {'cache_n': 27, 'prompt_n': 2, 'prompt_ms': 2.6, 'prompt_per_second': 759.7, 'predicted_n': 512, 'predicted_ms': 2472.2, 'predicted_per_second': 206.7, 'draft_n': 414, 'draft_n_accepted': 256}
+short 3 0cba76cbd659 {'cache_n': 27, 'prompt_n': 2, 'prompt_ms': 2.5, 'prompt_per_second': 789.7, 'predicted_n': 512, 'predicted_ms': 2472.8, 'predicted_per_second': 206.7, 'draft_n': 408, 'draft_n_accepted': 255}
+short 4 0cba76cbd659 {'cache_n': 27, 'prompt_n': 2, 'prompt_ms': 2.5, 'prompt_per_second': 795.1, 'predicted_n': 512, 'predicted_ms': 2480.3, 'predicted_per_second': 206.0, 'draft_n': 403, 'draft_n_accepted': 254}
+short median tok/s 206.5 mean decode mem_busy_percent [54.64, 54.48] samples 96
+long 0 d85379944ec9 {'cache_n': 0, 'prompt_n': 4725, 'prompt_ms': 728.5, 'prompt_per_second': 6485.9, 'predicted_n': 512, 'predicted_ms': 2376.8, 'predicted_per_second': 215.0, 'draft_n': 401, 'draft_n_accepted': 290}
+long 1 d85379944ec9 {'cache_n': 4723, 'prompt_n': 2, 'prompt_ms': 2.9, 'prompt_per_second': 692.8, 'predicted_n': 512, 'predicted_ms': 2235.9, 'predicted_per_second': 228.5, 'draft_n': 402, 'draft_n_accepted': 304}
+long 2 d85379944ec9 {'cache_n': 4723, 'prompt_n': 2, 'prompt_ms': 2.6, 'prompt_per_second': 760.6, 'predicted_n': 512, 'predicted_ms': 2229.6, 'predicted_per_second': 229.2, 'draft_n': 399, 'draft_n_accepted': 304}
+long 3 d85379944ec9 {'cache_n': 4723, 'prompt_n': 2, 'prompt_ms': 2.5, 'prompt_per_second': 795.7, 'predicted_n': 512, 'predicted_ms': 2214.3, 'predicted_per_second': 230.8, 'draft_n': 400, 'draft_n_accepted': 306}
+long 4 d85379944ec9 {'cache_n': 4723, 'prompt_n': 2, 'prompt_ms': 2.5, 'prompt_per_second': 797.9, 'predicted_n': 512, 'predicted_ms': 2245.9, 'predicted_per_second': 227.5, 'draft_n': 406, 'draft_n_accepted': 303}
+long median tok/s 228.85 mean decode mem_busy_percent [51.27, 51.28] samples 88

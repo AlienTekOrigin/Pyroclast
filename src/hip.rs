@@ -42,11 +42,16 @@ macro_rules! hip_api {
 hip_api! {
     hipInit: fn(u32);
     hipSetDevice: fn(i32);
+    hipGetDevice: fn(*mut i32);
     hipGetDeviceCount: fn(*mut i32);
     hipGetDevicePropertiesR0600: fn(*mut c_void, i32);
+    hipDeviceCanAccessPeer: fn(*mut i32, i32, i32);
+    hipDeviceEnablePeerAccess: fn(i32, u32);
+    hipDeviceSynchronize: fn();
     hipDeviceGetPCIBusId: fn(*mut c_char, i32, i32);
     hipMemGetInfo: fn(*mut usize, *mut usize);
     hipMalloc: fn(*mut H, usize);
+    hipExtMallocWithFlags: fn(*mut H, usize, u32);
     hipFree: fn(H);
     hipHostMalloc: fn(*mut H, usize, u32);
     hipHostFree: fn(H);
@@ -54,6 +59,7 @@ hip_api! {
     hipHostUnregister: fn(H);
     hipHostGetDevicePointer: fn(*mut H, H, u32);
     hipStreamCreateWithFlags: fn(*mut H, u32);
+    hipStreamDestroy: fn(H);
     hipStreamSynchronize: fn(H);
     hipStreamWaitEvent: fn(H, H, u32);
     hipEventCreateWithFlags: fn(*mut H, u32);
@@ -62,8 +68,10 @@ hip_api! {
     hipEventQuery: fn(H);
     hipEventSynchronize: fn(H);
     hipMemcpyAsync: fn(H, H, usize, i32, H);
+    hipMemcpyPeerAsync: fn(H, i32, H, i32, usize, H);
     hipMemsetAsync: fn(H, i32, usize, H);
     hipModuleLoadData: fn(*mut H, *const c_void);
+    hipModuleUnload: fn(H);
     hipModuleGetFunction: fn(*mut H, H, *const c_char);
     hipModuleLaunchKernel: fn(H, u32, u32, u32, u32, u32, u32, u32, H, *mut *mut c_void, *mut *mut c_void);
 }
@@ -118,7 +126,8 @@ type Code = (&'static str, &'static [u8], &'static [u8], &'static [u8], &'static
 static CODES: &[Code] = include!(concat!(env!("OUT_DIR"), "/codes.rs"));
 
 /// `siblings`: how many graphics units HIP sees, with this one.
-pub struct Gpu { index: i32, siblings: i32, pub name: String, pub chip: String, pub total: usize, pub integrated: bool, pub luid: u64, pub pci: String }
+#[derive(Clone)]
+pub struct Gpu { pub index: i32, siblings: i32, pub name: String, pub chip: String, pub total: usize, pub integrated: bool, pub luid: u64, pub pci: String }
 static GPU: OnceLock<Gpu> = OnceLock::new();
 /// The graphics card in use.
 pub fn gpu() -> &'static Gpu { GPU.get().expect("hip::init was not called") }
@@ -143,6 +152,8 @@ impl Gpu {
         }).collect()
     }
     fn codes(&self) -> Option<&'static Code> { CODES.iter().find(|c| c.0 == self.chip) }
+    /// Whether this checkout contains kernels for the card's chip.
+    pub fn supported(&self) -> bool { self.codes().is_some() }
     /// Whether the matrix units are of the RDNA 4 kind (or, in the test build, act like it).
     pub fn rdna4(&self) -> bool { cfg!(feature = "as-rdna4") || self.chip.starts_with("gfx12") }
     /// Whether there are no matrix units (or, in the test build, as if).
@@ -162,6 +173,15 @@ impl Gpu {
     pub fn nemochonka(&self) -> &'static [u8] { self.codes().unwrap().13 }
     pub fn probe(&self) -> &'static [u8] { self.codes().unwrap().3 }
 }
+
+/// All cards visible to HIP, in device-index order. This is read-only and does not select a card.
+pub fn gpu_list() -> Vec<Gpu> { Gpu::all() }
+/// The metadata and compiled kernels of one explicit device, without changing the process-wide selection.
+pub fn gpu_on(index: i32) -> Result<Gpu, String> {
+    Gpu::all().into_iter().find(|g| g.index == index)
+        .ok_or_else(|| format!("HIP device {index} does not exist; visible devices: {:?}", Gpu::all().iter().map(|g| g.index).collect::<Vec<_>>()))
+}
+
 /// The card to use: the wanted one, else the largest supported one, graphics inside a processor last.
 fn choose(want: Option<usize>, all: Vec<Gpu>, built: impl Fn(&str) -> bool) -> Result<Gpu, String> {
     let list = all.iter().map(|g| format!("\n  --gpu {}  {} ({}, {:.0} GiB){}", g.index, g.name, g.chip, g.total as f64 / (1u64 << 30) as f64, if built(&g.chip) { "" } else { "  not supported" })).collect::<String>();
@@ -230,7 +250,111 @@ pub fn init(want: Option<usize>) -> Result<(), String> {
     Ok(())
 }
 
-/// Every thread that calls HIP binds the device once.
+/// Binds the calling thread to an explicit HIP device.
+pub fn bind_device(index: i32) -> Result<(), String> { try_ck(unsafe { (api().hipSetDevice)(index) }, "hipSetDevice") }
+
+/// VRAM inboxes of the two-rank decode exchanges. Each card holds, in its own uncached VRAM, a flag, four slots the peer
+/// writes over PCIe, and one more for its own partial; a rank only ever polls and reads local memory. Uncached because
+/// gfx1100 returns stale L2 lines for peer writes otherwise. The pair is allocated once and lives as long as the process.
+/// Every rank visits in the same order, and both sequences only count up, so they need no reset with a conversation.
+/// `mask`: 1 = routed experts, 2 = dense down projections, 4 = vocabulary projection, 8 = linear attention by heads.
+pub struct Inbox {
+    pub base: [Ptr;2], pub stride: usize, pub mask: u32, pub count: [Ptr;2], pub shadow: Option<[Ptr;2]>,
+    seq: [std::sync::atomic::AtomicU32;2],
+}
+pub static INBOX: OnceLock<Inbox> = OnceLock::new();
+impl Inbox {
+    pub fn visit(&self, rank:usize, bytes:usize) -> (Ptr,Ptr,Ptr,Ptr,Ptr,u32) {
+        assert!(bytes<=self.stride);
+        let v=self.seq[rank].fetch_add(1,std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
+        let at=256+(v%4) as Ptr*self.stride as Ptr;
+        let local=self.base[rank]+256+4*self.stride as Ptr;
+        (local,self.base[1-rank]+at,self.base[rank]+at,self.base[1-rank],self.base[rank],v)
+    }
+}
+/// `usual`: the mask without PYROCLAST_TP_INBOX. Bit 8 splits the linear attention of decode passes.
+pub fn init_inbox(dev:&[i32], usual:u32) -> Result<(),String> {
+    let mask=match std::env::var("PYROCLAST_TP_INBOX").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("vram") | Ok("auto") | Ok("") => usual,
+        Ok("host") => 0,
+        Ok(x) => x.parse::<u32>().ok().filter(|m| *m<16).ok_or("PYROCLAST_TP_INBOX must be vram or host")?,
+        Err(e) => return Err(format!("PYROCLAST_TP_INBOX: {e}")),
+    };
+    if mask==0 {return Ok(())}
+    let stride=if mask&12!=0 {4194304} else {98304};
+    let mut base=[0;2];
+    let mut count=[0;2]; // finished heads, in ordinary VRAM: atomics
+    let mut old=0;
+    try_ck(unsafe{(api().hipGetDevice)(&mut old)},"current device")?;
+    let result=(|| -> Result<(),String>{
+        for i in 0..2 {
+            bind_device(dev[i])?;
+            let mut can=0;
+            try_ck(unsafe{(api().hipDeviceCanAccessPeer)(&mut can,dev[i],dev[1-i])},"peer access")?;
+            if can==0 {return Err("no peer access".into());}
+            let rc=unsafe{(api().hipDeviceEnablePeerAccess)(dev[1-i],0)};
+            if rc!=704 { try_ck(rc,"enable peer")?; }
+        }
+        for i in 0..2 {
+            bind_device(dev[i])?;
+            let mut ptr=null_mut();
+            let bytes=256+5*stride;
+            try_ck(unsafe{(api().hipExtMallocWithFlags)(&mut ptr,bytes,3)},"uncached VRAM")?;
+            base[i]=ptr as Ptr;
+            let mut c=null_mut();
+            try_ck(unsafe{(api().hipMalloc)(&mut c,256)},"inbox counter")?;
+            count[i]=c as Ptr;
+            try_ck(unsafe{(api().hipMemsetAsync)(c,0,256,null_mut())},"zero counter")?;
+            try_ck(unsafe{(api().hipMemsetAsync)(ptr,0,bytes,null_mut())},"zero inbox")?;
+            try_ck(unsafe{(api().hipDeviceSynchronize)()},"inbox ready")?;
+        }
+        Ok(())
+    })();
+    if let Err(e)=result {
+        for i in 0..2 {for x in [base[i],count[i]] {if x!=0 {bind_device(dev[i])?;unsafe{(api().hipFree)(x as H);}}}}
+        bind_device(old)?;
+        eprintln!("  two-rank decode exchange: VRAM inboxes unavailable ({e}), using host memory");
+        return Ok(());
+    }
+    bind_device(old)?;
+    let shadow=(std::env::var("PYROCLAST_INBOX_CHECK").as_deref()==Ok("1"))
+        .then(|| [host_alloc(4*stride,true) as Ptr,host_alloc(4*stride,true) as Ptr]);
+    eprintln!("  two-rank decode exchange: VRAM inboxes (mask {mask}{})",if shadow.is_some() {", checked against host copies"} else {""});
+    INBOX.set(Inbox{base,stride,mask,count,shadow,seq:Default::default()}).map_err(|_|"duplicate inbox".into())
+}
+/// The same for what two ranks exchange while they read a prompt: two slots of `slot` bytes in uncached VRAM on each card, filled by
+/// the other one. A rank writes its next but one only after it got the next, which its peer sent when it was done with this one.
+pub struct Big { base: [Ptr; 2], pub slot: usize, seq: [std::sync::atomic::AtomicU32; 2] }
+pub static BIG: OnceLock<Big> = OnceLock::new();
+impl Big {
+    pub fn bytes(slot: usize) -> usize { 256 + 2 * slot }
+    /// Where to send, where to receive, the peer's flag, the own flag, their value.
+    pub fn visit(&self, rank: usize, bytes: usize) -> (Ptr, Ptr, Ptr, Ptr, u32) {
+        assert!(bytes <= self.slot);
+        let v = self.seq[rank].fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
+        let at = 256 + (v % 2) as Ptr * self.slot as Ptr;
+        (self.base[1 - rank] + at, self.base[rank] + at, self.base[1 - rank], self.base[rank], v)
+    }
+}
+/// After `init_inbox`, whose peer access it uses. PYROCLAST_TP_PROMPT=host: prompts go through RAM as before.
+pub fn init_big(dev: &[i32], slot: usize) -> Result<(), String> {
+    if INBOX.get().is_none() || std::env::var("PYROCLAST_TP_PROMPT").as_deref() == Ok("host") { return Ok(()); }
+    let slot = slot.next_multiple_of(4096);
+    let (mut base, mut old) = ([0; 2], 0);
+    try_ck(unsafe { (api().hipGetDevice)(&mut old) }, "current device")?;
+    for i in 0..2 {
+        bind_device(dev[i])?;
+        let mut ptr = null_mut();
+        try_ck(unsafe { (api().hipExtMallocWithFlags)(&mut ptr, Big::bytes(slot), 3) }, "uncached VRAM for prompts")?;
+        base[i] = ptr as Ptr;
+        try_ck(unsafe { (api().hipMemsetAsync)(ptr, 0, Big::bytes(slot), null_mut()) }, "zero inbox")?;
+        try_ck(unsafe { (api().hipDeviceSynchronize)() }, "inbox ready")?;
+    }
+    bind_device(old)?;
+    eprintln!("  two-rank prompt exchange: VRAM inboxes, 2 x {:.0} MiB on each card", slot as f64 / 1048576.0);
+    BIG.set(Big { base, slot, seq: Default::default() }).map_err(|_| "duplicate inbox".into())
+}
+/// Every legacy single-device thread that calls HIP binds the selected device once.
 pub fn bind_thread() { ck(unsafe { (api().hipSetDevice)(gpu().index) }, "hipSetDevice"); }
 
 pub fn mem_info() -> (usize, usize) {
@@ -282,7 +406,9 @@ pub struct Ferry { ring: *mut u8, passed: [Event; 2], at: Cell<usize> }
 impl Ferry {
     const PIECE: usize = 4 << 20;
     const HALF: usize = 4; // pieces
-    pub fn new() -> Ferry { Ferry { ring: host_alloc(2 * Self::HALF * Self::PIECE, false), passed: [Event::new(), Event::new()], at: Cell::new(0) } }
+    pub fn new() -> Ferry { Self::new_on(None) }
+    /// A ferry whose passed events belong to an explicit device, like `Stream::new_on`.
+    pub fn new_on(device: Option<i32>) -> Ferry { Ferry { ring: host_alloc(2 * Self::HALF * Self::PIECE, false), passed: [Event::new_on(device), Event::new_on(device)], at: Cell::new(0) } }
     pub fn copy_h2d(&self, s: &Stream, dst: Ptr, src: *const u8, n: usize) {
         for from in (0..n).step_by(Self::PIECE) {
             let (i, n) = (self.at.get(), Self::PIECE.min(n - from));
@@ -298,11 +424,11 @@ impl Ferry {
 }
 
 #[derive(Clone, Copy)]
-pub struct Stream(H);
+pub struct Stream(H, Option<i32>);
 unsafe impl Send for Stream {}
 unsafe impl Sync for Stream {}
 #[derive(Clone, Copy)]
-pub struct Event(H);
+pub struct Event(H, Option<i32>);
 unsafe impl Send for Event {}
 unsafe impl Sync for Event {}
 #[derive(Clone, Copy, PartialEq)]
@@ -311,14 +437,18 @@ unsafe impl Send for Kernel {}
 unsafe impl Sync for Kernel {}
 
 impl Event {
-    pub fn new() -> Event {
+    pub fn new() -> Event { Self::new_on(None) }
+    /// An event owned by an explicit device. Legacy events use the selected device.
+    pub fn new_on(device: Option<i32>) -> Event {
+        if let Some(index) = device { if let Err(e) = bind_device(index) { panic!("{e}"); } }
         let mut e = null_mut();
         ck(unsafe { (api().hipEventCreateWithFlags)(&mut e, 2) }, "hipEventCreate"); // 2 = no timing
-        Event(e)
+        Event(e, device)
     }
-    pub fn done(&self) -> bool { unsafe { (api().hipEventQuery)(self.0) == 0 } }
-    pub fn free(self) { ck(unsafe { (api().hipEventDestroy)(self.0) }, "hipEventDestroy"); }
-    pub fn wait(&self) { ck(unsafe { (api().hipEventSynchronize)(self.0) }, "hipEventSynchronize"); }
+    fn bind(&self) { if let Some(index) = self.1 { if let Err(e) = bind_device(index) { panic!("{e}"); } } }
+    pub fn done(&self) -> bool { self.bind(); unsafe { (api().hipEventQuery)(self.0) == 0 } }
+    pub fn free(self) { self.bind(); ck(unsafe { (api().hipEventDestroy)(self.0) }, "hipEventDestroy"); }
+    pub fn wait(&self) { self.bind(); ck(unsafe { (api().hipEventSynchronize)(self.0) }, "hipEventSynchronize"); }
 }
 
 /// An event that is recorded again and again while others still wait for it. On Linux several take turns, so that none is recorded again
@@ -327,6 +457,8 @@ pub struct Relay { events: Vec<Event>, now: Cell<usize> }
 impl Relay {
     const TURNS: usize = if cfg!(any(target_os = "linux", feature = "as-linux")) { 16 } else { 1 };
     pub fn new() -> Relay { Relay { events: (0..Self::TURNS).map(|_| Event::new()).collect(), now: Cell::new(0) } }
+    /// A relay whose events belong to an explicit device, like `Stream::new_on`.
+    pub fn new_on(device: Option<i32>) -> Relay { Relay { events: (0..Self::TURNS).map(|_| Event::new_on(device)).collect(), now: Cell::new(0) } }
     pub fn record(&self, s: &Stream) {
         self.now.set((self.now.get() + 1) % Self::TURNS);
         s.record(self.events[self.now.get()]);
@@ -337,15 +469,27 @@ impl Relay {
 
 impl Stream {
     /// For code that takes a stream and will not use it.
-    pub fn nowhere() -> Stream { Stream(std::ptr::null_mut()) }
-    pub fn new() -> Stream {
+    pub fn nowhere() -> Stream { Stream(std::ptr::null_mut(), None) }
+    pub fn new() -> Stream { Self::with_device(None) }
+    /// A stream that binds its owning device before every HIP operation.
+    pub fn new_on(device: i32) -> Stream { Self::with_device(Some(device)) }
+    fn with_device(device: Option<i32>) -> Stream {
+        if let Some(index) = device {
+            if let Err(e) = bind_device(index) { panic!("{e}"); }
+        }
         let mut s = null_mut();
         ck(unsafe { (api().hipStreamCreateWithFlags)(&mut s, 1) }, "hipStreamCreate");
-        Stream(s)
+        Stream(s, device)
     }
-    pub fn sync(&self) { ck(unsafe { (api().hipStreamSynchronize)(self.0) }, "hipStreamSynchronize"); }
+    fn bind(&self) {
+        if let Some(device) = self.1 {
+            if let Err(e) = bind_device(device) { panic!("{e}"); }
+        }
+    }
+    pub fn sync(&self) { self.bind(); ck(unsafe { (api().hipStreamSynchronize)(self.0) }, "hipStreamSynchronize"); }
     /// Records `e`; on Windows this is also what hands the queued work to the GPU.
     pub fn record(&self, e: Event) {
+        self.bind();
         // HIP 7.1 leaves re-recording a pending event undefined. Synchronizing a
         // newly created event returns immediately.
         #[cfg(any(target_os = "linux", feature = "as-linux"))]
@@ -355,25 +499,37 @@ impl Stream {
     /// Hands the queued work to the GPU, by recording an event nobody waits for: `e` on Windows. On Linux one of 32 markers, so that the
     /// wait in `record` is for the marker of 32 calls ago and not for the one just queued.
     pub fn hand_over(&self, e: Event) {
+        self.bind();
         #[cfg(not(any(target_os = "linux", feature = "as-linux")))]
         self.record(e);
         #[cfg(any(target_os = "linux", feature = "as-linux"))]
         {
-            static MARKS: OnceLock<[Event; 32]> = OnceLock::new();
+            // One set of markers per device, created on that device by its first user: a marker
+            // recorded on another device's stream is an invalid resource handle, which is what a
+            // single shared set used to do the moment two devices shared one process.
+            static MARKS: std::sync::Mutex<Vec<(i32, [Event; 32])>> = std::sync::Mutex::new(Vec::new());
             static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let _ = e;
-            self.record(MARKS.get_or_init(|| std::array::from_fn(|_| Event::new()))[NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 32]);
+            let dev = self.1.unwrap_or(-1);
+            let i = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 32;
+            let ev = {
+                let mut marks = MARKS.lock().unwrap_or_else(|p| p.into_inner());
+                if !marks.iter().any(|(d, _)| *d == dev) { marks.push((dev, std::array::from_fn(|_| Event::new_on(self.1)))); }
+                marks.iter().find(|(d, _)| *d == dev).expect("just pushed").1[i]
+            };
+            self.record(ev);
         }
     }
-    pub fn wait_event(&self, e: Event) { ck(unsafe { (api().hipStreamWaitEvent)(self.0, e.0, 0) }, "hipStreamWaitEvent"); }
-    pub fn copy_h2d(&self, dst: Ptr, src: *const u8, n: usize) { ck(unsafe { (api().hipMemcpyAsync)(dst as H, src as H, n, 1, self.0) }, "copy to GPU"); }
-    pub fn copy_d2h(&self, dst: *mut u8, src: Ptr, n: usize) { ck(unsafe { (api().hipMemcpyAsync)(dst as H, src as H, n, 2, self.0) }, "copy from GPU"); }
-    pub fn copy_d2d(&self, dst: Ptr, src: Ptr, n: usize) { ck(unsafe { (api().hipMemcpyAsync)(dst as H, src as H, n, 3, self.0) }, "copy on GPU"); }
-    pub fn zero(&self, dst: Ptr, n: usize) { ck(unsafe { (api().hipMemsetAsync)(dst as H, 0, n, self.0) }, "hipMemset"); }
+    pub fn wait_event(&self, e: Event) { self.bind(); ck(unsafe { (api().hipStreamWaitEvent)(self.0, e.0, 0) }, "hipStreamWaitEvent"); }
+    pub fn copy_h2d(&self, dst: Ptr, src: *const u8, n: usize) { self.bind(); ck(unsafe { (api().hipMemcpyAsync)(dst as H, src as H, n, 1, self.0) }, "copy to GPU"); }
+    pub fn copy_d2h(&self, dst: *mut u8, src: Ptr, n: usize) { self.bind(); ck(unsafe { (api().hipMemcpyAsync)(dst as H, src as H, n, 2, self.0) }, "copy from GPU"); }
+    pub fn copy_d2d(&self, dst: Ptr, src: Ptr, n: usize) { self.bind(); ck(unsafe { (api().hipMemcpyAsync)(dst as H, src as H, n, 3, self.0) }, "copy on GPU"); }
+    pub fn zero(&self, dst: Ptr, n: usize) { self.bind(); ck(unsafe { (api().hipMemsetAsync)(dst as H, 0, n, self.0) }, "hipMemset"); }
 
     /// Launches `groups` workgroups of `local` threads. `args` is a #[repr(C)] struct laid out like the kernel's parameters.
     pub fn launch<A: Copy>(&self, k: Kernel, groups: (u32, u32), local: u32, args: &A) {
         if groups.0 == 0 || groups.1 == 0 { return; }
+        self.bind();
         let mut size = std::mem::size_of::<A>();
         // HIP_LAUNCH_PARAM_BUFFER_POINTER, ..._SIZE, END
         let mut extra: [*mut c_void; 5] = [1 as _, args as *const A as _, 2 as _, &mut size as *mut usize as _, 3 as _];
@@ -383,22 +539,250 @@ impl Stream {
     }
 }
 
-pub struct Module(H);
+pub struct Module(H, Option<i32>);
 unsafe impl Send for Module {}
 unsafe impl Sync for Module {}
 impl Module {
-    pub fn load(code: &[u8]) -> Result<Module, String> {
+    pub fn load(code: &[u8]) -> Result<Module, String> { Self::load_on(code, None) }
+    /// Loads a module on an explicit device. The legacy path passes `None` and keeps its old behavior.
+    pub fn load_on(code: &[u8], device: Option<i32>) -> Result<Module, String> {
+        if let Some(index) = device { bind_device(index)?; }
         let mut m = null_mut();
         try_ck(unsafe { (api().hipModuleLoadData)(&mut m, code.as_ptr() as _) }, "hipModuleLoadData")?;
-        Ok(Module(m))
+        Ok(Module(m, device))
     }
     pub fn get(&self, name: &str) -> Kernel {
+        if let Some(index) = self.1 { if let Err(e) = bind_device(index) { panic!("{e}"); } }
         let c = CString::new(name).unwrap();
         let mut f = null_mut();
         ck(unsafe { (api().hipModuleGetFunction)(&mut f, self.0, c.as_ptr()) }, name);
         Kernel(f)
     }
 }
+
+// ---------------------------------------------------------------- explicit devices
+//
+// The engine above intentionally keeps its original, single-device API. The types below are the opt-in
+// distributed runtime: every handle records its owning device and binds that device before calling HIP.
+// A pointer without a device is not accepted by the distributed copy and launch operations.
+
+/// A device address and the HIP device that owns it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DevicePtr { pub device: i32, pub ptr: Ptr }
+
+/// The HIP device currently bound to the calling thread.
+pub fn current_device() -> Result<i32, String> {
+    let mut index = -1;
+    try_ck(unsafe { (api().hipGetDevice)(&mut index) }, "hipGetDevice")?;
+    Ok(index)
+}
+
+/// An explicitly owned HIP device. This is independent of the process-wide `gpu()` selection.
+#[derive(Clone)]
+pub struct Device { gpu: Gpu }
+impl Device {
+    /// Opens a supported device by its HIP index and binds it to the calling thread.
+    pub fn open(index: i32) -> Result<Device, String> {
+        let gpu = Gpu::all().into_iter().find(|g| g.index == index)
+            .ok_or_else(|| format!("HIP device {index} does not exist; visible devices: {:?}", Gpu::all().iter().map(|g| g.index).collect::<Vec<_>>()))?;
+        if !gpu.supported() { return Err(format!("HIP device {index} ({}) has no kernels in this build", gpu.chip)); }
+        try_ck(unsafe { (api().hipSetDevice)(index) }, "hipSetDevice")?;
+        Ok(Device { gpu })
+    }
+    pub fn index(&self) -> i32 { self.gpu.index }
+    pub fn gpu(&self) -> &Gpu { &self.gpu }
+    /// Binds this device for the current thread. Every distributed operation calls this first.
+    pub fn bind(&self) -> Result<(), String> { try_ck(unsafe { (api().hipSetDevice)(self.index()) }, "hipSetDevice") }
+    pub fn mem_info(&self) -> Result<(usize, usize), String> {
+        self.bind()?;
+        let (mut free, mut total) = (0usize, 0usize);
+        try_ck(unsafe { (api().hipMemGetInfo)(&mut free, &mut total) }, "hipMemGetInfo")?;
+        Ok((free, total))
+    }
+    pub fn malloc(&self, n: usize) -> Result<DevicePtr, String> {
+        self.bind()?;
+        Ok(DevicePtr { device: self.index(), ptr: try_malloc(n)? })
+    }
+    pub fn free(&self, p: DevicePtr) -> Result<(), String> {
+        if p.device != self.index() { return Err(format!("device {} cannot free a pointer owned by device {}", self.index(), p.device)); }
+        self.bind()?;
+        try_ck(unsafe { (api().hipFree)(p.ptr as H) }, "hipFree")
+    }
+    /// Page-locked host memory allocated while this device is bound.
+    pub fn host_alloc(&self, n: usize, coherent: bool) -> Result<*mut u8, String> {
+        self.bind()?;
+        try_host_alloc(n, coherent)
+    }
+    pub fn host_free(&self, p: *mut u8) -> Result<(), String> {
+        self.bind()?;
+        try_ck(unsafe { (api().hipHostFree)(p as H) }, "hipHostFree")
+    }
+    pub fn stream(&self) -> Result<DeviceStream, String> { DeviceStream::new(self) }
+    pub fn event(&self) -> Result<DeviceEvent, String> { DeviceEvent::new(self) }
+    pub fn module(&self, code: &[u8]) -> Result<DeviceModule, String> { DeviceModule::load(self, code) }
+    /// Whether this device can directly access `other`'s memory.
+    pub fn can_access_peer(&self, other: &Device) -> Result<bool, String> {
+        if self.index() == other.index() { return Ok(true); }
+        self.bind()?;
+        let mut can = 0;
+        try_ck(unsafe { (api().hipDeviceCanAccessPeer)(&mut can, self.index(), other.index()) }, "hipDeviceCanAccessPeer")?;
+        Ok(can != 0)
+    }
+    /// Enables direct access to `other` from this device. The caller must also enable the reverse direction if needed.
+    pub fn enable_peer_access(&self, other: &Device) -> Result<(), String> {
+        if self.index() == other.index() { return Ok(()); }
+        self.bind()?;
+        try_ck(unsafe { (api().hipDeviceEnablePeerAccess)(other.index(), 0) }, "hipDeviceEnablePeerAccess")
+    }
+}
+
+/// An event owned by one HIP device.
+#[derive(Clone, Copy)]
+pub struct DeviceEvent { device: i32, raw: H }
+unsafe impl Send for DeviceEvent {}
+unsafe impl Sync for DeviceEvent {}
+impl DeviceEvent {
+    pub fn new(d: &Device) -> Result<DeviceEvent, String> {
+        d.bind()?;
+        let mut raw = null_mut();
+        try_ck(unsafe { (api().hipEventCreateWithFlags)(&mut raw, 2) }, "hipEventCreate")?; // 2 = no timing
+        Ok(DeviceEvent { device: d.index(), raw })
+    }
+    fn bind(&self) -> Result<(), String> { try_ck(unsafe { (api().hipSetDevice)(self.device) }, "hipSetDevice") }
+    pub fn done(&self) -> Result<bool, String> {
+        self.bind()?;
+        let r = unsafe { (api().hipEventQuery)(self.raw) };
+        if r == 0 { Ok(true) } else if r == 600 { Ok(false) } else { try_ck(r, "hipEventQuery")?; Ok(false) }
+    }
+    pub fn wait(&self) -> Result<(), String> {
+        self.bind()?;
+        try_ck(unsafe { (api().hipEventSynchronize)(self.raw) }, "hipEventSynchronize")
+    }
+    pub fn free(self) -> Result<(), String> {
+        self.bind()?;
+        try_ck(unsafe { (api().hipEventDestroy)(self.raw) }, "hipEventDestroy")
+    }
+}
+
+/// A stream owned by one HIP device. Copies and launches check the pointer's device before submitting work.
+#[derive(Clone, Copy)]
+pub struct DeviceStream { device: i32, raw: H }
+unsafe impl Send for DeviceStream {}
+unsafe impl Sync for DeviceStream {}
+impl DeviceStream {
+    pub fn new(d: &Device) -> Result<DeviceStream, String> {
+        d.bind()?;
+        let mut raw = null_mut();
+        try_ck(unsafe { (api().hipStreamCreateWithFlags)(&mut raw, 1) }, "hipStreamCreate")?;
+        Ok(DeviceStream { device: d.index(), raw })
+    }
+    pub fn device(&self) -> i32 { self.device }
+    fn bind(&self) -> Result<(), String> { try_ck(unsafe { (api().hipSetDevice)(self.device) }, "hipSetDevice") }
+    fn owns(&self, p: DevicePtr) -> Result<(), String> {
+        if p.device == self.device { Ok(()) } else { Err(format!("stream on device {} cannot use a pointer owned by device {}", self.device, p.device)) }
+    }
+    pub fn sync(&self) -> Result<(), String> {
+        self.bind()?;
+        try_ck(unsafe { (api().hipStreamSynchronize)(self.raw) }, "hipStreamSynchronize")
+    }
+    pub fn device_sync(&self) -> Result<(), String> {
+        self.bind()?;
+        try_ck(unsafe { (api().hipDeviceSynchronize)() }, "hipDeviceSynchronize")
+    }
+    pub fn record(&self, e: DeviceEvent) -> Result<(), String> {
+        if e.device != self.device { return Err(format!("cannot record a device {} event on a device {} stream", e.device, self.device)); }
+        self.bind()?;
+        // Re-recording a pending event is undefined in HIP 7.1. A newly created
+        // event synchronizes immediately, just as it does for the legacy API.
+        #[cfg(any(target_os = "linux", feature = "as-linux"))]
+        e.wait()?;
+        try_ck(unsafe { (api().hipEventRecord)(e.raw, self.raw) }, "hipEventRecord")
+    }
+    pub fn wait_event(&self, e: DeviceEvent) -> Result<(), String> {
+        if e.device != self.device { return Err(format!("cannot wait for a device {} event on a device {} stream", e.device, self.device)); }
+        self.bind()?;
+        try_ck(unsafe { (api().hipStreamWaitEvent)(self.raw, e.raw, 0) }, "hipStreamWaitEvent")
+    }
+    pub fn copy_h2d(&self, dst: DevicePtr, src: *const u8, n: usize) -> Result<(), String> {
+        self.owns(dst)?;
+        self.bind()?;
+        try_ck(unsafe { (api().hipMemcpyAsync)(dst.ptr as H, src as H, n, 1, self.raw) }, "copy to GPU")
+    }
+    pub fn copy_d2h(&self, dst: *mut u8, src: DevicePtr, n: usize) -> Result<(), String> {
+        self.owns(src)?;
+        self.bind()?;
+        try_ck(unsafe { (api().hipMemcpyAsync)(dst as H, src.ptr as H, n, 2, self.raw) }, "copy from GPU")
+    }
+    pub fn copy_d2d(&self, dst: DevicePtr, src: DevicePtr, n: usize) -> Result<(), String> {
+        self.owns(dst)?;
+        self.owns(src)?;
+        self.bind()?;
+        try_ck(unsafe { (api().hipMemcpyAsync)(dst.ptr as H, src.ptr as H, n, 3, self.raw) }, "copy on GPU")
+    }
+    /// Copies between devices. The stream must belong to the destination device; the source must already be ordered
+    /// (use `copy_peer_ordered`, or synchronize/record an event on the source stream before calling this).
+    pub fn copy_peer(&self, dst: DevicePtr, src: DevicePtr, n: usize) -> Result<(), String> {
+        if dst.device == src.device { return self.copy_d2d(dst, src, n); }
+        if dst.device != self.device { return Err(format!("peer copy destination device {} does not match stream device {}", dst.device, self.device)); }
+        self.bind()?;
+        try_ck(unsafe { (api().hipMemcpyPeerAsync)(dst.ptr as H, dst.device, src.ptr as H, src.device, n, self.raw) }, "peer copy to GPU")
+    }
+    /// Synchronizes the source stream before starting an asynchronous peer copy on the destination stream.
+    pub fn copy_peer_ordered(&self, source: &DeviceStream, dst: DevicePtr, src: DevicePtr, n: usize) -> Result<(), String> {
+        if source.device != src.device { return Err(format!("source stream device {} does not own source pointer device {}", source.device, src.device)); }
+        source.sync()?;
+        self.copy_peer(dst, src, n)
+    }
+    pub fn zero(&self, dst: DevicePtr, n: usize) -> Result<(), String> {
+        self.owns(dst)?;
+        self.bind()?;
+        try_ck(unsafe { (api().hipMemsetAsync)(dst.ptr as H, 0, n, self.raw) }, "hipMemset")
+    }
+    /// Launches `groups` workgroups of `local` threads on the kernel's owning device.
+    pub fn launch<A: Copy>(&self, k: DeviceKernel, groups: (u32, u32), local: u32, args: &A) -> Result<(), String> {
+        if k.device != self.device { return Err(format!("cannot launch a device {} kernel on a device {} stream", k.device, self.device)); }
+        if groups.0 == 0 || groups.1 == 0 { return Ok(()); }
+        self.bind()?;
+        let mut size = std::mem::size_of::<A>();
+        // HIP_LAUNCH_PARAM_BUFFER_POINTER, ..._SIZE, END
+        let mut extra: [*mut c_void; 5] = [1 as _, args as *const A as _, 2 as _, &mut size as *mut usize as _, 3 as _];
+        try_ck(unsafe { (api().hipModuleLaunchKernel)(k.raw, groups.0, groups.1, 1, local, 1, 1, 0, self.raw, null_mut(), extra.as_mut_ptr()) }, "kernel launch")
+    }
+    pub fn free(self) -> Result<(), String> {
+        self.bind()?;
+        try_ck(unsafe { (api().hipStreamDestroy)(self.raw) }, "hipStreamDestroy")
+    }
+}
+
+/// A module loaded on one HIP device.
+pub struct DeviceModule { device: i32, raw: H }
+unsafe impl Send for DeviceModule {}
+unsafe impl Sync for DeviceModule {}
+impl DeviceModule {
+    pub fn load(d: &Device, code: &[u8]) -> Result<DeviceModule, String> {
+        d.bind()?;
+        let mut raw = null_mut();
+        try_ck(unsafe { (api().hipModuleLoadData)(&mut raw, code.as_ptr() as _) }, "hipModuleLoadData")?;
+        Ok(DeviceModule { device: d.index(), raw })
+    }
+    pub fn get(&self, name: &str) -> Result<DeviceKernel, String> {
+        try_ck(unsafe { (api().hipSetDevice)(self.device) }, "hipSetDevice")?;
+        let c = CString::new(name).unwrap();
+        let mut raw = null_mut();
+        try_ck(unsafe { (api().hipModuleGetFunction)(&mut raw, self.raw, c.as_ptr()) }, name)?;
+        Ok(DeviceKernel { device: self.device, raw })
+    }
+    pub fn free(self) -> Result<(), String> {
+        try_ck(unsafe { (api().hipSetDevice)(self.device) }, "hipSetDevice")?;
+        try_ck(unsafe { (api().hipModuleUnload)(self.raw) }, "hipModuleUnload")
+    }
+}
+
+/// A kernel function owned by one HIP device.
+#[derive(Clone, Copy)]
+pub struct DeviceKernel { device: i32, raw: H }
+unsafe impl Send for DeviceKernel {}
+unsafe impl Sync for DeviceKernel {}
 
 #[cfg(test)]
 mod tests {

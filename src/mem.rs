@@ -3,11 +3,19 @@ use crate::hip::{self, Ptr};
 
 /// Bump allocator over 64 MiB VRAM blocks.
 pub struct Vram { cur: Ptr, left: usize, pub total: usize, /// only counts: nothing is taken, and what `get` returns is no address
-    pub dry: bool }
+    pub dry: bool, device: Option<i32> }
 impl Vram {
-    pub fn new() -> Vram { Vram { cur: 0, left: 0, total: 0, dry: false } }
+    pub fn new() -> Vram { Vram { cur: 0, left: 0, total: 0, dry: false, device: None } }
     pub fn counting() -> Vram { Vram { dry: true, ..Vram::new() } }
+    /// A bump allocator whose allocations all belong to `device`.
+    pub fn new_on(device: i32) -> Vram { Vram { device: Some(device), ..Vram::new() } }
+    fn bind(&self) {
+        if let Some(device) = self.device {
+            if let Err(e) = hip::bind_device(device) { panic!("{e}"); }
+        }
+    }
     pub fn get(&mut self, n: usize) -> Ptr {
+        self.bind();
         let n = n.next_multiple_of(256);
         let take = |n: usize| if self.dry { 1 << 20 } else { hip::malloc(n) };
         if n >= 8 << 20 { let p = take(n); self.total += n; return p; }

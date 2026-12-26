@@ -5,7 +5,7 @@ use super::iq;
 use super::kq::{by16, less, scales_of, Matrix, Scales, NL};
 use super::nv::UE;
 use crate::cpu::sum16;
-use crate::gguf::{IQ4_XS, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0};
+use crate::gguf::{IQ4_NL, IQ4_XS, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0};
 use std::arch::x86_64::*;
 
 /// x / (1 + e^-x)
@@ -120,7 +120,7 @@ unsafe fn k_block<const TY: u32>(low: *const u8, ext: *const u32, k: usize) -> [
     let v = _mm256_broadcastsi128_si256(_mm_loadu_si128(low.add(k * 16) as _));
     let mut q = _mm256_and_si256(_mm256_srlv_epi64(v, _mm256_setr_epi64x(0, 0, 4, 4)), _mm256_set1_epi8(15));
     let upper = |p: *const u32| _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(p.read_unaligned() as i32), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7)), _mm256_set1_epi8(1));
-    if TY == IQ4_XS { q = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_loadu_si128(NL.as_ptr() as _)), q); }
+    if TY == IQ4_XS || TY == IQ4_NL { q = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_loadu_si128(NL.as_ptr() as _)), q); }
     if TY == Q8_0 { // signed: the upper 4 bits lie like the lower ones
         let u = _mm256_broadcastsi128_si256(_mm_loadu_si128((ext as *const u8).add(k * 16) as _));
         q = _mm256_or_si256(q, _mm256_and_si256(_mm256_sllv_epi64(u, _mm256_setr_epi64x(4, 4, 0, 0)), _mm256_set1_epi8(-16)));

@@ -94,7 +94,7 @@ cargo build --release
 **3. Double-click `open-pyroclast.bat`.** The page opens in your browser and leads through the rest: it checks your PC, shows which models fit, downloads the one you
 choose and starts it. Close programs that use a lot of graphics memory first.
 
-**4. Use it:** in the page's own chat, or connect your app to `http://127.0.0.1:8083/v1`, with any API key.
+**4. Use it:** in the page's own chat, or connect your app to `http://127.0.0.1:7878/v1`, with any API key.
 
 [More about the page](docs/USAGE.md#page-in-the-browser) · [set up opencode](docs/USAGE.md#opencode) · [several agents at once](docs/USAGE.md#several-agents-at-once) · [API](docs/USAGE.md#api)
 
@@ -113,7 +113,7 @@ And from a second window:
 
 ```powershell
 $body = @{ messages = @(@{ role = "user"; content = "Hello! Who are you?" }) } | ConvertTo-Json -Depth 5
-(Invoke-RestMethod http://127.0.0.1:8083/v1/chat/completions -Method Post -ContentType application/json -Body $body).choices[0].message.content
+(Invoke-RestMethod http://127.0.0.1:7878/v1/chat/completions -Method Post -ContentType application/json -Body $body).choices[0].message.content
 ```
 
 [All start options](docs/USAGE.md#start-options)

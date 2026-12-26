@@ -55,6 +55,17 @@ d = s["timings"]
 check("drafted tokens reported", 0 < d["draft_n_accepted"] <= d["draft_n"] and d["draft_n_accepted"] < d["predicted_n"], f"{d['draft_n_accepted']} of {d['draft_n']} right, {d['predicted_n']} written")
 check("stats", st["active"] == 0 and st["decoding"] == 0 and st["tokens_total"] > 10 and st["last"]["predicted_n"] > 0)
 
+# what a watcher asks for
+rq = get("/requests")
+check("requests listed", len(rq["requests"]) > 0 and rq["kept"] >= len(rq["requests"]), f"{len(rq['requests'])} of {rq['kept']} kept")
+st = get("/status")
+check("status carries the engine's own numbers", st["live_read"] > 0 and st["live_prompt"] >= st["live_read"] and st["live_cached"] >= 0 and st["req_total"] > 0, f"read {st['live_read']} of {st['live_prompt']} tokens, {st['req_total']} requests")
+cfg = get("/config")
+keys = {k["key"]: k for k in cfg["keys"]}
+check("config lists the settings", all(keys.get(n, {}).get("runtime") for n in ("bar", "memory", "swaps", "guess", "copy")) and cfg["cmdline"] != "", f"{len(cfg['keys'])} keys, {len(cfg['cmdline'].split())} words of command line")
+hw = get("/hardware")
+check("hardware answers", all(k in hw for k in ("gpu", "pcie", "cpu_cores", "mem_total_bytes")), f"{hw.get('cpu_cores', '?')} cores, {len(hw.get('gpu', {}))} GPU counters")
+
 # tools: a whole round trip
 m = [u("What is the weather in Oslo and in Lima? Use the tool for both.")]
 s = stream({"messages": m, "tools": T, "temperature": 0})

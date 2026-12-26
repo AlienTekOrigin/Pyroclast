@@ -32,8 +32,23 @@ pub struct Shared {
     ready: OnceLock<(Arc<Tokenizer>, usize)>, // tokenizer and longest context, once the model is loaded
     vram_experts: AtomicUsize,
     all_experts: AtomicUsize,
+    vram_bytes: AtomicUsize,
+    parked_n: AtomicUsize,
+    parked_bytes: AtomicU64,
+    park_budget: AtomicUsize,
+    reqs: Mutex<std::collections::VecDeque<String>>, // the last 50 requests, newest last
     active: AtomicUsize,
     decoding: AtomicUsize,
+    watch: std::sync::Arc<crate::run::Watch>,   // the request in flight: read, written, prompt size, limit
+    tune: Mutex<[f64; 5]>,          // the settings that can change while the engine runs
+    settings: Mutex<String>,       // the rest, as a JSON fragment, written when it starts
+    cmdline: Mutex<String>,        // the command line it was started with
+    started: AtomicU64,            // when it started, in seconds since the epoch
+    pcie_us: AtomicU64,           // how long a copy of an expert takes, in microseconds
+    pcie_bytes: AtomicU64,        // the size of an expert, in bytes
+    pcie_mb_s: AtomicU64,         // what the last request put over the bus, in MB/s
+    req_total: AtomicUsize,        // requests served since it started
+    req_started: AtomicU64,        // when the request in flight started
     tokens: AtomicU64,
     pp_tokens: AtomicU64,
     pp_us: AtomicU64,
@@ -54,6 +69,8 @@ pub struct Shared {
     words: OnceLock<Arc<Words>>,
     https_host: Option<String>, // automatically discovered Tailscale Serve name
     hosts: Vec<String>, // names besides this PC's own that requests may carry
+    api_key: Option<String>, // when set, every request must carry it as a bearer token
+    webui: std::path::PathBuf, // the single-page web UI served at /monitor
 }
 struct Job { begun: Vec<u32>, schemas: Vec<(String, J)>, ids: Vec<u32>, base: usize, start: prompt::Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, max: usize, sp: Sampling, rules: Option<Rules>, pictures: Vec<(usize, Arc<Picture>)>, to: Sender<Event>, cancel: Arc<AtomicBool> }
 enum Event { Piece(Piece), Done(Report), Failed(String) }
@@ -82,11 +99,11 @@ pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job> }
 impl Server {
     /// Takes the ports. Requests that come in while the model is loading wait for it.
     pub fn open(ports: &[u16], family: Family, name: String, hosts: Vec<String>, https_host: Option<String>, bind: &str) -> Result<Server, String> {
-        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind(family)), name, album: Album::default(), words: OnceLock::new(), hosts, https_host });
+        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), vram_bytes: AtomicUsize::new(0), parked_n: AtomicUsize::new(0), parked_bytes: AtomicU64::new(0), park_budget: AtomicUsize::new(0), reqs: Mutex::default(), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), watch: std::sync::Arc::new(crate::run::Watch::default()), tune: Mutex::new([0.35, 160.0, 0.0, 3.0, 7.0]), settings: Mutex::new("[]".into()), cmdline: Mutex::new("".into()), started: AtomicU64::new(0), pcie_us: AtomicU64::new(0), pcie_bytes: AtomicU64::new(0), pcie_mb_s: AtomicU64::new(0), req_total: AtomicUsize::new(0), req_started: AtomicU64::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind(family)), name, album: Album::default(), words: OnceLock::new(), hosts, https_host, api_key: std::env::var("PYROCLAST_API_KEY").ok().filter(|k| !k.is_empty()), webui: std::env::var("PYROCLAST_WEBUI").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("monitor.html"))).unwrap_or_else(|| std::path::PathBuf::from("monitor.html"))) });
         let (tx, jobs) = channel();
         // By default this PC only: nothing is reachable from the network. --bind lifts that, and there is no password.
         let ip: std::net::IpAddr = bind.parse().map_err(|e| format!("bind {bind}: {e}"))?;
-        if !ip.is_loopback() { eprintln!("  warning: --bind {ip}: every device that reaches this address can use the model and read its answers; there is no password and no encryption"); }
+        if !ip.is_loopback() { eprintln!("  warning: --bind {ip}: every device that reaches this address can use the model and read its answers; the traffic is not encrypted"); }
         let open = ports.iter().map(|&p| TcpListener::bind((ip, p)).map_err(|e| format!("port {p}: {e}"))).collect::<Result<Vec<_>, _>>()?;
         for l in open {
             let (shared, tx) = (shared.clone(), tx.clone());
@@ -102,16 +119,75 @@ impl Server {
 
     /// Answers requests until the program is stopped.
     pub fn run(self, mut e: Box<dyn Engine>, tk: Tokenizer, eyes: Option<std::path::PathBuf>) {
+        e.set_watch(Some(self.shared.watch.clone()));
+        *self.shared.cmdline.lock().unwrap() = std::env::args().collect::<Vec<_>>().join(" ");
+        {
+            // the settings, for the config page: what they are worth now, and what they are
+            // worth by default
+            fn one(parts: &mut Vec<String>, key: &str, value: String, default: &str, runtime: bool, help: &str) {
+                parts.push(format!(r#"{{"key":"{key}","kind":"number","value":{value},"default":"{default}","runtime":{runtime},"help":"{help}"}}"#));
+            }
+            // a setting that takes one of a few words: the page shows a list to pick from
+            fn one_list(parts: &mut Vec<String>, key: &str, value: &str, default: &str, choices: &[&str], runtime: bool, help: &str) {
+                let c: Vec<String> = choices.iter().map(|x| format!(r#""{x}""#)).collect();
+                parts.push(format!(r#"{{"key":"{key}","kind":"text","value":"{value}","default":"{default}","runtime":{runtime},"help":"{help}","choices":[{}]}}"#, c.join(",")));
+            }
+            let o = e.opt();
+            *self.shared.tune.lock().unwrap() = [o.bar as f64, o.memory as f64, o.swaps as f64, o.guess as f64, o.copy as f64];
+            let mut parts: Vec<String> = Vec::new();
+            one(&mut parts, "ctx", o.ctx.to_string(), "524288", false, "How many tokens the conversation may hold; the key-value ring is made for it when the engine starts");
+            one(&mut parts, "threads", o.threads.to_string(), "16", false, "Worker threads; the pool is made when the engine starts");
+            one(&mut parts, "chunk", o.chunk.to_string(), "16384", false, "How many tokens are read at a time; a chunk is one unit of work");
+            one(&mut parts, "reserve", format!("{:.2}", o.reserve), "auto", false, "Video memory kept free for other programs");
+            one(&mut parts, "park", format!("{:.1}", o.park as f64 / (1u64 << 30) as f64), "8.0", false, "GiB of memory for conversations set aside, so a request that continues one gets it back instead of reading it again");
+            one(&mut parts, "checkpoints", o.checkpoints.to_string(), "16", false, "How many checkpoints of the conversation are kept, so it can branch off");
+            one(&mut parts, "prefill_cpu_cost", format!("{:.1}", o.prefill_cpu_cost), "none", false, "How much of the reading is left to the processor, as a cost per token");
+            one_list(&mut parts, "kv", o.kv.name(), "f16", &["f16", "nvfp4", "q4_0", "int8"], false, "How the keys and values are kept: f16, nvfp4, q4_0 or int8");
+            one(&mut parts, "kv-spill", format!("{:.1}", o.kv_spill as f64 / (1u64 << 30) as f64), "0", false, "GiB of RAM for the older part of a long chat, so it is not read from the card again; 0 keeps the whole ring on the card");
+            one(&mut parts, "kv-window", o.kv_window.to_string(), "0", false, "How many blocks of the spilled key-values stay on the card; 0 keeps 8");
+            one_list(&mut parts, "ssd", match o.ssd { Some(true) => "on", Some(false) => "off", None => "auto" }, "auto", &["auto", "on", "off"], false, "Experts that fit in neither video memory nor RAM stay in the model file on the SSD");
+            one_list(&mut parts, "belt", o.belt.map(|b| format!("{b}")).unwrap_or_else(|| "auto".into()).as_str(), "auto", &[], false, "How many batches of experts move between RAM and the card at once; auto is 4 where few experts fit, otherwise 1");
+            *self.shared.settings.lock().unwrap() = parts.join(",");
+        }
+        self.shared.started.store(now() as u64, SeqCst);
+        // what the bus costs for one expert: the time the copy takes and the size of what
+        // is copied
+        self.shared.pcie_us.store(e.pcie().to_bits(), SeqCst);
+        self.shared.pcie_bytes.store(e.expert_bytes() as u64, SeqCst);
         self.shared.sees.store(eyes.is_some(), SeqCst);
         self.shared.kind.store(kind(tk.family), SeqCst);
         let tk = Arc::new(tk);
         self.shared.vram_experts.store(e.vram_experts(), SeqCst);
+            self.shared.all_experts.store(e.all_experts(), SeqCst);
+            self.shared.vram_bytes.store(e.vram_bytes(), SeqCst);
+            let (pn, pb) = e.parked();
+            self.shared.parked_n.store(pn, SeqCst);
+            self.shared.parked_bytes.store(pb as u64, SeqCst);
+            self.shared.park_budget.store(e.opt().park, SeqCst);
         self.shared.all_experts.store(e.all_experts(), SeqCst);
         let _ = self.shared.ready.set((tk.clone(), e.max_ctx()));
         let mut sources = crate::source::Sources::default();
         for mut job in self.jobs {
             if job.cancel.load(SeqCst) { continue; }
             e.set_cancel(job.cancel.clone());
+            // the settings that can change while the engine runs take effect here, so a
+            // request in flight keeps the values it started with
+            {
+                let t = *self.shared.tune.lock().unwrap();
+                e.set_memory(t[1] as f32);
+                let o = e.opt();
+                o.bar = t[0] as f32;
+                o.swaps = t[2] as usize;
+                o.guess = t[3] as usize;
+                o.copy = t[4] as usize;
+            }
+            self.shared.req_started.store(now() as u64, SeqCst);
+            self.shared.req_total.fetch_add(1, SeqCst);
+            self.shared.watch.gen.store(0, Relaxed);
+            self.shared.watch.read.store(0, Relaxed);
+            self.shared.watch.base.store(0, Relaxed);
+            self.shared.watch.prompt.store(job.ids.len() as u64, Relaxed);
+            self.shared.watch.max.store(job.max as u64, Relaxed);
             let t = Instant::now();
             if !job.pictures.is_empty() { if let Err(x) = e.open_eyes(eyes.as_deref(), &job.pictures) { println!("{} {x}", clock()); let _ = job.to.send(Event::Failed(x)); continue; } }
             let seen = job.pictures.len();
@@ -142,6 +218,7 @@ impl Server {
                     if n == 0 { first = Instant::now(); }
                     n += 1;
                     if tk.family == Family::Muse {} else if id == tk.c.think { thinking = true; } else if id == tk.c.think_end { thinking = false; } else if thinking { thought += 1; }
+                    self.shared.watch.gen.store(n as u64, Relaxed);
                     self.shared.tokens.fetch_add(1, Relaxed);
                     over = !a.token(id, tk.bytes(id), tk.is_special(id), &mut out);
                     if id != tk.c.eos { wrote.push(id); }
@@ -157,6 +234,21 @@ impl Server {
             let s = e.stats();
             let r = Report { finish, prompt: job.ids.len(), cached, written: n, thought, drafted: s.guesses.saturating_sub(before.guesses) as usize, accepted: s.right.saturating_sub(before.right) as usize, read_ms, write_ms: first.elapsed().as_secs_f64() * 1000.0 };
             *self.shared.last.lock().unwrap() = r.timings();
+            let hit = if s.lookups > before.lookups { Some(1.0 - (s.cold - before.cold) as f64 / (s.lookups - before.lookups) as f64) } else { None };
+            // what this request carried over the bus: the experts that were not in video
+            // memory had to be fetched
+            {
+                let bytes = self.shared.pcie_bytes.load(Relaxed) as f64;
+                let secs = (r.read_ms + r.write_ms) / 1000.0;
+                let mb_s = if secs > 0.0 { (s.cold - before.cold) as f64 * bytes / secs / 1e6 } else { 0.0 };
+                self.shared.pcie_mb_s.store(mb_s.to_bits(), Relaxed);
+            }
+            // a request that was stopped is not one that ran into the limit
+            let finish = if job.cancel.load(SeqCst) { "cancelled" } else { finish };
+            let row = format!("{{\"time\":{:.3},\"finish\":\"{finish}\",\"prompt\":{},\"cached\":{cached},\"written\":{n},\"read_ms\":{:.1},\"write_ms\":{:.1},\"hit\":{}}}",
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0), r.prompt, r.read_ms, r.write_ms,
+                hit.map_or("null".to_string(), |h| format!("{h:.4}")));
+            { let mut q = self.shared.reqs.lock().unwrap(); q.push_back(row); while q.len() > 500 { q.pop_front(); } }
             self.shared.pp_tokens.fetch_add((r.prompt - r.cached) as u64, Relaxed);
             self.shared.pp_us.fetch_add((r.read_ms * 1000.0) as u64, Relaxed);
             self.shared.tg_tokens.fetch_add(r.written as u64, Relaxed); // together with their time, or a rate made of both would jump
@@ -165,6 +257,12 @@ impl Server {
             self.shared.last_prompt.store((r.prompt - r.cached) as u64, Relaxed);
             self.shared.last_gen.store(r.written as u64, Relaxed);
             self.shared.vram_experts.store(e.vram_experts(), SeqCst);
+            self.shared.all_experts.store(e.all_experts(), SeqCst);
+            self.shared.vram_bytes.store(e.vram_bytes(), SeqCst);
+            let (pn, pb) = e.parked();
+            self.shared.parked_n.store(pn, SeqCst);
+            self.shared.parked_bytes.store(pb as u64, SeqCst);
+            self.shared.park_budget.store(e.opt().park, SeqCst);
             println!("{} read {} of {} tokens in {:.2} s{} | wrote {n} at {:.1} tok/s, {:.2} per pass{}{}{} | {}", clock(), r.prompt - cached, r.prompt, read_ms / 1000.0,
                 if swapped { " (conversation restored)" } else { "" }, n.saturating_sub(1) as f64 / (r.write_ms / 1000.0).max(1e-9), n as f64 / (s.passes - before.passes).max(1) as f64,
                 if e.all_experts() == 0 { String::new() } else { format!(", {:.0}% of experts in VRAM", 100.0 * (1.0 - (s.cold - before.cold) as f64 / (s.lookups - before.lookups).max(1) as f64)) },
@@ -183,7 +281,7 @@ fn now() -> f64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d
 fn clock() -> String { let s = now() as u64; format!("{:02}:{:02}:{:02}Z", s / 3600 % 24, s / 60 % 60, s % 60) }
 
 // ---------------------------------------------------------------- HTTP
-struct Request { method: String, path: String, origin: Option<String>, host: String, keep: bool, body: Vec<u8> }
+struct Request { method: String, path: String, origin: Option<String>, host: String, auth: Option<String>, keep: bool, body: Vec<u8> }
 
 fn line(r: &mut impl BufRead, left: &mut usize) -> std::io::Result<String> {
     let mut b = vec![];
@@ -198,7 +296,7 @@ fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<Request,
     let first = line(r, &mut left)?;
     let mut w = first.split(' ');
     let (method, path) = (w.next().unwrap_or("").to_string(), w.next().unwrap_or("").split('?').next().unwrap_or("").to_string());
-    let mut q = Request { method, path, origin: None, host: String::new(), keep: !first.ends_with("HTTP/1.0"), body: vec![] };
+    let mut q = Request { method, path, origin: None, host: String::new(), auth: None, keep: !first.ends_with("HTTP/1.0"), body: vec![] };
     let (mut len, mut go_on) = (0usize, false);
     loop {
         let l = line(r, &mut left)?;
@@ -212,6 +310,7 @@ fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<Request,
             "expect" => go_on = true,
             "origin" => q.origin = Some(v.into()),
             "host" => q.host = v.into(),
+            "authorization" => q.auth = Some(v.into()),
             _ => {}
         }
     }
@@ -239,19 +338,213 @@ fn welcome(host: &str, origin: Option<&str>, hosts: &[String], https_host: Optio
     let https = https_host.filter(|n| host.eq_ignore_ascii_case(n) || host.eq_ignore_ascii_case(&format!("{n}:443")));
     let who = if !known(&h) && !address(&h) && https.is_none() { h } else {
         match origin {
-            Some(o) if !known(&bare(o)) && !https.is_some_and(|n| o.eq_ignore_ascii_case(&format!("https://{n}"))) => bare(o),
+            Some(o) if !known(&bare(o)) && !address(&bare(o)) && !https.is_some_and(|n| o.eq_ignore_ascii_case(&format!("https://{n}"))) => bare(o),
             _ => return Ok(()),
         }
     };
     Err(format!("only programs on this PC may use this server; if '{who}' is a proxy of yours, start Pyroclast with --hosts {who}"))
 }
-fn reason(code: u16) -> &'static str { match code { 200 => "OK", 204 => "No Content", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 411 => "Length Required", 413 => "Content Too Large", 503 => "Service Unavailable", _ => "Error" } }
+/// Whether the request carries the expected bearer token. Constant-time compare, no crates.
+fn bearer_ok(rq: &Request, expected: &str) -> bool {
+    let Some(v) = rq.auth.as_deref() else { return false };
+    let v = v.trim();
+    let Some(tok) = v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")) else { return false };
+    let a = tok.trim().as_bytes();
+    let b = expected.as_bytes();
+    if a.len() != b.len() { return false; }
+    let mut diff = 0u8;
+    for i in 0..a.len() { diff |= a[i] ^ b[i]; }
+    diff == 0
+}
+fn reason(code: u16) -> &'static str { match code { 200 => "OK", 204 => "No Content", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 411 => "Length Required", 413 => "Content Too Large", 503 => "Service Unavailable", _ => "Error" } }
 fn cors(q: Option<&Request>) -> String {
     q.and_then(|q| q.origin.as_ref()).map_or(String::new(), |o| format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\nAccess-Control-Allow-Headers: content-type, authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n"))
 }
 fn reply(s: &mut TcpStream, q: Option<&Request>, code: u16, body: &str) -> std::io::Result<()> {
     let keep = q.is_some_and(|q| q.keep);
     s.write_all(format!("HTTP/1.1 {code} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Connection: {}\r\n\r\n{body}", reason(code), body.len(), cors(q), if keep { "keep-alive" } else { "close" }).as_bytes())
+}
+/// An HTML reply, for the web UI. Served without the API key: the page itself carries no
+/// data, and every call it makes still goes through the key check.
+fn reply_html(s: &mut TcpStream, q: Option<&Request>, code: u16, body: &str) -> std::io::Result<()> {
+    let keep = q.is_some_and(|q| q.keep);
+    s.write_all(format!("HTTP/1.1 {code} {}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\n{}Connection: {}\r\n\r\n{body}", reason(code), body.len(), cors(q), if keep { "keep-alive" } else { "close" }).as_bytes())
+}
+/// A reply with raw bytes and a content type, for the web UI's assets (fonts, icons).
+fn reply_bytes(s: &mut TcpStream, q: Option<&Request>, code: u16, mime: &str, body: &[u8]) -> std::io::Result<()> {
+    let keep = q.is_some_and(|q| q.keep);
+    let head = format!("HTTP/1.1 {code} {}\r\nContent-Type: {mime}\r\nCache-Control: no-store\r\nContent-Length: {}\r\n{}Connection: {}\r\n\r\n",
+        reason(code), body.len(), cors(q), if keep { "keep-alive" } else { "close" });
+    s.write_all(head.as_bytes())?;
+    s.write_all(body)
+}
+/// GPU and host numbers for the web UI's monitor tab: rocm-smi for the card, /proc for the
+/// host. CPU and disk rates are differences between two samples, so the last one is kept.
+///
+/// The card's counters are four separate rocm-smi calls. They run at the same time - one
+/// after another they took longer than the page's poll interval - and the answer is held
+/// briefly so that a second caller gets it without starting more processes.
+fn hardware_json(sh: &Shared) -> String {
+    // --- GPU: one rocm-smi call per group of counters, all at the same time
+    static CACHE: std::sync::Mutex<Option<(f64, String)>> = std::sync::Mutex::new(None);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    {
+        let g = CACHE.lock().unwrap();
+        if let Some((t, body)) = g.as_ref() {
+            if now - t < 0.4 { return body.clone(); }
+        }
+    }
+    let groups: Vec<(Vec<&str>, Vec<&str>)> = vec![
+        (vec!["--showuse"], vec!["GPU use (%)"]),
+        (vec!["--showtemp"], vec!["Temperature (Sensor edge) (C)",
+                                      "Temperature (Sensor junction) (C)",
+                                      "Temperature (Sensor memory) (C)"]),
+        (vec!["--showpower"], vec!["Average Graphics Package Power (W)"]),
+        (vec!["--showmeminfo", "vram"], vec!["VRAM Total Memory (B)", "VRAM Total Used Memory (B)"]),
+    ];
+    let found: Vec<Vec<(String, f64)>> = std::thread::scope(|sc| {
+        let handles: Vec<_> = groups.iter().map(|(flags, keys)| {
+            let flags = flags.clone();
+            let keys = keys.clone();
+            sc.spawn(move || {
+                let mut args = flags;
+                args.push("--json");
+                let mut out = Vec::new();
+                if let Ok(o) = std::process::Command::new("rocm-smi").args(&args).output() {
+                    if let Ok(t) = String::from_utf8(o.stdout) {
+                        let t = t.trim();
+                        if t.starts_with('{') {
+                            // the JSON is one flat object per card: {"card0": {"Key": "Value", ...}}
+                            for want in keys {
+                                let needle = format!("\"{want}\"");
+                                if let Some(i) = t.find(&needle) {
+                                    let rest = &t[i + needle.len()..];
+                                    if let Some(c) = rest.find(':') {
+                                        let val = rest[c + 1..].trim_start().trim_start_matches('"');
+                                        if let Some(e) = val.find('"') {
+                                            if let Ok(n) = val[..e].parse::<f64>() {
+                                                out.push((want.to_string(), n));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            })
+        }).collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+    });
+    let mut gpu = String::new();
+    for group in found {
+        for (k, v) in group {
+            if !gpu.is_empty() { gpu.push(','); }
+            gpu.push_str(&format!("\"{k}\":{v}"));
+        }
+    }
+
+    // --- host RAM
+    let (mut total, mut avail) = (0u64, 0u64);
+    if let Ok(m) = std::fs::read_to_string("/proc/meminfo") {
+        for line in m.lines() {
+            let mut it = line.split_whitespace();
+            let k = it.next().unwrap_or("");
+            let v: u64 = it.next().unwrap_or("0").parse().unwrap_or(0);
+            if k == "MemTotal:" { total = v; }
+            if k == "MemAvailable:" { avail = v; }
+        }
+    }
+
+    // --- CPU load and disk rates, as differences between two samples
+    let (mut cpu_pct, mut disk_r, mut disk_w) = (Option::<f64>::None, Option::<f64>::None, Option::<f64>::None);
+    let (mut cpu_busy, mut cpu_tot, mut d_read, mut d_write) = (0u64, 0u64, 0u64, 0u64);
+    if let Ok(st) = std::fs::read_to_string("/proc/stat") {
+        let mut lines = st.lines();
+        if let Some(line) = lines.next() {
+            let v: Vec<u64> = line.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
+            if v.len() >= 5 {
+                cpu_tot = v.iter().sum();
+                cpu_busy = cpu_tot - v[3] - v[4]; // idle + iowait are not busy
+            }
+        }
+    }
+    if let Ok(ds) = std::fs::read_to_string("/proc/diskstats") {
+        for line in ds.lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 10 { continue; }
+            let name = f[2];
+            let physical = name.starts_with("sd") && name.len() == 3
+                || name.starts_with("nvme") && name.contains('n')
+                || name.starts_with("vd") && name.len() == 3
+                || name.starts_with("mmcblk");
+            if !physical { continue; }
+            d_read += f[5].parse::<u64>().unwrap_or(0) * 512;  // sectors read
+            d_write += f[9].parse::<u64>().unwrap_or(0) * 512; // sectors written
+        }
+    }
+    {
+        static PREV: std::sync::Mutex<Option<(f64, u64, u64, u64, u64)>> = std::sync::Mutex::new(None);
+        let mut g = PREV.lock().unwrap();
+        match *g {
+            // a window that is old enough to be used: the rates are the differences, and the
+            // window moves on to this sample
+            Some((pt, pb, ptot, pr, pw)) if now - pt > 0.2 => {
+                let dt = now - pt;
+                if cpu_tot > ptot { cpu_pct = Some(100.0 * (cpu_busy - pb) as f64 / (cpu_tot - ptot) as f64); }
+                if d_read >= pr { disk_r = Some((d_read - pr) as f64 / dt / 1048576.0); }
+                if d_write >= pw { disk_w = Some((d_write - pw) as f64 / dt / 1048576.0); }
+                *g = Some((now, cpu_busy, cpu_tot, d_read, d_write));
+            }
+            // too soon: keep the window, so the next caller still gets a rate
+            Some(_) => {}
+            None => { *g = Some((now, cpu_busy, cpu_tot, d_read, d_write)); }
+        }
+    }
+
+    // the host's logical CPUs: one line per core in /proc/stat
+    let mut threads = 0u64;
+    if let Ok(st) = std::fs::read_to_string("/proc/stat") {
+        for line in st.lines() {
+            if line.starts_with("cpu") && line.as_bytes().get(3).is_some_and(|b| b.is_ascii_digit()) { threads += 1; }
+        }
+    }
+    let cores = threads;
+    // the card's own device node knows the link; rocm-smi does not report it here
+    let mut pcie = String::from("null");
+    if let Ok(dirs) = std::fs::read_dir("/sys/bus/pci/devices") {
+        for e in dirs.flatten() {
+            let drv = std::fs::read_link(e.path().join("driver")).ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+            if drv.as_deref() != Some("amdgpu") { continue; }
+            let g = |f: &str| std::fs::read_to_string(e.path().join(f)).ok().map(|x| x.trim().to_string()).unwrap_or_default();
+            let (sp, wd) = (g("current_link_speed"), g("current_link_width"));
+            let (msp, mwd) = (g("max_link_speed"), g("max_link_width"));
+            // the generation is a name: 2.5 GT/s is Gen1, 5 is Gen2, 8 is Gen3, 16 is Gen4, 32 is Gen5
+            let gen = |s: &str| match s.split_whitespace().next().unwrap_or("").parse::<f64>().unwrap_or(0.0) {
+                2.5 => 1.0, 5.0 => 2.0, 8.0 => 3.0, 16.0 => 4.0, 32.0 => 5.0, 64.0 => 6.0, _ => 0.0,
+            };
+            let us = f64::from_bits(sh.pcie_us.load(Relaxed));
+            let bytes = sh.pcie_bytes.load(Relaxed) as f64;
+            let mb_s = f64::from_bits(sh.pcie_mb_s.load(Relaxed));
+            // what one expert costs over the bus: the time it takes, and the rate that makes
+            let rate = if us > 0.0 { bytes / us } else { 0.0 };   // bytes per microsecond
+            pcie = format!(r#"{{"speed":"{sp}","width":"{wd}","max_speed":"{msp}","max_width":"{mwd}","gen":{:.1},"max_gen":{:.1},"us_per_expert":{:.1},"gb_s":{:.1},"traffic_mb_s":{:.1}}}"#, gen(&sp), gen(&msp), us, rate / 1000.0, mb_s);
+            break;
+        }
+    }
+    let n = |o: Option<f64>| o.map(|v| format!("{v:.2}")).unwrap_or_else(|| "null".to_string());
+    let body = format!("{{\"gpu\":{{{gpu}}},\"pcie\":{pcie},\"mem_total_bytes\":{},\"mem_available_bytes\":{},\"mem_used_pct\":{:.1},\"cpu_pct\":{},\"cpu_cores\":{cores},\"cpu_threads\":{threads},\"disk_read_mb_s\":{},\"disk_write_mb_s\":{}}}",
+        total * 1024, avail * 1024,
+        if total > 0 { 100.0 * (total - avail) as f64 / total as f64 } else { 0.0 },
+        n(cpu_pct), n(disk_r), n(disk_w));
+    *CACHE.lock().unwrap() = Some((now, body.clone()));
+    body
+}
+/// A redirect, for the root of the address that reaches the engine.
+fn reply_redirect(s: &mut TcpStream, q: Option<&Request>, code: u16, to: &str) -> std::io::Result<()> {
+    let keep = q.is_some_and(|q| q.keep);
+    s.write_all(format!("HTTP/1.1 {code} {}\r\nLocation: {to}\r\nContent-Length: 0\r\n{}Connection: {}\r\n\r\n", reason(code), cors(q), if keep { "keep-alive" } else { "close" }).as_bytes())
 }
 fn fail(kind: &str, msg: &str) -> String { format!("{{\"error\":{{\"message\":{},\"type\":{},\"code\":null,\"param\":null}}}}", q(msg), q(kind)) }
 
@@ -271,7 +564,44 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
     let mut r = BufReader::new(s.try_clone()?);
     loop {
         let rq = match read_request(&mut r)? { Ok(q) => q, Err((code, why)) => return reply(&mut s, None, code, &fail("invalid_request_error", why)) };
+        // The web UI: a static page, no key of its own, before any of the checks below.
+        if rq.method == "GET" && (rq.path == "/monitor" || rq.path == "/monitor/" || rq.path == "/monitor/index.html") {
+            return match std::fs::read_to_string(&sh.webui) {
+                Ok(html) => reply_html(&mut s, Some(&rq), 200, &html),
+                Err(e) => reply(&mut s, Some(&rq), 500, &fail("server_error", &format!("web UI: {e}"))),
+            };
+        }
+        // The web UI's assets: stylesheets and fonts, no key of their own, like the page itself.
+        if rq.method == "GET" && (rq.path.starts_with("/web/") || rq.path.starts_with("/fonts/")) {
+            let name = rq.path.rsplit('/').next().unwrap_or("");
+            let plain = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_');
+            if plain {
+                let dir = sh.webui.parent().unwrap_or(std::path::Path::new(".")).join("web");
+                let file = if rq.path.starts_with("/fonts/") { dir.join("fonts").join(name) } else { dir.join(name) };
+                let mime = match file.extension().and_then(|e| e.to_str()).unwrap_or("") {
+                    "css" => "text/css; charset=utf-8",
+                    "js" => "text/javascript; charset=utf-8",
+                    "json" => "application/json",
+                    "svg" => "image/svg+xml",
+                    "png" => "image/png",
+                    "ico" => "image/x-icon",
+                    "woff2" => "font/woff2",
+                    "woff" => "font/woff",
+                    "html" => "text/html; charset=utf-8",
+                    _ => "application/octet-stream",
+                };
+                return match std::fs::read(&file) {
+                    Ok(b) => reply_bytes(&mut s, Some(&rq), 200, mime, &b),
+                    Err(_) => reply(&mut s, Some(&rq), 404, &fail("not_found", "no such asset")),
+                };
+            }
+        }
         if let Err(why) = welcome(&rq.host, rq.origin.as_deref(), &sh.hosts, sh.https_host.as_deref()) { return reply(&mut s, None, 403, &fail("forbidden", &why)); }
+        // the page and the root that leads to it carry no data; the page asks for the key
+        let open_path = rq.path == "/" || rq.path.starts_with("/monitor") || rq.path.starts_with("/web/");
+        if let Some(k) = sh.api_key.as_deref() {
+            if !open_path && !bearer_ok(&rq, k) { return reply(&mut s, Some(&rq), 401, &fail("invalid_request_error", "Invalid API key")); }
+        }
         let path = rq.path.strip_prefix("/v1").unwrap_or(&rq.path);
         match (rq.method.as_str(), path) {
             ("OPTIONS", _) => reply(&mut s, Some(&rq), 204, "")?,
@@ -282,7 +612,7 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
                 // `arch` and `shim` are what opencode's engine-switch plugin and engines\nemochonk.ps1 look for
                 let (code, status, ctx) = sh.ready.get().map_or((503, "\"loading\",\"message\":\"loading model\",\"error\":{\"message\":\"Loading model\",\"type\":\"server_error\"}", 0), |x| (200, "\"ok\"", x.1));
                 let (name, arch) = model(sh);
-                let b = format!("{{\"status\":{status},\"engine\":\"pyroclast\",\"version\":\"{}\",\"model\":\"{name}\",\"arch\":\"{arch}\",\"shim\":\"{arch}-tools\",\"tools\":true,\"vision\":{},\"max_ctx\":{ctx},\"vram_experts\":{},\"total_experts\":{}}}", crate::VERSION, sh.sees.load(SeqCst), sh.vram_experts.load(SeqCst), sh.all_experts.load(SeqCst));
+                let b = format!("{{\"status\":{status},\"engine\":\"pyroclast\",\"version\":\"{}\",\"model\":\"{name}\",\"arch\":\"{arch}\",\"shim\":\"{arch}-tools\",\"tools\":true,\"vision\":{},\"max_ctx\":{ctx},\"vram_experts\":{},\"total_experts\":{},\"vram_bytes\":{}}}", crate::VERSION, sh.sees.load(SeqCst), sh.vram_experts.load(SeqCst), sh.all_experts.load(SeqCst), sh.vram_bytes.load(SeqCst));
                 reply(&mut s, Some(&rq), code, &b)?
             }
             ("GET", "/stats") => {
@@ -293,8 +623,18 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
                 // Strata-shaped liveness+activity for watchers like the hub tracker: busy/phase plus the last request sizes.
                 let (act, dec) = (sh.active.load(SeqCst), sh.decoding.load(SeqCst));
                 let phase = if dec > 0 { "decode" } else if act > 0 { "prefill" } else { "idle" };
-                let b = format!("{{\"busy\":{},\"queued\":{},\"phase\":\"{phase}\",\"prompt_tokens\":{},\"generated\":{},\"model\":\"{}\"}}",
-                    act > 0, act.saturating_sub(1), sh.last_prompt.load(SeqCst), sh.last_gen.load(SeqCst), model(sh).0);
+                let w = &sh.watch;
+                let b = format!("{{\"busy\":{},\"queued\":{},\"phase\":\"{phase}\",\"prompt_tokens\":{},\"generated\":{},\"parked\":{},\"parked_bytes\":{},\"park_budget\":{},\"model\":\"{}\",\"live_read\":{},\"live_cached\":{},\"live_gen\":{},\"live_prompt\":{},\"live_max\":{},\"started\":{},\"req_total\":{},\"req_started\":{}}}",
+                    act > 0, act.saturating_sub(1), sh.last_prompt.load(SeqCst), sh.last_gen.load(SeqCst), sh.parked_n.load(SeqCst), sh.parked_bytes.load(SeqCst), sh.park_budget.load(SeqCst), model(sh).0,
+                    w.base.load(SeqCst) + w.read.load(SeqCst), w.base.load(SeqCst), w.gen.load(SeqCst), w.prompt.load(SeqCst), w.max.load(SeqCst),
+                    sh.started.load(SeqCst), sh.req_total.load(SeqCst), sh.req_started.load(SeqCst));
+                reply(&mut s, Some(&rq), 200, &b)?
+            }
+            ("GET", "/requests") => {
+                let q = sh.reqs.lock().unwrap();
+                let mut b = String::from("{\"requests\":[");
+                for (i, row) in q.iter().rev().enumerate() { if i > 0 { b.push(','); } b.push_str(row); }
+                b.push_str("],\"kept\":"); b.push_str(&q.len().to_string()); b.push('}');
                 reply(&mut s, Some(&rq), 200, &b)?
             }
             ("GET", "/metrics") => {
@@ -312,13 +652,54 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
                 let ctx = sh.ready.get().map_or(0, |x| x.1);
                 reply(&mut s, Some(&rq), 200, &format!("{{\"model\":{},\"n_ctx\":{ctx},\"context_length\":{ctx}}}", q(model(sh).0)))?
             }
+            ("GET", "/hardware") => reply(&mut s, Some(&rq), 200, &hardware_json(sh))?,
+            ("GET", "/config") => {
+                // the settings that can change while the engine runs, and the rest
+                let t = *sh.tune.lock().unwrap();
+                let rest = sh.settings.lock().unwrap().clone();
+                let mut live = String::new();
+                for (i, key) in crate::run::TUNE.iter().enumerate() {
+                    let (value, default, help) = match *key {
+                        "bar" => (t[0], 0.35, "How far a graph is built before it is good enough; lower writes faster"),
+                        "memory" => (t[1], 160.0, "Tokens over which the use of the experts is averaged, so the busy ones stay in video memory"),
+                        "swaps" => (t[2], 0.0, "How many times the table of experts is swapped per pass; 0 means as many as the work needs"),
+                        "guess" => (t[3], 3.0, "How many tokens the draft head may guess per pass"),
+                        "copy" => (t[4], 7.0, "How wide the copies of experts are"),
+                        _ => (0.0, 0.0, ""),
+                    };
+                    if i > 0 { live.push(','); }
+                    live.push_str(&format!(r#"{{"key":"{key}","kind":"number","value":{value},"default":{default},"runtime":true,"help":"{help}"}}"#));
+                }
+                let rest = rest.trim().to_string();
+                let sep = if rest.is_empty() { "" } else { "," };
+                let cmd = sh.cmdline.lock().unwrap().trim().replace('\\', "\\\\").replace('"', "\\\"");
+                let body = format!(r#"{{"keys":[{live}{sep}{rest}],"cmdline":"{cmd}"}}"#);
+                reply(&mut s, Some(&rq), 200, &body)?
+            }
+            ("POST", "/config") => {
+                // only the settings that can change while the engine runs
+                let b = match std::str::from_utf8(&rq.body).map_err(|e| e.to_string()).and_then(J::parse) {
+                    Ok(b) => b, Err(e) => { reply(&mut s, Some(&rq), 400, &fail("invalid_request_error", &format!("bad JSON: {e}")))?; return Ok(()); }
+                };
+                let mut t = *sh.tune.lock().unwrap();
+                for (i, key) in crate::run::TUNE.iter().enumerate() {
+                    let Some(v) = b.get(key).and_then(|v| v.num()) else { continue };
+                    let (lo, hi) = match *key { "bar" => (0.0, 1.0), "memory" => (1.0, 100000.0), "swaps" => (0.0, 1024.0), "guess" => (0.0, 64.0), _ => (0.0, 1024.0) };
+                    if v < lo || v > hi { reply(&mut s, Some(&rq), 400, &fail("invalid_request_error", &format!("{key}: {v} is out of range ({lo}..{hi})")))?; return Ok(()); }
+                    t[i] = v;
+                }
+                *sh.tune.lock().unwrap() = t;
+                let body = format!(r#"{{"applied":[{},{},{},{},{}],"note":"takes effect on the next request"}}"#, t[0], t[1], t[2], t[3], t[4]);
+                reply(&mut s, Some(&rq), 200, &body)?
+            }
+            ("GET", "/") => reply_redirect(&mut s, Some(&rq), 302, "/monitor")?,
             ("GET", "/props") => {
                 let ctx = sh.ready.get().map_or(0, |x| x.1);
                 reply(&mut s, Some(&rq), 200, &format!("{{\"model_path\":\"{}\",\"total_slots\":1,\"default_generation_settings\":{{\"n_ctx\":{ctx}}},\"modalities\":{{\"vision\":{},\"audio\":false}}}}", model(sh).0, sh.sees.load(SeqCst)))?
             }
             ("POST", "/chat/completions") => match chat(&mut s, &rq, sh, jobs, false)? { true => {} false => return Ok(()) },
             ("POST", "/responses") => match chat(&mut s, &rq, sh, jobs, true)? { true => {} false => return Ok(()) },
-            (_, "/health" | "/stats" | "/status" | "/metrics" | "/models" | "/context" | "/props" | "/chat/completions" | "/responses") => reply(&mut s, Some(&rq), 405, &fail("invalid_request_error", "wrong method"))?,
+            (_, "/health" | "/stats" | "/status" | "/metrics" | "/models" | "/context" | "/props" | "/requests" | "/chat/completions" | "/responses") => reply(&mut s, Some(&rq), 405, &fail("invalid_request_error", "wrong method"))?,
             _ => reply(&mut s, Some(&rq), 404, &fail("not_found", "not found"))?,
         }
         if !rq.keep { return Ok(()); }
@@ -350,8 +731,13 @@ fn plan(b: &J, tk: &Arc<Tokenizer>, ctx: usize, sh: &Shared) -> Result<Plan, (&'
     // `repeat_penalty` is llama.cpp's name and looks back 64 tokens, `repetition_penalty` is vLLM's and looks at everything
     let all = b.get("repeat_penalty").is_none() && b.get("repetition_penalty").is_some();
     let back = number(b, "repeat_last_n", if all { -1.0 } else { 64.0 }, -1.0, 1e9).map_err(bad)?;
+    // A model that keeps repeating itself is stopped by the client, and the answer is lost.
+    // The penalty is on by default for free text and off for a structured answer, where
+    // repeated fields are the point. A request that sets its own value still wins.
+    const DEFAULT_REPEAT: f64 = 1.1;
+    let default_repeat = if matches!(form, Some(Some(_))) { 1.0 } else { DEFAULT_REPEAT };
     let penalty = Penalty {
-        repeat: if back == 0.0 { 1.0 } else { number(b, if all { "repetition_penalty" } else { "repeat_penalty" }, 1.0, 0.1, 10.0).map_err(bad)? as f32 },
+        repeat: if back == 0.0 { 1.0 } else { number(b, if all { "repetition_penalty" } else { "repeat_penalty" }, default_repeat, 0.1, 10.0).map_err(bad)? as f32 },
         window: if back < 1.0 { 1 << 16 } else { (back as usize).min(1 << 16) },
         frequency: number(b, "frequency_penalty", 0.0, -2.0, 2.0).map_err(bad)? as f32, presence: number(b, "presence_penalty", 0.0, -2.0, 2.0).map_err(bad)? as f32,
     };

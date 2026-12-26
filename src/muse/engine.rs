@@ -1057,6 +1057,7 @@ impl crate::run::Engine for Engine {
     fn max_ctx(&self) -> usize { self.ctx }
     fn vram_bytes(&self) -> usize { self.own }
     fn vram_experts(&self) -> usize { 0 }
+    fn parked(&self) -> (usize, usize) { (0, 0) }
     fn all_experts(&self) -> usize { 0 }
     fn lookups(&self) -> usize { 0 }
     fn widest(&self) -> usize { WIDEST }

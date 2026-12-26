@@ -255,6 +255,7 @@ pub struct Engine {
     clock: u64,          // counts conversation switches, to find the oldest one
     cancel: Arc<AtomicBool>, // stops a long prompt between two chunks
     svc: Arc<Service>,
+    watch: Option<Arc<crate::run::Watch>>,   // where the running request's progress is published
     pool: Pool,
     mails: *mut Mail,
     share: Option<Share>,
@@ -531,7 +532,7 @@ impl Engine {
         });
         let mut e = Engine {
             own, sizes, lent: 0, k, kt, sk, states, small: sc, look: Lookup::default(), pace: PACE, rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, kvkvb, kv_layer, kv_stage, kv_idxb, stage: 0, win_base: if plan.win > 0 { arena + arena_len as Ptr - (plan.win * kvkvb) as Ptr } else { 0 }, win: plan.win, win_mask: plan.win_mask, first: 0, spill_host, spill_dev, spill_blocks: plan.spill_blocks, spill_src: Relay::new(), spill_dst: Relay::new(), spill_copy: Stream::new(), stage_bufs: [0; 2], stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], passing: 0, lead: None, splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)),
-            svc, pool: Pool::new(opt.threads), mails: co((MOE + 1) * VT * MAIL) as _, share: None, replies: co(MOE * VT * XO * 4) as _, reply_flags: co(MOE * 64) as _, outs: co(8192) as _,
+            svc, watch: None, pool: Pool::new(opt.threads), mails: co((MOE + 1) * VT * MAIL) as _, share: None, replies: co(MOE * VT * XO * 4) as _, reply_flags: co(MOE * 64) as _, outs: co(8192) as _,
             step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS).map(|_| Relay::new()).collect(), belt: vec![], lanes: vec![], leaving: VecDeque::new(), refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS).map(|_| Relay::new()).collect(), early: vec![], turn: 0, from_ssd: FromSsd { read: vec![0; ALL], ..Default::default() }, coming: vec![], ahead_ready: Relay::new(), ahead_done: Relay::new(), back: Stream::new(), lat_ready: Event::new(), lat_copied: Event::new(),
             h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
             h_groups: co(1 << 20) as _, h_tasks: co(c * KX * 4 + 4096) as _, h_table: co(ALL * 4) as _, flag: co(4096) as _, flag_seq: 0,
@@ -641,6 +642,8 @@ impl Engine {
     pub fn trust(&self) -> String { self.trust.iter().map(|r| r.iter().map(|x| format!("{x:.2}")).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(" | ") }
     /// Of the model's own experts: the draft head's are not counted, as they are not in `all_experts` either.
     pub fn vram_experts(&self) -> usize { self.svc.cache.lock().unwrap().0.table[..MOE * EXPERTS].iter().filter(|&&s| s >= 0).count() }
+    /// Conversations set aside in RAM (the --park budget): how many, and their bytes (context, state, checkpoints).
+    pub fn parked(&self) -> (usize, usize) { (self.parked.len(), self.parked.iter().map(|p| p.bytes()).sum()) }
     pub fn stats(&self) -> Stats { self.svc.cache.lock().unwrap().1 }
 
     // ------------------------------------------------------------ expert cache
@@ -1599,6 +1602,9 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         if self.tokens.len() > same { self.go_back(same); }
         self.turned();
         let reused = self.tokens.len();
+        // the part of the prompt the conversation already had: the count of the read
+        // starts there, because those tokens are not read again
+        if let Some(w) = &self.watch { w.base.store(reused as u64, Relaxed); }
         let rest = &ids[reused..want];
         for (at, p) in self.pictures.clone() { if at < want && at + p.tokens() > reused && p.seen().is_none() && !self.cancel.load(Relaxed) { self.read_picture(&p); } }
         // what will be missing in the next prompt is read after the checkpoint, together with the last token, when the answer begins
@@ -1839,7 +1845,12 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             // what follows this chunk before the state must be complete: up to a checkpoint that is wanted, or the end
             let more = self.splits.iter().filter(|&&s| s >= now + t).map(|s| s - now - t).min().unwrap_or(usize::MAX).min(ids.len() - at - t);
             self.near_next(&ids[at + t..], if logits.is_some() { None } else { Some(more) });
+            // the read's progress is a position in the prompt, not a sum: the engine
+            // writes where the chunk starts and where it ends, and the graph adds its
+            // share within the chunk
+            if let Some(w) = &self.watch { w.read.store(at as u64, Relaxed); }
             self.chunk(&ids[at..at + t]);
+            if let Some(w) = &self.watch { w.read.store((at + t) as u64, Relaxed); }
             if let Some((from, f)) = logits.as_mut().filter(|l| l.0 < at + t) {
                 // FP32 head reads of all tokens, then the decode head one token at a time
                 let m = self.m.clone();
@@ -2253,14 +2264,17 @@ impl crate::run::Engine for Engine {
     fn set_pictures(&mut self, p: Vec<(usize, Arc<Picture>)>) { self.pictures = p; }
     fn set_cancel(&mut self, c: Arc<AtomicBool>) { self.cancel = c; }
     fn set_usual(&mut self, usual: std::ops::Range<u32>) { self.usual = usual; }
+    fn set_watch(&mut self, w: Option<std::sync::Arc<crate::run::Watch>>) { self.watch = w; }
     fn set_memory(&mut self, tokens: f32) { Engine::set_memory(self, tokens) }
     fn sources(&mut self, all: Vec<Vec<u32>>) { self.look.sources(all) }
     fn tokens(&self) -> &[u32] { &self.tokens }
     fn opt(&mut self) -> &mut Options { &mut self.opt }
     fn times(&mut self) -> &mut [f64; 6] { &mut self.times }
     fn stats(&self) -> Stats { Engine::stats(self) }
+    fn parked(&self) -> (usize, usize) { Engine::parked(self) }
     fn trust(&self) -> String { Engine::trust(self) }
     fn pcie(&self) -> f64 { self.pcie }
+    fn expert_bytes(&self) -> usize { self.m.slot() }
     fn max_ctx(&self) -> usize { Engine::max_ctx(self) }
     fn vram_bytes(&self) -> usize { self.own }
     fn vram_experts(&self) -> usize { Engine::vram_experts(self) }

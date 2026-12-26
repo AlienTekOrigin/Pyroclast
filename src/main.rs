@@ -192,6 +192,12 @@ fn other_table(g: &mut gguf::Gguf, file: &str) -> Result<(), String> { g.adopt(s
 /// Says so if a draft model lies in another folder than the model's, `dir`.
 fn borrowed(dir: &std::path::Path, file: Option<PathBuf>) -> Option<PathBuf> { if let Some(f) = file.as_ref().filter(|f| f.parent() != Some(dir)) { eprintln!("  this model came without a draft model: guessing ahead with {}", f.display()); } file }
 
+/// Whether a model has a word table for the layers in a format that its kernels take. Only Qwen4 35B-A3B can use them all.
+fn table_fits(g: &gguf::Gguf) -> bool {
+    let qwen = matches!(g.meta.get("general.architecture"), Some(gguf::Value::Str(s)) if s == b"qwen4exp") && !is_next(g);
+    g.tensor("per_layer_token_embd.weight").is_ok_and(|t| gguf::is_table(t.ty) || qwen && gguf::is_more_table(t.ty))
+}
+
 fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let t0 = Instant::now();
     cpu::choose(a.str("simd"))?;
@@ -204,7 +210,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     if let Some(file) = a.str("ple") {
         if !qwen && !deepseek { return Err("--ple is only for Qwen4 and DeepSeek models".into()); }
         other_table(&mut g, file)?;
-    } else if (qwen || deepseek) && !g.tensor("per_layer_token_embd.weight").is_ok_and(|t| gguf::is_table(t.ty) || qwen && !is_next(&g) && gguf::is_more_table(t.ty)) {
+    } else if (qwen || deepseek) && !table_fits(&g) {
         if let Some(p) = gguf::table_near(&g.dir) { eprintln!("  the word table for the layers comes from {}", p.display()); other_table(&mut g, &p.to_string_lossy())?; }
     }
     // Windows moves VRAM to system RAM when programs together ask for too much, and everything crawls from then on.
@@ -251,7 +257,9 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         let dg = if own { Some(gguf::Gguf::open(&model_dir(a)?)?) } else { dg }; (m, v, dg) } else {
         // the draft head lies next to the model: models\NemoChonk-MTP
         let dir = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => g.dir.parent().map(|p| p.join("NemoChonk-MTP")).filter(|d| d.is_dir()) };
-        let dg = dir.map(|d| gguf::Gguf::open_draft(&d)).transpose()?;
+        // or it is part of the file
+        let own = dir.is_none() && a.str("draft") != Some("off") && g.tensors.contains_key(&format!("blk.{}.nextn.eh_proj.weight", nemochonk::model::BLOCKS));
+        let dg = if own { Some(gguf::Gguf::open(&model_dir(a)?)?) } else { dir.map(|d| gguf::Gguf::open_draft(&d)).transpose()? };
         let m = nemochonk::model::Model::load(&g, dg.as_ref(), 16, card > 18.0)?;
         let v = m.vram;
         (Loaded::N(m), v, dg)

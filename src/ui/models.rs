@@ -144,8 +144,9 @@ fn format_name(ty: u32) -> String {
     NAMES.iter().find(|n| n.0 == ty).map_or(format!("type {ty}"), |n| n.1.into())
 }
 
-/// Whether Pyroclast can run this file, by its header alone: THE one place that decides it for the page. It reads what the loaders read
-/// first and touches no card, so it can miss a detail that only the loader sees; then the start fails and says why.
+/// Whether Pyroclast can run this file, by its header alone: THE one place that decides it for the page. NemoChonk's and Qwen4's loaders
+/// plan the whole file without a card, so what they say holds. For the others this looks at what their loaders look at first and can miss
+/// a detail; then the start fails and says why.
 pub fn check(file: &Path) -> Verdict {
     let no = |kind, why: &str, detail: String| Verdict { kind, ok: false, why: why.into(), detail };
     let mut g = match Gguf::open(file) {
@@ -160,7 +161,7 @@ pub fn check(file: &Path) -> Verdict {
         "nemochonk" => {
             use crate::nemochonk::model::*;
             if !(has(&g, "embedding_length", H) && has(&g, "expert_count", EXPERTS) && (has(&g, "block_count", BLOCKS) || has(&g, "block_count", BLOCKS + 1))) { return another(Kind::NemoChonk); }
-            (Kind::NemoChonk, only(&g, "_exps.weight", &[gguf::MXFP4]))
+            (Kind::NemoChonk, Model::fits(&g))
         }
         "qwen4exp" => {
             let next = crate::is_next(&g);
@@ -168,7 +169,7 @@ pub fn check(file: &Path) -> Verdict {
             let (h, experts) = if next { (crate::flash::model::H, crate::flash::model::EXPERTS) } else { (crate::qwen4::model::H, crate::qwen4::model::EXPERTS) };
             if !(has(&g, "embedding_length", h) && has(&g, "expert_count", experts)) { return another(kind); }
             if let Err(why) = word_table(&mut g) { return no(kind, why, "per_layer_token_embd.weight".into()); }
-            (kind, if next { next_formats(&g) } else { qwen4_formats(&g) })
+            (kind, if next { next_formats(&g) } else { crate::qwen4::model::Model::formats(&g).map(|_| ()) })
         }
         "muse-glimmer" => {
             use crate::muse::{mixed, model::*};
@@ -196,7 +197,7 @@ pub fn check(file: &Path) -> Verdict {
 
 /// Finds the word table for the layers where `load` in main.rs finds it: in the model, or in a file of its own beside it.
 fn word_table(g: &mut Gguf) -> Result<(), &'static str> {
-    if g.tensor("per_layer_token_embd.weight").is_ok_and(|t| gguf::is_table(t.ty)) { return Ok(()); }
+    if crate::table_fits(g) { return Ok(()); }
     let there = g.tensors.contains_key("per_layer_token_embd.weight");
     match gguf::table_near(&g.dir) {
         Some(p) => crate::other_table(g, &p.to_string_lossy()).map_err(|_| "Its word table for the layers cannot be read."),
@@ -220,19 +221,6 @@ fn experts(g: &Gguf, b: usize) -> Result<[u32; 3], String> {
     Ok([ty("gate")?, ty("up")?, ty("down")?])
 }
 fn unknown(b: usize, [g, u, d]: [u32; 3]) -> String { format!("experts of layer {b} in {}, {}, {}", format_name(g), format_name(u), format_name(d)) }
-/// `Model::formats` decides about the file's sort and its word table. As soon as it plans the whole file (the work on finetunes), the rest
-/// of this function can go.
-fn qwen4_formats(g: &Gguf) -> Result<(), String> {
-    use crate::qwen4::{iq, model::*};
-    let (four, nv, iquants, _) = Model::formats(g)?;
-    let sort = Model::sort(g);
-    for b in 0..BLOCKS {
-        let e = experts(g, b)?;
-        let fits = if iquants { e.iter().all(|&t| iq::form(t).is_some()) && iq::form(e[0]) == iq::form(e[1]) } else if nv { e == [gguf::NVFP4; 3] } else if four { e[0] == e[1] && sort.find(e[0], e[2]).is_some() } else { e == [gguf::Q8_0; 3] };
-        if !fits { return Err(unknown(b, e)); }
-    }
-    Ok(())
-}
 fn next_formats(g: &Gguf) -> Result<(), String> {
     use crate::flash::model::*;
     Model::formats(g)?;

@@ -118,14 +118,25 @@ fn compare() -> bool { matches!(std::env::var("PYROCLAST_ANY").as_deref(), Ok("1
 struct Loader<'a> { g: &'a Gguf, jobs: Vec<Job>, v: Vram, s: Stream, any: bool, /// matrices in 16 bits become Q8_0, as without `any`
     round: bool, kinds: Vec<u16> }
 impl Loader<'_> {
+    /// `dry`: only to find out whether the file fits: nothing but its header is read, and the graphics card is not touched.
+    fn new(g: &Gguf, any: bool, round: bool, dry: bool) -> Loader<'_> {
+        Loader { g, jobs: vec![], v: if dry { Vram::counting() } else { Vram::new() }, s: if dry { Stream::nowhere() } else { Stream::new() }, any, round, kinds: vec![] }
+    }
+    /// A small tensor's numbers; zeros if this only plans.
+    fn numbers(&self, name: &str) -> Result<Vec<f32>, String> {
+        if !self.v.dry { return self.g.floats(name); }
+        let t = self.g.tensor(name)?;
+        if matches!(t.ty, gguf::F32 | gguf::F16 | gguf::BF16) && t.count() <= 1 << 24 { Ok(vec![0.0; t.count()]) } else { Err(format!("{name}: expected floats, found type {} {:?}", t.ty, t.dims)) }
+    }
     fn dev(&mut self, bytes: &[u8]) -> Ptr {
         let p = self.v.get(bytes.len());
+        if self.v.dry { return p; }
         self.s.copy_h2d(p, bytes.as_ptr(), bytes.len());
         self.s.sync();
         p
     }
     fn floats(&mut self, name: &str) -> Result<Ptr, String> {
-        let v = self.g.floats(name)?;
+        let v = self.numbers(name)?;
         Ok(self.dev(unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }))
     }
     /// Stacks Q8_0 tensors with the same number of columns into one matrix.
@@ -146,7 +157,8 @@ impl Loader<'_> {
             if t.dims[0] != k || t.count() != k * rows || (!convert && !chunked) {
                 return Err(format!("{name}: expected Q8_0, BF16 or F16 (F32 up to KEEP16) {k} x {rows}, found type {} {:?}", t.ty, t.dims));
             }
-            if convert {
+            if convert && self.v.dry {
+            } else if convert {
                 let x = self.g.floats(name)?;
                 let (q, d) = q8_0(&x);
                 self.s.copy_h2d(m.w + (at * k) as Ptr, q.as_ptr(), q.len());
@@ -202,7 +214,7 @@ impl Loader<'_> {
     fn moe(&mut self, b: usize, mi: usize, streams: bool) -> Result<Moe, String> {
         let n = |s: &str| format!("blk.{b}.{s}.weight");
         // gate = hi + lo / 4096 with both halves f16: the FP32 router weights to ~23 bits, usable by the matrix units
-        let gate = self.g.floats(&n("ffn_gate_inp"))?;
+        let gate = self.numbers(&n("ffn_gate_inp"))?;
         let mut hl = vec![0u16; gate.len() * 2];
         for (i, &w) in gate.iter().enumerate() {
             hl[i] = f32_to_f16(w);
@@ -236,10 +248,11 @@ impl Loader<'_> {
         run_all(self.g, now, threads, &Store::none(), embed, false)?;
         Ok(later)
     }
-    fn vec3(&self, name: &str) -> Result<[f32; 3], String> { self.g.floats(name)?.try_into().map_err(|_| format!("{name}: expected 3 values")) }
+    fn vec3(&self, name: &str) -> Result<[f32; 3], String> { self.numbers(name)?.try_into().map_err(|_| format!("{name}: expected 3 values")) }
     fn read(&mut self, r: &str, norm: &str) -> Result<ReadOp, String> { Ok(ReadOp { r: self.vec3(r)?, norm: self.floats(norm)? }) }
     fn write(&self, p: &str) -> Result<WriteOp, String> {
-        let m = self.g.floats(&format!("{p}_mix.weight"))?;
+        let m = self.numbers(&format!("{p}_mix.weight"))?;
+        if m.len() != 9 { return Err(format!("{p}_mix.weight: expected 9 values")); }
         Ok(WriteOp { wr: self.vec3(&format!("{p}_write.weight"))?, rt: [m[0], m[4], m[8]] })
     }
 }
@@ -271,8 +284,8 @@ fn run_all(g: &Gguf, mut jobs: Vec<Job>, threads: usize, store: &Store, embed: *
 }
 
 impl Model {
-    /// `roomy`: the card has room for `Draft::few`.
-    pub fn load(g: &Gguf, draft: Option<&Gguf>, threads: usize, roomy: bool) -> Result<Model, String> {
+    /// Whether this is NemoChonk Nano 95B, by the numbers in the header.
+    fn known(g: &Gguf) -> Result<(), String> {
         match g.meta.get("general.architecture") {
             Some(gguf::Value::Str(s)) if s == b"nemochonk" => {}
             a => return Err(format!("Pyroclast only runs the nemochonk architecture, this file is {a:?}")),
@@ -284,8 +297,36 @@ impl Model {
         if let Some(v) = g.int("nemochonk.block_count") {
             if v != BLOCKS as i64 && v != BLOCKS as i64 + 1 { return Err(format!("nemochonk.block_count is not {BLOCKS} or {BLOCKS}+1 (built-in MTP block): only NemoChonk Nano 95B is supported")); }
         }
+        Ok(())
+    }
+    /// Whether the file can be loaded, or why not, by its header alone.
+    pub fn fits(g: &Gguf) -> Result<(), String> {
+        Self::known(g)?;
+        Self::plan(&mut Loader::new(g, compare() || Self::other(g), false, true)).map(|_| ())
+    }
+    /// `roomy`: the card has room for `Draft::few`.
+    pub fn load(g: &Gguf, draft: Option<&Gguf>, threads: usize, roomy: bool) -> Result<Model, String> {
+        Self::known(g)?;
         let any = compare() || Self::other(g) || draft.is_some_and(Self::other);
-        let mut l = Loader { g, jobs: vec![], v: Vram::new(), s: Stream::new(), any, round: any && !Self::other(g) && !draft.is_some_and(Self::other), kinds: vec![] };
+        let mut l = Loader::new(g, any, any && !Self::other(g) && !draft.is_some_and(Self::other), false);
+        let (blocks, head, head_read) = Self::plan(&mut l)?;
+        let t = g.tensor("token_embd.weight")?;
+        let host = if any { any::size(held(t.ty).unwrap(), VOCAB * H).next_multiple_of(4096) } else { VOCAB * 96 * 34 };
+        let words = t.ty;
+        let t = std::time::Instant::now();
+        let (embed, mut embed_dev) = gpu_host(host)?;
+        if any { assert!(embed_dev % 4096 == 0); embed_dev += held(words).unwrap() as Ptr; } // see `any_word`
+        mem::told(host, 0, t);
+        let mut later = [l.run(threads, embed)?, vec![]];
+        let mut vram = l.v.total;
+        let draft = match draft { None => None, Some(g) => { let (mut d, n, jobs, kinds) = Draft::load(g, threads, any, l.round)?; l.kinds.extend(kinds); vram += n; later[1] = jobs; if roomy { d.few = Some(if any { few_of(&l.s, l.g, threads, &mut vram)? } else { few(&l.s, &head, threads, &mut vram) }); } Some(d) } };
+        let eps = match g.meta.get("nemochonk.attention.layer_norm_rms_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-5 };
+        let ctx = g.int("nemochonk.context_length").unwrap_or(1 << 20) as usize;
+        Ok(Model { draft, blocks, head, head_read, embed_dev, store: Store::none(), names: vec![], source: None, later, host, eps, ctx, vram, any, classes: if any { Sizes::of(&l.kinds.iter().map(|&k| mix::used(k as usize)).collect::<Vec<_>>()) } else { (vec![], Sizes::one(SLOT)) }, kinds: l.kinds })
+    }
+    /// The plan of the blocks, the head and what the head reads; `l` then has the jobs that load it all.
+    fn plan(l: &mut Loader) -> Result<(Vec<Block>, Mat, ReadOp), String> {
+        let (g, any) = (l.g, l.any);
         let mut blocks = vec![];
         let (mut mi, mut ai) = (0, 0);
         for b in 0..BLOCKS {
@@ -327,19 +368,7 @@ impl Model {
             return Err(format!("token_embd.weight: type {} {:?} is not supported", t.ty, t.dims));
         }
         for from in (0..VOCAB).step_by(4096) { l.jobs.push(if any { Job::Words { from, rows: 4096 } } else { Job::Embed { from, rows: 4096 } }); }
-
-        let host = if any { any::size(held(t.ty).unwrap(), VOCAB * H).next_multiple_of(4096) } else { VOCAB * 96 * 34 };
-        let words = t.ty;
-        let t = std::time::Instant::now();
-        let (embed, mut embed_dev) = gpu_host(host)?;
-        if any { assert!(embed_dev % 4096 == 0); embed_dev += held(words).unwrap() as Ptr; } // see `any_word`
-        mem::told(host, 0, t);
-        let mut later = [l.run(threads, embed)?, vec![]];
-        let mut vram = l.v.total;
-        let draft = match draft { None => None, Some(g) => { let (mut d, n, jobs, kinds) = Draft::load(g, threads, any, l.round)?; l.kinds.extend(kinds); vram += n; later[1] = jobs; if roomy { d.few = Some(if any { few_of(&l.s, l.g, threads, &mut vram)? } else { few(&l.s, &head, threads, &mut vram) }); } Some(d) } };
-        let eps = match g.meta.get("nemochonk.attention.layer_norm_rms_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-5 };
-        let ctx = g.int("nemochonk.context_length").unwrap_or(1 << 20) as usize;
-        Ok(Model { draft, blocks, head, head_read, embed_dev, store: Store::none(), names: vec![], source: None, later, host, eps, ctx, vram, any, classes: if any { Sizes::of(&l.kinds.iter().map(|&k| mix::used(k as usize)).collect::<Vec<_>>()) } else { (vec![], Sizes::one(SLOT)) }, kinds: l.kinds })
+        Ok((blocks, head, head_read))
     }
     /// Whether a file has matrices or words in formats that the kernels for Q8_0 do not take, or experts in others than MXFP4.
     fn other(g: &Gguf) -> bool {
@@ -496,7 +525,7 @@ impl Draft {
     fn load(g: &Gguf, threads: usize, any: bool, round: bool) -> Result<(Draft, usize, Vec<Job>, Vec<u16>), String> {
         let b = BLOCKS;
         let n = |s: &str| format!("blk.{b}.{s}.weight");
-        let mut l = Loader { g, jobs: vec![], v: Vram::new(), s: Stream::new(), any, round, kinds: vec![] };
+        let mut l = Loader::new(g, any, round, false);
         let d = Draft {
             e_norm: l.floats(&n("nextn.enorm"))?, h_norm: l.floats(&n("nextn.hnorm"))?, join: l.mat(&[(n("nextn.eh_proj"), H)], 2 * H)?, attn_norm: l.floats(&n("attn_norm"))?,
             attn: l.attn(b, 0)?, ffn_norm: l.floats(&n("ffn_norm"))?, moe: l.moe(b, 0, false)?, norm: l.floats(&n("nextn.shared_head_norm"))?, few: None,
@@ -715,5 +744,21 @@ mod tests {
         let q: Vec<i8> = (0..32).map(|i| (i * 53 % 255 - 127) as i8).collect();
         for unit in [0.00031f32, 0.0177, -0.002] { for (a, &b) in back(&four_bits(&q, unit)).iter().zip(&q) { assert!((a - b as f32 * unit).abs() <= 127.0 * unit.abs() / 3.0); } }
         assert_eq!(back(&four_bits(&[0; 32], 0.5)), vec![0.0; 32]);
+    }
+}
+
+#[cfg(test)]
+mod files {
+    use super::*;
+    /// SURVEY_NEMO: a text file with the tensors of many files. Says for each whether it would be loaded, or why not.
+    #[test] #[ignore] fn survey() {
+        let all = std::fs::read_to_string(std::env::var("SURVEY_NEMO").unwrap()).unwrap();
+        for f in all.split("= ").filter(|f| !f.is_empty()) {
+            let mut l = f.lines();
+            let name = l.next().unwrap();
+            let mut g = Gguf::listed(l.map(|l| { let x: Vec<&str> = l.split(' ').collect(); gguf::Tensor { name: x[0].into(), ty: x[1].parse().unwrap(), dims: x[2].split(',').map(|d| d.parse().unwrap()).collect(), file: 0, off: 0 } }).collect());
+            g.meta.insert("general.architecture".into(), gguf::Value::Str(b"nemochonk".to_vec()));
+            println!("{} | {name}", match Model::fits(&g) { Ok(()) => if Model::other(&g) { "any formats".into() } else { "its own kernels".to_string() }, Err(e) => format!("NO: {e}") });
+        }
     }
 }

@@ -1,0 +1,786 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pyroclast</title>
+<link rel="icon" href="/web/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/web/tokens.css">
+<link rel="stylesheet" href="/web/components.css">
+<link rel="stylesheet" href="/web/app.css">
+<script>
+  // the theme before the first paint: the saved choice, else the system's
+  try {
+    const t = localStorage.getItem("pyroclast.theme") ||
+      (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    document.documentElement.dataset.theme = t;
+  } catch (e) {}
+</script>
+<style>
+  /* the parts Strata's own pages do not cover: the key bar, the chat and the API console */
+  .keybar{display:flex;gap:var(--st-s-2);align-items:center;flex-wrap:wrap;margin:0 0 var(--st-s-4);
+    padding:var(--st-s-3) var(--st-s-4);background:var(--st-surface);border:1px solid var(--st-line);border-radius:var(--st-r-md)}
+  .keybar label{color:var(--st-ink-muted);font-size:var(--st-fs-sm)}
+  .keybar .st-input{max-width:340px}
+  .apiresp{font-family:var(--st-font-mono);font-size:var(--st-fs-xs);white-space:pre-wrap;word-break:break-word;
+    background:var(--st-code-bg);color:var(--st-code-ink);border-radius:var(--st-r-sm);padding:var(--st-s-3);
+    max-height:52vh;overflow:auto}
+  .apiresp .row{display:flex;gap:var(--st-s-3);align-items:center;margin-bottom:var(--st-s-3);flex-wrap:wrap}
+  .apiresp .meta{color:var(--st-ink-muted);font-size:var(--st-fs-xs)}
+  .apiresp pre{margin:0;font:inherit;white-space:pre-wrap}
+  .chatscroll{height:calc(100vh - 260px);min-height:320px;overflow:auto;padding:var(--st-s-2) 0}
+  .mymsg{margin:0 0 var(--st-s-4)}
+  .mymsg .who{font-size:var(--st-fs-xs);color:var(--st-ink-muted);margin-bottom:var(--st-s-1)}
+  .mymsg .body{white-space:pre-wrap;word-break:break-word;padding:var(--st-s-3) var(--st-s-4);
+    border-radius:var(--st-r-md);background:var(--st-surface-2);border:1px solid var(--st-line)}
+  .mymsg.user .body{background:var(--st-accent-tint);border-color:transparent}
+  .mymsg .body.think{color:var(--st-ink-muted);font-style:italic}
+  .cfg-row{display:grid;grid-template-columns:1fr 130px 90px;gap:var(--st-s-2) var(--st-s-4);align-items:center;
+    padding:var(--st-s-3) 0;border-bottom:1px solid var(--st-line-soft)}
+  .cfg-row:last-child{border-bottom:0}
+  .cfg-row label{color:var(--st-ink-soft);font-size:var(--st-fs-sm)}
+  .cfg-row code{margin:0 var(--st-s-2);color:var(--st-accent-text)}
+  .cfg-row .st-input{width:100%}
+  .cfg-row input:disabled{opacity:.6}
+  /* the explanation lies under the row and runs the whole width: in a column of its own it
+     was wrapped into a handful of lines and the row grew taller than the setting */
+  .cfg-help{grid-column:1/-1;color:var(--st-ink-soft);font-size:var(--st-fs-xs);line-height:1.55;margin-top:var(--st-s-1)}
+  /* Strata's body does not scroll; each view does. Only the monitor and about views were
+     given that, so the ones added here have to be told to scroll themselves. */
+  #view-config, #view-api, #view-chat { overflow-y: auto; }
+  @media(max-width:700px){.cfg-row{grid-template-columns:1fr 110px}}
+</style>
+</head>
+<body>
+<header class="st-header">
+  <span class="st-header__brand">Pyroclast</span>
+  <nav class="st-tabs" role="tablist" aria-label="Views">
+    <button class="st-tab" role="tab" id="tab-btn-monitor" aria-controls="view-monitor" aria-selected="true" data-tab="monitor">
+      <svg class="st-icon st-icon--sm"><use href="/web/sprite.svg#i-activity"/></svg>Monitor</button>
+    <button class="st-tab" role="tab" id="tab-btn-chat" aria-controls="view-chat" aria-selected="false" data-tab="chat">
+      <svg class="st-icon st-icon--sm"><use href="/web/sprite.svg#i-chat"/></svg>Chat</button>
+    <button class="st-tab" role="tab" id="tab-btn-api" aria-controls="view-api" aria-selected="false" data-tab="api">
+      <svg class="st-icon st-icon--sm"><use href="/web/sprite.svg#i-bolt"/></svg>API</button>
+    <button class="st-tab" role="tab" id="tab-btn-config" aria-controls="view-config" aria-selected="false" data-tab="config">
+      <svg class="st-icon st-icon--sm"><use href="/web/sprite.svg#i-settings"/></svg>Config</button>
+  </nav>
+  <span class="st-header__spacer"></span>
+  <span class="st-pill" id="pill" data-state="idle" role="status" aria-live="polite">
+    <span class="st-pill__dot"></span><span id="pill-text">Connecting&hellip;</span></span>
+  <button class="st-btn st-btn--icon" id="theme-btn" title="Light / dark" aria-label="Switch between light and dark">
+    <svg class="st-icon"><use id="theme-icon" href="/web/sprite.svg#i-moon"/></svg></button>
+</header>
+
+<main>
+  <!-- ============================ Monitor ============================ -->
+  <section class="view view--monitor" id="view-monitor" role="tabpanel" aria-labelledby="tab-btn-monitor">
+    <div class="keybar" id="keybar" hidden>
+      <label for="api-key">API key</label>
+      <input class="st-input" id="api-key" type="password" autocomplete="off" placeholder="Only needed if the server has a key">
+      <button class="st-btn st-btn--primary" id="key-go">Connect</button>
+      <button class="st-btn st-btn--secondary" id="key-clear">Clear</button>
+      <span class="muted small">the key stays in this browser, so you are not asked for it again; Clear forgets it</span>
+      <span class="muted small">This server requires a key for every call.</span>
+    </div>
+
+    <div class="monitor">
+      <div class="st-card state-card">
+        <div class="state-card__head">
+          <span class="card-title">Model state</span>
+          <span class="badges" id="state-badges">
+            <span class="st-badge" data-s="idle">Idle</span>
+            <span class="st-badge st-badge--reading" data-s="reading">Reading</span>
+            <span class="st-badge st-badge--generating" data-s="generating">Generating</span>
+            <span class="st-badge st-badge--queued" data-s="queued">Queued</span>
+            <span class="st-badge st-badge--error" data-s="error">Error</span>
+          </span>
+        </div>
+        <div class="state-card__row"><span id="state-label">Waiting for a request</span><span class="muted" id="state-detail"></span></div>
+        <div class="st-progress" id="state-progress"><div class="st-progress__bar" id="state-bar" style="width:0%"></div></div>
+      </div>
+
+      <div class="metrics" id="metrics"></div>
+
+      <div class="monitor-row">
+        <div class="st-card ctx-card">
+          <span class="card-title">Context fill</span>
+          <div class="ctx-gauge">
+            <svg class="st-gauge" viewBox="0 0 120 120" aria-hidden="true">
+              <circle class="st-gauge__track" cx="60" cy="60" r="50" fill="none" stroke-width="10" stroke-linecap="round"
+                      stroke-dasharray="235.6 314.2" transform="rotate(135 60 60)"/>
+              <circle class="st-gauge__fill" id="ctx-fill" cx="60" cy="60" r="50" fill="none" stroke-width="10"
+                      stroke-linecap="round" stroke-dasharray="0 314.2" transform="rotate(135 60 60)"/>
+            </svg>
+            <div class="ctx-gauge__label"><span class="ctx-gauge__pct" id="ctx-pct">0%</span><span class="muted" id="ctx-sub">&ndash;</span></div>
+          </div>
+          <div class="bar-row"><span>Experts in VRAM</span><span class="muted" id="slots-text">&ndash;</span></div>
+          <div class="st-progress"><div class="st-progress__bar" id="slots-bar" style="width:0%"></div></div>
+          <div class="bar-row"><span>System RAM</span><span class="muted" id="ram-text">&ndash;</span></div>
+          <div class="st-progress" id="ram-progress"><div class="st-progress__bar" id="ram-bar" style="width:0%"></div></div>
+          <div class="bar-row"><span>GPU temperature</span><span class="muted" id="temp-text">&ndash;</span></div>
+          <div class="st-progress" data-tone="warn"><div class="st-progress__bar" id="temp-bar" style="width:0%"></div></div>
+        </div>
+        <div class="st-card req-card">
+          <div class="req-head"><span class="card-title">Recent requests</span>
+            <span style="display:flex;gap:var(--st-s-3);align-items:center">
+              <span class="muted small" id="req-kept"></span>
+              <button class="st-btn st-btn--secondary" id="req-all" type="button">Show all</button></span></div>
+          <div class="table-wrap" id="req-wrap">
+            <table class="st-table">
+              <thead><tr><th>Time</th><th>Status</th><th class="num">Prompt</th><th class="num">Reused</th><th class="num">Output</th>
+                <th class="num" title="New prompt tokens per second, excluding reused cache tokens">Prefill t/s</th><th class="num">Decode t/s</th>
+                <th class="num" title="While writing the answer: the share of the experts looked up that were already in VRAM">VRAM hit rate</th><th class="num">Duration</th></tr></thead>
+              <tbody id="req-body"><tr><td colspan="9" class="muted">No requests yet</td></tr></tbody>
+            </table>
+          </div>
+          <p class="muted req-totals" id="req-totals"></p>
+        </div>
+      </div>
+
+      <div class="st-card cc-card" id="cc-card">
+        <div class="req-head"><span class="card-title">Conversation cache</span><span class="muted small" id="cc-sum"></span></div>
+        <div class="cc-bars" id="cc-bars">
+          <div><div class="bar-row"><span>Parked conversations</span><span class="muted" id="cc-slots-text">&ndash;</span></div>
+            <div class="st-progress"><div class="st-progress__bar" id="cc-slots-bar" style="width:0%"></div></div></div>
+          <div><div class="bar-row"><span>Their memory (RAM)</span><span class="muted" id="cc-mem-text">&ndash;</span></div>
+            <div class="st-progress"><div class="st-progress__bar" id="cc-mem-bar" style="width:0%"></div></div></div>
+        </div>
+        <dl class="facts" id="cc-facts"></dl>
+        <p class="muted small cc-note" id="cc-note"></p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================ Chat ============================ -->
+  <section class="view view--chat" id="view-chat" role="tabpanel" aria-labelledby="tab-btn-chat" hidden>
+    <div style="max-width:900px;margin:0 auto;padding:var(--st-s-6)">
+      <div class="chatscroll" id="chatlog">
+        <div class="mymsg"><div class="who">system</div><div class="body">Ask anything. The model runs on this PC.</div></div>
+      </div>
+      <form class="st-composer" id="composer" style="margin-top:var(--st-s-3)">
+        <textarea id="input" rows="2" placeholder="Ask anything&hellip;" aria-label="Message"></textarea>
+        <div class="st-composer__bar">
+          <span class="spacer"></span>
+          <span class="composer-hint" id="composer-hint"></span>
+          <button type="button" class="st-btn st-btn--secondary" id="stop-btn" hidden>
+            <svg class="st-icon st-icon--sm"><use href="/web/sprite.svg#i-stop"/></svg>Stop</button>
+          <button type="submit" class="st-btn st-btn--primary st-btn--send" id="send-btn" aria-label="Send">
+            <svg class="st-icon"><use href="/web/sprite.svg#i-send"/></svg></button>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <!-- ============================ API ============================ -->
+  <section class="view" id="view-api" role="tabpanel" aria-labelledby="tab-btn-api" hidden>
+    <div style="max-width:900px;margin:0 auto;padding:var(--st-s-6)">
+      <div class="st-card">
+        <div class="card-title">Send a raw request</div>
+        <div style="display:flex;gap:var(--st-s-3);margin:var(--st-s-3) 0;flex-wrap:wrap">
+          <select class="st-input" id="apipath">
+            <option value="/v1/chat/completions">/v1/chat/completions</option>
+            <option value="/v1/models">/v1/models</option>
+            <option value="/v1/responses">/v1/responses</option>
+            <option value="/props">/props</option>
+            <option value="/health">/health</option>
+            <option value="/status">/status</option>
+            <option value="/metrics">/metrics</option>
+            <option value="/hardware">/hardware</option>
+            <option value="/requests">/requests</option>
+          </select>
+          <button class="st-btn st-btn--primary" id="apisend">Send</button>
+        </div>
+        <textarea class="st-input" id="apibody" rows="12">{
+  "model": "nemochonk",
+  "messages": [{"role": "user", "content": "hello"}],
+  "max_tokens": 256
+}</textarea>
+        <div class="apiresp" id="apiresp" style="margin-top:var(--st-s-4)">—</div>
+      </div>
+    </div>
+  </section>
+  <!-- ============================ Config ============================ -->
+  <section class="view" id="view-config" role="tabpanel" aria-labelledby="tab-btn-config" hidden>
+    <div style="max-width:900px;margin:0 auto;padding:var(--st-s-6)">
+      <div class="st-card" id="model-card">
+        <div class="req-head"><span class="card-title">Model</span><span class="muted small" id="model-engine">—</span></div>
+        <table class="kv" id="model-table"></table>
+      </div>
+      <div class="st-card cfg-card" id="cfg-card" style="margin-top:var(--st-s-4)">
+        <div class="req-head"><span class="card-title">Settings</span><span class="muted small" id="cfg-note"></span></div>
+        <p class="muted small">Every setting is fixed when the engine starts: the key-value ring, the video memory
+          budget, the thread pool and the chunk size are made then, and the rest is read from the command line.
+          The list shows what this engine was started with and what it would be without the option.</p>
+        <div class="cfg-form" id="cfg-form"></div>
+        <div class="cfg-actions"><span class="muted small" id="cfg-msg" role="status">to change one, start the engine with a different option</span></div>
+      </div>
+      <div class="st-card" style="margin-top:var(--st-s-4)">
+        <div class="req-head"><span class="card-title">Sampling</span><span class="muted small">per request</span></div>
+        <p class="muted small">These are the defaults of the engine. Every request may set its own; a request that sets
+          <code>repeat_penalty</code> or <code>temperature</code> wins over them.</p>
+        <table class="kv" id="sampling"></table>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const KEYSTORE = "pyroclast.key";
+let apiKey = localStorage.getItem(KEYSTORE) || "";
+let abortCtl = null;
+
+function headers() { return apiKey ? { Authorization: "Bearer " + apiKey } : {}; }
+function esc(s) { const d = document.createElement("div"); d.textContent = s == null ? "" : String(s); return d.innerHTML; }
+function fmt(n, d) { return n == null ? "–" : Number(n).toLocaleString(undefined, { minimumFractionDigits: d || 0, maximumFractionDigits: d == null ? 0 : d }); }
+function gb(b) { return b == null ? null : (b / 1073741824).toFixed(1); }
+function kfmt(n) { return n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n); }
+function ctxfmt(n) { return n >= 1e6 ? (n / 1e6).toFixed(n % 1e6 ? 1 : 0) + "M" : n >= 1e3 ? (n / 1e3).toFixed(n % 1e3 ? 1 : 0) + "k" : String(n); }
+function icon(name, cls) {
+  return `<svg class="${cls || "st-icon st-icon--sm"}"><use href="/web/sprite.svg#i-${name}"/></svg>`;
+}
+function setPill(state, text) {
+  $("#pill").dataset.state = state;
+  $("#pill-text").textContent = text;
+}
+function facts(dl, rows) {
+  dl.innerHTML = rows.filter((r) => r[1] != null && r[1] !== "")
+    .map((r) => `<div><dt>${esc(r[0])}</dt><dd>${esc(r[1])}</dd></div>`).join("");
+}
+
+/* ---------------- theme ---------------- */
+$("#theme-btn").addEventListener("click", () => {
+  const cur = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  document.documentElement.dataset.theme = cur;
+  try { localStorage.setItem("pyroclast.theme", cur); } catch (e) {}
+  $("#theme-icon").setAttribute("href", "/web/sprite.svg#i-" + (cur === "dark" ? "sun" : "moon"));
+});
+$("#theme-icon").setAttribute("href", "/web/sprite.svg#i-" + (document.documentElement.dataset.theme === "dark" ? "sun" : "moon"));
+
+/* ---------------- tabs ---------------- */
+document.querySelectorAll(".st-tab").forEach((b) => b.addEventListener("click", () => {
+  document.querySelectorAll(".st-tab").forEach((x) => {
+    x.setAttribute("aria-selected", x === b ? "true" : "false");
+    x.classList.toggle("on", x === b);
+  });
+  ["monitor", "chat", "api", "config"].forEach((t) => {
+    $("#view-" + t).hidden = t !== b.dataset.tab;
+  });
+  if (b.dataset.tab === "monitor") poll();
+  if (b.dataset.tab === "config") loadConfig();
+}));
+
+/* ---------------- key ---------------- */
+$("#api-key").value = apiKey;
+$("#key-go").addEventListener("click", () => {
+  apiKey = $("#api-key").value.trim();
+  if (apiKey) localStorage.setItem(KEYSTORE, apiKey); else localStorage.removeItem(KEYSTORE);
+  poll();
+});
+$("#key-clear").addEventListener("click", () => {
+  apiKey = ""; $("#api-key").value = ""; localStorage.removeItem(KEYSTORE); poll();
+});
+
+/* ---------------- the eight metric cards ---------------- */
+const METRICS = [
+  { key: "speed", label: "Speed", icon: "gauge", unit: "t/s" },
+  { key: "gpu", label: "GPU load", icon: "gpu", unit: "%", max: 100 },
+  { key: "vram", label: "VRAM", icon: "layers", unit: "GB" },
+  { key: "temp", label: "GPU temp", icon: "thermometer", unit: "°C", tone: "warn" },
+  { key: "power", label: "Power", icon: "bolt", unit: "W" },
+  { key: "pcie", label: "PCIe", icon: "link", unit: "", tone: "info" },
+  { key: "cpu", label: "CPU", icon: "cpu", unit: "%", max: 100 },
+  { key: "disk", label: "Disk read", icon: "disk", unit: "MB/s", tone: "info" },
+];
+$("#metrics").innerHTML = METRICS.map((m) => `
+  <div class="st-card metric-card"><div class="st-metric">
+    <span class="st-metric__label">${icon(m.icon, "st-icon st-icon--sm")}${esc(m.label)}</span>
+    ${m.key === "speed" ? `<div class="speed-values">
+      <div><span class="st-metric__value" id="mv-speed">–</span><span class="st-metric__sub" id="ms-speed">Decode</span></div>
+      <div class="speed-prefill"><span class="st-metric__value" id="mv-prefill">–</span><span class="st-metric__sub" id="ms-prefill">Prefill</span></div>
+    </div>` : `<span class="st-metric__value" id="mv-${m.key}">–</span>
+    <span class="st-metric__sub" id="ms-${m.key}"></span>`}
+    <svg class="st-metric__spark" id="sp-${m.key}" viewBox="0 0 100 32" preserveAspectRatio="none"${m.tone ? ` data-tone="${m.tone}"` : ""}>
+      <path class="area" fill="currentColor" opacity=".12"/><path class="line" fill="none" stroke="currentColor"
+      stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
+      ${m.key === "speed" ? `<g id="sp-prefill" class="speed-prefill"><path class="area" fill="currentColor" opacity=".12"/>
+        <path class="line" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"
+        stroke-linecap="round" vector-effect="non-scaling-stroke"/></g>` : ""}</svg>
+  </div></div>`).join("");
+
+function spark(id, values, max) {
+  const svg = document.getElementById(id); if (!svg) return;   // an id, not a selector
+  const v = (values || []).map((x) => (x == null ? 0 : x));
+  if (v.length < 2) { const l = svg.querySelector(".line"); if (l) l.setAttribute("d", ""); return; }
+  const top = Math.max(max || 0, ...v, 1);
+  // a flat series at zero would sit on the very edge of the box and read as "no graph":
+  // it is drawn a little above the floor instead
+  const flat = v.every((x) => x <= 0);
+  const pts = v.map((x, i) => [(i / (v.length - 1)) * 100, flat ? 28 : 30 - (x / top) * 26]);
+  const line = pts.map((p, i) => `${i ? "L" : "M"}${p[0].toFixed(2)},${p[1].toFixed(2)}`).join("");
+  const l = svg.querySelector(".line"), a = svg.querySelector(".area");
+  if (l) l.setAttribute("d", line);
+  if (a) a.setAttribute("d", flat ? "" : `${line}L100,32L0,32Z`);
+}
+function setMetric(key, value, unit, sub) {
+  const v = $("#mv-" + key); if (!v) return;
+  v.innerHTML = value == null ? "–" : `${esc(value)}${unit ? `<small>${esc(unit)}</small>` : ""}`;
+  const s = $("#ms-" + key); if (s) s.textContent = sub || "";
+}
+
+/* ---------------- history for the sparklines ---------------- */
+const HIST = { tok_s: [], prefill: [], gpu: [], vram: [], temp: [], power: [], pcie: [], cpu: [], disk: [] };
+const LAST = { speed: null, prefill: null };   // the last value each rate had
+let lastPhase = null;                         // the phase the rate windows belong to
+let LAST_REQ = "";                            // the request the curve last took a mark from
+let REQ_ALL = false;                           // the request table: the last 12, or all of them
+function push(k, v) { const a = HIST[k]; a.push(v == null ? 0 : v); if (a.length > 60) a.shift(); }
+
+/* ---------------- the live rate of the request in flight ----------------
+   The engine's /metrics counters only move when a request finishes, so a rate taken from
+   them is the average of the last request, not what is happening now. The live counters
+   move while the engine works, and the rate is the difference between two of them.
+   A window of a few samples smooths the steps (the prompt is read in chunks). */
+const RATE = { gen: [], read: [] };
+function rate(list, v) {
+  const now = Date.now() / 1000;
+  const last = list[list.length - 1];
+  if (!last || v < last[0]) list.length = 0;   // a new request: start over
+  list.push([v, now]);
+  if (list.length > 8) list.shift();
+  if (list.length < 2) return null;
+  const [v0, t0] = list[0], [v1, t1] = list[list.length - 1];
+  if (v1 <= v0 || t1 <= t0) return null;
+  return (v1 - v0) / (t1 - t0);
+}
+/* ---------------- prometheus text ---------------- */
+function prom(text) {
+  const d = {};
+  (text || "").split("\n").forEach((line) => {
+    const t = line.trim(); if (!t || t.startsWith("#")) return;
+    const i = t.indexOf(" "); if (i < 0) return;
+    const v = parseFloat(t.slice(i + 1)); if (!isNaN(v)) d[t.slice(0, i)] = v;
+  });
+  return d;
+}
+
+/* ---------------- poll ---------------- */
+let prevM = null, prevT = 0, lastReq = null;
+async function poll() {
+  if ($("#view-monitor").hidden) return;
+  try {
+    const [propsR, statusR, healthR, metR, hwR, reqR] = await Promise.all([
+      fetch("/props", { headers: headers() }),
+      fetch("/status", { headers: headers() }),
+      fetch("/health", { headers: headers() }),
+      fetch("/metrics", { headers: headers() }),
+      fetch("/hardware", { headers: headers() }),
+      fetch("/requests", { headers: headers() }),
+    ]);
+    if (propsR.status === 401 || statusR.status === 401) {
+      setPill("error", "API key needed");
+      $("#keybar").hidden = false;
+      return;
+    }
+    $("#keybar").hidden = true;
+    const props = await propsR.json();
+    const st = await statusR.json();
+    const health = await healthR.json();
+    const m = prom(await metR.text());
+    const hw = await hwR.json().catch(() => ({}));
+    const reqs = await reqR.json().catch(() => ({ requests: [] }));
+
+    // The engine answers while it loads the model, but its numbers are still zero. Showing
+    // them as if they were real is worse than saying so: the context, the experts and the
+    // park budget are all zero until the model is in.
+    if (health.status !== "ok") {
+      setPill("reading", "Loading model…");
+      $("#state-label").textContent = "Loading the model";
+      $("#state-detail").textContent = "the engine is not ready yet";
+      $("#state-bar").style.width = "0%";
+      for (const b of document.querySelectorAll("#state-badges .st-badge")) b.classList.remove("on");
+      for (const k of ["speed", "prefill", "gpu", "vram", "temp", "power", "pcie", "cpu", "disk"]) setMetric(k, null, "", "");
+      $("#ctx-pct").textContent = "–"; $("#ctx-sub").textContent = "–";
+      $("#ctx-fill").setAttribute("stroke-dasharray", "0 314.2");
+      $("#slots-text").textContent = "–"; $("#slots-bar").style.width = "0%";
+      $("#ram-text").textContent = "–"; $("#ram-bar").style.width = "0%";
+      $("#temp-text").textContent = "–"; $("#temp-bar").style.width = "0%";
+      $("#cc-slots-text").textContent = "–"; $("#cc-mem-text").textContent = "–";
+      $("#cc-slots-bar").style.width = "0%"; $("#cc-mem-bar").style.width = "0%";
+      $("#cc-sum").textContent = ""; $("#cc-facts").innerHTML = "";
+      $("#req-totals").textContent = ""; $("#req-kept").textContent = "";
+      $("#req-body").innerHTML = `<tr><td colspan="9" class="muted">No requests yet</td></tr>`;
+      return;
+    }
+    render(props, st, health, m, hw, reqs.requests || []);
+  } catch (e) {
+    setPill("error", "Engine unreachable");
+    $("#state-label").textContent = "The engine does not answer";
+    $("#state-detail").textContent = String(e).slice(0, 80);
+  }
+}
+
+function render(props, st, health, m, hw, requests) {
+  const now = Date.now() / 1000;
+  // The live rate: the engine's own counters move while it works. The /metrics counters
+  // only move when a request finishes, so a rate taken from them describes the last
+  // request, not this one.
+  //
+  // The window holds the samples of one phase only: a counter that stood still while the
+  // engine was idle would be counted as time spent generating, and the rate would come
+  // out far too low.
+  if (st.phase !== lastPhase) { RATE.gen.length = 0; RATE.read.length = 0; lastPhase = st.phase; }
+  const tg = rate(RATE.gen, st.live_gen || 0);
+  // The average since the request started is the honest number, and it moves even for a
+  // prompt that is read in one go. The tokens the conversation already had are not read
+  // again, so they are not part of the rate - they are the whole prompt at once.
+  const elapsed = st.req_started ? Math.max(0.05, Date.now() / 1000 - st.req_started) : 0;
+  const readNow = Math.max(0, (st.live_read || 0) - (st.live_cached || 0));
+  const pp = readNow ? (readNow / elapsed) : null;
+  prevM = m; prevT = now;
+
+  // the request that finished last: its numbers are the ones the cards show when the
+  // engine is idle
+  lastReq = requests[0] || null;
+
+  /* model state */
+  const state = st.busy ? (st.phase === "decode" ? "generating" : "reading") : "idle";
+  const on = (st.queued || 0) > 0 ? "queued" : state;
+  for (const b of document.querySelectorAll("#state-badges .st-badge")) {
+    b.classList.toggle("on", b.dataset.s === on || b.dataset.s === state);
+  }
+  const prog = $("#state-progress");
+  let label = "Waiting for a request", detail = "", pct = 0;
+  if (state === "reading") {
+    label = "Reading prompt"; prog.dataset.tone = "info";
+    // what has been read so far, out of the whole prompt
+    const read = st.live_read || 0, total = st.live_prompt || 0;
+    pct = total ? Math.min(100, (100 * read) / total) : 0;
+    detail = total ? `${fmt(read)} / ${fmt(total)} tokens${read < total ? " · " + fmt(pct) + "%" : ""}` : `${fmt(read)} tokens`;
+  } else if (state === "generating") {
+    label = "Generating"; delete prog.dataset.tone;
+    // the tokens written so far, and how far along the answer is. A request without a limit
+    // has none (the engine sends the largest number there is), so it counts as unknown
+    const gen = st.live_gen || 0, max = (st.live_max && st.live_max < 1e9) ? st.live_max : 0;
+    pct = max ? Math.min(100, (100 * gen) / max) : 0;
+    detail = `${fmt(gen)} tokens${tg ? " · " + tg.toFixed(1) + " tok/s" : ""}${max ? " · " + fmt(pct) + "% of " + fmt(max) : ""}`;
+  } else if (lastReq) {
+    delete prog.dataset.tone;
+    detail = `last: ${fmt(lastReq.written)} tokens${lastReq.write_ms ? " at " + (Math.max(0, (lastReq.written || 0) - 1) / (lastReq.write_ms / 1000)).toFixed(1) + " tok/s" : ""}`;
+  }
+  $("#state-label").textContent = label;
+  $("#state-detail").textContent = detail;
+  $("#state-bar").style.width = `${pct}%`;
+  setPill(on, on === "idle" ? "Idle" : on === "queued" ? `${st.queued} queued` : on === "generating" ? `Generating · ${tg ? tg.toFixed(1) : "?"} tok/s` : "Reading prompt");
+
+  /* the eight cards */
+  // Two different things, kept apart:
+  //   the curve follows what is happening now, so it falls back to zero when the engine is
+  //   idle - a curve that stays high reads as if it were still working;
+  //   the card shows the rate of the request that finished last when the engine is idle -
+  //   the engine's own number, measured over the whole of that request - and the live rate
+  //   while it works.
+  const liveSpeed = state === "generating" ? tg : null;
+  const livePrefill = state === "reading" ? pp : null;
+  // the rates of the request that finished last: a short request is over before the next
+  // poll, so its own numbers are the only ones left. The engine's own log leaves the first
+  // token out of the rate - its latency is not generation - and the page does the same, so
+  // the two numbers agree.
+  const decodeRate = lastReq && lastReq.write_ms > 0
+    ? Math.max(0, (lastReq.written || 0) - 1) / (lastReq.write_ms / 1000) : null;
+  const readRate = lastReq && lastReq.read_ms > 0
+    ? Math.max(0, (lastReq.prompt - (lastReq.cached || 0))) / (lastReq.read_ms / 1000) : null;
+  const shownSpeed = liveSpeed != null ? liveSpeed : decodeRate;
+  const shownPrefill = livePrefill != null ? livePrefill : readRate;
+  setMetric("speed", shownSpeed != null ? fmt(shownSpeed, 1) : null, "t/s",
+            state === "generating" ? "Decode now" : (shownSpeed != null ? "last run" : "idle"));
+  setMetric("prefill", shownPrefill != null ? fmt(shownPrefill) : null, "t/s",
+            state === "reading" ? "Prefill now" : (shownPrefill != null ? "last run" : "idle"));
+  spark("sp-speed", HIST.tok_s); spark("sp-prefill", HIST.prefill);
+
+  const g = (hw.gpu || {});
+  const gpuUse = g["GPU use (%)"] == null ? null : g["GPU use (%)"];
+  setMetric("gpu", gpuUse == null ? null : fmt(gpuUse), "%", "");
+  spark("sp-gpu", HIST.gpu, 100);
+  const vramUsed = g["VRAM Total Used Memory (B)"], vramTotal = g["VRAM Total Memory (B)"];
+  const veN = health.vram_experts, teN = health.total_experts;
+  setMetric("vram", vramUsed == null ? null : gb(vramUsed), vramTotal ? `/ ${gb(vramTotal)} GB` : "GB",
+            veN != null ? `${fmt(veN)} of ${fmt(teN)} experts · ${teN ? Math.round(100 * veN / teN) : 0}%` : "");
+  spark("sp-vram", HIST.vram);
+  const tempEdge = g["Temperature (Sensor edge) (C)"];
+  const tempJunc = g["Temperature (Sensor junction) (C)"];
+  const tempMem = g["Temperature (Sensor memory) (C)"];
+  // the edge sensor is the one a card is normally quoted by; the junction runs hotter
+  setMetric("temp", tempEdge == null ? null : fmt(tempEdge), "°C",
+            tempJunc != null ? `junction ${fmt(tempJunc)}°C` + (tempMem != null ? ` · memory ${fmt(tempMem)}°C` : "") : "");
+  spark("sp-temp", HIST.temp, 90);
+  const power = g["Average Graphics Package Power (W)"];
+  setMetric("power", power == null ? null : fmt(power, 0), "W", "");
+  spark("sp-power", HIST.power);
+  const pc = hw.pcie || null;
+  // the link, and what this engine actually gets out of it: the time one expert copy takes
+  // and the rate that makes
+  const pcRate = pc && pc.gb_s ? `${fmt(pc.gb_s, 1)} GB/s per expert copy` : "";
+  const traffic = pc && pc.traffic_mb_s ? `${fmt(pc.traffic_mb_s, 0)} MB/s to the card` : "";
+  setMetric("pcie", pc && pc.gen ? `Gen${pc.gen}` : null, pc && pc.width ? `x${pc.width}` : "",
+            pc ? [traffic, pcRate].filter(Boolean).join(" · ") || (pc.speed || "") : "");
+  spark("sp-pcie", HIST.pcie);
+  setMetric("cpu", hw.cpu_pct == null ? null : fmt(hw.cpu_pct), "%", hw.cpu_cores ? `${hw.cpu_cores} cores · ${hw.cpu_threads} threads` : "");
+  spark("sp-cpu", HIST.cpu, 100);
+  setMetric("disk", hw.disk_read_mb_s == null ? null : fmt(hw.disk_read_mb_s, hw.disk_read_mb_s < 10 ? 1 : 0),
+            hw.disk_read_mb_s != null && hw.disk_read_mb_s >= 1000 ? "GB/s" : "MB/s",
+            hw.disk_write_mb_s == null ? "" : `write ${fmt(hw.disk_write_mb_s, 1)} MB/s`);
+  spark("sp-disk", HIST.disk);
+
+  // The curve follows the moment: zero while nothing happens. A request that has just
+  // finished leaves one mark of its own rates, so a short read is still there - the poll
+  // never saw it happen.
+  const reqMark = requests.length ? `${requests[0].time}:${requests[0].written}` : "";
+  if (reqMark && reqMark !== LAST_REQ) {
+    LAST_REQ = reqMark;
+    push("tok_s", decodeRate);
+    push("prefill", readRate);
+  } else {
+    push("tok_s", liveSpeed);
+    push("prefill", livePrefill);
+  }
+  push("gpu", gpuUse);  push("vram", vramUsed == null ? null : vramUsed / 1073741824);
+  push("temp", tempEdge); push("power", power); push("cpu", hw.cpu_pct); push("disk", hw.disk_read_mb_s);
+
+  /* context fill, experts, RAM, temperature */
+  const ctx = (props.default_generation_settings || {}).n_ctx || 0;
+  // the whole prompt of the running request, not just the part that was read: the request
+  // row knows the full length, the status only the new tokens
+  const used = st.busy ? (st.live_prompt || st.prompt_tokens || 0) + (st.live_gen || st.generated || 0)
+                       : lastReq ? (lastReq.prompt || 0) + (lastReq.written || 0) : 0;
+  const frac = ctx ? Math.min(1, used / ctx) : 0;
+  $("#ctx-fill").setAttribute("stroke-dasharray", `${(235.6 * frac).toFixed(1)} 314.2`);
+  $("#ctx-fill").style.opacity = 235.6 * frac >= 3 ? "1" : "0";
+  $("#ctx-pct").textContent = `${Math.round(frac * 100)}%`;
+  $("#ctx-sub").textContent = ctx ? `${kfmt(used)} / ${ctxfmt(ctx)}` : "–";
+  const ve = health.vram_experts, te = health.total_experts;
+  $("#slots-text").textContent = ve != null ? `${fmt(ve)} of ${fmt(te)} · ${te ? Math.round(100 * ve / te) : 0}%` : "–";
+  $("#slots-bar").style.width = te ? `${Math.min(100, (100 * ve) / te)}%` : "0%";
+  const ramTotal = hw.mem_total_bytes, ramUsed = hw.mem_total_bytes != null && hw.mem_available_bytes != null ? hw.mem_total_bytes - hw.mem_available_bytes : null;
+  $("#ram-text").textContent = ramTotal ? `${gb(ramUsed)} / ${gb(ramTotal, 0)} GB` : "–";
+  const ramPct = ramTotal ? (100 * ramUsed) / ramTotal : 0;
+  $("#ram-bar").style.width = `${ramPct}%`;
+  if (ramPct > 92) $("#ram-progress").dataset.tone = "danger"; else delete $("#ram-progress").dataset.tone;
+  $("#temp-text").textContent = tempEdge == null ? "–" : `${fmt(tempEdge)} °C` + (tempJunc != null ? ` (junction ${fmt(tempJunc)})` : "");
+  // the bar runs to 100 °C, so the width is the temperature on that scale
+  $("#temp-bar").style.width = tempEdge == null ? "0%" : `${Math.min(100, tempEdge)}%`;
+
+  /* recent requests */
+  const body = $("#req-body");
+  // the same labels Strata uses: the engine's own words, readable
+  const FINISH = { stop: ["", "Done"], tool_calls: ["", "Tool calls"], length: ["", "Max tokens"],
+                   cancel: ["st-badge--queued", "Stopped"], cancelled: ["st-badge--queued", "Stopped"],
+                   disconnect: ["st-badge--queued", "Closed"], error: ["st-badge--error", "Error"] };
+  if (!requests.length) {
+    body.innerHTML = `<tr><td colspan="9" class="muted">No requests yet</td></tr>`;
+  } else {
+    // the engine keeps 500 of them; the table shows the last 12 unless asked for all
+    body.innerHTML = requests.slice(0, REQ_ALL ? requests.length : 12).map((r) => {
+      const t = new Date(r.time * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+      const ppv = r.read_ms > 0 ? (r.prompt - (r.cached || 0)) / (r.read_ms / 1000) : null;
+      const tgv = r.write_ms > 0 ? r.written / (r.write_ms / 1000) : null;
+      const dur = ((r.read_ms || 0) + (r.write_ms || 0)) / 1000;
+      const [cls, text] = FINISH[r.finish] || ["", r.finish || "–"];
+      return `<tr><td>${esc(t)}</td><td><span class="st-badge ${cls}">${esc(text)}</span></td><td class="num">${fmt(r.prompt)}</td>
+        <td class="num">${fmt(r.cached || 0)}</td><td class="num">${fmt(r.written)}</td>
+        <td class="num">${ppv ? fmt(ppv) : "–"}</td><td class="num">${tgv ? fmt(tgv, 1) : "–"}</td>
+        <td class="num">${r.hit == null ? "–" : fmt(r.hit * 100, 1) + "%"}</td>
+        <td class="num">${dur.toFixed(2)} s</td></tr>`;
+    }).join("");
+  }
+  $("#req-kept").textContent = requests.length ? `${requests.length} kept` : "";
+  $("#req-all").hidden = requests.length <= 12;
+  $("#req-all").textContent = REQ_ALL ? "Show less" : "Show all";
+  lastReq = requests[0] || null;
+  // The totals of the whole run, the way Strata writes them: how many requests, how many
+  // prompt tokens were read (and how many came from the cache), how many were written, and
+  // the rates over the whole run - not just the last request.
+  const read = m["llamacpp:prompt_tokens_total"] || 0;
+  const reused = m["llamacpp:prompt_tokens_cached_total"] || 0;
+  const written = m["llamacpp:tokens_predicted_total"] || 0;
+  const readSec = m["llamacpp:prompt_seconds_total"] || 0;
+  const writeSec = m["llamacpp:tokens_predicted_seconds_total"] || 0;
+  const total = st.req_total || requests.length;
+  const since = st.started ? new Date(st.started * 1000).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" }) : null;
+  const pSpeed = readSec > 0 ? read / readSec : null;
+  const oSpeed = writeSec > 0 ? written / writeSec : null;
+  $("#req-totals").textContent = total
+    ? `Since ${since || "the start"}: ${fmt(total)} requests · ${fmt(read)} prompt tokens read${pSpeed ? ` at ${fmt(pSpeed)} tok/s` : ""} (${fmt(reused)} reused) · ${fmt(written)} written${oSpeed ? ` at ${fmt(oSpeed, 1)} tok/s` : ""}`
+    : "";
+
+/* ---------------- the conversation cache ---------------- */
+  // Pyroclast has no count of slots: what it parks is bounded by memory (--park), and the
+  // oldest goes when the budget is full. So the number that matters is how many
+  // conversations fit in the budget - an estimate from the ones parked now.
+  const parked = st.parked || 0, parkBytes = st.parked_bytes || 0, parkBudget = st.park_budget || 0;
+  const pctOf = (a, b) => (b ? Math.min(100, (100 * a) / b) : 0);
+  const perConv = parked > 0 ? parkBytes / parked : 0;
+  const maxFit = perConv > 0 ? Math.floor(parkBudget / perConv) : null;
+  $("#cc-slots-text").textContent = parked > 0
+    ? `${fmt(parked)} parked${maxFit ? ` of about ${fmt(maxFit)} the budget holds` : ""}`
+    : "none parked yet";
+  $("#cc-slots-bar").style.width = parkBudget ? `${pctOf(parkBytes, parkBudget)}%` : "0%";
+  $("#cc-mem-text").textContent = `${gb(parkBytes)} / ${gb(parkBudget)} GB`;
+  $("#cc-mem-bar").style.width = `${pctOf(parkBytes, parkBudget)}%`;
+  const cachedTotal = m["llamacpp:prompt_tokens_cached_total"] || 0;
+  const readTotal = m["llamacpp:prompt_tokens_total"] || 0;
+  // prompt_tokens_total counts only the tokens that were read; the cached ones are counted
+  // separately, so the whole prompt is the sum of the two
+  const promptTotal = readTotal + cachedTotal;
+  $("#cc-sum").textContent = cachedTotal ? `${fmt(cachedTotal)} prompt tokens served from cache` : "";
+  facts($("#cc-facts"), [
+    ["Last request", lastReq ? `${fmt(lastReq.cached || 0)} of ${fmt(lastReq.prompt)} prompt tokens reused` : null],
+    ["Reused since start", cachedTotal ? `${fmt(cachedTotal)} tokens${promptTotal ? ` (${fmt((100 * cachedTotal) / promptTotal)}% of all prompt tokens)` : ""}` : null],
+    ["Prompt tokens read", `${fmt(readTotal)} read · ${fmt(cachedTotal)} reused`],
+    ["Parked now", `${fmt(parked)} conversation${parked === 1 ? "" : "s"} · ${gb(parkBytes)} GB in RAM`],
+    ["How many fit", maxFit ? `about ${fmt(maxFit)} of this size · the budget holds them, the oldest goes first` : "the budget is the limit; how many fit depends on their length"],
+    ["Park budget", `${gb(parkBudget)} GB (--park)`],
+  ]);
+  $("#cc-note").textContent = "The engine keeps the last conversation's state, so a follow-up reads only what is new. "
+    + "Conversations set aside in RAM (--park) are brought back when a request continues them; the oldest goes when the budget is full.";
+}
+
+/* ---------------- chat ---------------- */
+function addMsg(who, cls) {
+  const d = document.createElement("div");
+  d.className = "mymsg " + (cls || "");
+  d.innerHTML = `<div class="who">${who}</div><div class="body"></div>`;
+  $("#chatlog").appendChild(d);
+  $("#chatlog").scrollTop = $("#chatlog").scrollHeight;
+  return d.querySelector(".body");
+}
+$("#composer").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const text = $("#input").value.trim();
+  if (!text) return;
+  $("#input").value = "";
+  addMsg("you", "user").textContent = text;
+  const out = addMsg("assistant", "");
+  abortCtl = new AbortController();
+  $("#stop-btn").hidden = false;
+  const t0 = performance.now();
+  try {
+    const r = await fetch("/v1/chat/completions", {
+      method: "POST", headers: Object.assign({ "Content-Type": "application/json" }, headers()),
+      body: JSON.stringify({ model: "nemochonk", messages: [{ role: "user", content: text }], max_tokens: 4096, stream: true }),
+      signal: abortCtl.signal,
+    });
+    if (!r.ok) { out.innerHTML = `HTTP ${r.status}: ${esc((await r.text()).slice(0, 400))}`; return; }
+    const rd = r.body.getReader(), dec = new TextDecoder();
+    let buf = "", think = "", content = "";
+    for (;;) {
+      const { done, value } = await rd.read(); if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split("\n"); buf = lines.pop();
+      for (const ln of lines) {
+        if (!ln.startsWith("data:")) continue;
+        const pay = ln.slice(5).trim(); if (!pay || pay === "[DONE]") continue;
+        let j; try { j = JSON.parse(pay); } catch (er) { continue; }
+        const d = j.choices && j.choices[0] && j.choices[0].delta; if (!d) continue;
+        const t = d.reasoning_content || d.reasoning || "", c = d.content || "";
+        if (t) { think += t; out.innerHTML = `<span class="think">${esc(think)}</span>`; }
+        else if (c) { content += c; out.innerHTML = (think ? `<span class="think">${esc(think)}</span><br/>` : "") + esc(content); }
+      }
+      $("#chatlog").scrollTop = $("#chatlog").scrollHeight;
+    }
+    out.innerHTML = (think ? `<span class="think">${esc(think)}</span><br/>` : "") + esc(content)
+      + `<div class="who" style="margin-top:6px">${((performance.now() - t0) / 1000).toFixed(1)} s</div>`;
+  } catch (er) {
+    if (er.name !== "AbortError") out.textContent = String(er);
+  } finally { $("#stop-btn").hidden = true; }
+});
+$("#stop-btn").addEventListener("click", () => { if (abortCtl) abortCtl.abort(); });
+$("#input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("#composer").requestSubmit(); }
+});
+
+/* ---------------- api console ---------------- */
+$("#apisend").addEventListener("click", async () => {
+  const path = $("#apipath").value, body = $("#apibody").value, out = $("#apiresp");
+  out.textContent = "…";
+  const t0 = performance.now();
+  try {
+    const isPost = body.trim().startsWith("{");
+    const opt = { method: isPost ? "POST" : "GET", headers: headers() };
+    if (isPost) { opt.headers["Content-Type"] = "application/json"; opt.body = body; }
+    const r = await fetch(path, opt);
+    const t = await r.text();
+    let pretty = t; try { pretty = JSON.stringify(JSON.parse(t), null, 2); } catch (er) {}
+    out.innerHTML = `<div class="row"><b>HTTP ${r.status}</b><span class="meta">${((performance.now() - t0) / 1000).toFixed(2)} s</span></div>`
+      + `<pre>${esc(pretty)}</pre>`;
+  } catch (er) { out.textContent = String(er); }
+});
+
+// the request table: the last 12, or every one the engine keeps
+$("#req-all").addEventListener("click", () => { REQ_ALL = !REQ_ALL; poll(); });
+
+/* ---------------- config ---------------- */
+let CFG = [];
+async function loadConfig() {
+  const form = $("#cfg-form"), msg = $("#cfg-msg");
+  try {
+    const [r, propsR, healthR] = await Promise.all([
+      fetch("/config", { headers: headers() }),
+      fetch("/props", { headers: headers() }),
+      fetch("/health", { headers: headers() }),
+    ]);
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const c = await r.json();
+    CFG = c.keys || [];
+    $("#cfg-note").textContent = c.cmdline || "";
+    // the model, where it lives and what it can do
+    try {
+      const p = await propsR.json(), h = await healthR.json();
+      $("#model-engine").textContent = `${h.engine || "engine"} ${h.version || ""}`;
+      $("#model-table").innerHTML = [
+        ["Model", p.model_path || "–"],
+        ["Context", ((p.default_generation_settings || {}).n_ctx || 0).toLocaleString() + " tokens"],
+        ["Slots", p.total_slots ?? "–"],
+        ["Vision", (p.modalities || {}).vision ? "yes" : "no"],
+        ["Experts in VRAM", h.vram_experts != null ? `${fmt(h.vram_experts)} of ${fmt(h.total_experts)}` : "–"],
+      ].map((r) => `<tr><td>${esc(r[0])}</td><td>${esc(r[1])}</td></tr>`).join("");
+    } catch (er) {}
+    form.innerHTML = CFG.map((k, i) => {
+      const id = "cfg-" + i;
+      const badge = k.runtime
+        ? '<span class="pill g">runtime</span>'
+        : '<span class="pill a">at start</span>';
+      const val = k.value == null ? "" : (typeof k.value === "number" ? String(Number(k.value.toFixed(4))) : String(k.value));
+      // a setting that takes one of a few words is a list to pick from; a word that is not a
+      // number is a text field, and the rest are numbers
+      const field = k.choices && k.choices.length
+        ? `<select class="st-input" id="${id}" disabled>` +
+          k.choices.map((c) => `<option value="${esc(c)}"${c === val ? " selected" : ""}>${esc(c)}</option>`).join("") + `</select>`
+        : `<input class="st-input" id="${id}" type="${k.kind === "text" ? "text" : "number"}" step="any" value="${esc(val)}" disabled>`;
+      return `<div class="cfg-row">
+        <label for="${id}"><code>${esc(k.key)}</code> ${badge}</label>
+        ${field}
+        <span class="muted small">default ${esc(k.default)}</span>
+        <div class="cfg-help">${esc(k.help || "")}</div>
+      </div>`;
+    }).join("");
+    // the defaults of the engine, for the sampling table
+    $("#sampling").innerHTML = [
+      ["temperature", "0.7", "0 is always the most likely word"],
+      ["top_p", "0.95", "the share of the words that may be picked from"],
+      ["min_p", "0.005", "a word is dropped below this share of the most likely one"],
+      ["top_k", "0 (off)", "how many words may be picked from"],
+      ["repeat_penalty", "1.1", "how hard a word that was said already is pushed down; 1.0 is no penalty"],
+      ["seed", "fresh each request", "the same seed gives the same answer"],
+    ].map((r) => `<tr><td>${esc(r[0])}</td><td>${esc(r[1])}</td><td class="muted">${esc(r[2])}</td></tr>`).join("");
+  } catch (e) {
+    form.innerHTML = "";
+    msg.textContent = "the settings do not come: " + e.message;
+  }
+}
+
+poll();
+setInterval(poll, 1000);   // a second, like Strata's own monitor
+</script>
+</body>
+</html>

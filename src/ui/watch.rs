@@ -27,7 +27,7 @@ pub fn ours(health: &str) -> Option<J> { J::parse(health).ok().filter(|h| h.get(
 pub fn connect(port: u16) -> Option<TcpStream> { TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(300)).ok() }
 
 /// The last speeds of a model. `read`: new tokens, all tokens of the prompt, seconds; `write`: tokens, tokens per second; `long`: reading
-/// speed of the last prompt with 1,000 or more new tokens.
+/// speed of the last prompt with 1,000 or more new tokens; with several agents, who write between its portions, that of the portions.
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct Speeds { pub read: Option<(f64, f64, f64)>, pub write: Option<(f64, f64)>, pub long: f64 }
 impl Speeds {
@@ -39,11 +39,11 @@ impl Speeds {
         format!("{{\"read\": {}, \"write\": {}, \"read_speed\": {}}}", self.read.map_or("null".into(), |r| format!("[{}, {}, {}]", r.0, r.1, r.2)), self.write.map_or("null".into(), |w| format!("[{}, {}]", w.0, w.1)), self.long)
     }
     /// From the numbers the server reports about its last answer. A follow-up of a few tokens says nothing about the speed.
-    fn add(&mut self, t: &J) {
+    fn add(&mut self, t: &J, alone: bool) {
         let n = |k: &str| t.get(k).and_then(J::num).unwrap_or(0.0);
         let (new, sec, wrote) = (n("prompt_n"), (n("prompt_ms") / 10.0).round() / 100.0, n("predicted_n"));
         if new >= 20.0 || self.read.is_none() && new > 0.0 { self.read = Some((new, new + n("cache_n"), sec)); }
-        if new >= 1000.0 && n("prompt_ms") > 0.0 { self.long = new / n("prompt_ms") * 1000.0; }
+        if alone && new >= 1000.0 && n("prompt_ms") > 0.0 { self.long = new / n("prompt_ms") * 1000.0; }
         if wrote >= 20.0 { self.write = Some((wrote, n("predicted_per_second"))); }
     }
 }
@@ -123,7 +123,7 @@ impl Seen {
         if let Some([tokens, ms]) = s.get("read").map(|r| r.arr().iter().filter_map(J::num).collect::<Vec<_>>()).as_deref() {
             let (new, took) = self.count.replace((*tokens, *ms)).map_or((0.0, 0.0), |c| (tokens - c.0, ms - c.1));
             // a follow-up of a few tokens says nothing about the speed
-            if new >= 20.0 && took > 0.0 { let v = new / took * 1000.0; if !self.know_read(v) { self.quick = Some(v); } }
+            if new >= 20.0 && took > 0.0 { let v = new / took * 1000.0; if self.slots > 1 && new >= 1000.0 { self.last.long = v; } if !self.know_read(v) { self.quick = Some(v); } }
         }
         if doing == "writing" { mark(&mut self.marks, now, total); }
         self.agents = s.get("agents").map_or(vec![], |a| a.arr().iter().map(|a| {
@@ -136,7 +136,7 @@ impl Seen {
         self.raw = Some(last.clone());
         self.chat = (n(last, "cache_n") + n(last, "prompt_n") + n(last, "predicted_n")) as usize;
         let before = self.last.clone();
-        self.last.add(last);
+        self.last.add(last, self.slots < 2);
         self.last != before
     }
     /// Follows the logs and the graphics memory of the process. `own`: we started it, so the logs in our folder are its.
@@ -321,7 +321,14 @@ mod tests {
         assert!(s.past[5].read == Some(3000.0) && s.past[6].read == Some(0.0));
         let last = r#"{"cache_n":100,"prompt_n":2000,"prompt_ms":500.0,"predicted_n":300,"predicted_per_second":150.5}"#;
         assert!(s.stats(&at(110.0, 400, 0, last)) && !s.stats(&at(110.4, 400, 0, last)));
-        assert_eq!(s.last, Speeds { read: Some((2000.0, 2100.0, 0.5)), write: Some((300.0, 150.5)), long: 4000.0 });
+        // two agents: between the portions of that prompt the other one wrote, so its time says nothing about the speed; one agent: it does
+        assert_eq!(s.last, Speeds { read: Some((2000.0, 2100.0, 0.5)), write: Some((300.0, 150.5)), long: 0.0 });
+        let two = |tokens: u32, ms: u32| J::parse(&format!(r#"{{"active":1,"decoding":1,"slots":2,"queued":0,"agents":[],"tokens_total":400,"read":[{tokens},{ms}],"last":null,"now":110.6}}"#)).unwrap();
+        s.stats(&two(9305, 4150)); s.stats(&two(11305, 4550));
+        assert_eq!(s.last.long, 5000.0);
+        s.last.add(&J::parse(last).unwrap(), true);
+        assert_eq!(s.last.long, 4000.0);
+        s.raw = J::parse(last).ok();
         assert_eq!(s.chat, 2400);
         // a short follow-up leaves the speeds alone
         assert!(!s.stats(&at(111.0, 405, 0, r#"{"cache_n":2400,"prompt_n":5,"prompt_ms":50,"predicted_n":5,"predicted_per_second":90}"#)));

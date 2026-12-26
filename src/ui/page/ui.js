@@ -253,7 +253,7 @@ function draw() {
   put($("choose"), running() || can ? "Choose another model" : "Choose a model");
 
   big($("read-big"), readSpeed(l), !reading);
-  put($("read-text"), reading ? "Reading a prompt now." : l.read ? `Last prompt: ${num(l.read[0])} new tokens${l.read[1] > l.read[0] ? ` of ${num(l.read[1])}` : ""}${l.read[2] > 0 ? ` in ${time(l.read[2])}` : ""}` : "");
+  put($("read-text"), reading ? "Reading a prompt now." : l.read ? `Last prompt: ${num(l.read[0])} new tokens${l.read[1] > l.read[0] ? ` of ${num(l.read[1])}` : ""}${l.read[2] > 0 ? ` in ${time(l.read[2])}` : ""}${s.slots > 1 && l.read[0] >= 1000 && l.read[0] / l.read[2] < readSpeed(l) * .8 ? ", between the words of others" : ""}` : "");
   const now = writing && s.speed > 0;
   big($("write-big"), now ? s.speed : l.write ? l.write[1] : 0, !now);
   put($("write-text"), writing ? `Now: ${num(s.tokens)} tokens` : l.write ? `Last answer: ${num(l.write[0])} tokens` : "");

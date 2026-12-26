@@ -2,9 +2,9 @@
 
 [← Start page](../README.md)
 
-[Which one?](#which-one) · [Folders](#folders) · [NemoChonk](#nemochonk-nano-95b) · [Qwen4](#qwen4-35b-a3b) ([finetunes](#qwen4-finetunes-and-other-files)) · [Muse Glimmer](#muse-glimmer-15-30b) · [Qwen3.8-Flash-Next](#qwen38-flash-next) · [DeepSeek](#deepseek-v41-flash) · [Pictures](#pictures)
+[Which one?](#which-one) · [Folders](#folders) · [NemoChonk](#nemochonk-nano-95b) ([finetunes](#nemochonk-finetunes-and-other-files)) · [Qwen4](#qwen4-35b-a3b) ([finetunes](#qwen4-finetunes-and-other-files)) · [Muse Glimmer](#muse-glimmer-15-30b) · [Qwen3.8-Flash-Next](#qwen38-flash-next) · [DeepSeek](#deepseek-v41-flash) · [Pictures](#pictures)
 
-One model runs at a time. Every model needs its own GPU code, so other models do not work. Finetunes do, if they are of [Qwen4 35B-A3B](#qwen4-finetunes-and-other-files) or [Muse Glimmer 1.5 30B](#muse-finetunes-and-other-files).
+One model runs at a time. Every model needs its own GPU code, so other models do not work. Finetunes do, if they are of [NemoChonk Nano 95B](#nemochonk-finetunes-and-other-files), [Qwen4 35B-A3B](#qwen4-finetunes-and-other-files) or [Muse Glimmer 1.5 30B](#muse-finetunes-and-other-files).
 
 ## Which one?
 
@@ -80,6 +80,24 @@ hf download AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF mmproj-NemoChonk-N
 
 It also runs from Unsloth's UD-Q4_K_XL file (`--model` with its folder; tested by [noctrex](https://github.com/noctrex)) and from the official MXFP4 file of ggml-org
 (by [kpolo528491](https://github.com/kpolo528491)).
+
+### NemoChonk finetunes and other files
+
+Any finetune of NemoChonk Nano 95B (Mistral 5 Nano 95B) can run, and any other file of it, if its formats are among these. Every layer may have another mix, and the two
+matrices of an expert may differ too:
+
+| Part | Formats |
+| --- | --- |
+| Experts | MXFP4, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, Q5_0, IQ3_S, IQ4_XS |
+| Other matrices, words and output layer | the same, F16 and BF16 |
+
+Name the file, `--model path/to/model.gguf`. A file that does not fit says which tensor is the reason. A file without a draft head uses the one in `models\NemoChonk-MTP`.
+
+- **Should work:** 39 of 75 files on Hugging Face by their headers. Most of the others have experts in IQ1, IQ2 or IQ3_XXS.
+- **No real finetune was run yet.** Tested was the listed file with its experts turned into five other mixes, layer by layer, without changing a number: it writes the same text.
+- **Files with MXFP4 experts and 8- or 16-bit matrices** use the same GPU code as before.
+
+[Numbers and checks](bench-results/2026-12-26-nemochonk-any-format/README.md)
 
 ## Qwen4 35B-A3B
 

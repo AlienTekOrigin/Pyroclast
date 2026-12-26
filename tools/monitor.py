@@ -80,7 +80,7 @@ class State:
         s.state = "loading"; s.active = 0; s.began = 0.0; s.first = 0; s.marks = deque(maxlen=40); s.total = 0; s.m = {}
         s.at = {}; s.requests = 0; s.read = s.write = s.hit = s.step = None; s.read_speed = s.peak = s.wh = 0.0; s.weights = 0.0
         s.dedicated = s.shared = s.shared_low = None; s.dedicated_top = 0
-        s.slots = 1; s.queued = 0; s.agents = []; s.pace = {}
+        s.slots = 1; s.queued = 0; s.agents = []; s.pace = {}; s.count = None
 
     def speed(s):
         """Tokens per second over the last 1.5 seconds."""
@@ -138,6 +138,10 @@ def watch_engine():
             if S.ready:
                 s = json.loads(get("/stats")); S.active, S.total = s["active"], s["tokens_total"]
                 S.slots, S.queued, agents = s.get("slots", 1), s.get("queued", 0), s.get("agents", [])
+                # with several agents a prompt is read between the words of the others: what counts is the time that reading took
+                if (r := s.get("read")) and S.slots > 1:
+                    if S.count and r[0] - S.count[0] >= 1000 and r[1] > S.count[1]: S.read_speed = (r[0] - S.count[0]) / (r[1] - S.count[1]) * 1000
+                    S.count = r
                 for a in agents:
                     k = S.pace.setdefault(a["slot"], deque(maxlen=40))
                     if a["state"] != "writing" or k and k[-1][1] > a["written"]: k.clear()
@@ -197,7 +201,7 @@ def watch_logs():
                 elif x := re.search(r"read (\d+) of (\d+) tokens in ([\d.]+) s.*?\| wrote (\d+) at ([\d.]+) tok/s, ([\d.]+) per pass(?:, (\d+)% of experts)?", l):
                     S.requests += 1; new, whole, sec, wrote = int(x[1]), int(x[2]), float(x[3]), int(x[4])
                     if new >= 20 or not S.read: S.read = (new, whole, sec)  # a follow-up of a few tokens says nothing about the speed
-                    if new >= 1000 and sec: S.read_speed = new / sec
+                    if new >= 1000 and sec and S.slots < 2: S.read_speed = new / sec
                     if wrote >= 20:
                         S.write = (wrote, float(x[5])); S.step = float(x[6]); S.hit = int(x[7]) / 100 if x[7] else None
                         if wrote >= 100: S.peak = max(S.peak, float(x[5]))
@@ -476,7 +480,7 @@ class Screen:
         low = S.model.lower(); name = "NemoChonk Nano 95B" if "nemochonk" in low else "Qwen4 35B-A3B Unbound" if "qwen4-35b-a3b-unbound" in low else "Qwen4 35B-A3B" if "qwen4-35b" in low else "Muse Glimmer 1.5 30B" if "muse" in low else "Qwen3.8-Flash-Next" if "flash-next" in low else "DeepSeek V4.1 Flash" if "deepseek" in low else S.model
         quant = "8-bit" if "q8" in low else "4-bit" if "q4" in low or "fp4" in low else ""
         about = " · ".join(x for x in (quant, f"{S.ctx // 1024}K tokens of chat" if S.ctx else "", "reads pictures" if S.pictures else "") if x)
-        lastr = c(TEXT, f"{S.read[0]:,} tokens at ") + c(NAME, f"{S.read[0] / max(.001, S.read[2]):,.0f} tok/s", True) if S.read else c(TEXT, "nothing yet")
+        lastr = c(TEXT, f"{S.read[0]:,} tokens at ") + c(NAME, f"{S.read_speed if S.slots > 1 and S.read[0] >= 1000 and S.read_speed else S.read[0] / max(.001, S.read[2]):,.0f} tok/s", True) if S.read else c(TEXT, "nothing yet")
         if S.read and S.read[0] < 1000 and S.read_speed: lastr += c(DIM, " · long prompts ") + c(NAME, f"{S.read_speed:,.0f}", True)
         lastw = c(TEXT, f"{S.write[0]:,} tokens at ") + c(NAME, f"{S.write[1]:,.0f} tok/s", True) if S.write else c(TEXT, "nothing yet")
         side = [c(pulse, f"{spin} {said}", True) + "  " + c(DIM, unit), c(TEXT, extra), c(TITLE, name, True) + "  " + c(DIM, about), c(DIM, "last read   ") + lastr,

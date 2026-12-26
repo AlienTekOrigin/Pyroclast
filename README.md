@@ -21,8 +21,25 @@
 > **New, and in need of testers:** [NemoChonk and 8-bit Qwen4 with 32 GB of RAM](docs/bench-results/2026-12-23-experts-on-ssd/README.md) and an SSD, so far only measured by limiting a bigger PC. Also 4-bit Qwen4 on [PCs with 32 GB of RAM](docs/bench-results/2026-12-22-table-on-ssd/README.md) and a card with 12 GB or more. It works on [an RX 7900 XT](https://github.com/AlienTekOrigin/Pyroclast/issues/29); 12 and 16 GB were only measured by limiting a bigger PC
 > ([tell us how it goes](https://github.com/AlienTekOrigin/Pyroclast/issues/29)), and experimental support for the [RX 6000 series](docs/HARDWARE.md#testing-on-an-rx-6000).
 
-Pyroclast runs large AI models on your own PC with one AMD Radeon card. It is written from scratch in Rust, with its own GPU code for every
-model it supports. Chat apps and coding tools connect to it as they would to OpenAI, except that nothing leaves your computer.
+## The web interface
+
+The engine serves a web interface on its own port, and it does three things at once: it
+watches the engine, it talks to it, and it lets a request be sent by hand.
+
+| Path | What it is |
+|---|---|
+| `GET /` | sends the visitor to the page |
+| `GET /monitor` | the page: the state of the model, the rates and their curves, the requests that came in, the conversation cache, the link to the card, and a page of settings that says which settings can be changed while the engine runs |
+| `GET /config` | the settings, and which of them can be changed without a restart |
+| `POST /config` | changes the ones that can |
+| `GET /hardware` | the card, the memory, the disk, the link to the card (PCIe) |
+| `GET /requests` | the last 500 requests |
+| `GET /health`, `/props`, `/status`, `/metrics` | what the page reads |
+
+The interface was built on the web interface of [Strata](https://github.com/Niko1221/Strata),
+which is MIT licensed. The notice that goes with it, and the files it belongs to, are in
+[NOTICE](NOTICE). The typeface is Outfit, under the SIL Open Font License; its text is in
+`web/fonts/OFL.txt`.
 
 ## Models
 

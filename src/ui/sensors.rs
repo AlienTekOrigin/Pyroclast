@@ -61,9 +61,13 @@ mod imp {
     #[repr(C)]
     struct Item { name: *mut u16, status: u32, value: i64 }
     type Query = unsafe extern "system" fn(H, i32, *mut [i32; 513]) -> i32;
+    type Count = unsafe extern "system" fn(H, *mut i32) -> i32;
+    type Memory = unsafe extern "system" fn(H, i32, *mut [u64; 37]) -> i32; // ADLMemoryInfo2: the size in bytes, then 288 bytes more
 
-    /// AMD's driver library (ADL) with its context.
-    pub struct Gpu(Option<(H, Query)>);
+    /// AMD's driver library (ADL): its context, how to ask it, and the number it has for the card.
+    pub struct Gpu(Option<(H, Query, i32)>);
+    /// The first of those with the most memory, as pc::card chooses too. Graphics inside a processor are often listed first.
+    pub(super) fn largest(sizes: impl Iterator<Item = Option<u64>>) -> i32 { sizes.enumerate().filter_map(|(i, n)| Some((n?, i))).fold((0, 0), |a, x| if x.0 > a.0 { x } else { a }).1 as i32 }
     /// ADL asks for memory once and never gives it back.
     unsafe extern "system" fn room(n: i32) -> H { Box::leak(vec![0u64; n.max(0) as usize / 8 + 1].into_boxed_slice()).as_mut_ptr() as H }
     impl Gpu {
@@ -76,16 +80,20 @@ mod imp {
                 let (create, query) = (GetProcAddress(m, c"ADL2_Main_Control_Create".as_ptr()), GetProcAddress(m, c"ADL2_New_QueryPMLogData_Get".as_ptr()));
                 if create.is_null() || query.is_null() { return Gpu(None); }
                 let mut ctx = std::ptr::null_mut();
-                let ok = std::mem::transmute::<H, Create>(create)(room, 1, &mut ctx) == 0;
-                Gpu(ok.then(|| (ctx, std::mem::transmute::<H, Query>(query))))
+                if std::mem::transmute::<H, Create>(create)(room, 1, &mut ctx) != 0 { return Gpu(None); }
+                let (count, memory) = (GetProcAddress(m, c"ADL2_Adapter_NumberOfAdapters_Get".as_ptr()), GetProcAddress(m, c"ADL2_Adapter_MemoryInfo2_Get".as_ptr()));
+                let mut n = 0;
+                let known = !count.is_null() && !memory.is_null() && std::mem::transmute::<H, Count>(count)(ctx, &mut n) == 0;
+                let at = largest((0..if known { n } else { 0 }).map(|i| { let mut b = [0u64; 37]; (std::mem::transmute::<H, Memory>(memory)(ctx, i, &mut b) == 0).then_some(b[0]) }));
+                Gpu(Some((ctx, std::mem::transmute::<H, Query>(query), at)))
             }
         }
         pub fn read(&self, pid: Option<u32>) -> Now {
             let mut n = Now { own: pid.and_then(memory), ..Now::default() };
-            let Some((ctx, query)) = self.0 else { return n };
+            let Some((ctx, query, at)) = self.0 else { return n };
             let mut log = [0i32; 513]; // ADLPMLogDataOutput: its size, then for each of 256 sensors whether there is one and what it says
             log[0] = 4 * 513;
-            if unsafe { query(ctx, 0, &mut log) } != 0 { return n; }
+            if unsafe { query(ctx, at, &mut log) } != 0 { return n; }
             let get = |i: usize| (log[1 + 2 * i] != 0).then_some(log[2 + 2 * i].max(0) as u32);
             (n.clock, n.load, n.hot, n.power) = (get(1), get(19), get(27), get(73).or(get(23)));
             n
@@ -197,6 +205,10 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test] fn takes_the_card_with_the_most_memory() {
+        for (sizes, want) in [(&[Some(2 << 30), Some(2 << 30), Some(24 << 30), Some(24 << 30)][..], 2), (&[Some(24 << 30), Some(2 << 30)], 0), (&[None, Some(16 << 30)], 1), (&[None], 0), (&[], 0)] { assert_eq!(imp::largest(sizes.iter().copied()), want, "{sizes:?}"); }
+    }
     #[test] fn sees_this_process() {
         let me = std::process::id();
         let age = SystemTime::now().duration_since(started(me).unwrap()).unwrap_or_default();

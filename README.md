@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.5.12-257de0" alt="Version 0.5.12"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.6.1-257de0" alt="Version 0.6.1"></a>
   <a href="docs/HARDWARE.md"><img src="https://img.shields.io/badge/GPU-RDNA%203%20%7C%20RDNA%202%20and%204%20(experimental)-ED1C24?logo=amd" alt="GPU: Radeon RDNA 3; RDNA 2 and 4 experimental"></a>
   <a href="docs/HARDWARE.md#ram-and-system"><img src="https://img.shields.io/badge/OS-Windows%2011%20%7C%20Linux-0078D4" alt="Windows 11 and Linux"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-noncommercial-lightgrey" alt="License: noncommercial"></a>
@@ -35,7 +35,7 @@ model it supports. Chat apps and coding tools connect to it as they would to Ope
 | **[Qwen4 35B-A3B Unbound](docs/MODELS.md#qwen4-35b-a3b-unbound)** 🆕 | 34 GiB | 31 GiB of RAM, or 32 GB and an SSD | 577,536 tokens | `--model qwen4-unbound` |
 | **[Muse Glimmer 1.5 30B](docs/MODELS.md#muse-glimmer-15-30b)** 🆕 | 19 GiB | a 24 GB card | 80,000 tokens or more | `--model muse` |
 | **[Muse Glimmer 1.5 30B, INT4](docs/MODELS.md#the-int4-files)** 🆕 | 15 GiB | a 24 GB card, or 20 GB (simulated) | 369,664 tokens, about 57,000 with 20 GB | `--model muse-int4` |
-| **[Muse Glimmer 1.5 30B, 3-bit](docs/MODELS.md#the-3-bit-file)** 🆕 | 12 GiB | a 16 GB card (simulated) | 761,856 tokens, about 127,000 with 16 GB | `--model muse-3bit` |
+| **[Muse Glimmer 1.5 30B, 3-bit](docs/MODELS.md#the-3-bit-file)** 🆕 | 12 GiB | a 16 GB card | 761,856 tokens, about 127,000 with 16 GB | `--model muse-3bit` |
 | **[Qwen3.8-Flash-Next](docs/MODELS.md#qwen38-flash-next)** 🆕 | 107 GiB | 96 GB of RAM, a 24 GB card and an SSD | 262,144 tokens | `--model flash-next` |
 | **[DeepSeek V4.1 Flash, 2-bit](docs/MODELS.md#deepseek-v41-flash)** 🆕 | 241 GiB | 96 GB of RAM, a 24 GB card and a fast SSD | 1,048,576 tokens | `--model deepseek` |
 
@@ -72,7 +72,7 @@ You also need ROCm 10.2. [Every card, processor and memory size in detail](docs/
 
 For Windows. On Linux, get a model as in step 2, then follow [Pyroclast on Linux](docs/LINUX-PORT.md).
 
-**1. Make a folder** `AI` with ROCm 10.2 for Windows in `AI\rocm-10.2`.
+**1. Make a folder** `AI` with ROCm 10.2 for Windows in `AI\rocm-10.2`. If you have installed ROCm already, skip that: `HIP_PATH`, which its installer sets, is enough.
 
 **2. Download a model** into `AI\models`: [commands for each model](docs/MODELS.md#folders).
 

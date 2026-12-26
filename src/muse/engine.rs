@@ -8,7 +8,7 @@ use super::draft::{Draft, BLOCK, DKEYS, QKV, RANK, TAPS};
 use super::model::*;
 use crate::grammar::Rules;
 use crate::hip::{self, Event, Kernel, Module, Ptr, Stream};
-use crate::muse::eyes::Eyes;
+use crate::muse::eyes::{Eyes, MOST};
 use crate::picture::{Picture, Reader};
 use crate::tok::muse::IMG;
 use crate::qwen4::engine::{pick, Lookup, Repeats};
@@ -143,8 +143,7 @@ pub struct Engine {
     spare: Vec<*mut u8>,
     pictures: Vec<(usize, Arc<Picture>)>, // of the next prompt, with the positions they start at
     eyes: Option<(Eyes, Stream, hip::Ferry)>,
-    spared: usize,       // VRAM within the limits that the context does not take
-    desk: (Ptr, usize),  // the keys and values of the blocks without a window, in one piece: a picture is read there
+    first: *mut u8,      // a copy in RAM of the weights on the model's `desk`, once there has been a picture
     parked: Vec<Parked>,
     clock: u64,
     splits: Vec<usize>,  // positions of the next prompt to keep a checkpoint at
@@ -211,9 +210,8 @@ impl Engine {
             eprintln!("  graphics memory: {:.1} GiB, less {:.1} for other programs (--reserve) and {:.1} for the model and its working memory: {:.1} are left for the chat, {ctx} of {} tokens. Every GiB more holds {} more",
                 gib(opt.card), opt.reserve, gib(own.get()), gib(desk), opt.ctx.min(m.ctx), (1 << 30) / ((LAYERS - SLIDING) * 2 * SLOT) / 1000 * 1000);
         }
-        let spared = room.saturating_sub(desk);
-        let desk = (get(desk)?, desk);
-        for (j, x) in kv.iter_mut().enumerate().filter(|x| full(x.0)).map(|x| x.1).enumerate() { *x = (desk.0 + (2 * j * ctx * SLOT) as Ptr, desk.0 + ((2 * j + 1) * ctx * SLOT) as Ptr); }
+        // Each block its own piece: if Windows finds no room for all of them on the card, it moves whole pieces to system RAM.
+        for (_, x) in kv.iter_mut().enumerate().filter(|x| full(x.0)) { *x = (get(ctx * SLOT)?, get(ctx * SLOT)?); }
         let main = Stream::new();
         let mut kept = vec![];
         let own_keys = kv.iter().enumerate().map(|(i, &x)| (x, if full(i) { ctx } else { ring }, KEYS));
@@ -231,7 +229,7 @@ impl Engine {
         let spare = (0..opt.checkpoints.clamp(2, 8)).map(|_| hip::try_host_alloc(HELD + if flash.is_some() { DHELD } else { 0 }, false)).collect::<Result<_, _>>()?;
         Ok(Engine {
             flash,
-            k, _module: module, main, sc, kv, ctx, ring, tree: LINE, kept: (kept_at, kept.len() as u32), held: (0, 0), tokens: vec![], marks: vec![], spare, parked: vec![], clock: 0, pictures: vec![], eyes: None, spared, desk, splits: vec![],
+            k, _module: module, main, sc, kv, ctx, ring, tree: LINE, kept: (kept_at, kept.len() as u32), held: (0, 0), tokens: vec![], marks: vec![], spare, parked: vec![], clock: 0, pictures: vec![], eyes: None, first: std::ptr::null_mut(), splits: vec![],
             h_ids: hip::try_host_alloc((ctx + WIDEST) * 4, true)? as _, outs: hip::try_host_alloc(WIDEST * 64, true)? as _, h_adjust: std::ptr::null_mut(),
             step: 0, ev: std::array::from_fn(|_| Event::new()), look: Lookup::default(), pace: Pace::default(), usual: 0..VOCAB as u32, cancel: Arc::default(),
             opt: Options { chunk, park: opt.park.min(opt.ram.map_or(usize::MAX, |r| r / 2)), ..opt }, own: own.get(), m, stats: Stats::default(), times: [0.0; 6],
@@ -826,30 +824,24 @@ impl Engine {
     }
     /// Loads the picture reader into RAM if it is not there yet. Needed before a prompt with these pictures.
     fn open_eyes(&mut self, file: Option<&std::path::Path>, pictures: &[(usize, Arc<Picture>)]) -> Result<(), String> {
-        if pictures.iter().any(|(_, p)| Eyes::room(p) > self.desk.1.max(self.spared) && p.seen().is_none() && !crate::picture::fits_now(Eyes::room(p))) { return Err("this picture needs more VRAM than there is at this context length: send a smaller one".into()); }
+        if pictures.iter().any(|(_, p)| Eyes::room(p) > MOST) { return Err("this picture is too large: send a smaller one".into()); }
         if self.eyes.is_none() { self.eyes = Some((Eyes::load(file.ok_or("there is no picture reader")?)?, Stream::new(), hip::Ferry::new())); }
         Ok(())
     }
-    /// The picture is read where the context lies; what stands there already waits in RAM meanwhile. If the context is too small for that
-    /// and there is VRAM left, it gets a place of its own.
+    /// The picture is read where the first weights lie, which come back from RAM afterwards. They were the first on the card, so Windows has
+    /// not moved them to system RAM, as it does with the context when VRAM is short: there a picture took ten times as long. And no
+    /// picture is too large for a short context.
     fn read_picture(&mut self, p: &Picture) {
-        let (n, room) = (self.tokens.len().next_multiple_of(16), Eyes::room(p));
         let (eyes, copy, ferry) = self.eyes.as_ref().expect("open_eyes comes first");
         self.main.sync();
-        if room > self.desk.1 {
-            let at = hip::try_malloc(room).unwrap_or_else(|e| panic!("no VRAM for a picture: {e}"));
-            eyes.read(p, at, self.main, *copy, ferry);
-            return hip::free(at);
+        if self.first.is_null() {
+            self.first = hip::try_host_alloc(MOST, false).unwrap_or_else(|_| Box::leak(vec![0u8; MOST].into_boxed_slice()).as_mut_ptr());
+            self.main.copy_d2h(self.first, self.m.desk, MOST);
+            self.main.sync();
         }
-        let size = n * SLOT * 2 * (LAYERS - SLIDING);
-        let locked = if n > 0 { hip::try_host_alloc(size, false).ok() } else { None };
-        let mut plain = vec![0u8; if locked.is_none() { size } else { 0 }];
-        let kept = locked.unwrap_or(plain.as_mut_ptr());
-        if n > 0 { self.whole(n, n, kept, false); self.main.sync(); }
-        eyes.read(p, self.desk.0, self.main, *copy, ferry);
-        if n > 0 { self.whole(n, n, kept, true); }
+        eyes.read(p, self.m.desk, self.main, *copy, ferry);
+        self.main.copy_h2d(self.m.desk, self.first, MOST);
         self.main.sync();
-        if let Some(b) = locked { hip::host_free(b); }
     }
     /// Drops everything after the first `same` tokens, and as much more as it must: to the newest checkpoint before them if the
     /// rings no longer reach back far enough.

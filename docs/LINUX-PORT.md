@@ -67,7 +67,7 @@ cargo build --release                      # or: PYROCLAST_CHIPS=gfx1100 cargo b
 ./run.sh serve                             # or: ./run.sh chat "..."
 ```
 
-`PYROCLAST_ROCM` may be omitted when a `rocm` folder sits beside the repository or the SDK is in `/opt/rocm`. Models are
+`PYROCLAST_ROCM` may be omitted when a `rocm` folder sits beside the repository, the SDK is in `/opt/rocm`, or `HIP_PATH` or `ROCM_PATH` names its folder. Models are
 found in `../models/` as on Windows (see the README), and the same command-line options apply.
 
 ## Checks on the Ryzen 9 5950X

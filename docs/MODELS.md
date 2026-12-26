@@ -350,9 +350,9 @@ hf download meta-models/Muse-Glimmer-1.5-30B-GGUF dflash-Muse-Glimmer-1.5-30B-IN
 | 16 GB | yes | 126,976 tokens |
 | 12 GB, with `--reserve 2` | no: `--draft off` | 25,600 tokens |
 
-16 and 12 GB were tried by limiting a 24 GB card; nobody has reported a real one yet. Without the draft model it writes much more slowly.
+16 and 12 GB were tried by limiting a 24 GB card. Two owners of real 16 GB cards got 120,832 ([RX 9070 XT](https://github.com/AlienTekOrigin/Pyroclast/issues/81)) and 125,952 tokens ([RX 6800 XT](https://github.com/AlienTekOrigin/Pyroclast/issues/70)). Without the draft model it writes much more slowly.
 Given a long list and a question about it, it sometimes repeats the list in its thoughts first, as the INT4 file does.
-Other files of that page may work, because all formats from 1 to 8 bits are supported now, but only this one was tried. [Numbers and checks](bench-results/v0.5.11/README.md).
+The larger IQ3_S [passed `check` on an RX 9060 XT](https://github.com/AlienTekOrigin/Pyroclast/issues/76), with room for 57,344 tokens. Other files of that page may work too, because all formats from 1 to 8 bits are supported. [Numbers and checks](bench-results/v0.5.11/README.md).
 
 ### Muse finetunes and other files
 
@@ -431,4 +431,4 @@ Numbers and checks: [0.5.9](bench-results/v0.5.9/README.md) · [0.5.7](bench-res
 
 Larger pictures are reduced first. NemoChonk was measured with an early version. Qwen4 took 0.1 s for 500 x 380 pixels and 1.1 s for 1500 x 900.
 For these two, the picture reader alone needs 0.06 and 0.7 s with Qwen3.8-Flash-Next, and 0.11 and 1.1 s with DeepSeek. The first picture
-after a start takes a second or two longer.
+after a start takes a second or two longer. Muse Glimmer reads a picture where some of its weights lie and puts these back afterwards, so pictures need no room beside the chat; the copy takes 1.2 GiB of RAM.

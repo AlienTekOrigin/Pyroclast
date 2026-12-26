@@ -241,7 +241,7 @@ pub fn judge(name: &str, chip: &str) -> (State, &'static str) {
     let words: Vec<&str> = n.split_whitespace().collect();
     let after = |w: &str| words.iter().position(|x| *x == w).and_then(|i| words.get(i + 1)).and_then(|x| x.parse::<u32>().ok());
     if let Some(x) = after("RX") {
-        let tested = ["RX 7900 XTX", "RX 7900 XT", "RX 7800 XT", "RX 9060 XT", "RX 6800 XT"].iter().any(|t| n.ends_with(t));
+        let tested = ["RX 7900 XTX", "RX 7900 XT", "RX 7800 XT", "RX 9070 XT", "RX 9060 XT", "RX 6800 XT"].iter().any(|t| n.ends_with(t));
         return match x { _ if tested => (Good, "Pyroclast has been run on this card."), 7000..=7999 => UNTESTED, 9000..=9999 => NEW, 6600..=6999 => OLD, _ => NO };
     }
     if let Some(w) = words.iter().find(|w| w.len() == 5 && w[1..].parse::<u32>().is_ok()) {
@@ -331,7 +331,7 @@ pub fn checks(folders: &[PathBuf], store: &Path) -> Vec<Check> {
 mod tests {
     use super::{judge, State::*};
     #[test] fn knows_the_cards() {
-        for (name, chip, want) in [("AMD Radeon RX 7900 XTX", "", Good), ("AMD Radeon RX 7600", "", Good), ("AMD Radeon RX 9070 XT", "", Look), ("AMD Radeon RX 6700 XT", "", Look), ("AMD Radeon RX 6500 XT", "", Bad),
+        for (name, chip, want) in [("AMD Radeon RX 7900 XTX", "", Good), ("AMD Radeon RX 7600", "", Good), ("AMD Radeon RX 9070 XT", "", Good), ("AMD Radeon RX 9070", "", Look), ("AMD Radeon RX 6700 XT", "", Look), ("AMD Radeon RX 6500 XT", "", Bad),
             ("AMD Radeon RX 5700 XT", "", Bad), ("AMD Radeon RX 580", "", Bad), ("AMD Radeon PRO W7900", "", Good), ("AMD Radeon PRO W6800", "", Look), ("AMD Radeon PRO W6600", "gfx1032", Look), ("AMD Radeon AI PRO R9700", "", Look),
             ("AMD Radeon(TM) Graphics", "gfx1036", Look), ("AMD Radeon 780M", "", Look), ("AMD Radeon 780M Graphics", "", Look), ("an AMD card", "gfx1100", Good), ("an AMD card", "gfx906", Bad), ("an AMD card", "", Look)] {
             assert_eq!(judge(name, chip).0, want, "{name} {chip}");

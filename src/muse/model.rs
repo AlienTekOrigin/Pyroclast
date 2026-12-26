@@ -50,13 +50,15 @@ pub struct Bf16Mat { pub w: Ptr, pub k: usize, pub rows: usize }
 pub enum Weight { Mat(Mat), Bf16(Bf16Mat) }
 pub struct Model { pub blocks: Vec<Block>, pub norm: Ptr, pub head: Mat, /// where the GPU sees the token table
     pub table: Ptr, pub table_bytes: usize, pub table_ty: u32, /// the table has the parts of mixed.rs, row by row
-    pub table_mix: bool, pub scale: f32, pub ctx: usize, pub vram: usize }
+    pub table_mix: bool, pub scale: f32, pub ctx: usize, pub vram: usize, /// eyes::MOST bytes in one piece, with the first weights: a picture is read there
+    pub desk: Ptr }
 unsafe impl Send for Model {}
 unsafe impl Sync for Model {}
 
 /// Tiles t0 .. t1 of a matrix made of `parts`, tensors one under the other, or, for `pair`, 32 rows of each in turn.
 pub struct Job { parts: Vec<(String, usize)>, pair: bool, to: Mat, t0: usize, t1: usize }
-pub struct Loader<'a> { g: &'a Gguf, pub jobs: Vec<Job>, pub vram: usize, s: Stream }
+/// `desk`: one piece of VRAM that is filled with weights first, its size and how much of it is taken.
+pub struct Loader<'a> { g: &'a Gguf, pub jobs: Vec<Job>, pub vram: usize, s: Stream, desk: (Ptr, usize, usize) }
 const STAGE: usize = 20 << 20;
 
 /// Row `r` of a matrix: (which part, its row there).
@@ -70,8 +72,13 @@ fn source(parts: &[(String, usize)], pair: bool, r: usize) -> Option<(usize, usi
 fn block_at(k: usize, r: usize, c: usize) -> usize { (r / 128) * (k / 32) * 128 + c * 128 + r % 128 }
 
 impl<'a> Loader<'a> {
-    pub fn new(g: &'a Gguf) -> Loader<'a> { Loader { g, jobs: vec![], vram: 0, s: Stream::new() } }
-    fn get(&mut self, n: usize) -> Result<Ptr, String> { self.vram += n; hip::try_malloc(n).map_err(|e| format!("not enough VRAM for the model: {e}")) }
+    pub fn new(g: &'a Gguf) -> Loader<'a> { Loader { g, jobs: vec![], vram: 0, s: Stream::new(), desk: (0, 0, 0) } }
+    fn get(&mut self, n: usize) -> Result<Ptr, String> {
+        let (at, size, taken) = self.desk;
+        if n <= size - taken { self.desk.2 = (taken + n).next_multiple_of(4096).min(size); return Ok(at + taken as Ptr); }
+        self.vram += n;
+        hip::try_malloc(n).map_err(|e| format!("not enough VRAM for the model: {e}"))
+    }
     pub fn floats(&mut self, name: &str, n: usize) -> Result<Ptr, String> {
         let v = self.g.floats(name)?;
         if v.len() != n { return Err(format!("{name}: expected {n} values, found {}", v.len())); }
@@ -202,6 +209,7 @@ impl Model {
         let number = |k: &str| match g.meta.get(&format!("muse-glimmer.{k}")) { Some(Value::Float(x)) => *x, _ => 0.0 };
         if number("rope.freq_base") != 500000.0 || number("final_logit_softcapping") != 20.0 { return Err("this model turns its positions or bends its scores in an unknown way".into()); }
         let mut l = Loader::new(g);
+        l.desk = (l.get(super::eyes::MOST)?, super::eyes::MOST, 0);
         // the files with kernels of their own; everything else is `mixed`
         let is = |i: usize, x: &str, kinds: &[u32]| g.tensor(&format!("blk.{i}.{x}.weight")).map(|t| t.ty).is_ok_and(|ty| kinds.contains(&ty));
         let same = |i: usize| [Q8_0, Q4_K].iter().any(|&ty| ["attn_q", "attn_gate", "attn_k", "attn_v"].iter().all(|x| is(i, x, &[ty]))) && is(i, "attn_output", &[Q8_0, Q4_K]) && is(i, "ffn_gate", &[Q4_K]) && is(i, "ffn_up", &[Q4_K]) && is(i, "ffn_down", &[Q4_K, Q6_K]);
@@ -262,7 +270,7 @@ impl Model {
             });
         });
         if let Some(e) = err.into_inner().unwrap() { return Err(e); }
-        Ok(Model { blocks, norm, head, table, table_bytes, table_ty: t.ty, table_mix, scale: number("logit_scale") as f32, ctx: g.int("muse-glimmer.context_length").unwrap_or(1 << 20) as usize, vram: l.vram })
+        Ok(Model { blocks, norm, head, table, table_bytes, table_ty: t.ty, table_mix, scale: number("logit_scale") as f32, ctx: g.int("muse-glimmer.context_length").unwrap_or(1 << 20) as usize, vram: l.vram, desk: l.desk.0 })
     }
 }
 

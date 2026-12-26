@@ -12,10 +12,13 @@ mod grids;
 /// 8 GB or more (gfx1030 to 1032). RDNA 2 inside processors is far too slow.
 const CHIPS: [&str; 13] = ["gfx1030", "gfx1031", "gfx1032", "gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1153", "gfx1200", "gfx1201"];
 
+/// The third is where AMD's installer for Windows puts it, with the bitcode in amdgcn/bitcode.
+const CLANG: [&str; 5] = ["lib/llvm/bin/clang++.exe", "lib/llvm/bin/clang++", "bin/clang++.exe", "llvm/bin/clang++", "bin/clang++"];
+
 fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    println!("cargo:rerun-if-env-changed=PYROCLAST_ROCM");
+    for v in ["PYROCLAST_ROCM", "HIP_PATH", "ROCM_PATH"] { println!("cargo:rerun-if-env-changed={v}"); }
     println!("cargo:rerun-if-env-changed=PYROCLAST_CHIPS");
     println!("cargo:rerun-if-env-changed=PYROCLAST_CCACHE");
     println!("cargo:rerun-if-changed=build.rs");
@@ -23,13 +26,17 @@ fn main() {
     println!("cargo:rerun-if-changed=src/qwen4/grids.rs");
     std::fs::write(out.join("grids.h"), grids::header()).unwrap();
     std::fs::write(out.join("grids16.h"), grids::header16()).unwrap();
-    // PYROCLAST_ROCM, else a ROCm folder beside the repository (rocm-10.2 on Windows, rocm on Linux), else /opt/rocm on Linux.
+    // PYROCLAST_ROCM, else a ROCm folder beside the repository (rocm-10.2 on Windows, rocm on Linux), else /opt/rocm on Linux, else what
+    // ROCm's own HIP_PATH or ROCM_PATH name, if there is a compiler. These come last: they often name an older ROCm.
     let rocm = std::env::var("PYROCLAST_ROCM").map(PathBuf::from).unwrap_or_else(|_| {
         let beside = root.join("..").join(if cfg!(windows) { "rocm-10.2" } else { "rocm" });
-        if beside.exists() || cfg!(windows) || !PathBuf::from("/opt/rocm").exists() { beside } else { PathBuf::from("/opt/rocm") }
+        if beside.exists() { return beside; }
+        if cfg!(not(windows)) && PathBuf::from("/opt/rocm").exists() { return PathBuf::from("/opt/rocm"); }
+        let own = ["HIP_PATH", "ROCM_PATH"].iter().filter_map(|v| Some((v, PathBuf::from(std::env::var_os(v)?)))).find(|(_, p)| CLANG.iter().any(|c| p.join(c).exists()));
+        own.map_or(beside, |(v, p)| { println!("cargo:warning=building with the ROCm that {v} names: {} (tested with 10.2)", p.display()); p })
     });
     // Windows' ROCm puts clang++ in lib\llvm\bin\clang++.exe; the Linux SDKs use llvm/bin/clang++ (or lib/llvm/bin/clang++).
-    let clang = ["lib/llvm/bin/clang++.exe", "lib/llvm/bin/clang++", "llvm/bin/clang++", "bin/clang++"].iter()
+    let clang = CLANG.iter()
         .map(|p| rocm.join(p)).find(|p| p.exists())
         .unwrap_or_else(|| panic!("clang++ not found under {} (set PYROCLAST_ROCM to the ROCm folder)", rocm.display()));
     // Device bitcode: Windows' lib\llvm\amdgcn\bitcode or the Linux SDK's llvm/lib/amdgcn/bitcode.

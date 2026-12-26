@@ -194,22 +194,20 @@ class Dashboard:
         group = self.snapshot.get("group", 32)
         count = math.ceil(self.s.experts / group) or 448
         hovered = None
-        # NemoChonk's 448 cells fill the panel in rows of 32; Flash-Next's 768 need smaller ones.
-        columns, z = (32, 1) if count <= 448 else (40, .8)
         for i in range(count):
-            row, col = divmod(i, columns)
-            x, y = 871 + (col + .5 * (row % 2)) * 13.45 * z, 214 + row * 11.65 * z
+            row, col = divmod(i, 32)
+            x, y = 871 + (col + .5 * (row % 2)) * 13.45, 214 + row * 11.65
             h = self.heat[i] if i < len(self.heat) else 0
             if h > .025:
                 color = "%02x%02x%02x" % (int(41 + 214 * h**.6), int(46 + 112*h), int(49 + 42*h))
                 if h > .84:
-                    self.hexagon(x, y, 8.3 * z, "8b4e2e")
+                    self.hexagon(x, y, 8.3, "8b4e2e")
                 self.heat[i] *= .86
             else:
                 color = "292e31"
-            if math.hypot(x-self.pointer[0], y-self.pointer[1]) < 6.6 * z:
+            if math.hypot(x-self.pointer[0], y-self.pointer[1]) < 6.6:
                 hovered, color = i, INK
-            self.hexagon(x, y, 7.05 * z, color)
+            self.hexagon(x, y, 7.05, color)
         message = f"{group} experts per cell  ·  brighter = more routes"
         if hovered is not None:
             first = hovered * group
@@ -370,7 +368,7 @@ class Dashboard:
         self.hexagon(39,28,5,ORANGE)
         f(66,36,"Pyroclast",22,bold=True,mono=False)
         self.rect(207,18,1,20,LINE)
-        model = "NemoChonk Nano 95B · MXFP4" if "nemochonk" in self.s.model.lower() else "Qwen3.8-Flash-Next · Q4_K_M" if "flash-next" in self.s.model.lower() else self.s.model
+        model = "NemoChonk Nano 95B · MXFP4" if "nemochonk" in self.s.model.lower() else self.s.model
         f(231,34,model or "Loading model",15,mono=False)
         status = {"idle":"Ready","loading":"Loading","reading":"Prefill","writing":"Decoding","stopped":"Offline"}[state]
         f(508,34,"●  "+status,14,PEACH,mono=False)

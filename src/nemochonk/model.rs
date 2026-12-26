@@ -590,8 +590,8 @@ impl Model {
     /// See `Lists`: the kernels need no expert's number.
     pub fn mark(&self) -> u32 { 0 }
     pub fn cost(&self) -> (f64, f64) { super::experts::COST }
-    /// How often each expert is used, if that is known before the first word.
-    pub fn usual() -> Option<Vec<f32>> { Some(USAGE.iter().map(|&x| (x as f32 / 255.0).powi(2)).collect()) }
+    /// How often each expert is used, if that is known before the first word. PYROCLAST_USAGE=0 starts without knowing.
+    pub fn usual() -> Option<Vec<f32>> { (std::env::var("PYROCLAST_USAGE").as_deref() != Ok("0")).then(|| USAGE.iter().map(|&x| (x as f32 / 255.0).powi(2)).collect()) }
     pub fn timed(&self) -> Option<(f64, f64)> { Some(super::experts::TIMED) }
     /// An expert for the maths of experts.rs: its address and, in the lower bits, its kind if that is not MXFP4 throughout.
     pub fn weights(&self, id: usize) -> *const u8 { let (e, k) = (self.expert(id), self.kind(id / EXPERTS)); debug_assert!(e as usize % 4096 == 0); e.wrapping_add(if mix::types(k) == [gguf::MXFP4; 2] { 0 } else { k }) }

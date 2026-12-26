@@ -7,7 +7,7 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PORT="${PYROCLAST_PORT:-7878}"
 STATE_DIR="${PYROCLAST_CONTROL_STATE_DIR:-/tmp/opencode}"
 PID_FILE="$STATE_DIR/pyroclast-$PORT.pid"
-LOG="${PYROCLAST_LOG:-$ROOT/qwen-tp.log}"
+LOG="${PYROCLAST_LOG:-$ROOT/nemo-tp.log}"
 ACTION="${1:-status}"
 
 mkdir -p "$STATE_DIR"
@@ -48,7 +48,7 @@ find_pgid() {
         read -r pid < "$PID_FILE" || true
         if [[ "$pid" =~ ^[0-9]+$ ]] && [[ -d "/proc/$pid" ]]; then
             cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
-            if [[ "$cmd" == *"qwen-tp.sh"* ]]; then
+            if [[ "$cmd" == *"nemo-tp.sh"* ]]; then
                 pgid=$(ps -o pgid= -p "$pid" 2>/dev/null | awk '{print $1}')
                 [[ "$pgid" =~ ^[0-9]+$ ]] || return 1
                 printf '%s\n' "$pgid"
@@ -96,7 +96,7 @@ start_server() {
     rm -f "$PID_FILE"
     # A new session keeps the launcher and all its children in a group that the
     # control script can stop without signalling the calling terminal.
-    nohup setsid "$ROOT/qwen-tp.sh" >>"$LOG" 2>&1 </dev/null 9>&- &
+    nohup setsid "$ROOT/nemo-tp.sh" >>"$LOG" 2>&1 </dev/null 9>&- &
     pid=$!
     printf '%s\n' "$pid" > "$PID_FILE"
     echo "Started Pyroclast launcher PID $pid on port $PORT."

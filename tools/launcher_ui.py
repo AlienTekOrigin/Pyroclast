@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Terminal skins for the NemoChonk launcher.
 
-The original qwen-tp.sh remains the source of truth for engine settings.  This
+The original nemo-tp.sh remains the source of truth for engine settings.  This
 wrapper only changes what a person sees in a terminal; redirected output and
 log files stay plain.
 
 Examples:
     python3 tools/launcher_ui.py --style ember --preview
-    python3 tools/launcher_ui.py --style panel -- ./qwen-tp.sh
+    python3 tools/launcher_ui.py --style panel -- ./nemo-tp.sh
 """
 import argparse
 import os
@@ -79,7 +79,7 @@ def banner():
 
 def launch_details():
     port = os.environ.get("PYROCLAST_PORT", "7878")
-    log = os.environ.get("PYROCLAST_LOG", "qwen-tp.log")
+    log = os.environ.get("PYROCLAST_LOG", "nemo-tp.log")
     distributed = os.environ.get("PYROCLAST_TP", "1") != "0" and os.environ.get("PYROCLAST_FALLBACK", "0") != "1"
     return [
         c(DIM, "Mode  ") + c(TEXT, "distributed TP" if distributed else "single-GPU fallback"),

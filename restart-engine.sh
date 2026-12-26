@@ -24,7 +24,7 @@ start_monitor() {
         return 0
     fi
     local log start pid
-    log="${PYROCLAST_LOG:-$ROOT/qwen-tp.log}"
+    log="${PYROCLAST_LOG:-$ROOT/nemo-tp.log}"
     start=$(stat -c %s "$log" 2>/dev/null || echo 0)
     nohup setsid env PYROCLAST_PORT="${PYROCLAST_PORT:-7878}" \
         PYROCLAST_LOG="$log" PYROCLAST_LOG_START="$start" \

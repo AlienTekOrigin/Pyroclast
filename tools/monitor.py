@@ -3,7 +3,7 @@
 Opened by pyroclast.ps1 (Windows) or pyroclast.sh (Linux) when Pyroclast starts (PYROCLAST_MONITOR=0 switches that off). It only reads: the server's /health, /stats
 and /metrics (port 8083), the logs, and the sensors of the system and the graphics driver. Closing it (or Q) does not stop Pyroclast; when Pyroclast stops, it closes by itself.
 Only the settings page (S) changes something: it writes settings.json, which those scripts read, and restarts the model when told to.
-The low RAM switch (L, or a click in the dashboard) does the same for the two-GPU server of qwen-tp.sh, with the file .low-ram-mode.
+The low RAM switch (L, or a click in the dashboard) does the same for the two-GPU server of nemo-tp.sh, with the file .low-ram-mode.
 Needs Python with psutil.
 """
 import ctypes as C, glob, json, math, os, random, re, shutil, signal, subprocess, sys, textwrap, threading, time, urllib.error, urllib.request
@@ -443,7 +443,7 @@ class Screen:
         if st != "writing": s.shown.pop("w", None)
         extra = {"writing": f"{S.total - S.first:,} tokens in {span(now - S.began)}", "reading": progress, "loading": f"{S.stage}, {span(now - S.seen)}",
                  "idle": f"running for {span(now - S.seen)}, {S.requests:,} answer{'s' * (S.requests != 1)}"}.get(st, "") + (f", {S.active - 1} more waiting" if S.active > 1 else "")
-        low = S.model.lower(); name = "NemoChonk Nano 95B" if "nemochonk" in low else "Qwen4 35B-A3B Unbound" if "qwen4-35b-a3b-unbound" in low else "Qwen4 35B-A3B" if "qwen4-35b" in low else "Muse Glimmer 1.5 30B" if "muse" in low else "Qwen3.8-Flash-Next" if "flash-next" in low else "DeepSeek V4.1 Flash" if "deepseek" in low else S.model
+        low = S.model.lower(); name = "NemoChonk Nano 95B" if "nemochonk" in low else "Qwen4 35B-A3B Unbound" if "qwen4-35b-a3b-unbound" in low else "Qwen4 35B-A3B" if "qwen4-35b" in low else "Muse Glimmer 1.5 30B" if "muse" in low else S.model
         quant = "8-bit" if "q8" in low else "4-bit" if "q4" in low or "fp4" in low else ""
         about = " · ".join(x for x in (quant, f"{S.ctx // 1024}K tokens of chat" if S.ctx else "", "reads pictures" if S.pictures else "") if x)
         lastr = c(TEXT, f"{S.read[0]:,} tokens at ") + c(NAME, f"{S.read[0] / max(.001, S.read[2]):,.0f} tok/s", True) if S.read else c(TEXT, "nothing yet")
@@ -495,12 +495,12 @@ class Screen:
 # ---------------------------------------------------------------- the settings
 SCRIPT, SAVED, EXE = (os.path.normpath(os.path.join(HERE if WIN else os.path.realpath(HERE), "..", *p)) for p in
                       (("pyroclast.ps1" if WIN else "pyroclast.sh",), ("settings.json",), ("target", "release", "pyroclast.exe" if WIN else "pyroclast")))
-NAMES = {"nemochonk": "NemoChonk Nano 95B", "qwen4": "Qwen4 35B-A3B, 8-bit", "qwen4-4bit": "Qwen4 35B-A3B, 4-bit", "qwen4-3bit": "Qwen4 35B-A3B, 3-bit", "qwen4-unbound": "Qwen4 35B-A3B Unbound", "muse": "Muse Glimmer 1.5 30B", "muse-int4": "Muse Glimmer 1.5 30B, INT4", "flash-next": "Qwen3.8-Flash-Next", "deepseek": "DeepSeek V4.1 Flash"}
+NAMES = {"nemochonk": "NemoChonk Nano 95B", "qwen4": "Qwen4 35B-A3B, 8-bit", "qwen4-4bit": "Qwen4 35B-A3B, 4-bit", "qwen4-3bit": "Qwen4 35B-A3B, 3-bit", "qwen4-unbound": "Qwen4 35B-A3B Unbound", "muse": "Muse Glimmer 1.5 30B", "muse-int4": "Muse Glimmer 1.5 30B, INT4"}
 def gib(*n): return [(str(x), f"{x} GiB") for x in n]
 def plain(*n): return [(str(x), str(x)) for x in n]
 # option, name, models it is for (n, q, m), values (the first one is Pyroclast's own choice and is not passed on), what it does
 OPTIONS = [
-    ("ctx", "Longest chat", "nqm", [(None, "automatic")] + [(str(k * 1024), f"{k}K tokens") for k in (16, 32, 64, 96, 128, 192, 256, 384, 512, 768, 1024)],
+    ("ctx", "Longest chat", "nqm", [(None, "automatic")] + [(str(k * 1024), f"{k}K tokens") for k in (16, 32, 64, 96, 128, 192, 256, 384, 512)],
      "How long one chat can get. Shorter leaves more room on the card for experts. Your chat program has a limit of its own: it must not be higher than this one."),
     ("kv-spill", "Old chat parts in RAM", "nq", [(None, "off")] + gib(1, 2, 4, 6, 8, 12, 16),
      "Moves the older part of a long chat from the card to RAM, with the same answers. Worth it for very long chats on small cards: they get longer and are written faster. Short chats gain nothing, and with 24 GB writing gets a little slower."),
@@ -639,10 +639,10 @@ class Settings:
 
 
 class LowRam:
-    """Low RAM mode of the two-GPU server: the busiest experts have no copy in RAM. The file .low-ram-mode holds how many, and qwen-tp.sh reads it at every start; without it the mode is off.
+    """Low RAM mode of the two-GPU server: the busiest experts have no copy in RAM. The file .low-ram-mode holds how many, and nemo-tp.sh reads it at every start; without it the mode is off.
     A change restarts the server; if it does not come back, once more with the mode it had."""
     ROOT = os.path.normpath(os.path.join(os.path.realpath(HERE), "..")); FLAG = os.path.join(ROOT, ".low-ram-mode")
-    AMOUNTS = (250, 500, 1000); EACH = 2406400 / 2**30  # GiB of RAM for one expert
+    AMOUNTS = (500, 1000, 2000, 3000); EACH = 9.7 / 3000  # GiB of RAM for one expert
     SKIP = ("PYROCLAST_LEAN", "PYROCLAST_MONITOR", "PYROCLAST_LOG_START")
 
     def __init__(s): s.asked = None; s.working = False; s.target = 0; s.began = s.until = 0; s.said = (DIM, ""); s.known = (None, {}, [], "")
@@ -661,7 +661,7 @@ class LowRam:
     def running(s): return 2 * s.number(s.engine()[0].get("PYROCLAST_LEAN", ""))  # it counts for each of the two GPUs
     def saved(s):
         try:
-            with open(s.FLAG, encoding="utf8") as f: return s.number(f.read()[:20]) or 1000
+            with open(s.FLAG, encoding="utf8") as f: return s.number(f.read()[:20]) or 3000
         except OSError: return 0
     def on(s): return s.target if s.working else s.running() if S.pid else s.saved()  # how many experts, 0 = off
     def name(s, n): return f"on ({n:,} experts)" if n else "off"
@@ -679,7 +679,7 @@ class LowRam:
         """Opens the question: which amount, or with `off` whether to turn the mode off."""
         if s.working: return
         if s.usable(): s.asked = 0 if off and s.on() else s.on() if s.on() in s.AMOUNTS else s.AMOUNTS[-1]
-        else: s.say(WARN, "Low RAM mode can be changed when the two-GPU server of qwen-tp.sh has finished loading.")
+        else: s.say(WARN, "Low RAM mode can be changed when the two-GPU server of nemo-tp.sh has finished loading.")
 
     def pick(s, n): s.asked = n
     def move(s, by):
@@ -716,7 +716,7 @@ class LowRam:
             s.write(want); why = s.restart(want, env)
             if why is None: return s.say(GOOD, f"Low RAM mode is {s.name(want)}.")
             s.target = old; s.write(old); again = s.restart(old, env)
-            s.say(BAD, f"The server did not start with low RAM mode {s.name(want)}: {why}. " + (f"It runs again with the mode {s.name(old)}." if again is None else "It does not start with the mode before either. See qwen-tp.log."), 60)
+            s.say(BAD, f"The server did not start with low RAM mode {s.name(want)}: {why}. " + (f"It runs again with the mode {s.name(old)}." if again is None else "It does not start with the mode before either. See nemo-tp.log."), 60)
         except OSError as e: s.say(BAD, f"Low RAM mode was not changed: {e}", 60)
         finally: s.working = False; S.gone = None if S.proc else time.time()
 

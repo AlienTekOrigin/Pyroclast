@@ -20,6 +20,56 @@ BG, LINE, INK, SUB, DIM = "090b0d", "22272a", "edf0f1", "adb5ba", "879197"
 ORANGE, PEACH = "ff8648", "ffb284"
 
 
+LOW_SWITCH = (712, 14, 216, 30)
+LOW_CHANGE = (936, 16, 72, 26)
+
+
+def switch_tip(view, x, y):
+    """What the hover card says: (title, explanation, [(option, effect, current)], footer), or None."""
+    low = view.m.LOW
+    if low.asked is not None:
+        return None
+    x, y = ((v-o)/view.scale for v, o in zip((x,y), view.offset))
+    def inside(box):
+        left, top, width, height = box
+        return left <= x <= left+width and top <= y <= top+height
+    if inside(LOW_SWITCH) or (inside(LOW_CHANGE) and low.on()):
+        on = low.on()
+        rows = [("Off", "every expert keeps a copy in RAM", not on)]
+        rows += [(low.label(n), f"frees about {n * low.EACH:.1f} GiB of RAM", n == on) for n in low.AMOUNTS]
+        return ("Low RAM mode",
+                "Frees system RAM by keeping the busiest experts in graphics memory only, without a second copy in RAM. "
+                "Changing it restarts the engine and clears the context.", rows,
+                "Throughput: the fewer experts fit in VRAM, the lower the tok/s, because the rest are served from slower "
+                "system RAM. This mode does not lower that number, but the experts it pins cannot be swapped out, "
+                "so higher amounts leave less room for others.")
+    return None
+
+
+def tip_card(title, why, rows, footer):
+    def label(text, color, bold=False, wrap=True):
+        out = Gtk.Label(xalign=0)
+        text = GLib.markup_escape_text(text)
+        out.set_markup(f'<span foreground="#{color}">' + (f"<b>{text}</b>" if bold else text) + "</span>")
+        if wrap:
+            out.set_line_wrap(True)
+            out.set_width_chars(58)
+            out.set_max_width_chars(58)
+        return out
+    card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9, margin=8)
+    card.add(label(title, INK, True))
+    card.add(label(why, SUB))
+    grid = Gtk.Grid(column_spacing=22, row_spacing=4)
+    for i, (name, effect, current) in enumerate(rows):
+        grid.attach(label(("● " if current else "○ ") + name, PEACH if current else INK, current, False), 0, i, 1, 1)
+        grid.attach(label(effect + ("  (now)" if current else ""), PEACH if current else SUB, wrap=False), 1, i, 1, 1)
+    card.add(grid)
+    card.add(Gtk.Separator())
+    card.add(label(footer, PEACH))
+    card.show_all()
+    return card
+
+
 def available():
     return sys.byteorder == "little" and Gtk.init_check()[0]
 
@@ -46,6 +96,14 @@ def hardware(m):
         busy = card.number(path, "mem_busy_percent")
         if busy is not None and 0 <= busy <= 100:
             sensors["memory_busy"] = busy
+        for hw in glob.glob(path + "/hwmon/hwmon*"):
+            clock = card.number(hw, "freq2_input")
+            if clock and card.text(hw + "/freq2_label") == "mclk":
+                sensors["mclk"] = clock // 1000000
+        speed = card.text(path + "/current_link_speed").split()
+        width = card.number(path, "current_link_width")
+        if speed and width:
+            sensors["link"] = f"{speed[0]} GT/s x{width}"
         cards.append((os.path.basename(os.path.realpath(path)), used / m.GIB, size / m.GIB, sensors))
     return cards
 
@@ -60,6 +118,7 @@ class Dashboard:
         self.scale, self.offset = 1, (0, 0)
         self.snapshot, self.cards, self.logs = {}, [], []
         self.pid = None
+        self.active_samples = {}
         self.reset()
 
     def reset(self):
@@ -81,7 +140,14 @@ class Dashboard:
                     self.snapshot = json.loads(self.m.get("/monitor", timeout=1))
                 if time.monotonic() >= slow:
                     slow = time.monotonic() + (.5 if self.tab == 2 else 1)
-                    self.cards = hardware(self.m)
+                    cards = hardware(self.m)
+                    for pci, _, _, sensors in cards:
+                        samples = self.active_samples.setdefault(pci, deque(maxlen=30))
+                        if self.s.active and "load" in sensors and "memory_busy" in sensors:
+                            samples.append((sensors["load"], sensors["memory_busy"]))
+                        if samples:
+                            sensors["means"] = " / ".join(f"{sum(v)/len(v):.0f}%" for v in zip(*samples))
+                    self.cards = cards
                     path = self.m.SERVER_LOG or os.path.join(self.m.LOGS, "server.log")
                     with open(path, "rb") as log:
                         log.seek(max(0, os.fstat(log.fileno()).st_size - 8192))
@@ -296,7 +362,7 @@ class Dashboard:
         low = self.m.LOW
         on, usable = low.on(), low.usable()
         # The switch turns the mode on or off. While it is on, the button beside it opens the list of amounts.
-        switch, change = (712, 14, 216, 30), (936, 16, 72, 26)
+        switch, change = LOW_SWITCH, LOW_CHANGE
         self.buttons = [(switch, lambda: low.ask(off=True))]
         lit = usable and self.over(switch)
         self.text(872, 34, f"Low RAM mode · {on:,}" if on else "Low RAM mode", 14, INK if lit else SUB if usable else DIM, True, mono=False)
@@ -423,8 +489,10 @@ class Dashboard:
                 self.rows(x,675,270,[
                     ("Junction",f"{sensors.get('hot','—')} °C"),
                     ("Power",f"{sensors.get('power','—')} W"),
-                    ("Clock",f"{sensors.get('clock','—')} MHz")])
-            f(36,777,"Memory controller activity is the percentage of time busy, not a measurement of GB/s.",13,DIM)
+                    ("Core / VRAM",f"{sensors.get('clock','—')} / {sensors.get('mclk','—')} MHz"),
+                    ("PCIe link",sensors.get("link","—")),
+                    ("Active GPU / memory",sensors.get("means","—"))])
+            f(36,792,"Active averages: last 30 samples during requests. Memory % measures controller activity, not GB/s.",13,DIM)
             if self.s.ram:
                 self.rows(1030,580,260,[("CPU",f"{self.s.cpu:.1f} %"),("RAM",f"{self.s.ram.percent:.1f} %")])
         else:
@@ -468,6 +536,20 @@ def run(m):
             win.close()
         return False
     win.connect("key-press-event",key)
+    shown = [None, None]  # GTK asks on every move: the same content must stay the same widget
+    def tooltip(_, x, y, keyboard, tip):
+        content = None if keyboard else switch_tip(view, x, y)
+        if not content:
+            return False
+        if content != shown[0]:
+            shown[:] = content, tip_card(*content)
+        tip.set_custom(shown[1])
+        return True
+    css = Gtk.CssProvider()  # the card's light text needs a dark ground under any desktop theme
+    css.load_from_data(b"tooltip, tooltip.background { background-color: #14181b; border: 1px solid #56636a; }")
+    Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    layout.set_has_tooltip(True)
+    layout.connect("query-tooltip", tooltip)
     def pointer(_,event):
         x,y = view.pointer = tuple((v-o)/view.scale for v,o in zip((event.x,event.y),view.offset))
         if event.type != Gdk.EventType.BUTTON_PRESS:

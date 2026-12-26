@@ -93,13 +93,9 @@ unsafe impl Sync for Store {}
 impl Store {
     /// Before the experts are loaded.
     pub fn none() -> Store { Store { on_ssd: false, pieces: [0; 2], pins: vec![], base: std::ptr::null_mut(), sizes: Sizes::one(1), class: vec![], places: 0, locked: 0, place: vec![], free: Mutex::new(vec![vec![]]), left: vec![], direct: vec![], sums: vec![], apart: vec![] } }
-    /// `direct`: for each expert the VRAM slot it is loaded into and lives in alone, or 0. `parts`: jobs that load one expert.
-    /// The first places are page-locked, `group` at a time, as far as Windows allows it.
+    /// `class`: that of each expert, or nothing if all are alike. `direct`: for each expert the VRAM slot it is loaded into and lives in alone, or 0.
+    /// `parts`: jobs that load one expert. The first places are page-locked, `group` at a time, as far as Windows allows it.
     /// `on_ssd`: not every expert will be loaded.
-    pub fn new(slot: usize, places: usize, group: usize, parts: u8, direct: Vec<Ptr>, on_ssd: bool) -> Result<Store, String> {
-        Store::sized(Sizes::one(slot), vec![], places, group, parts, direct, on_ssd)
-    }
-    /// The same for experts of several classes; `class`: that of each expert.
     pub fn sized(sizes: Sizes, class: Vec<u8>, places: usize, group: usize, parts: u8, direct: Vec<Ptr>, on_ssd: bool) -> Result<Store, String> {
         let all = direct.len();
         let full = places >= all;

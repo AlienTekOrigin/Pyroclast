@@ -57,6 +57,7 @@ pub struct Shared {
     last_prompt: AtomicU64,
     last_gen: AtomicU64,
     last: Mutex<String>,
+    read: Mutex<(u64, f64)>, // tokens read and the milliseconds that took, counted after every portion of a prompt
     connections: AtomicUsize,
     serial: AtomicU64,
     memory: Mutex<prompt::Memory>,
@@ -75,6 +76,7 @@ impl Shared {
         let n = self.slots.load(SeqCst);
         (0..if n > 1 { n } else { 0 }).map(|i| { let l = &self.lanes[i]; format!("{{\"slot\":{i},\"state\":\"{}\",\"prompt\":{},\"read\":{},\"written\":{}}}", DOING[l.doing.load(SeqCst)], l.prompt.load(SeqCst), l.read.load(SeqCst), l.written.load(SeqCst)) }).collect::<Vec<_>>().join(",")
     }
+    fn did_read(&self, tokens: usize, ms: f64) { let mut r = self.read.lock().unwrap(); (r.0, r.1) = (r.0 + tokens as u64, r.1 + ms); }
     /// Requests that wait for a slot.
     fn queued(&self) -> usize {
         let run = if self.slots.load(SeqCst) > 1 { self.reading.load(SeqCst) + self.decoding.load(SeqCst) } else { 1 };
@@ -108,7 +110,7 @@ pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job> }
 impl Server {
     /// Takes the ports. Requests that come in while the model is loading wait for it.
     pub fn open(ports: &[u16], family: Family, name: String, hosts: Vec<String>, https_host: Option<String>, bind: &str) -> Result<Server, String> {
-        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind(family)), name, album: Album::default(), words: OnceLock::new(), hosts, https_host });
+        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind(family)), name, album: Album::default(), words: OnceLock::new(), hosts, https_host });
         let (tx, jobs) = channel();
         // By default this PC only: nothing is reachable from the network. --bind lifts that, and there is no password.
         let ip: std::net::IpAddr = bind.parse().map_err(|e| format!("bind {bind}: {e}"))?;
@@ -151,6 +153,7 @@ impl Server {
             e.sources(texts);
             let read_ms = t.elapsed().as_secs_f64() * 1000.0;
             if job.cancel.load(SeqCst) { println!("{} request cancelled while reading ({} tokens)", clock(), job.ids.len()); continue; }
+            self.shared.did_read(job.ids.len().saturating_sub(cached), read_ms);
             let before = e.stats();
             let (first, max, sp) = (*job.ids.last().unwrap(), job.max, job.sp);
             let mut rules = job.rules.take();
@@ -224,9 +227,13 @@ impl Server {
             // a portion of the newest prompt
             if let Some(p) = reading.last_mut().filter(|p| go.contains(&p.slot)) {
                 e.select(p.slot);
+                let (t, had) = (Instant::now(), e.tokens().len());
                 let (cached, _, done) = e.read(&p.job.ids, if talks.is_empty() { ALONE } else { PORTION });
+                let from = if p.cached.is_none() { cached } else { had };
                 p.cached.get_or_insert(cached);
-                sh.lanes[p.slot].read.store(e.tokens().len().min(p.job.ids.len()), SeqCst);
+                let now = e.tokens().len().min(p.job.ids.len());
+                sh.lanes[p.slot].read.store(now, SeqCst);
+                sh.did_read(if done { p.job.ids.len() } else { now }.saturating_sub(from), t.elapsed().as_secs_f64() * 1000.0);
                 if done && !p.job.cancel.load(SeqCst) {
                     let p = reading.pop().unwrap();
                     e.begin(*p.job.ids.last().unwrap(), p.job.max, &p.job.sp);
@@ -449,7 +456,8 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
                 reply(&mut s, Some(&rq), code, &b)?
             }
             ("GET", "/stats") => {
-                let b = format!("{{\"active\":{},\"decoding\":{},\"slots\":{},\"queued\":{},\"agents\":[{}],\"tokens_total\":{},\"last\":{},\"now\":{:.3}}}", sh.active.load(SeqCst), sh.decoding.load(SeqCst), sh.slots.load(SeqCst), sh.queued(), sh.agents(), sh.tokens.load(SeqCst), sh.last.lock().unwrap(), now());
+                let r = *sh.read.lock().unwrap();
+                let b = format!("{{\"active\":{},\"decoding\":{},\"slots\":{},\"queued\":{},\"agents\":[{}],\"tokens_total\":{},\"read\":[{},{:.1}],\"last\":{},\"now\":{:.3}}}", sh.active.load(SeqCst), sh.decoding.load(SeqCst), sh.slots.load(SeqCst), sh.queued(), sh.agents(), sh.tokens.load(SeqCst), r.0, r.1, sh.last.lock().unwrap(), now());
                 reply(&mut s, Some(&rq), 200, &b)?
             }
             ("GET", "/status") => {

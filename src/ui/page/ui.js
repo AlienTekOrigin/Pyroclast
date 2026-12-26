@@ -106,50 +106,62 @@ function meters(at, list) {
   keep(at, list.filter(x => x && x[1] != null && !isNaN(x[1])), x => el("div", "", el("dt", "", x[0]), el("dd", "", bar()), el("dd")), (e, x) => { fillBar(e.children[1].firstChild, x[1], x[3]); put(e.children[2], x[2]); });
 }
 
-/// The last minute as a curve that moves on by itself. A low dark mark: a prompt was being read. It runs a little late, so that the
-/// next number is always there before it is needed.
-let pointed = null, offset = null, most = 50, scale = 50; // where the mouse is, from 0 to 1; the program's clock minus ours; the top of the picture and where it is going
-function drawPast(now) {
-  const c = $("past"), W = c.clientWidth, H = c.clientHeight, k = devicePixelRatio || 1;
+/// The last minute as two curves that move on by themselves, reading and writing, each with a scale of its own. They run a little late, so
+/// that the next number is always there before it is needed. How fast a prompt was read is only known when that is done: until then a low
+/// mark says that it is being read, then the curve grows out of it.
+const PASTS = [
+  { id: "read-past", at: 2, step: 500, line: "#4fa3e0", fill: ["rgb(79 163 224 / .5)", "rgb(63 143 208 / .1)"], mark: "#2f6590", what: "reading" },
+  { id: "write-past", at: 3, step: 50, line: "#ffa04d", fill: ["rgb(255 160 77 / .55)", "rgb(217 88 28 / .12)"], what: "writing" }];
+let pointed = null, offset = null; // where the mouse is, from 0 to 1, in both; the program's clock minus ours
+function drawPast(o, now) {
+  const c = $(o.id), W = c.clientWidth, H = c.clientHeight, k = devicePixelRatio || 1;
   if (!W || !state || offset == null) return;
   if (c.width !== Math.round(W * k) || c.height !== Math.round(H * k)) { c.width = Math.round(W * k); c.height = Math.round(H * k); }
-  const g = c.getContext("2d"), right = W - 42, top = 8, low = H - 5, end = now + offset - 1.6;
-  const x = t => right - (end - t) / 60 * right, y = v => low - (low - top) * v / most;
-  // null: writing, but not long enough to know how fast; those are always the newest
-  const past = state.past.filter(p => p[2] != null), peak = Math.max(0, ...past.map(p => p[2]));
-  if (peak > scale || peak < scale - 65) scale = Math.max(50, Math.ceil(peak / 50) * 50); // some slack, or it would go up and down
-  most += (scale - most) * (still.matches ? 1 : .08);
+  const g = c.getContext("2d"), right = W - 50, top = 8, low = H - 5, end = now + offset - 1.6, past = state.past;
+  // numbers that came later grow to their height, all others are there at once
+  const seen = o.seen || new Map(); o.seen = new Map();
+  for (const p of past) { const to = p[o.at] || 0, had = seen.get(p[0]); o.seen.set(p[0], had == null || still.matches ? to : had + (to - had) * .13); }
+  const v = p => o.seen.get(p[0]), peak = Math.max(0, ...past.map(p => p[o.at] || 0));
+  if (!o.scale || peak > o.scale || peak < o.scale - 1.3 * o.step) o.scale = Math.max(o.step, Math.ceil(peak / o.step) * o.step); // some slack, or it would go up and down
+  o.most = o.most ? o.most + (o.scale - o.most) * (still.matches ? 1 : .08) : o.scale;
+  const x = t => right - (end - t) / 60 * right, y = n => low - (low - top) * n / o.most;
   g.setTransform(k, 0, 0, k, 0, 0); g.clearRect(0, 0, W, H);
   g.font = "12px " + MONO; g.fillStyle = "#a89488"; g.strokeStyle = "#4a382e"; g.lineWidth = 1;
-  for (const v of [scale, scale / 2, 0]) { const h = Math.round(y(v)) + .5; if (h < 0) continue; g.beginPath(); g.moveTo(0, h); g.lineTo(right, h); g.stroke(); g.fillText(v, right + 8, h + 4); }
+  for (const n of [o.scale, o.scale / 2, 0]) { const h = Math.round(y(n)) + .5; if (h < 0) continue; g.beginPath(); g.moveTo(0, h); g.lineTo(right, h); g.stroke(); g.fillText(num(n), right + 8, h + 4); }
   g.save(); g.beginPath(); g.rect(0, 0, right, H); g.clip();
-  g.fillStyle = "#8a3b16";
-  past.forEach((p, i) => { if (p[1] === "reading") { const a = x(p[0]), b = x(past[i + 1] ? past[i + 1][0] : p[0] + .4); g.fillRect(a, low - 7, b - a + .5, 7); } });
-  // one curve through the middle of every two numbers
-  const dots = past.map(p => [x(p[0]), y(p[2])]);
+  if (o.mark) { g.fillStyle = o.mark; past.forEach((p, i) => { if (p[1]) { const a = x(p[0]), b = x(past[i + 1] ? past[i + 1][0] : p[0] + .4); g.fillRect(a, low - 5, b - a + .5, 5); } }); }
+  // a smooth curve through every number that never goes above or below them
+  const dots = past.map(p => [x(p[0]), y(v(p))]);
   if (dots.length > 1) {
     const line = new Path2D();
+    const steep = i => (dots[i + 1][1] - dots[i][1]) / Math.max(.01, dots[i + 1][0] - dots[i][0]);
+    const lean = dots.map((d, i) => { if (!i || i === dots.length - 1) return 0; const a = steep(i - 1), b = steep(i); return a * b <= 0 ? 0 : 2 * a * b / (a + b); });
     line.moveTo(...dots[0]);
-    for (let i = 1; i < dots.length; i++) line.quadraticCurveTo(...dots[i - 1], (dots[i - 1][0] + dots[i][0]) / 2, (dots[i - 1][1] + dots[i][1]) / 2);
+    for (let i = 1; i < dots.length; i++) {
+      const [ax, ay] = dots[i - 1], [bx, by] = dots[i], w = (bx - ax) / 3;
+      line.bezierCurveTo(ax + w, ay + lean[i - 1] * w, bx - w, by - lean[i] * w, bx, by);
+    }
     const area = new Path2D(line), last = dots[dots.length - 1];
-    area.lineTo((dots[dots.length - 2][0] + last[0]) / 2, low); area.lineTo(dots[0][0], low);
+    area.lineTo(last[0], low); area.lineTo(dots[0][0], low);
     const fill = g.createLinearGradient(0, top, 0, low);
-    fill.addColorStop(0, "rgb(255 160 77 / .55)"); fill.addColorStop(1, "rgb(217 88 28 / .12)");
+    fill.addColorStop(0, o.fill[0]); fill.addColorStop(1, o.fill[1]);
     g.fillStyle = fill; g.fill(area);
-    // the line only where something is written
+    // the line only where there is something
     g.beginPath(); g.rect(0, 0, right, low - 1); g.clip();
-    g.strokeStyle = "#ffa04d"; g.lineWidth = 2; g.stroke(line);
+    g.strokeStyle = o.line; g.lineWidth = 2; g.stroke(line);
   }
   g.restore();
-  const note = $("past-note");
-  if (pointed == null || !past.length) { if (!note.firstElementChild) note.replaceChildren(el("i"), "reading a prompt"); return; }
+  const note = $(o.id + "-note");
+  if (pointed == null || !past.length) { put(note, ""); return; }
   const t = end - 60 * (1 - Math.min(1, pointed * W / right)), p = past.reduce((a, b) => Math.abs(b[0] - t) < Math.abs(a[0] - t) ? b : a), near = Math.abs(p[0] - t) < 2.5;
   g.strokeStyle = "#a89488"; g.lineWidth = 1; g.beginPath(); g.moveTo(x(t), top); g.lineTo(x(t), low); g.stroke();
-  if (near && p[1] === "writing") { g.fillStyle = "#fff4ec"; g.beginPath(); g.arc(x(p[0]), y(p[2]), 4, 0, 7); g.fill(); }
-  put(note, `${Math.max(0, Math.round(end - t))} s ago: ${!near || p[1] === "idle" ? "nothing to do" : p[1] === "reading" ? "reading a prompt" : `${speed(p[2])} tokens/s`}`);
+  if (near && p[o.at] > 0) { g.fillStyle = "#fff4ec"; g.beginPath(); g.arc(x(p[0]), y(v(p)), 4, 0, 7); g.fill(); }
+  put(note, `${Math.max(0, Math.round(end - t))} s ago: ${near && p[o.at] > 0 ? `${speed(p[o.at])} tokens/s` : near && p[o.at] == null ? o.what : `not ${o.what}`}`);
 }
-$("past").onmousemove = e => { const r = $("past").getBoundingClientRect(); pointed = (e.clientX - r.left) / r.width; };
-$("past").onmouseleave = () => { pointed = null; };
+for (const o of PASTS) {
+  $(o.id).onmousemove = e => { const r = $(o.id).getBoundingClientRect(); pointed = (e.clientX - r.left) / r.width; };
+  $(o.id).onmouseleave = () => { pointed = null; };
+}
 
 /// A lane for every agent: what it is doing, how fast it gets its words, how long its chat is.
 function drawAgents(s) {
@@ -169,7 +181,7 @@ function drawDetails(s) {
   const live = s.engine === "ready", p = s.pc, busy = s.doing !== "idle";
   show($("agents-panel"), live && s.slots > 1);
   if (live && s.slots > 1) drawAgents(s);
-  show($("past-panel"), live);
+  show($("pasts"), live);
   // while it loads, the panel at the top says all there is
   show($("verdict"), live && !!s.verdict);
   if (live && s.verdict) {
@@ -428,7 +440,7 @@ function frame(ms) {
     b.now = still.matches || Math.abs(b.to - b.now) < .5 ? b.to : b.now + (b.to - b.now) * (1 - Math.exp(-dt / .25));
     drawBig(b);
   }
-  if (!$("past-panel").hidden) drawPast(performance.now() / 1000);
+  if (!$("pasts").hidden) for (const o of PASTS) drawPast(o, performance.now() / 1000);
 }
 
 // ---------------------------------------------------------------- start

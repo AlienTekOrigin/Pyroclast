@@ -88,8 +88,12 @@ pub struct Seen {
     pid: Option<u32>, mine: bool, from: Option<SystemTime>, log: Log,
     prompts: (f64, f64), // tokens read, and tokens that were still there
     most: f64, least: f64, // bytes: the most it had on the card, the least it had in RAM as graphics memory
-    past: VecDeque<(Instant, &'static str, Option<f64>)>, // the last minute; None: writing, but the speed is not known yet
+    count: Option<(f64, f64)>, // /stats "read": tokens and milliseconds so far
+    quick: Option<f64>, // a prompt that was read between two looks
+    past: VecDeque<Past>, // the last minute
 }
+/// A moment. `read` and `write`: tokens per second, 0 if there was none; None: it was reading or writing, but the speed is not known yet.
+struct Past { at: Instant, reads: bool, read: Option<f64>, write: Option<f64> }
 /// What the PC's sensors said. `vram`: GiB in use and in all; `ram`: bytes free and in all; `energy`: Wh of the card so far.
 #[derive(Clone, Default)]
 struct Pc { now: Now, vram: Option<(f64, f64)>, ram: Option<(usize, usize)>, energy: f64 }
@@ -115,6 +119,12 @@ impl Seen {
             self.marks.clear();
         }
         self.total = total;
+        // reading is counted after every portion of a prompt, with one chat that is the whole prompt
+        if let Some([tokens, ms]) = s.get("read").map(|r| r.arr().iter().filter_map(J::num).collect::<Vec<_>>()).as_deref() {
+            let (new, took) = self.count.replace((*tokens, *ms)).map_or((0.0, 0.0), |c| (tokens - c.0, ms - c.1));
+            // a follow-up of a few tokens says nothing about the speed
+            if new >= 20.0 && took > 0.0 { let v = new / took * 1000.0; if !self.know_read(v) { self.quick = Some(v); } }
+        }
         if doing == "writing" { mark(&mut self.marks, now, total); }
         self.agents = s.get("agents").map_or(vec![], |a| a.arr().iter().map(|a| {
             let (slot, state, written) = (n(a, "slot") as usize, a.get("state").and_then(J::str).unwrap_or("idle").to_string(), n(a, "written"));
@@ -134,6 +144,7 @@ impl Seen {
         if pid.is_some() && pid != self.pid {
             (self.pid, self.mine, self.log, self.most, self.least, self.raw, self.chat) = (pid, false, Log::default(), 0.0, f64::MAX, None, 0);
             self.past.clear();
+            (self.count, self.quick) = (None, None);
         }
         self.from = from;
         if pid.is_none() { return; }
@@ -144,13 +155,21 @@ impl Seen {
     }
     /// The last minute, for the picture of it.
     fn remember(&mut self) {
-        while self.past.front().is_some_and(|p| p.0.elapsed() > Duration::from_secs(62)) { self.past.pop_front(); }
-        let speed = if self.doing == "writing" { steady(&self.marks) } else { Some(0.0) };
-        if let Some(v) = speed { self.know(v); }
-        self.past.push_back((Instant::now(), self.doing, speed));
+        while self.past.front().is_some_and(|p| p.at.elapsed() > Duration::from_secs(62)) { self.past.pop_front(); }
+        let write = if self.doing == "writing" { steady(&self.marks) } else { Some(0.0) };
+        if let Some(v) = write { self.know(v); }
+        let reads = self.doing == "reading" || self.agents.iter().any(|a| a.state == "reading");
+        let read = self.quick.take().or(if reads { None } else { Some(0.0) });
+        self.past.push_back(Past { at: Instant::now(), reads, read, write });
     }
     /// The beginning of an answer gets the speed that was measured over it.
-    fn know(&mut self, v: f64) { for p in self.past.iter_mut().rev().take_while(|p| p.2.is_none()) { p.2 = Some(v); } }
+    fn know(&mut self, v: f64) { for p in self.past.iter_mut().rev().take_while(|p| p.write.is_none()) { p.write = Some(v); } }
+    /// The same for a portion of a prompt. False if nobody saw it being read.
+    fn know_read(&mut self, v: f64) -> bool {
+        let mut any = false;
+        for p in self.past.iter_mut().rev().take_while(|p| p.read.is_none()) { p.read = Some(v); any = true; }
+        any
+    }
     /// The numbers for insight.rs.
     fn facts<'a>(&'a self, loading: bool, stage: &'a str, doing: &'a str) -> Facts<'a> {
         let left = self.pc.now.own.map_or(0.0, |(card, ram)| (self.most - card).min(ram - self.least.min(ram)) / GIB);
@@ -265,7 +284,8 @@ pub fn state(ui: &Ui) -> String {
         let model = s.log.weights.min(own);
         format!("{{\"all\":{all:.2},\"own\":{own:.2},\"model\":{model:.2},\"other\":{:.2},\"free\":{:.2}}}", used - own, (all - used).max(0.0))
     }));
-    let past: Vec<String> = s.past.iter().map(|p| format!("[{:.2},\"{}\",{}]", since(p.0), p.1, p.2.map_or("null".into(), |v| format!("{v:.1}")))).collect();
+    let one = |x: Option<f64>| x.map_or("null".into(), |v| format!("{v:.1}"));
+    let past: Vec<String> = s.past.iter().map(|p| format!("[{:.2},{},{},{}]", since(p.at), p.reads, one(p.read), one(p.write))).collect();
     let f = s.facts(engine == "loading", stage, doing);
     let v = insight::verdict(&f);
     o + &format!("\"clock\":{:.2},\"past\":[{}],\"verdict\":{},\"facts\":[{}]}}", since(Instant::now()), if live { past.join(",") } else { String::new() }, if up { format!("[\"{}\",{},{}]", v.0, q(&v.1), q(&v.2)) } else { "null".into() }, if live { lines(insight::facts(&f)) } else { String::new() })
@@ -286,9 +306,19 @@ mod tests {
         for i in 0..10 {
             s.stats(&at(101.0 + i as f64 * 0.4, i * 40, 1, "null")); s.remember();
             // the first second has no speed of its own, then it gets the one that was measured over it
-            assert!(s.past.iter().all(|p| if i < 3 { p.2.is_none() } else { (p.2.unwrap() - 100.0).abs() < 1.0 }), "{i}");
+            assert!(s.past.iter().all(|p| if i < 3 { p.write.is_none() } else { (p.write.unwrap() - 100.0).abs() < 1.0 }), "{i}");
         }
         assert!((pace(&s.marks) - 100.0).abs() < 1.0 && (s.agents[0].speed - 100.0).abs() < 1.0);
+        // a prompt: its speed is known when it has been read, and then it holds for all of it
+        let reads = |now: f64, active: u32, tokens: u32, ms: u32| J::parse(&format!(r#"{{"active":{active},"decoding":0,"slots":1,"queued":0,"agents":[],"tokens_total":360,"read":[{tokens},{ms}],"last":null,"now":{now}}}"#)).unwrap();
+        s.past.clear();
+        for i in 0..4 { s.stats(&reads(105.0 + i as f64 * 0.4, 1, 5000, 2000)); s.remember(); }
+        assert!(s.past.len() == 4 && s.past.iter().all(|p| p.reads && p.read.is_none() && p.write == Some(0.0)));
+        s.stats(&reads(106.6, 0, 9000, 4000)); s.remember();
+        assert!(s.past.iter().take(4).all(|p| p.read == Some(2000.0)) && s.past[4].read == Some(0.0));
+        // a short one between two looks, then a few tokens that say nothing
+        s.stats(&reads(107.0, 0, 9300, 4100)); s.remember(); s.stats(&reads(107.4, 0, 9305, 4150)); s.remember();
+        assert!(s.past[5].read == Some(3000.0) && s.past[6].read == Some(0.0));
         let last = r#"{"cache_n":100,"prompt_n":2000,"prompt_ms":500.0,"predicted_n":300,"predicted_per_second":150.5}"#;
         assert!(s.stats(&at(110.0, 400, 0, last)) && !s.stats(&at(110.4, 400, 0, last)));
         assert_eq!(s.last, Speeds { read: Some((2000.0, 2100.0, 0.5)), write: Some((300.0, 150.5)), long: 4000.0 });

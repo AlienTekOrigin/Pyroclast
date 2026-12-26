@@ -38,7 +38,10 @@
     <div class="panel"><h2>Writing</h2><p class="big" id="write-big"></p><p id="write-text" class="dim"></p></div>
   </div>
   <div class="panel" id="agents-panel" hidden><h2>Agents</h2><p id="queue" class="note"></p><div id="agents"></div></div>
-  <div class="panel" id="past-panel" hidden><h2>Writing speed, last minute</h2><p id="past-note" class="note"></p><canvas id="past" role="img" aria-label="Writing speed in the last minute"></canvas></div>
+  <div class="two wide-only" id="pasts" hidden>
+    <div class="panel"><h2>Reading speed, last minute</h2><p id="read-past-note" class="note"></p><canvas id="read-past" class="past-minute" role="img" aria-label="Reading speed in the last minute"></canvas></div>
+    <div class="panel"><h2>Writing speed, last minute</h2><p id="write-past-note" class="note"></p><canvas id="write-past" class="past-minute" role="img" aria-label="Writing speed in the last minute"></canvas></div>
+  </div>
   <div class="panel" id="verdict" hidden><h2></h2><p><strong></strong></p><p></p></div>
   <div class="two wide-only">
     <div class="panel" id="pc-panel"><h2>Your PC</h2><dl class="meters" id="pc"></dl></div>

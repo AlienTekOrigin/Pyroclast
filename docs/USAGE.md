@@ -84,7 +84,7 @@ target\release\pyroclast.exe ui      # Linux: target/release/pyroclast ui
 
 It opens `http://127.0.0.1:8090` in your browser. There you can start and stop models, change their settings and chat, without any other program and without Python:
 
-- **Status:** what the live display shows: the speed, the last minute, what limits it right now, the agents, how busy the PC is and what fills the graphics memory. If a model does not start, it says why.
+- **Status:** what the live display shows: the speed, the last minute of reading and writing, what limits it right now, the agents, how busy the PC is and what fills the graphics memory. If a model does not start, it says why.
 - **Chat:** a simple chat with the running model. Earlier chats are at the side; they are kept in the folder `chats` beside `pyroclast.ps1`, on this PC only, until you delete them.
   You can attach text files (code, notes, CSV, up to 4 MiB) and, if the model can see them, pictures. Word, Excel and PDF files cannot be read.
 - **Models:** the GGUF files in the folder `models` and in one more that you can name. Each says whether Pyroclast can run it, and if not, why. It reads only the beginning of the files.

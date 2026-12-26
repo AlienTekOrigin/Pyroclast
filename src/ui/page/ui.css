@@ -82,8 +82,7 @@ select { padding: 6px 10px; max-width: 100%; }
 .note { position: absolute; top: -.75em; right: 12px; padding: 0 7px; background: var(--paper); color: var(--dim); font: 14px/1.6 var(--mono); }
 .note:empty { display: none; }
 
-#past { display: block; width: 100%; height: 110px; }
-#past-note i { display: inline-block; width: 9px; height: 9px; background: var(--rust); margin-right: 7px; }
+.past-minute { display: block; width: 100%; height: 110px; }
 
 #verdict strong { color: var(--title); }
 #verdict.good strong { color: var(--flame); }

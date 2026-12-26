@@ -649,7 +649,11 @@ fn tailscale_discovery() {
 fn serve(a: &Args) -> Result<(), String> {
     let ports: Vec<u16> = a.str("port").unwrap_or("8083,8082").split(',').map(|p| p.trim().parse().map_err(|_| format!("--port: '{p}' is not a port"))).collect::<Result<_, _>>()?;
     let hosts = a.str("hosts").unwrap_or("").split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
-    let s = server::Server::open(&ports, { model_dir(a)?; family_guess(a) }, served_name(a)?, hosts, tailscale_host(a.str("tailscale"))?, a.str("bind").unwrap_or("127.0.0.1"))?;
+    let bind = a.str("bind").unwrap_or("127.0.0.1");
+    if !bind.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(true) && std::env::var("PYROCLAST_API_KEY").ok().filter(|k| !k.is_empty()).is_none() {
+        return Err(format!("--bind {bind} needs an API key: set PYROCLAST_API_KEY in the environment, or bind 127.0.0.1"));
+    }
+    let s = server::Server::open(&ports, { model_dir(a)?; family_guess(a) }, served_name(a)?, hosts, tailscale_host(a.str("tailscale"))?, bind)?;
     // Without the engine nothing can be answered: if one of its threads fails, the whole program ends and says why.
     let old = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |i| { old(i); if !std::thread::current().name().is_some_and(|n| n.starts_with("http")) { std::process::exit(3); } }));

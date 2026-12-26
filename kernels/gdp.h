@@ -73,12 +73,16 @@ DEV void GDP_NAME {
             const f32 g0 = o[lane * 2] * silu(xt[GGATE + d0]), g1 = o[lane * 2 + 1] * silu(xt[GGATE + d0 + 1]);
             const f32 n = rsqrt(lane_sum<32>(g0 * g0 + g1 * g1) / DV + a.eps);
             f32* out = a.out + (i64)t * HEADS * DV;
+#ifdef GDP_SEND
+            const f32 r0 = g0 * n * a.norm[d0], r1 = g1 * n * a.norm[d0 + 1]; // once: a store may alias the norm, so it would be read again
+            f32* peer = to->peer + (i64)t * HEADS * DV;
+            out[d0] = r0;
+            out[d0 + 1] = r1;
+            peer[d0] = r0;
+            peer[d0 + 1] = r1;
+#else
             out[d0] = g0 * n * a.norm[d0];
             out[d0 + 1] = g1 * n * a.norm[d0 + 1];
-#ifdef GDP_SEND
-            f32* peer = to->peer + (i64)t * HEADS * DV;
-            peer[d0] = g0 * n * a.norm[d0];
-            peer[d0 + 1] = g1 * n * a.norm[d0 + 1];
 #endif
         }
     }

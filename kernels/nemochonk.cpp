@@ -1453,7 +1453,6 @@ template <class F> DEV void attn_sum(const AttnArgs& a) {
     const int t = gidy(), d = gid() * 256 + tid(), n = keys_of(a, t);
     const int chunks = (TOPN + a.chunk - 1) / a.chunk, used = (n + a.chunk - 1) / a.chunk;
     f32 s = 0;
-#pragma unroll 8
     for (int c = 0; c < used; ++c) s += a.part[((i64)t * chunks + c) * AH * AD + d];
     ((F*)a.y)[(i64)t * AH * AD + d] = (F)s;
 }

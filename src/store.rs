@@ -133,6 +133,8 @@ impl Store {
     pub fn short(&self, class: u8) -> usize { self.sizes.spare_of().saturating_sub(self.free.lock().unwrap()[class as usize].len()) }
     /// The numbers of the large pieces; they follow those of the small ones if there are both.
     pub fn few(&self) -> std::ops::Range<u8> { let [a, b] = self.pieces; if a == b { 0..a } else { a..a + b } }
+    /// How many pieces a fetch of one expert is read in (after loading: see `Model::load_piece`).
+    pub fn set_pieces(&mut self, parts: u8) { self.pieces = [parts; 2]; }
     /// Free places of a class besides the spare ones.
     pub fn room(&self, class: u8) -> usize { self.free.lock().unwrap()[class as usize].len().saturating_sub(self.sizes.spare_of()) }
     /// Gives up the copy of `e` for its place. Nobody may be reading it.

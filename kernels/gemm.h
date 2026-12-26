@@ -200,6 +200,36 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                     for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
                 }
             });
+        } else if constexpr (FMT == ANYP) {                // `at_row`: an AnyTile of anyn.h, whose rows may be of several matrices
+#pragma unroll 1
+            for (int i = at_row.a; i <= at_row.b; ++i) {
+                const auto part = i == at_row.a ? at_row.one : at_row.all->p[i];
+                const AnyRows<false, false> of{{part.w, part.f}, {part.w, part.f}, part.rows, K, row0 - part.from};
+                any_pick<true>(part.f, [&](auto F) {
+#pragma unroll
+                    for (int q = l; q < NN * (KS / 32); q += NT) {
+                        const int r = q / (KS / 32), off = (q % (KS / 32)) * 32, row = row0 + r;
+                        if (row < part.from || row >= part.from + part.rows) continue;
+                        f16x8 e[4];
+                        if constexpr (decltype(F)::f == A_Q80) { // as for Q8
+                            const i64 at = (i64)(row - part.from) * K + k0 + off;
+                            const u32x4* v = (const u32x4*)(part.w + at);
+                            const f16 sc = ((const f16*)(part.w + (i64)part.rows * K))[at >> 5];
+#pragma unroll
+                            for (int i = 0; i < 8; ++i) {
+                                const u32 b = v[i >> 2][i & 3] ^ 0x80808080u;
+                                const f16x2 p = i8_pair(b, 0x04010400u) * sc, q = i8_pair(b, 0x04030402u) * sc;
+                                f16x8& d = e[i >> 1];
+                                const int o = (i & 1) * 4;
+                                d[o] = p.x; d[o + 1] = p.y; d[o + 2] = q.x; d[o + 3] = q.y;
+                            }
+                        } else
+                        of.template fill<decltype(F)::f>(r, k0 + off, e);
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) m.w[off / 8 + j][r] = e[j];
+                    }
+                });
+            }
 #endif
         } else if constexpr (FMT == BFW) {                 // bf16 weights, times 16: f16 then holds all but the tiniest exactly
 #pragma unroll

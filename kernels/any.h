@@ -119,12 +119,13 @@ template <int F> DEV KScale any_ks(u32 sc, f16x2 d) {
     else return kq_scale<F == A_Q40 ? 40 : F == A_IQ3S ? 3 : any_bits(F)>(sc, d);
     return k;
 }
-// d: a block's two halves of q times x; xs: the sums of the x.
+// d: a block's two halves of q times x; xs: the sums of the x. The multiply-adds are written out: left to the compiler, which product is
+// rounded on its own depends on how many tokens a kernel has, and a guessed token must get the bits it would get alone.
 template <int F> DEV f32 any_sum(const f32 (&d)[2], const f32 (&xs)[2], const KScale& k) {
     if constexpr (F == A_Q80) return (d[0] + d[1]) * k.a0;
-    else if constexpr (F == A_Q6K || F == A_Q3K) { constexpr f32 less = F == A_Q6K ? 32.0f : 4.0f; return (d[0] - less * xs[0]) * k.a0 + (d[1] - less * xs[1]) * k.a1; }
-    else if constexpr (F == A_Q2K) return (d[0] * k.a0 + d[1] * k.a1) - (xs[0] * k.c0 + xs[1] * k.c1);
-    else return (d[0] + d[1]) * k.a0 - (xs[0] + xs[1]) * k.c0;
+    else if constexpr (F == A_Q6K || F == A_Q3K) { constexpr f32 less = F == A_Q6K ? 32.0f : 4.0f; return __builtin_fmaf(__builtin_fmaf(-less, xs[0], d[0]), k.a0, __builtin_fmaf(-less, xs[1], d[1]) * k.a1); }
+    else if constexpr (F == A_Q2K) return __builtin_fmaf(d[0], k.a0, d[1] * k.a1) - __builtin_fmaf(xs[0], k.c0, xs[1] * k.c1);
+    else return __builtin_fmaf(d[0] + d[1], k.a0, -((xs[0] + xs[1]) * k.c0));
 }
 template <int F> DEV f32 any_num(u32 q, int byte) { return F == A_Q80 ? (f32)(i32)(i8)(q >> byte * 8) : (f32)(q >> byte * 8 & 255); }
 

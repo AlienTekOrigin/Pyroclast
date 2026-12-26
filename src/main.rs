@@ -745,6 +745,7 @@ fn main() {
         Some("ple-test") => { hip::init(gpu_wanted(&a)?)?; here!(ple_test()) }
         Some("tiles-test") => { hip::init(gpu_wanted(&a)?)?; nemochonk::engine::tiles_test() }
         Some("low-test") => { hip::init(gpu_wanted(&a)?)?; here!(low_test(a.pos.get(1).and_then(|n| n.parse().ok()).unwrap_or(200))) }
+        Some("any-test") => { hip::init(gpu_wanted(&a)?)?; nemochonk::engine::any_test() }
         Some("beside-test") => { hip::init(gpu_wanted(&a)?)?; nemochonk::engine::beside_test() }
         Some("chats-test") => { hip::init(gpu_wanted(&a)?)?; nemochonk::engine::chats_test()?; here!(chats_test()) }
         Some("spill-test") => { hip::init(gpu_wanted(&a)?)?; nemochonk::engine::spill_test()?; here!(spill_test()) }

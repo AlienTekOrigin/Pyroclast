@@ -164,6 +164,187 @@ fn prompt_kind() -> Prompt {
 /// Bytes that `p_gdp_blocks` writes per 16 tokens.
 const BLOCK: usize = 24 * 4768 * 2;
 
+/// `pyroclast any-test`: the kernels for files with matrices in any common formats alone, on made-up weights and without the model,
+/// compared with f64: every format in every width, and matrices whose parts have formats of their own, as in real files.
+pub fn any_test() -> Result<(), String> {
+    use super::model::{Part, Parts};
+    use crate::gguf::{bf16_to_f32, f16_to_f32, f32_to_f16, BF16, F16, IQ3_S, IQ4_XS, Q2_K, Q3_K, Q4_0, Q4_K, Q5_0, Q5_K, Q6_K, Q8_0};
+    use crate::qwen4::{any, kq};
+    let module = Module::load(hip::gpu().nemochonka())?;
+    let s = Stream::new();
+    let up = |v: *const u8, n: usize| { let p = hip::malloc(n); s.copy_h2d(p, v, n); s.sync(); p };
+    let mut fail = 0;
+    let mut told = |what: &str, got: &[f32], want: &[f64], limit: f64| {
+        let (e, b) = got.iter().zip(want).fold((0f64, 0f64), |(e, b), (g, w)| (e + (*g as f64 - w).powi(2), b + w * w));
+        let e = if got.len() == want.len() { (e / b).sqrt() } else { f64::NAN };
+        let good = e < limit;
+        fail += !good as usize;
+        println!("  {what:58} off by {e:.1e}{}", if good { "" } else { "  <-- FAIL" });
+    };
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed >> 16 };
+    // a random matrix of n weights, row after row, and its values
+    let mut fill = |ty: u32, n: usize| -> (Vec<u8>, Vec<f32>) {
+        let mut out = vec![0u8; any::size(ty, n)];
+        if ty == F16 || ty == BF16 {
+            let v = out.chunks_exact_mut(2).map(|o| {
+                let h = f32_to_f16((next() % 2003) as f32 * 1e-5 - 0.01);
+                let h = if ty == F16 { h } else { (f16_to_f32(h).to_bits() >> 16) as u16 };
+                o.copy_from_slice(&h.to_le_bytes());
+                if ty == F16 { f16_to_f32(h) } else { bf16_to_f32(h) }
+            }).collect();
+            return (out, v);
+        }
+        let mut v = Vec::with_capacity(n);
+        let to = kq::parts(out.as_mut_ptr(), n);
+        for i in 0..n / 256 {
+            let mut b: Vec<u8> = (0..kq::bytes(ty)).map(|_| next() as u8).collect();
+            for at in kq::halves_at(ty) { b[at..at + 2].copy_from_slice(&f32_to_f16(if ty == Q6_K { 1e-5 } else { 1e-4 } + (next() % 100) as f32 * 1e-6).to_le_bytes()); }
+            v.extend(kq::values(ty, &b));
+            unsafe { kq::store(ty, &kq::read(ty, &b), to, i, |c| i * 8 + c) };
+        }
+        (out, v)
+    };
+    let mut seed2 = 1234567u64;
+    let mut rnd = || { seed2 ^= seed2 << 13; seed2 ^= seed2 >> 7; seed2 ^= seed2 << 17; ((seed2 >> 40) as f32 / 16777216.0) * 2.0 - 1.0 };
+    const N: usize = 70; // tokens of a prompt: more than one tile of 64
+    const WIDEST: usize = 12288;
+    let xh: Vec<u16> = (0..N * WIDEST).map(|_| f32_to_f16(rnd())).collect();
+    let xf: Vec<f32> = xh.iter().map(|&h| f16_to_f32(h)).collect();
+    let (dxh, dxf, y) = (up(xh.as_ptr() as _, xh.len() * 2), up(xf.as_ptr() as _, xf.len() * 4), hip::malloc(N * 1024 * 4));
+    let act = |v: f64| if v > 0.0 { (16.0 * (v / 16.0).tanh()).powi(2) } else { 0.0 };
+    // (rows, format) of the parts; no format: rows that only keep the layout. Rows of the draft head's end like that
+    let mut test = |name: &str, k: usize, parts: &[(usize, u32)], limit: (f64, f64)| {
+        let rows: usize = parts.iter().map(|p| p.0).sum();
+        let (mut all, mut v, mut from, mut mem) = (Parts::default(), vec![], 0, vec![]);
+        for &(n, ty) in parts {
+            if ty != u32::MAX {
+                let (mut b, w) = fill(ty, n * k);
+                if ty == Q8_0 { // these lie as for the Q8_0 kernels
+                    let (low, high) = (b[..n * k / 2].to_vec(), b[kq::ext_at(n * k)..].to_vec());
+                    let sc = b[kq::sc_at(n * k)..][..n * k / 16].to_vec();
+                    for i in 0..n * k { let (j, h) = (i / 32 * 16 + i % 16, i % 32 / 16 * 4); b[i] = low[j] >> h & 15 | (high[j] >> h & 15) << 4; }
+                    b[n * k..][..sc.len()].copy_from_slice(&sc);
+                    b.truncate(Parts::size(ty, n * k));
+                }
+                let p = up(b.as_ptr(), b.len());
+                all.p[all.n as usize] = Part { w: p, from: from as i32, rows: n as i32, ty: ty as i32, pad: 0 };
+                all.n += 1;
+                mem.push(p);
+                v.extend(w);
+            }
+            from += n;
+        }
+        let have = v.len() / k; // the rows that are there
+        let m = all.mat(k, rows, |list| { let p = up(list.as_ptr(), list.len()); mem.push(p); p });
+        let want: Vec<f64> = (0..N).flat_map(|t| { let (x, v) = (&xf[t * k..(t + 1) * k], &v); (0..have).map(move |r| v[r * k..(r + 1) * k].iter().zip(x).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>()) }).collect();
+        let (per, th) = match k { 768 => (16, 96), 1536 => (8, 96), 3072 => (4, 96), 4096 => (4, 128), 6144 => (4, 192), _ => (4, 384) };
+        let cut = |y: Vec<f32>, t: usize| (0..t).flat_map(|t| y[t * rows..t * rows + have].to_vec()).collect::<Vec<f32>>();
+        let mut before: Vec<f32> = vec![];
+        for t in [1, 3, 5, 6, VT] {
+            s.launch(module.get(&format!("d_gemv_{k}_t{t}")), (groups(rows, per), 1), th, &Gemv { w: m.w, s: m.s, x: dxf, y, rows: rows as i32 });
+            let mut got = vec![0f32; t * rows];
+            s.copy_d2h(got.as_mut_ptr() as _, y, t * rows * 4);
+            s.sync();
+            let got = cut(got, t);
+            told(&format!("{name}: writing, {t} tokens"), &got, &want[..t * have], limit.0);
+            // a token's numbers must not depend on its neighbours
+            if before.iter().zip(&got).any(|(a, b)| a.to_bits() != b.to_bits()) { told(&format!("{name}: {t} tokens, other bits than with fewer"), &[1.0], &[0.0], 0.0); }
+            before = got;
+        }
+        let (g, by) = hip::tiles(N, rows);
+        for squared in [false, true] {
+            if squared && k != 3072 { continue; }
+            s.launch(module.get(if squared { "p_gemm_act" } else { "p_gemm" }), g, 128, &Gemm { w: m.w, s: m.s, x: dxh, y, t: N as i32, k: k as i32, n: rows as i32, rows: by as i32 });
+            let mut got = vec![0u16; N * rows];
+            s.copy_d2h(got.as_mut_ptr() as _, y, N * rows * 2);
+            s.sync();
+            let want: Vec<f64> = want.iter().map(|&v| if squared { act(v) } else { v }).collect();
+            told(&format!("{name}: reading{}", if squared { ", activated" } else { "" }), &cut(got.iter().map(|&h| f16_to_f32(h)).collect(), N), &want, limit.1);
+        }
+        for p in mem { hip::free(p); }
+    };
+    let limit = (2e-6, 1.2e-3);
+    let none = u32::MAX;
+    for ty in any::LIST.into_iter().chain([F16, BF16]) {
+        println!("type {ty}");
+        for k in [768, 1536, 3072, 4096, 6144, WIDEST] { test(&format!("type {ty}, {k} columns"), k, &[(144, ty)], limit); }
+    }
+    println!("several formats in one matrix");
+    // queries, keys, values, gate, alpha, beta, and the attention's five, some as in real files; whole tiles of 128 rows but for the last ones
+    for (i, p) in [
+        vec![(128, Q6_K), (256, Q8_0), (128, Q6_K), (128, Q8_0), (24, BF16), (72, Q8_0)], vec![(128, Q4_K), (128, Q5_K), (128, Q4_K), (128, Q6_K), (24, Q8_0), (72, F16)],
+        vec![(128, IQ4_XS), (128, Q4_K), (128, IQ3_S), (128, Q3_K), (24, F16), (72, BF16)], vec![(512, Q5_K), (96, BF16)], vec![(128, Q8_0), (128, Q2_K), (128, Q5_0), (128, Q4_0), (24, Q3_K), (72, Q6_K)],
+        vec![(256, Q4_K), (128, Q6_K), (128, BF16), (4, F16)], vec![(256, Q8_0), (256, BF16), (4, none)],
+    ].iter().enumerate() { test(&format!("mix {}", i + 1), 3072, p, limit); }
+    println!("words");
+    let ids: [u32; 8] = [0, 1, 77, 4095, 4096, 131071, 200001, VOCAB as u32 - 1];
+    let all = VOCAB * H;
+    let table = hip::malloc(all * 2 + 4096).next_multiple_of(4096);
+    let (dids, st) = (up(ids.as_ptr() as _, 32), hip::malloc(8 * 3 * H * 4));
+    for ty in any::LIST.into_iter().chain([F16, BF16]) {
+        let mut want = vec![];
+        for &id in &ids {
+            let r = id as usize;
+            let (b, v) = fill(ty, H);
+            want.extend(v.into_iter().map(|v| v as f64));
+            let pieces = if ty == F16 || ty == BF16 { vec![(0, r * H * 2, H * 2)] } else { vec![(0, r * H / 2, H / 2), (kq::sc_at(H), kq::sc_at(all) + r * H / 16, H / 16), (kq::sup_at(H), kq::sup_at(all) + r * H / 64, H / 64), (kq::ext_at(H), kq::ext_at(all) + r * kq::upper(ty, H), kq::upper(ty, H))] };
+            for (from, to, n) in pieces { if n > 0 { s.copy_h2d(table + to as Ptr, b[from..].as_ptr(), n); s.sync(); } }
+        }
+        s.launch(module.get("d_embed"), (ids.len() as u32, 1), 96, &Embed { table: table + ty as Ptr, ids: dids, st });
+        let mut y = vec![0f32; 8 * 3 * H];
+        s.copy_d2h(y.as_mut_ptr() as _, st, y.len() * 4);
+        s.sync();
+        for stream in [0, 2] { told(&format!("words of type {ty}, stream {stream}"), &(0..8).flat_map(|t| y[(t * 3 + stream) * H..][..H].to_vec()).collect::<Vec<_>>(), &want, 1e-6); }
+    }
+    if fail > 0 { return Err(format!("any-test: {fail} FAIL")); }
+    println!("any-test: PASS");
+    any_speed(&s, &module)
+}
+/// How fast matrices of each format are read, against the kernels for Q8_0: the output head, and mixers one after the other, which are
+/// small enough that what comes before the first weight counts. The weights are zeros.
+fn any_speed(s: &Stream, module: &Module) -> Result<(), String> {
+    use super::model::{Part, Parts};
+    use crate::gguf::{BF16, F16, Q8_0};
+    let own = Module::load(hip::gpu().nemochonk())?;
+    let (big, small, many) = (VOCAB, 18528usize, 14usize);
+    let room = VOCAB * H * 2;
+    let (w, x, y) = (hip::malloc(room), hip::malloc(VT * H * 4), hip::malloc(VT * VOCAB * 4));
+    s.zero(w, room); s.zero(x, VT * H * 4);
+    let list = hip::malloc(many * std::mem::size_of::<Parts>());
+    println!("microseconds: output head, mixer (1 token and 4), mixer of six parts");
+    for ty in [None].into_iter().chain(crate::qwen4::any::LIST.into_iter().chain([F16, BF16]).map(Some)) {
+        let module = if ty.is_some() { module } else { &own };
+        let size = |rows: usize| Parts::size(ty.unwrap_or(Q8_0), rows * H);
+        let one = |i: usize, rows: usize| { let at = w + (i * size(rows).next_multiple_of(4096)) as Ptr; match ty { None => Mat { w: at, s: at + (rows * H) as Ptr, k: H, n: rows }, Some(ty) => { let mut p = Parts { n: 1, ..Default::default() }; p.p[0] = Part { w: at, from: 0, rows: rows as i32, ty: ty as i32, pad: 0 }; p.mat(H, rows, |_| 0) } } };
+        let time = |mats: &[Mat], t: usize| {
+            let k = module.get(&format!("d_gemv_3072_t{t}"));
+            let mut best = f64::MAX;
+            for _ in 0..12 {
+                s.sync();
+                let t0 = Instant::now();
+                for m in mats { s.launch(k, (groups(m.n, 4), 1), 96, &Gemv { w: m.w, s: m.s, x, y, rows: m.n as i32 }); }
+                s.sync();
+                best = best.min(t0.elapsed().as_secs_f64() * 1e6 / mats.len() as f64);
+            }
+            best
+        };
+        let mixers: Vec<Mat> = (0..many).map(|i| one(i, small)).collect();
+        let mut line = format!("  {:20} {:7.1} {:7.1} {:7.1}", ty.map_or("Q8_0 kernels".to_string(), |t| format!("type {t}")), time(&[one(0, big)], 1), time(&mixers, 1), time(&mixers, 4));
+        if let Some(ty) = ty {
+            let six: Vec<Mat> = (0..many).map(|i| {
+                let (mut p, mut from, mut at) = (Parts::default(), 0, w + (i * size(small).next_multiple_of(4096)) as Ptr);
+                for rows in [3072, 9216, 4608, 1536, 24, 72] { p.p[p.n as usize] = Part { w: at, from: from as i32, rows: rows as i32, ty: ty as i32, pad: 0 }; p.n += 1; from += rows; at += size(rows) as Ptr; }
+                p.mat(H, small, |b| { let to = list + (i * b.len()) as Ptr; s.copy_h2d(to, b.as_ptr(), b.len()); s.sync(); to })
+            }).collect();
+            line += &format!(" {:7.1}", time(&six, 1));
+        }
+        println!("{line}");
+    }
+    for p in [w, x, y, list] { hip::free(p); }
+    Ok(())
+}
+
 /// `pyroclast beside-test`: the experts' first layers inside the launches of the mixer, alone on made-up weights, against the
 /// separate launches: the bits must be equal.
 pub fn beside_test() -> Result<(), String> {
@@ -1144,6 +1325,7 @@ impl Engine {
         run("all GDP projections, one after another", &mats);
         run("output head", &[self.m.head]);
         let h = self.m.head;
+        if self.m.any { return; } // the rest reads memory as if it were Q8_0 matrices
         let cut = |base: Ptr, n: usize| -> Vec<Mat> { (0..n).map(|i| { let w = base + (i * 18432 * 3264) as Ptr; Mat { w, s: w + (18432 * 3072) as Ptr, k: 3072, n: 18432 } }).collect() };
         run("output head memory, as 14 matrices", &cut(h.w, 14));
         for g in [0, self.arena_len / 4, self.arena_len / 2] { run(&format!("expert arena at {:.1} GiB, as 14 matrices", g as f64 / (1u64 << 30) as f64), &cut(self.arena + g as Ptr, 14)); }

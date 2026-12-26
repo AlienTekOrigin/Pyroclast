@@ -27,12 +27,19 @@ enum {
 #include "gemm.h"
 #include "sample.h"
 #include "tiles.h"
+// A dense matrix times T vectors: Q8_0, or in the build for files with other formats (-DANY) whatever its parts are in.
+#ifdef ANY
+#include "anyn.h"
+#define DENSE(T, LPR, RW, NW, ACT, w, s, x, group, rows, ...) gemvt_any<T, LPR, RW, NW, ACT>(w, s, x, group, rows, __VA_ARGS__)
+#else
+#define DENSE(T, LPR, RW, NW, ACT, w, s, x, group, rows, ...) gemvt<Q8, T, LPR, RW, NW, ACT>(w, s, x, group, rows, __VA_ARGS__)
+#endif
 
 #define PER_T(M) M(1) M(2) M(3) M(4) M(5) M(6) M(7) M(8)
 struct GemvArgs { const u8* w; const u8* s; const f32* x; f32* y; i32 rows; };   // x [T][columns], y [T][rows]
 #define GEMV(name, T, LPR, RW, NW, ACT)                                                                          \
     KERNEL WG(NW * 32) void name##_t##T(GemvArgs a) {                                                            \
-        gemvt<Q8, T, LPR, RW, NW, ACT>(a.w, a.s, a.x, gid(), a.rows, [&](int t, int r, f32 v) { a.y[(i64)t * a.rows + r] = v; }); \
+        DENSE(T, LPR, RW, NW, ACT, a.w, a.s, a.x, gid(), a.rows, [&](int t, int r, f32 v) { a.y[(i64)t * a.rows + r] = v; }); \
     }
 #define GEMVS(T)                                                                                                 \
     GEMV(d_gemv_768, T, 8, 4, 3, false)                    /* 16 rows per group */                               \
@@ -115,6 +122,13 @@ KERNEL WG(256) void p_wide(WideArgs<f16> a) { wide(a); }
 struct EmbedArgs { const u8* table; const u32* ids; f32* st; };
 KERNEL WG(96) void d_embed(EmbedArgs a) {
     const int t = gid(), b = tid();
+#ifdef ANY
+    const AnyWord w = any_word(a.table, a.ids[t], b, 262144, H);
+    f32* to = a.st + (i64)t * STREAMS * H + b * 32;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) to[i] = to[H + i] = to[2 * H + i] = w.v[i];
+    return;
+#endif
     const u8* blk = a.table + ((u64)a.ids[t] * 96 + b) * 34;
     const f32 sc = (f32) * (const f16*)blk;
     f32* st = a.st + (i64)t * STREAMS * H + b * 32;
@@ -133,7 +147,7 @@ struct RouterArgs { const f16* gate; const u8* dw; const u8* ds; const f32* x; f
 template <int T> DEV void router(const RouterArgs& a) {
     const int g = gid();
     if (g < 128) gemvt<F16P, T, 32, 4, 3, false>((const u8*)a.gate, 0, a.x, g, EXPERTS, [&](int t, int r, f32 v) { a.logits[t * EXPERTS + r] = v; });
-    else gemvt<Q8, T, 32, 4, 3, false>(a.dw, a.ds, a.x, g - 128, L, [&](int t, int r, f32 v) { a.lat[t * L + r] = v; });
+    else DENSE(T, 32, 4, 3, false, a.dw, a.ds, a.x, g - 128, L, [&](int t, int r, f32 v) { a.lat[t * L + r] = v; });
 }
 #define ROUTER(T) KERNEL WG(96) void d_router_t##T(RouterArgs a) { router<T>(a); }
 PER_T(ROUTER)
@@ -225,7 +239,7 @@ struct FfnArgs {
 template <int T> DEV void ffn1(const FfnArgs& a) {
     const int g = gid();
     if (g < 1024) {
-        gemvt<Q8, T, 32, 4, 3, true>(a.sw, a.ss, a.sx, g, I, [&](int t, int r, f32 v) { a.sy[t * I + r] = v; });
+        DENSE(T, 32, 4, 3, true, a.sw, a.ss, a.sx, g, I, [&](int t, int r, f32 v) { a.sy[t * I + r] = v; });
         return;
     }
     const int unit = (g - 1024) * 3 + (tid() >> 5), e = unit / 64, t = e / KX, k = e % KX;
@@ -291,7 +305,7 @@ DEV void columns(const u8* w, const f32* x, int q, f32* y) {
 template <int T> DEV void ffn2(const FfnArgs& a) {
     const int g = gid(), e = g / 6, t = e / KX, k = e % KX;
     if (t >= T) {                                          // the experts come first: their waves take longest
-        gemvt<Q8, T, 32, 4, 4, false>(a.sw, a.ss, a.sx, g - T * KX * 6, H, [&](int t, int r, f32 v) { a.sy[t * H + r] = v; });
+        DENSE(T, 32, 4, 4, false, a.sw, a.ss, a.sx, g - T * KX * 6, H, [&](int t, int r, f32 v) { a.sy[t * H + r] = v; });
         return;
     }
     const i32 slot = a.route[t].slots[k];
@@ -384,8 +398,13 @@ DEV void gdp_chats(const GdpArgs& g, const Chats& c) {
 KERNEL WG(256) void c_gdp(GdpChatsArgs a) { gdp_chats(a.g, a.c); }
 
 // 128 tokens x 128 rows per group; shape picked by measurement
+#ifdef ANY
+KERNEL WG(128) void p_gemm(GemmArgs a) { dense_any<false, 2, 2, 4, 4, 32>(a); }
+KERNEL WG(128) void p_gemm_act(GemmArgs a) { dense_any<true, 2, 2, 4, 4, 32>(a); }
+#else
 KERNEL WG(128) void p_gemm(GemmArgs a) { dense_gemm<Q8, false, 2, 2, 4, 4, 32>(a); }
 KERNEL WG(128) void p_gemm_act(GemmArgs a) { dense_gemm<Q8, true, 2, 2, 4, 4, 32>(a); }
+#endif
 
 struct GateArgs { const f16* gate; const f16* x; f32* y; i32 T; };
 // Eight waves with 4 x 2 blocks each: two sums of 4 x 4 would not fit into a wave's registers, and what the compiler then keeps in memory

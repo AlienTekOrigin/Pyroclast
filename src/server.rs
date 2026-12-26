@@ -391,7 +391,7 @@ fn plan(b: &J, tk: &Arc<Tokenizer>, ctx: usize, sh: &Shared) -> Result<Plan, (&'
         Some(v) => match v.num().filter(|n| n.fract() == 0.0 && *n >= -1.0) { Some(n) => (n >= 0.0).then_some(n as usize), None => return Err(bad("'reasoning_budget_tokens' must be a whole number, or -1 for no limit".into())) },
     };
     let rules = match (rules, budget) {
-        (_, Some(_)) if tk.family == Family::Muse => return Err(bad("'reasoning_budget_tokens' is not supported for Muse Glimmer: use reasoning_effort".into())),
+        (r, Some(_)) if tk.family == Family::Muse => r, // it has chosen the model's reasoning strength (muse/chat.rs)
         (Some(r), Some(n)) => Some(r.budget(n)),
         (None, Some(n)) => {
             let words = sh.words.get_or_init(|| Arc::new(Words::new(tk.clone()))).clone();

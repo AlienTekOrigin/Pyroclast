@@ -8,6 +8,7 @@
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/ui.css">
 <script src="/ui.js" defer></script>
+<script src="/chat.js" defer></script>
 </head>
 <body>
 <header>
@@ -49,12 +50,18 @@
 </section>
 
 <section id="chat" class="page" hidden>
+  <aside id="history"><button type="button" id="new">New chat</button><button type="button" id="earlier" aria-expanded="false" aria-controls="chats">Earlier chats</button><nav id="chats" aria-label="Earlier chats"></nav></aside>
+  <div id="room">
   <div id="talk" aria-live="off"></div>
   <form id="ask">
+    <p id="attach-note" class="dim" role="status" hidden></p>
+    <ul id="files" hidden></ul>
     <textarea id="text" rows="3" placeholder="Write a message" aria-label="Message"></textarea>
-    <div class="row"><button type="submit" class="main" id="send">Send</button><button type="button" id="halt" hidden>Stop writing</button><button type="button" id="new">New chat</button>
-      <label>Thinking <select id="effort"><option value="">automatic</option><option value="off">off</option><option value="low">little</option><option value="high">much</option><option value="max">most</option></select></label><span class="dim keys">Enter sends, Shift+Enter makes a new line</span></div>
+    <div class="row"><button type="submit" class="main" id="send">Send</button><button type="button" id="halt" hidden>Stop writing</button><button type="button" id="attach">Attach files</button><input type="file" id="pick" multiple hidden>
+      <label>Thinking <select id="effort"><option value="">automatic</option><option value="off">off</option><option value="low">little</option><option value="high">much</option><option value="max">most</option></select></label><span class="dim keys" id="keys"></span></div>
   </form>
+  </div>
+  <p id="drop" aria-hidden="true">Drop the files here</p>
 </section>
 
 <section id="models" class="page" hidden>

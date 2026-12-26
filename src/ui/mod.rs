@@ -3,6 +3,7 @@
 //
 // The page can start programs and read file names, so nobody else may use it: it listens on 127.0.0.1 only, `allowed` refuses other
 // web pages, and models are named by an id from our own scan, never by a path.
+mod chats;
 mod insight;
 mod keeper;
 mod models;
@@ -155,7 +156,7 @@ fn allowed(q: &Request, port: u16) -> Result<(), &'static str> {
     }
 }
 
-const NOBODY_ELSE: &str = "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\nCache-Control: no-store\r\n";
+const NOBODY_ELSE: &str = "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\nCache-Control: no-store\r\n";
 fn reply(s: &mut TcpStream, code: u16, kind: &str, body: &str, keep: bool) -> std::io::Result<()> {
     s.write_all(format!("HTTP/1.1 {code} {}\r\nContent-Type: {kind}; charset=utf-8\r\nContent-Length: {}\r\n{NOBODY_ELSE}Connection: {}\r\n\r\n{body}", reason(code), body.len(), if keep { "keep-alive" } else { "close" }).as_bytes())
 }
@@ -180,6 +181,7 @@ fn requests(mut s: TcpStream, ui: &Arc<Ui>) -> std::io::Result<()> {
             "/" => Some(("text/html", include_str!("page/index.html"))),
             "/ui.css" => Some(("text/css", include_str!("page/ui.css"))),
             "/ui.js" => Some(("text/javascript", include_str!("page/ui.js"))),
+            "/chat.js" => Some(("text/javascript", include_str!("page/chat.js"))),
             "/icon.svg" => Some(("image/svg+xml", include_str!("page/icon.svg"))),
             _ => None,
         };
@@ -212,6 +214,10 @@ fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<
         ("GET", "/api/options") => Ok(settings::options(&ui.limits())),
         ("GET", "/api/checks") => Ok(format!("[{}]", pc::checks(&ui.folders()).iter().map(|c| c.json()).collect::<Vec<_>>().join(","))),
         ("GET", "/api/log") => { let l = |n: &str| keeper::tail(&ui.root, n, 200).iter().map(|x| q(x)).collect::<Vec<_>>().join(","); Ok(format!("{{\"engine\":[{}],\"server\":[{}]}}", l("engine.log"), l("server.log"))) }
+        ("GET", "/api/chats") => Ok(chats::list(&ui.root)),
+        ("POST", "/api/chats/open") => sent().and_then(|b| chats::open(&ui.root, &b)),
+        ("POST", "/api/chats/save") => done(sent().and_then(|b| chats::save(&ui.root, &b))),
+        ("POST", "/api/chats/delete") => done(sent().and_then(|b| chats::delete(&ui.root, &b))),
         ("POST", "/api/start") => done(sent().and_then(|b| ui.found(&b)).and_then(|f| ui.start(&f, None))),
         ("POST", "/api/stop") => done(ui.tell(Do::Stop)),
         ("POST", "/api/scan") => { rescan(ui); Ok("{}".into()) }

@@ -106,20 +106,22 @@ function meters(at, list) {
   keep(at, list.filter(x => x && x[1] != null && !isNaN(x[1])), x => el("div", "", el("dt", "", x[0]), el("dd", "", bar()), el("dd")), (e, x) => { fillBar(e.children[1].firstChild, x[1], x[3]); put(e.children[2], x[2]); });
 }
 
-/// The last minute as a curve that moves on by itself. A low dark mark: a prompt was being read. It runs a second late, so that the next
-/// number is always there before it is needed.
-let pointed = null, offset = null, most = 50; // where the mouse is, from 0 to 1; the program's clock minus ours; the top of the picture
+/// The last minute as a curve that moves on by itself. A low dark mark: a prompt was being read. It runs a little late, so that the
+/// next number is always there before it is needed.
+let pointed = null, offset = null, most = 50, scale = 50; // where the mouse is, from 0 to 1; the program's clock minus ours; the top of the picture and where it is going
 function drawPast(now) {
   const c = $("past"), W = c.clientWidth, H = c.clientHeight, k = devicePixelRatio || 1;
   if (!W || !state || offset == null) return;
   if (c.width !== Math.round(W * k) || c.height !== Math.round(H * k)) { c.width = Math.round(W * k); c.height = Math.round(H * k); }
-  const g = c.getContext("2d"), right = W - 42, top = 8, low = H - 5, end = now + offset - 1;
+  const g = c.getContext("2d"), right = W - 42, top = 8, low = H - 5, end = now + offset - 1.6;
   const x = t => right - (end - t) / 60 * right, y = v => low - (low - top) * v / most;
-  const past = state.past, want = Math.ceil(Math.max(50, ...past.map(p => p[2])) / 50) * 50;
-  most += (want - most) * (still.matches ? 1 : .08);
+  // null: writing, but not long enough to know how fast; those are always the newest
+  const past = state.past.filter(p => p[2] != null), peak = Math.max(0, ...past.map(p => p[2]));
+  if (peak > scale || peak < scale - 65) scale = Math.max(50, Math.ceil(peak / 50) * 50); // some slack, or it would go up and down
+  most += (scale - most) * (still.matches ? 1 : .08);
   g.setTransform(k, 0, 0, k, 0, 0); g.clearRect(0, 0, W, H);
   g.font = "12px " + MONO; g.fillStyle = "#a89488"; g.strokeStyle = "#4a382e"; g.lineWidth = 1;
-  for (const v of [want, want / 2, 0]) { const h = Math.round(y(v)) + .5; if (h < 0) continue; g.beginPath(); g.moveTo(0, h); g.lineTo(right, h); g.stroke(); g.fillText(v, right + 8, h + 4); }
+  for (const v of [scale, scale / 2, 0]) { const h = Math.round(y(v)) + .5; if (h < 0) continue; g.beginPath(); g.moveTo(0, h); g.lineTo(right, h); g.stroke(); g.fillText(v, right + 8, h + 4); }
   g.save(); g.beginPath(); g.rect(0, 0, right, H); g.clip();
   g.fillStyle = "#8a3b16";
   past.forEach((p, i) => { if (p[1] === "reading") { const a = x(p[0]), b = x(past[i + 1] ? past[i + 1][0] : p[0] + .4); g.fillRect(a, low - 7, b - a + .5, 7); } });
@@ -367,200 +369,6 @@ async function check() {
 }
 $("recheck").onclick = () => act($("recheck"), check);
 
-// ---------------------------------------------------------------- chat
-let talk = [], writing = null; // {role, content, reasoning_content}; writing: stops the answer that is on its way
-const canChat = () => state && state.engine === "ready";
-function drawChatState() {
-  $("send").disabled = !canChat() || !!writing;
-  show($("halt"), !!writing);
-  $("new").disabled = !talk.length;
-  if (talk.length) return;
-  const text = canChat() ? "The chat is kept only as long as this page is open." : state && state.engine === "loading" ? "The model is still loading." : "Start a model first, then you can chat with it here.";
-  if ($("talk").textContent !== text) $("talk").replaceChildren(el("p", "welcome", text));
-}
-/// **bold**, `code` and links in a line.
-function inline(text) {
-  const out = [];
-  let at = 0;
-  for (const m of text.matchAll(/`([^`]+)`|\*\*(.+?)\*\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g)) {
-    out.push(text.slice(at, m.index));
-    if (m[1]) out.push(el("code", "", m[1])); else if (m[2]) out.push(el("strong", "", ...inline(m[2])));
-    else { const a = el("a", "", m[3]); a.href = m[4]; a.target = "_blank"; a.rel = "noopener noreferrer"; out.push(a); }
-    at = m.index + m[0].length;
-  }
-  out.push(text.slice(at));
-  return out;
-}
-/// The common part of Markdown as elements: code, headings, lists, tables, paragraphs.
-function markdown(text) {
-  const out = [], lines = text.split("\n");
-  const cells = l => l.trim().replace(/^\||\|$/g, "").split("|").map(c => c.trim());
-  const row = (l, kind) => el("tr", "", ...cells(l).map(c => el(kind, "", ...inline(c))));
-  for (let i = 0; i < lines.length; i++) {
-    const l = lines[i];
-    let m;
-    if (m = l.match(/^\s*(```+|~~~+)/)) {
-      const code = [];
-      while (++i < lines.length && !lines[i].trim().startsWith(m[1])) code.push(lines[i]);
-      out.push(el("pre", "", el("code", "", code.join("\n"))));
-    } else if (m = l.match(/^#{1,6}\s+(.*)/)) out.push(el("h3", "", ...inline(m[1])));
-    else if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(l)) continue;
-    else if (/^\s*([-*+]|\d+[.)])\s+/.test(l)) {
-      const list = el(/^\s*\d/.test(l) ? "ol" : "ul");
-      if (list.tagName === "OL") list.start = parseInt(l, 10) || 1;
-      for (; i < lines.length && /^\s*([-*+]|\d+[.)])\s+|^\s{2,}\S/.test(lines[i]); i++) {
-        const t = lines[i].match(/^\s*(?:[-*+]|\d+[.)])\s+(.*)/);
-        if (t) list.append(el("li", "", ...inline(t[1]))); else list.lastChild.append(" ", ...inline(lines[i].trim()));
-      }
-      i--;
-      out.push(list);
-    } else if (l.includes("|") && /^\s*\|?\s*:?-{2,}[-|:\s]*$/.test(lines[i + 1] || "")) {
-      const body = el("tbody");
-      out.push(el("table", "", el("thead", "", row(l, "th")), body));
-      for (i += 2; i < lines.length && lines[i].includes("|"); i++) body.append(row(lines[i], "td"));
-      i--;
-    } else if (l.trim()) {
-      const last = out[out.length - 1];
-      if (i && lines[i - 1].trim() && last && last.tagName === "P") last.append(el("br"), ...inline(l)); else out.push(el("p", "", ...inline(l)));
-    }
-  }
-  return out;
-}
-/// Boxes for one message; `m.box` holds them while an answer grows.
-function drawSaid(m, now) {
-  if (!m.box) {
-    if (m.role === "user") { m.box = el("div", "said user", m.content); $("talk").append(m.box); return; }
-    m.box = el("div", "said", el("details", "", el("summary"), el("div", "thoughts")), el("div", "text"), el("p", "embers", el("i"), el("i"), el("i"), el("span")), el("p", "numbers"));
-    $("talk").append(m.box);
-  }
-  const [thoughts, text, embers, numbers] = m.box.children, shown = m.done ? m.content : m.content.slice(0, m.shown);
-  show(thoughts, !!m.reasoning_content);
-  thoughts.classList.toggle("now", !m.done && !m.content);
-  put(thoughts.firstChild, m.thought ? `Thought for ${time(m.thought / 1000)}` : m.done ? "Thoughts" : "Thinking");
-  if (thoughts.open || m.done) put(thoughts.lastChild, m.reasoning_content.trim());
-  // what has not changed stays, so that text can be marked while more is written
-  const blocks = markdown(shown);
-  if (!m.done && blocks.length) glowing(blocks, m, now);
-  blocks.forEach((b, i) => { const old = text.children[i]; if (!old) text.append(b); else if (!old.isEqualNode(b)) old.replaceWith(b); });
-  while (text.children.length > blocks.length) text.lastChild.remove();
-  if (m.error) text.append(el("p", "bad", m.error));
-  show(embers, !m.done && !shown && !m.reasoning_content);
-  put(embers.lastChild, state && state.doing === "reading" ? "Reading" : "");
-  put(numbers, m.done ? m.numbers : shown && state && state.slots < 2 && state.speed > 0 ? `${speed(state.speed)} tokens/s` : "");
-  show(numbers, !!numbers.textContent);
-}
-/// New words come in glowing and cool down to the colour of the text, with an ember behind the last one.
-const COOL = 650; // ms
-function glowing(blocks, m, now) {
-  const nodes = [];
-  for (const b of blocks) { const w = document.createTreeWalker(b, NodeFilter.SHOW_TEXT); while (w.nextNode()) nodes.push(w.currentNode); }
-  const all = nodes.reduce((n, x) => n + x.length, 0), born = m.born;
-  while (born.length && born[born.length - 1][0] > all) born.pop(); // a ** that has found its end shortens the text
-  if (!born.length || born[born.length - 1][0] < all) born.push([all, now]);
-  while (born.length > 1 && now - born[0][1] > COOL) m.cold = born.shift()[0];
-  if (!still.matches) {
-    let end = all;
-    for (let i = nodes.length - 1; i >= 0 && end > m.cold; i--) {
-      const node = nodes[i], from = end - node.length, parts = [];
-      let cut = from;
-      for (const [to, at] of [[m.cold, -1e9], ...born]) {
-        if (to <= cut) continue;
-        const piece = node.data.slice(cut - from, to - from), hot = Math.max(0, 1 - (now - at) / COOL);
-        if (piece) {
-          if (hot > 0) { const s = el("span", "", piece); s.style.color = `color-mix(in srgb, #ffb066 ${Math.round(100 * hot)}%, currentColor)`; s.style.opacity = Math.min(1, 1.6 * (1 - hot)).toFixed(2); parts.push(s); } else parts.push(piece);
-        }
-        cut = Math.max(cut, to);
-        if (cut >= end) break;
-      }
-      if (parts.length) node.replaceWith(...parts);
-      end = from;
-    }
-  }
-  // behind the last word, inside its paragraph, list entry or code
-  let last = blocks[blocks.length - 1];
-  while (last.lastElementChild && /^(UL|OL|LI|PRE|CODE|TABLE|TBODY|TR|TD)$/.test(last.lastElementChild.tagName) && last.lastChild === last.lastElementChild) last = last.lastElementChild;
-  last.append(el("i", "ember"));
-}
-/// While an answer is written the page follows it, until somebody scrolls up; at the end it follows again.
-let follow = true, scrolled = 0;
-const depth = () => document.documentElement.scrollHeight - innerHeight;
-addEventListener("scroll", () => { if (page !== "chat") return; if (scrollY < scrolled - 4) follow = false; else if (scrollY > depth() - 40) follow = true; scrolled = scrollY; }, { passive: true });
-function glide(dt) {
-  const left = depth() - scrollY;
-  if (!follow || !talk.length || left < 1) return;
-  scrollTo(0, still.matches ? depth() : scrollY + Math.max(1, left * (1 - Math.exp(-dt / .12))));
-  scrolled = scrollY;
-}
-/// One step of the answer that is being written: the text comes in lumps from the engine and is shown at an even pace.
-function flow(now) {
-  const m = growing;
-  if (!m || now - (m.at || 0) < (m.wait || 0)) return;
-  const left = m.content.length - m.shown, step = Math.min(.2, (now - (m.at || now - 16)) / 1000);
-  // not later than a third of a second behind the engine
-  m.shown += still.matches ? left : Math.min(left, Math.ceil(left * (1 - Math.exp(-step / .15))));
-  m.at = now;
-  if (m.ended && m.shown >= m.content.length && (still.matches || !m.born.length || now - m.born[m.born.length - 1][1] > COOL)) { m.done = true; growing = null; drawChatState(); }
-  drawSaid(m, now);
-  m.wait = 4 * (performance.now() - now); // very long answers: draw less often rather than keep the browser busy
-}
-let growing = null;
-async function send(text) {
-  if (!talk.length) $("talk").replaceChildren();
-  talk.push({ role: "user", content: text });
-  drawSaid(talk[talk.length - 1]);
-  const a = { role: "assistant", content: "", reasoning_content: "", numbers: "", shown: 0, born: [], cold: 0 }, stop = writing = new AbortController();
-  const body = { stream: true, messages: talk.filter(m => m.content).map(m => m.role === "user" ? { role: "user", content: m.content } : { role: "assistant", content: m.content, reasoning_content: m.reasoning_content }) };
-  if ($("effort").value) body.reasoning_effort = $("effort").value;
-  talk.push(a);
-  if (growing) { growing.done = true; drawSaid(growing); }
-  growing = a; follow = true;
-  drawSaid(a, performance.now()); drawChatState();
-  let began = 0;
-  try {
-    const r = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: stop.signal });
-    if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error && (j.error.message || j.error) || `The model did not answer (${r.status}).`); }
-    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
-    let rest = "", ended = false;
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      const lines = (rest + value).split("\n");
-      rest = lines.pop();
-      for (const l of lines) {
-        if (!l.startsWith("data:")) continue;
-        const d = l.slice(5).trim();
-        if (d === "[DONE]") { ended = true; continue; }
-        const j = JSON.parse(d);
-        if (j.error) throw new Error(j.error.message || j.error);
-        const c = j.choices && j.choices[0];
-        if (c && c.delta) {
-          if (c.delta.reasoning_content) { began = began || performance.now(); a.reasoning_content += c.delta.reasoning_content; }
-          if (c.delta.content) { if (began && !a.thought) a.thought = performance.now() - began; a.content += c.delta.content; }
-        }
-        const t = j.timings;
-        if (t && t.predicted_n) a.numbers = `read ${num(t.prompt_n)} tokens${t.prompt_n >= 20 ? ` at ${speed(t.prompt_per_second)} tokens/s` : ""}  ·  wrote ${num(t.predicted_n)} at ${speed(t.predicted_per_second)} tokens/s`;
-      }
-    }
-    if (!ended) throw new Error("The answer ended early. The Status page says whether the model is still running.");
-  } catch (e) {
-    if (e.name === "AbortError") { a.numbers = a.numbers || "stopped"; a.shown = a.content.length; }
-    else a.error = e instanceof TypeError ? "The answer ended early. The Status page says whether the model is still running." : e.message;
-  }
-  a.ended = true; // `flow` shows the rest and finishes it
-  if (writing === stop) writing = null;
-  drawChatState();
-}
-$("ask").onsubmit = e => { e.preventDefault(); const t = $("text").value.trim(); if (!t || writing || !canChat()) return; $("text").value = ""; send(t); };
-$("text").onkeydown = e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("ask").requestSubmit(); } };
-$("halt").onclick = () => { if (writing) writing.abort(); };
-$("new").onclick = async () => {
-  if (writing) writing.abort();
-  writing = growing = null; talk = [];
-  $("text").focus(); $("new").disabled = true;
-  if (!still.matches) await $("talk").animate([{ opacity: 1 }, { opacity: 0, transform: "translateY(-10px)" }], { duration: 220, easing: "ease-in" }).finished;
-  if (!talk.length) { $("talk").replaceChildren(); drawChatState(); }
-};
-
 // ---------------------------------------------------------------- the banner: a field of experts, as in the terminal
 // The harder the graphics card works, the more of them glow. While a prompt is read a wave runs through them, while Pyroclast writes
 // sparks fly, the more the faster it writes. At rest it flickers slowly, with a spark now and then.
@@ -627,8 +435,11 @@ async function run() {
   await look();
   setTimeout(run, document.hidden ? 3000 : 500);
 }
-lay();
-turn();
-if (page !== "models" && page !== "settings") loadModels();
-run();
-requestAnimationFrame(frame);
+// chat.js comes after this file, so everything begins when both are there
+addEventListener("DOMContentLoaded", () => {
+  lay();
+  turn();
+  if (page !== "models" && page !== "settings") loadModels();
+  run();
+  requestAnimationFrame(frame);
+});

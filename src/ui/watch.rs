@@ -73,6 +73,8 @@ fn pace(k: &Marks) -> f64 {
     let from = k.iter().take(k.len() - 1).find(|x| end.0 - x.0 <= 1.6).or(k.iter().rev().nth(1));
     from.filter(|a| end.0 > a.0).map_or(0.0, |a| ((end.1 - a.1) / (end.0 - a.0)).max(0.0))
 }
+/// The same once there is almost a second of it: two numbers right after the start say little.
+fn steady(k: &Marks) -> Option<f64> { k.front().zip(k.back()).filter(|(a, b)| b.0 - a.0 >= 0.9).map(|_| pace(k)) }
 fn mark(k: &mut Marks, now: f64, tokens: f64) { if k.back().is_some_and(|b| b.1 > tokens) { k.clear(); } if k.len() >= 40 { k.pop_front(); } k.push_back((now, tokens)); }
 
 /// What is known about the engine on our port. `name` and `last` stay when it has gone.
@@ -86,7 +88,7 @@ pub struct Seen {
     pid: Option<u32>, mine: bool, from: Option<SystemTime>, log: Log,
     prompts: (f64, f64), // tokens read, and tokens that were still there
     most: f64, least: f64, // bytes: the most it had on the card, the least it had in RAM as graphics memory
-    past: VecDeque<(Instant, &'static str, f64)>, // the last minute
+    past: VecDeque<(Instant, &'static str, Option<f64>)>, // the last minute; None: writing, but the speed is not known yet
 }
 /// What the PC's sensors said. `vram`: GiB in use and in all; `ram`: bytes free and in all; `energy`: Wh of the card so far.
 #[derive(Clone, Default)]
@@ -108,6 +110,7 @@ impl Seen {
         if doing != self.doing {
             // with several agents a prompt between two answers is no new beginning
             if doing != "idle" && !(doing == "reading" && self.doing == "writing" && self.active > 1) { self.began = Some(Instant::now()); }
+            self.know(pace(&self.marks)); // an answer of less than a second
             (self.doing, self.first) = (doing, total);
             self.marks.clear();
         }
@@ -142,9 +145,12 @@ impl Seen {
     /// The last minute, for the picture of it.
     fn remember(&mut self) {
         while self.past.front().is_some_and(|p| p.0.elapsed() > Duration::from_secs(62)) { self.past.pop_front(); }
-        let speed = if self.doing == "writing" { pace(&self.marks) } else { 0.0 };
+        let speed = if self.doing == "writing" { steady(&self.marks) } else { Some(0.0) };
+        if let Some(v) = speed { self.know(v); }
         self.past.push_back((Instant::now(), self.doing, speed));
     }
+    /// The beginning of an answer gets the speed that was measured over it.
+    fn know(&mut self, v: f64) { for p in self.past.iter_mut().rev().take_while(|p| p.2.is_none()) { p.2 = Some(v); } }
     /// The numbers for insight.rs.
     fn facts<'a>(&'a self, loading: bool, stage: &'a str, doing: &'a str) -> Facts<'a> {
         let left = self.pc.now.own.map_or(0.0, |(card, ram)| (self.most - card).min(ram - self.least.min(ram)) / GIB);
@@ -242,7 +248,7 @@ pub fn state(ui: &Ui) -> String {
     o += &format!("\"since\":{},\"stage\":{},\"why\":{},\"note\":{},\"log\":[{}],", if ours { secs(Some(own.since)) } else { "null".into() }, if engine == "loading" { q(stage) } else { "null".into() },
         q(if crashed { &own.why } else { "" }), q(if ours || crashed { &own.note } else { "" }), if crashed { lines(keeper::last_words(&ui.root)) } else { String::new() });
     o += &format!("\"engine_version\":{},\"pictures\":{},\"ctx\":{},\"fit\":{},\"experts\":{},", q(if live { &s.version } else { "" }), live && s.sees, if live { some(s.ctx) } else { "null".into() }, s.fit, s.experts);
-    o += &format!("\"doing\":\"{doing}\",\"busy\":{},\"speed\":{:.1},\"tokens\":{},\"active\":{},\"queued\":{},\"slots\":{},\"agents\":[{}],\"chat\":{},", if doing == "idle" { "null".into() } else { secs(s.began) }, if doing == "writing" { pace(&s.marks) } else { 0.0 }, (s.total - s.first).max(0.0), s.active, s.queued, s.slots.max(1), if live { agents.join(",") } else { String::new() }, if live { some(s.chat) } else { "null".into() });
+    o += &format!("\"doing\":\"{doing}\",\"busy\":{},\"speed\":{:.1},\"tokens\":{},\"active\":{},\"queued\":{},\"slots\":{},\"agents\":[{}],\"chat\":{},", if doing == "idle" { "null".into() } else { secs(s.began) }, if doing == "writing" { steady(&s.marks).unwrap_or(0.0) } else { 0.0 }, (s.total - s.first).max(0.0), s.active, s.queued, s.slots.max(1), if live { agents.join(",") } else { String::new() }, if live { some(s.chat) } else { "null".into() });
     o += &format!("\"last\":{},\"ram\":{},", s.last.json(), s.pc.ram.map_or("null".into(), |r| format!("[{},{}]", r.1.saturating_sub(r.0), r.1)));
     // ---- the card, the processor, what the model does with them
     let n = &s.pc.now;
@@ -259,7 +265,7 @@ pub fn state(ui: &Ui) -> String {
         let model = s.log.weights.min(own);
         format!("{{\"all\":{all:.2},\"own\":{own:.2},\"model\":{model:.2},\"other\":{:.2},\"free\":{:.2}}}", used - own, (all - used).max(0.0))
     }));
-    let past: Vec<String> = s.past.iter().map(|p| format!("[{:.2},\"{}\",{:.1}]", since(p.0), p.1, p.2)).collect();
+    let past: Vec<String> = s.past.iter().map(|p| format!("[{:.2},\"{}\",{}]", since(p.0), p.1, p.2.map_or("null".into(), |v| format!("{v:.1}")))).collect();
     let f = s.facts(engine == "loading", stage, doing);
     let v = insight::verdict(&f);
     o + &format!("\"clock\":{:.2},\"past\":[{}],\"verdict\":{},\"facts\":[{}]}}", since(Instant::now()), if live { past.join(",") } else { String::new() }, if up { format!("[\"{}\",{},{}]", v.0, q(&v.1), q(&v.2)) } else { "null".into() }, if live { lines(insight::facts(&f)) } else { String::new() })
@@ -277,7 +283,11 @@ mod tests {
         let at = |now: f64, total: u32, decoding: u32, last: &str| J::parse(&format!(r#"{{"active":1,"decoding":{decoding},"slots":2,"queued":0,"agents":[{{"slot":1,"state":"writing","prompt":10,"read":10,"written":{total}}}],"tokens_total":{total},"last":{last},"now":{now}}}"#)).unwrap();
         assert!(!s.stats(&at(100.0, 0, 0, "null")));
         assert_eq!(s.doing, "reading");
-        for i in 0..10 { s.stats(&at(101.0 + i as f64 * 0.4, i * 40, 1, "null")); }
+        for i in 0..10 {
+            s.stats(&at(101.0 + i as f64 * 0.4, i * 40, 1, "null")); s.remember();
+            // the first second has no speed of its own, then it gets the one that was measured over it
+            assert!(s.past.iter().all(|p| if i < 3 { p.2.is_none() } else { (p.2.unwrap() - 100.0).abs() < 1.0 }), "{i}");
+        }
         assert!((pace(&s.marks) - 100.0).abs() < 1.0 && (s.agents[0].speed - 100.0).abs() < 1.0);
         let last = r#"{"cache_n":100,"prompt_n":2000,"prompt_ms":500.0,"predicted_n":300,"predicted_per_second":150.5}"#;
         assert!(s.stats(&at(110.0, 400, 0, last)) && !s.stats(&at(110.4, 400, 0, last)));

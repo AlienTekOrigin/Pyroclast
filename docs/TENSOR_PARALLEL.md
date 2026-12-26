@@ -1,7 +1,7 @@
 # Tensor Parallel in Pyroclast
 
 - **Status:** experimental, opt-in two-rank serving
-- **Implementation branch:** `tp` at `0addd593a3c181f47791da806983c9f97960345a` (2026-12-26)
+- **Implementation branch:** `tp`; engine code as of `873b85095c0ee4db07056ae1a99798209e2fd1f7` (2026-12-26)
 - **Single-GPU code-comparison tree:** local `main` at `6cdb2fd11bd5433e73f5cae16a9513ef268d0563` (v0.6.1)
 - **Validated hardware:** Ryzen 9 9950X and two AMD Radeon RX 7900 XTX cards (gfx1100)
 
@@ -33,6 +33,18 @@ The same notes also list single-GPU v0.5.10 at 178.7 and 197.4 tok/s. Against th
 These are end-to-end measurements, not a perfectly isolated TP-only benchmark. Generated text and draft acceptance varied between setups, and the TP configuration also changed CPU-core placement. The earlier shared-core TP configuration measured only 104.4 and 110.1 tok/s, so CPU affinity is an important part of the result.
 
 ### Pre-fill speed improvements
+
+#### Decode changes from PR #73
+
+The three NemoChonk decode changes of [PR #73](https://github.com/AlienTekOrigin/Pyroclast/pull/73) by CodeXTF2 are ported to the two-GPU path. Two RX 7900 XTX, 20 different short-chat prompts, four server starts per build:
+
+| Build | Decode | Time per token |
+| --- | ---: | ---: |
+| before (`8b1b79d`) | 220.7 tok/s | |
+| attention grouping and read-ahead | 225.8 tok/s | -2.2% ± 0.3 |
+| and rare-word guessing | 236.5 tok/s | -6.6% ± 0.7 |
+
+This compares two-GPU builds with each other, not with one GPU, and its prompts differ from those in the table above. Long chats were not measured. See the [results and caveats](bench-results/2026-12-26-pr73-two-cards/README.md).
 
 #### Reconciling the reported ~7,000 tok/s
 
@@ -175,6 +187,8 @@ PYROCLAST_GDP_TP=1 PYROCLAST_SHARED_TP=1 \
 | `PYROCLAST_GDP_TP=0` | Replicate linear attention during prefill. |
 | `PYROCLAST_SHARED_TP=0` | Replicate shared experts during prefill. |
 | `PYROCLAST_TP_INBOX=host` | Use host mailboxes instead of peer VRAM inboxes. |
+| `PYROCLAST_READ_AHEAD=0` | Do not read the next weights ahead while a pass waits (1: only for the CPU, 2: only for the other GPU, 3: both, the default). |
+| `PYROCLAST_RARE=0` | The draft head does not guess rare words. |
 | `PYROCLAST_MONITOR=0` | Skip the live display. |
 | `PYROCLAST_DRY_RUN=1` | Print the launcher command and exit. |
 
@@ -198,8 +212,9 @@ Recorded evidence in the branch includes:
 - **2026-12-25:** the two-rank server served its first request on two RX 7900 XTX cards with 131,072 context and passed all 35 checks in `tools/server_test.py`. The smoke test reported identical ranks for all 23 rows in each pass and no top-token differences against the single-GPU reference.
 - **Decode-head validation:** decode logits and recurrent-state fingerprints matched at pass widths 1–8 on both ranks; the notes also record 35 server checks.
 - **2026-12-26 rebase check:** with all splits enabled, the 0.5.5 and 0.6.1 two-GPU engines produced identical decode logits and recurrent state at widths 1–8 in the recorded 500-token smoke test.
+- **2026-12-26 decode changes:** `ep-smoke` passed with identical ranks, and all 49 checks in `tools/server_test.py` passed twice on two GPUs.
 
-These are historical validation records, not a new GPU run performed while writing this document. See the [status report](NEMOCHONK_TP_STATUS.md) and [rebase results](bench-results/2026-12-26-rebase-061/README.md).
+These are records of the runs named, each for the build of its date. See the [status report](NEMOCHONK_TP_STATUS.md) and [rebase results](bench-results/2026-12-26-rebase-061/README.md).
 
 ## Limitations and cautions
 

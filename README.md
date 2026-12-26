@@ -106,7 +106,7 @@ $body = @{ messages = @(@{ role = "user"; content = "Hello! Who are you?" }) } |
   [the numbers](docs/QUALITY.md). It guesses ahead, but keeps only what the model would have written anyway.
 - **Long chats continue at once.** Only what is new gets read, and several chats stay ready in RAM.
 - **Private.** Only programs on your own PC can connect, unless you [open it to your network](docs/USAGE.md#start-options).
-- **One at a time.** One model, one graphics card and one answer; further requests wait their turn.
+- **One model, one graphics card.** Answers come one after another, or [several at once](docs/USAGE.md#several-agents-at-once) with `--slots`.
 - **Not offered:** video, sound, embeddings, links to pictures, passwords.
 
 ## Documentation

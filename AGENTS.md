@@ -125,6 +125,10 @@ Rules of the road:
   first piece, or the GPU waits for answers nobody is working on. Experts that return after a prompt (`rebalance`) arrive while the
   answer is being written: whatever touches slots or the table calls `finish_swap` first.
 - NemoChonk's `p_expert*` and `p_expert*_wide` must give the same bits (compare `logits` files of a prompt over 4,096 tokens).
+- Several chats in a pass (`--slots`, `together` in `src/engine.rs`): the kernels for that begin with `c_` and share their bodies with those for one chat through
+  headers that are included twice (`gdp.h`, `attend.h`, `gdn.h`, `lookup.h`), so that the latter stay what they are. `chats-test` compares both, bit for bit;
+  `same --slots 4` compares whole texts (Flash-Next needs `PYROCLAST_SHARE=0` for that: who calculates an expert depends on how many are missing).
+  `tools/server_test.py --only-slots` with `serve --slots 4 --card 12` covers cancelling, queueing, pictures and chats that outgrow the card
 - Before calling a change done: `cargo test --release`, `python tools/server_test.py` against a
   running server, and `tools\run.ps1 "same --at 5000" 150` with the server stopped.
 

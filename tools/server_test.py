@@ -66,17 +66,39 @@ def slots_test():
     w = threading.Thread(target=watch); w.start(); r = crowd([count(i) for i in range(1, n + 2)]); stop.set(); w.join()
     full = [x for x in seen if x["queued"] == 1 and sum(a["state"] != "idle" for a in x["agents"]) == n]
     check("one more than there are slots waits its turn", all(right(o, i + 1) for i, o in enumerate(r)) and full and max(x["decoding"] for x in seen) <= n and len(seen[0]["agents"]) == n, f"{len(full)} of {len(seen)} looks saw it in the queue")
+    # chats that fit together when they begin, and no longer when they have grown: one steps aside and goes on later. Only with a small
+    # context (serve --card 12, without --ctx), or it takes too long
+    room = get("/health")["max_ctx"]
+    if n >= 3 and room <= 200000:
+        lines = lambda k, m: f"Notes of group {k}. Their password is {WORDS[k]}-{k}.\n" + "".join(f"The {WORDS[i % 8]} boat meets the {WORDS[i // 8 % 8]} boat near the {WORDS[(i // 64 + k) % 8]} island.\n" for i in range(m))
+        per = post({"messages": [u(lines(1, 1000))], "max_tokens": 1, **quiet})[1]["usage"]["prompt_tokens"] / 1000
+        size = room // 4096 // 3 * 4096 - 1300
+        q = [{"messages": [u(lines(k, int(size / per)) + f"First count from {k * 1000 + 1} to {k * 1000 + 800}, separated by single spaces. Then write the password of the group. Nothing else.")], "max_tokens": 5000, **quiet} for k in (1, 2, 3)]
+        seen = []; stop = threading.Event(); w = threading.Thread(target=watch); w.start(); r = crowd(q); stop.set(); w.join()
+        good = [o["text"].split()[:800] == [str(k * 1000 + j) for j in range(1, 801)] and f"{WORDS[k]}-{k}" in o["text"] for k, o in enumerate(r, 1)]
+        aside = sum(any(a["state"] == "waiting" and a["written"] > 0 for a in x["agents"]) for x in seen)
+        check("chats that outgrow the card give way to one another and go on", all(good) and aside > 0, f"{[o['usage']['prompt_tokens'] for o in r]} tokens in a context of {room}; right: {good}; {aside} of {len(seen)} looks saw one aside in the middle of its answer")
     # tools and schemas beside plain text
     towns = ["Oslo", "Lima", "Rome", "Cairo"]
     jobs = [{"messages": [u(f"What is the weather in {t}? Use the tool.")], "tools": T} for t in towns[:max(1, n - 1)]] + [count(7)]
     r = crowd(jobs)
-    check("tool calls beside other answers", [json.loads(o["calls"][0]["function"]["arguments"]).get("city") if o["calls"] else None for o in r[:-1]] == towns[:max(1, n - 1)] and right(r[-1], 7) and not r[-1]["calls"])
+    cities = [json.loads(o["calls"][0]["function"]["arguments"]).get("city") if o["calls"] else None for o in r[:-1]]
+    check("tool calls beside other answers", [(c or "").split(",")[0] for c in cities] == towns[:max(1, n - 1)] and right(r[-1], 7) and not r[-1]["calls"], f"asked for {cities}; the count beside them is right: {right(r[-1], 7)}")  # "Rome, Italy" is right too
     # a short question while a long prompt is read, and answers go on meanwhile
     long = "".join(f"Line {i}: value {i * 7919 % 10007}.\n" for i in range(4000))
     res = {}
     a = threading.Thread(target=lambda: res.__setitem__("long", crowd([{"messages": [u("Notes.\nThe password is violet-harbour-52.\n" + long + "What is the password? Only the password.")], **quiet}])[0])); a.start(); time.sleep(0.6)
     o = crowd([count(3, 20)])[0]; a.join()
     check("a short question does not wait for a long prompt", right(o, 3, 20) and "violet-harbour-52" in res["long"]["text"], f"done {res['long']['end'] - o['end']:.1f} s before the long one, {res['long']['usage']['prompt_tokens']} tokens")
+    # pictures: each chat sees its own, and one has none
+    if get("/health")["vision"]:
+        shades = {"red": (220, 20, 20), "blue": (20, 40, 220), "green": (20, 170, 40)}
+        names = [list(shades)[i % 3] for i in range(n - 1)]
+        def plain(c):
+            part = lambda k, d: struct.pack(">I", len(d)) + k + d + struct.pack(">I", zlib.crc32(k + d))
+            return {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", 320, 320, 8, 2, 0, 0, 0)) + part(b"IDAT", zlib.compress((b"\0" + bytes(c) * 320) * 320)) + part(b"IEND", b"")).decode()}}
+        r = crowd([{"messages": [{"role": "user", "content": [plain(shades[c]), {"type": "text", "text": f"Count from {i * 1000 + 1} to {i * 1000 + 40}, separated by single spaces. Then write the colour of the picture, one word."}]}], "max_tokens": 600, **quiet} for i, c in enumerate(names, 1)] + [count(n)])
+        check("pictures in several chats at once, each its own", all(right({"text": " ".join(o["text"].split()[:40])}, i, 40) and c in o["text"].lower() and not any(x in o["text"].lower() for x in shades if x != c) for i, (o, c) in enumerate(zip(r, names), 1)) and right(r[-1], n), str([o["text"].split()[-1] for o in r[:-1]]))
     # one client leaves, the others do not notice; every slot once
     ok = []
     for gone in range(n):

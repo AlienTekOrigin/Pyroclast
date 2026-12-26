@@ -113,6 +113,7 @@ are left out on purpose: they are only for the command line.
 | `--gpu` | the largest supported card | which graphics card to use, by number |
 | `--prefill-cpu-cost` | measured | how expensive the processor's part of reading a prompt is taken to be. Higher: the graphics card fetches more of the missing experts instead. Without this option Pyroclast [times the processor at the start](bench-results/2026-12-22-processor-timing/README.md), which is usually best. A number switches that off: 1 stands for a Ryzen 9 9950X3D. Not for Muse; Qwen4 files with NVFP4 experts always count as 1 |
 | `--prefill-cpu-cost-1k` | off | the same per 1,024 new tokens, at most `--prefill-cpu-cost`: with 64 and 4 it is 4 up to 1K tokens, 16 at 4K and 64 from 16K on |
+| `--slots` | 1 | answers written at the same time, up to 16, for [several agents](#several-agents-at-once). Not for Muse, and not together with `--kv-spill` |
 | `--threads` | the processor's cores, at most 16 | processor threads for the experts |
 | `--simd` | the best there is | `avx2` or `avx512`: instructions for the experts on the processor |
 | `--card` | all there is | use no more graphics memory than a card with this many GiB has |
@@ -149,6 +150,31 @@ Below 1 there is little to gain, and Windows may move parts of the model to RAM,
 RAM. Set the environment variable `PYROCLAST_LOCK` to the most GiB to lock, or to 0: `$env:PYROCLAST_LOCK = "0"`.
 
 `pyroclast.exe` without arguments lists all commands, such as `chat` for a single question without a server.
+
+## Several agents at once
+
+With `--slots 4`, or **Agents at once** in the settings (key S in the live display), Pyroclast writes up to four answers at the same time. A program
+like opencode can then run several agents side by side instead of one after another. Requests beyond that wait in line.
+
+All agents share each pass through the model, so together they are faster and each one alone is slower. Tokens per second on an RX 7900 XTX, short
+questions on different topics:
+
+| Agents | NemoChonk | Qwen4, 4-bit | Qwen3.8-Flash-Next |
+| ---: | ---: | ---: | ---: |
+| 1 | 145 | 198 | 64 |
+| 2 | 204 | 299 | 77 |
+| 4 | 262 | 361 | 82 |
+| 6 | 281 | 422 | 79 |
+| 8 | 269 | 390 | |
+
+- **The text does not change.** Every agent gets what it would get alone.
+- **Long prompts** are read in portions, so the others go on writing meanwhile. Instructions that all agents share are read once.
+- **Memory** for chats is shared. If the chats outgrow the graphics card, a new one waits, or one steps aside in the middle of its answer and goes on later.
+- **More than six** take turns, six in each pass.
+- DeepSeek and chat memory with fewer bits (`--kv`) take turns too: that is no faster, but nobody waits for a long answer to end. Muse Glimmer writes one answer
+  at a time.
+
+`/stats` and the live display show what each agent does. [Measurements](bench-results/2026-12-26-several-chats/README.md).
 
 ## API
 

@@ -550,6 +550,8 @@ OPTIONS = [
      "Qwen4 has a large word table, 11 to 20 GiB. On the SSD it takes no RAM, and the answers are the same. Automatic uses the SSD only if RAM is short."),
     ("ssd", "Rarest experts", "nq", [(None, "automatic"), ("on", "also for longer chats"), ("off", "never on the SSD")],
      "If the experts do not fit into graphics memory and RAM together, the rarest can stay on the SSD, with the same answers. Automatic does that only if the model would not start otherwise. Prompts are then read much slower."),
+    ("slots", "Agents at once", "nq", [(None, "one")] + plain(2, 3, 4, 6, 8),
+     "How many answers are written at the same time, for programs that run several agents. Each writes slower, all together faster. They share the chat memory; one alone is as fast as ever. Not together with old chat parts in RAM."),
     ("park", "Other chats kept ready", "nqm", [(None, "automatic (8 GiB)"), ("0", "none")] + gib(2, 4, 16, 32),
      "RAM for chats you left for another one, so that they need not be read again when you come back."),
     ("eyes", "Pictures", "nqm", [(None, "on"), ("off", "off")],

@@ -19,7 +19,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub const WIDEST: usize = 16; // most tokens in one pass: the rows of a matrix operand
-const CHUNK: usize = 1024; // prompt tokens per pass; 2048 read 1% faster, but their buffers take the room of 18000 tokens of context
+const CHUNK: usize = 1024; // prompt tokens per pass
+const LONG_CHUNK: usize = 1536; // reads 2% faster, but its buffers take the room of 7000 tokens of context: only if ROOMY are left. 2048: 1% more, for as much again
+const ROOMY: usize = 262144;
+const TALL: usize = 768; // tokens in a chunk from which groups of 256 rows are faster than those of 128
 const BATCH: usize = 128; // of them per attention launch
 const PARTS: usize = 8; // FA_SPLIT in kernels/muse.cpp
 const PROMPT_BATCH: usize = 512; // the same two for prompts: PA_SPLIT, and tokens
@@ -28,12 +31,14 @@ const LOGITS: usize = 262144; // floats per row of logits; those past the vocabu
 const DRAWN: usize = 8; // rows per launch of the drawing kernels
 const PENALIZED: usize = 1 << 16; // ENTRIES in kernels/sample.h
 const DOWN_PARTS: usize = 3; // groups that share the columns of `down`; its 208 groups of rows alone would leave the GPU half idle
+const MIX_ROWS: usize = 32; // 16 MIX_Q in kernels/mix.h
+const UNITS: usize = 64; // most units of a chat in attention: BATCH * PARTS results have room for 16 tokens
+const NARROW: usize = 8; // tokens for which its faster kernels do
 const MIDDLE_SCALE: f32 = 16.0; // 1 / MID in kernels/muse.cpp
 const SLOT: usize = KEYS * 2; // bytes of the keys, and of the values, of one position in one block
 const SLIDING: usize = LAYERS / 4 * 3;
 const HELD: usize = (WINDOW + 32) * 2 * SLOT * SLIDING; // bytes of a checkpoint; the draft model needs DHELD more
 const LEAST: f32 = 0.02; // chance that a guess and all before it are right
-const NO_PREFETCH: usize = usize::MAX;
 const FLAT: f32 = 0.7; // the draft model is surer than it is right: its scores are taken this much flatter
 const DSLOT: usize = DKEYS * 2;
 const DHELD: usize = (WINDOW + 32) * 2 * DSLOT * TAPS.len();
@@ -45,11 +50,14 @@ const FULL_LAYERS: usize = LAYERS - SLIDING;
 const KV_K_BYTES: usize = KV_POS * SLOT;
 const FULL_BLOCK_LAYER: usize = 2 * KV_K_BYTES; // K then V of one full layer in one block
 const FULL_BLOCK: usize = FULL_LAYERS * FULL_BLOCK_LAYER; // all full layers in one block
+const NO_PREFETCH: usize = usize::MAX;
 fn pow2_le(n: usize) -> usize { if n == 0 { 0 } else { 1 << (usize::BITS - 1 - n.leading_zeros()) } }
 fn full_index(layer: usize) -> usize { layer / 4 }
 
 // ---------------------------------------------------------------- kernel arguments (same layout as in kernels/)
 #[repr(C)] #[derive(Clone, Copy)] struct Mul { w: Ptr, s: Ptr, x: Ptr, sx: Ptr, y: Ptr, sy: Ptr, t: i32, k: i32, n: i32, stride: i32, scale: f32, parts: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct FormatMat { w: Ptr, rows: i32, fmt: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct Formats { m: [FormatMat; 3], x: Ptr, y: Ptr, t: i32, k: i32, stride: i32, limit: i32, scale: f32, parts: i32, bend: i32, pad: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Embed { table: Ptr, ids: Ptr, h: Ptr, plain: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Sums { x: Ptr, sx: Ptr, k: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Bf16Mul { w: Ptr, x: Ptr, y: Ptr, t: i32, k: i32, n: i32, stride: i32, scale: f32 }
@@ -70,7 +78,7 @@ fn full_index(layer: usize) -> usize { layer / 4 }
 #[repr(C, align(64))] struct Out { seq: AtomicU32, token: u32, overflow: u32, max_logit: f32 }
 
 macro_rules! kernels { ($($n:ident)*) => { struct Kernels { $($n: Kernel,)* } impl Kernels { fn new(m: &Module) -> Kernels { Kernels { $($n: m.get(stringify!($n)),)* } } } } }
-kernels! { d_mul_q8 d_mul_k4 d_mul_k6 d_head d_head_k4 d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_ffn1 p_turn p_attn p_attn_s p_sum m_embed m_embed_k4 m_sums m_turn a_prep a_flash a_flash_s a_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_mul_k4 f_mul_wide_k4 f_ffn_k4 f_head f_head_k4 f_mul_bf16 f_conv f_turn f_prep f_attn f_join f_top f_pick f_score f_score_bf16 d_flag v_put }
+kernels! { d_mul_q8 d_mul_k4 d_mul_k6 d_head d_head_k4 d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_ffn1 p_mul_q8_tall p_mul_k4_tall p_mul_k6_tall p_ffn1_tall d_mix d_mix_ffn d_mix8 d_mix8_ffn p_mix p_mix_ffn m_embed_bf16 p_turn p_attn p_attn_s p_sum m_embed m_embed_k4 m_sums m_turn a_prep a_flash a_flash_s a_sum a_long a_long_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_mul_k4 f_mul_wide_k4 f_ffn_k4 f_head f_head_k4 f_mul_bf16 f_conv f_turn f_prep f_attn f_join f_top f_pick f_score f_score_bf16 d_flag v_put }
 
 /// No branches: every token follows the one before it.
 const LINE: Tree = Tree { way: [0; WIDEST], depth: [0; WIDEST], on: 0, pad: 0 };
@@ -88,6 +96,34 @@ impl Tree {
     }
     fn deep(&self, row: usize) -> usize { self.depth[row] as usize }
 }
+
+/// Seconds that a guess with its pass takes, for passes of up to NARROW tokens and for wider ones, as measured while writing. More
+/// guesses come true in a wide pass, but it takes longer: where the draft model is unsure, a narrow one gives more tokens a second.
+/// Which it is changes nothing in the text.
+#[derive(Default)]
+struct Pace { sec: [f64; 2], seen: [u32; 2] }
+impl Pace {
+    const TRIES: u32 = 3; // of each kind before they are compared
+    fn learn(&mut self, n: usize, sec: f64) {
+        let (i, other) = if n <= NARROW { (0, 1) } else { (1, 0) };
+        self.seen[i] += 1;
+        let old = self.sec[i];
+        // the first ones after a pause are slow, and now and then one waits for another program
+        self.sec[i] = if self.seen[i] <= Self::TRIES { if old == 0.0 { sec } else { old.min(sec) } } else { old + 0.05 * (sec.min(old * 1.5) - old) };
+        // what makes one kind slower, like a longer chat, does the same to the other
+        if self.seen[0] > Self::TRIES && self.seen[1] > Self::TRIES { self.sec[other] *= self.sec[i] / old; }
+    }
+    /// Are `few` expected tokens from a narrow pass better than `many` from a wide one?
+    fn narrow(&self, few: f32, many: f32) -> bool {
+        match (self.seen[0] < Self::TRIES, self.seen[1] < Self::TRIES) { (_, true) => false, (true, _) => true, _ => few as f64 * self.sec[1] >= many as f64 * self.sec[0] }
+    }
+}
+
+/// How many keys a group of a_long takes in a chat of this length: always the same between two powers of two, so that a token's result
+/// does not depend on where its pass began.
+fn unit(pos: usize) -> usize { ((pos + 1).next_power_of_two() / UNITS).max(128) }
+/// Tokens that fit into a pass that begins at `pos`: it must not go past a length where the unit changes.
+fn room_to_step(pos: usize) -> usize { let next = (pos + 1).next_power_of_two(); if unit(next) == unit(pos) { usize::MAX } else { next - pos } }
 
 /// Buffers for one pass.
 struct Scratch { h: Ptr, x: Ptr, y: Ptr, mid: Ptr, q: Ptr, att: Ptr, part: Ptr, dots: Ptr, sx: Ptr, sums: Ptr, logits: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr, list: Ptr, red: Ptr, token: Ptr, turns: Ptr }
@@ -143,6 +179,7 @@ pub struct Engine {
     step: u32,
     ev: [Event; 4],
     look: Lookup,
+    pace: Pace,
     usual: std::ops::Range<u32>,
     cancel: Arc<AtomicBool>,
     opt: Options,
@@ -166,8 +203,12 @@ impl Engine {
         if crate::hip::gpu().rdna4() || crate::hip::gpu().rdna2() { crate::probe::matrix_units()?; } // rather no answer than a wrong one
         let module = Module::load(hip::gpu().muse())?;
         let k = Kernels::new(&module);
-        let chunk = opt.chunk.clamp(256, CHUNK);
         let own = std::cell::Cell::new(m.vram + draft.as_ref().map_or(0, |d| d.vram));
+        let budget = opt.card.saturating_sub((opt.reserve * (1u64 << 30) as f64) as usize);
+        let each = MIDDLE * 2 + H * 6 + QKGV * 4 + 2 * SLIDING * SLOT + draft.as_ref().map_or(0, |d| TAPS.len() * H * 2 + 2 * d.layers.len() * DSLOT); // what a token of a chunk takes
+        let left = budget.saturating_sub(own.get()).min(hip::mem_info().0.saturating_sub(256 << 20)).saturating_sub((64 << 20) + (WINDOW + LONG_CHUNK) * each);
+        let roomy = left / ((LAYERS - SLIDING) * 2 * SLOT) >= ROOMY.min(opt.ctx).min(m.ctx);
+        let chunk = opt.chunk.clamp(256, if roomy { LONG_CHUNK } else { CHUNK });
         let get = |n: usize| -> Result<Ptr, String> { let n = n.next_multiple_of(256); own.set(own.get() + n); hip::try_malloc(n).map_err(|e| format!("not enough VRAM: {e}")) };
         // queries and the attention's result are done with when the middle of the feed-forward is written: they share its memory
         let mid = get(chunk * MIDDLE * 2)?;
@@ -187,7 +228,7 @@ impl Engine {
         }
         let gib = |n: usize| n as f64 / (1u64 << 30) as f64;
         let mib = |n: usize| n as f64 / (1u64 << 20) as f64;
-        let room = opt.card.saturating_sub((opt.reserve * (1u64 << 30) as f64) as usize).saturating_sub(own.get()).min(hip::mem_info().0.saturating_sub(256 << 20));
+        let room = budget.saturating_sub(own.get()).min(hip::mem_info().0.saturating_sub(256 << 20));
         let mut win = 0usize;
         let mut win_mask = 0u32;
         let mut spill_blocks = 0usize;
@@ -278,7 +319,7 @@ impl Engine {
             flash,
             k, _module: module, main, sc, kv, ctx, ring, win, win_mask, first: 0, spill_host, spill_blocks, spill_per_layer, spill_copy, spill_src: Relay::new(), spill_dst: Relay::new(), stage_bufs, stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], stage_parity: 0, stage_prefetched: NO_PREFETCH, tree: LINE, kept: (kept_at, kept.len() as u32), held: (0, 0), tokens: vec![], marks: vec![], spare, parked: vec![], clock: 0, pictures: vec![], eyes: None, spared, desk, splits: vec![],
             h_ids: hip::try_host_alloc((ctx + WIDEST) * 4, true)? as _, outs: hip::try_host_alloc(WIDEST * 64, true)? as _, h_adjust: std::ptr::null_mut(),
-            step: 0, ev: std::array::from_fn(|_| Event::new()), look: Lookup::default(), usual: 0..VOCAB as u32, cancel: Arc::default(),
+            step: 0, ev: std::array::from_fn(|_| Event::new()), look: Lookup::default(), pace: Pace::default(), usual: 0..VOCAB as u32, cancel: Arc::default(),
             opt: Options { chunk, park: opt.park.min(opt.ram.map_or(usize::MAX, |r| r / 2)), ..opt }, own: own.get(), m, stats: Stats::default(), times: [0.0; 6],
         })
     }
@@ -288,21 +329,67 @@ impl Engine {
     fn sums(&self, x: Ptr, k: usize, n: usize) { self.main.launch(self.k.m_sums, (n as u32, 1), 256, &Sums { x, sx: self.sc.sx, k: k as i32 }); }
     /// Tokens from the RAM table, in the format the model file has.
     fn embed(&self, ids: Ptr, h: Ptr, plain: i32, n: usize) {
-        let k = if self.m.table_ty == crate::gguf::Q4_K { self.k.m_embed_k4 } else { self.k.m_embed };
+        let k = match self.m.table_ty { crate::gguf::Q4_K => self.k.m_embed_k4, crate::gguf::BF16 => self.k.m_embed_bf16, _ => self.k.m_embed };
         self.main.launch(k, (n as u32, 1), 256, &Embed { table: self.m.table, ids, h, plain });
     }
+    /// Tall groups for a prompt's products? Only on the chip they were measured on (RX 7900). For mixed formats they are 9% slower.
+    fn tall(&self, n: usize) -> bool { n >= TALL && hip::gpu().chip == "gfx1100" && !hip::gpu().rdna4() && !hip::gpu().rdna2() }
     /// y = W x for `n` tokens; `sx`: the sums of x, for formats that need them.
     #[allow(clippy::too_many_arguments)]
     fn mul(&self, m: &Mat, x: Ptr, sx: Ptr, y: Ptr, n: usize, scale: f32, prompt: bool) {
         use crate::gguf::{Q4_K, Q8_0};
-        let k = match (m.ty, prompt) { (Q8_0, false) => self.k.d_mul_q8, (Q4_K, false) => self.k.d_mul_k4, (_, false) => self.k.d_mul_k6, (Q8_0, true) => self.k.p_mul_q8, (Q4_K, true) => self.k.p_mul_k4, _ => self.k.p_mul_k6 };
+        let k = &self.k;
+        let [q8, k4, k6] = if !prompt { [k.d_mul_q8, k.d_mul_k4, k.d_mul_k6] } else if self.tall(n) { [k.p_mul_q8_tall, k.p_mul_k4_tall, k.p_mul_k6_tall] } else { [k.p_mul_q8, k.p_mul_k4, k.p_mul_k6] };
+        let k = match m.ty { Q8_0 => q8, Q4_K => k4, _ => k6 };
         let sx = if !prompt && m.ty == Q4_K && sx == 0 { self.sums(x, m.k, n); self.sc.sx } else { sx };
         self.launch_mul(k, m, Mul { w: m.w, s: m.s, x, sx, y, sy: 0, t: n as i32, k: m.k as i32, n: m.n as i32, stride: m.rows as i32, scale, parts: if m.k == MIDDLE && !prompt { DOWN_PARTS as i32 } else { 1 } }, prompt);
     }
+    /// y = W x with matrices of any formats, up to three one under the other. `bend`: for the output head.
+    #[allow(clippy::too_many_arguments)]
+    fn mix(&self, m: &[Mat], x: Ptr, y: Ptr, stride: usize, n: usize, scale: f32, prompt: bool, bend: bool) {
+        let parts = if m[0].k == MIDDLE && !prompt { DOWN_PARTS } else { 1 };
+        let a = self.mix_args(m, x, y, stride, n, scale, parts, bend);
+        let rows = m.iter().map(|m| m.n).sum();
+        assert_eq!(m[0].k / 32 % (8 * parts), 0, "columns would be left out");
+        if prompt { let (g, first) = hip::tiles(n, rows); return self.main.launch(self.k.p_mix, g, 128, &Formats { parts: 1 + first as i32, ..a }); }
+        self.main.launch(if n <= NARROW { self.k.d_mix8 } else { self.k.d_mix }, (groups(rows, MIX_ROWS), parts as u32), 256, &a);
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn mix_args(&self, m: &[Mat], x: Ptr, y: Ptr, stride: usize, n: usize, scale: f32, parts: usize, bend: bool) -> Formats {
+        let mats = std::array::from_fn(|i| m.get(i).map_or(FormatMat { w: 0, rows: 1 << 30, fmt: 0 }, |m| FormatMat { w: m.w, rows: m.n as i32, fmt: super::mixed::kernel_format(m.ty) as i32 }));
+        Formats { m: mats, x, y, t: n as i32, k: m[0].k as i32, stride: stride as i32, limit: m.iter().map(|m| m.rows).sum::<usize>() as i32, scale, parts: parts as i32, bend: bend as i32, pad: 0 }
+    }
+    /// silu(gate x) * up x, the middle of the feed-forward.
+    fn mix_ffn(&self, pair: &[Mat; 2], x: Ptr, y: Ptr, n: usize, prompt: bool) {
+        let a = self.mix_args(pair, x, y, MIDDLE, n, 1.0, 1, false);
+        if prompt { let (g, first) = hip::tiles(n, 2 * MIDDLE); return self.main.launch(self.k.p_mix_ffn, g, 128, &Formats { parts: 1 + first as i32, ..a }); }
+        self.main.launch(if n <= NARROW { self.k.d_mix8_ffn } else { self.k.d_mix_ffn }, (groups(MIDDLE, MIX_ROWS), 1), 256, &a);
+    }
+    // the four products of a block; those of the feed-forward's middle and `down` go by sc.mid
+    fn mul_qkgv(&self, b: &Block, sums: bool, n: usize, prompt: bool) {
+        let sc = &self.sc;
+        match &b.mats { Mats::Same { qkgv, .. } => self.mul(qkgv, sc.x, if sums && b.mats.sums() { sc.sx } else { 0 }, sc.y, n, 1.0, prompt), Mats::Mixed { qkgv, .. } => self.mix(qkgv, sc.x, sc.y, QKGV, n, 1.0, prompt, false) }
+    }
+    fn mul_out(&self, b: &Block, sums: bool, n: usize, prompt: bool) {
+        let sc = &self.sc;
+        match &b.mats { Mats::Same { out, .. } => self.mul(out, sc.att, if sums && out.ty == crate::gguf::Q4_K { sc.sx } else { 0 }, sc.y, n, 1.0, prompt), Mats::Mixed { out, .. } => self.mix(&[*out], sc.att, sc.y, H, n, 1.0, prompt, false) }
+    }
+    fn mul_pair(&self, b: &Block, n: usize, prompt: bool) {
+        let sc = &self.sc;
+        match &b.mats {
+            Mats::Same { pair, .. } => self.launch_mul(if !prompt { self.k.d_ffn1 } else if self.tall(n) { self.k.p_ffn1_tall } else { self.k.p_ffn1 }, pair, Mul { w: pair.w, s: 0, x: sc.x, sx: sc.sx, y: sc.mid, sy: sc.sums, t: n as i32, k: H as i32, n: pair.n as i32, stride: MIDDLE as i32, scale: 1.0, parts: 1 }, prompt),
+            Mats::Mixed { pair, .. } => self.mix_ffn(pair, sc.x, sc.mid, n, prompt),
+        }
+    }
+    fn mul_down(&self, b: &Block, n: usize, prompt: bool) {
+        let sc = &self.sc;
+        match &b.mats { Mats::Same { down, .. } => self.mul(down, sc.mid, sc.sums, sc.y, n, MIDDLE_SCALE, prompt), Mats::Mixed { down, .. } => self.mix(&[*down], sc.mid, sc.y, H, n, MIDDLE_SCALE, prompt, false) }
+    }
     fn launch_mul(&self, k: Kernel, m: &Mat, a: Mul, prompt: bool) {
         if prompt { // `parts`, of use to the other kernels, is 2 if the groups go along the rows first
-            let (g, rows) = hip::tiles(a.t as usize, m.n);
-            return self.main.launch(k, g, 128, &Mul { parts: 1 + rows as i32, ..a });
+            let high = self.tall(a.t as usize); // `k` is the tall kernel then
+            let (g, rows) = hip::tiles(a.t as usize, if high { m.n.div_ceil(2) } else { m.n });
+            return self.main.launch(k, g, if high { 256 } else { 128 }, &Mul { parts: 1 + rows as i32, ..a });
         }
         // rows per group, waves that share the columns, lanes: the shapes in kernels/muse.cpp
         let (rows, shares, lanes) = if m.k == MIDDLE { (32, 16, 512) } else if m.ty != crate::gguf::Q8_0 && m.rows == 2 * MIDDLE { (64, 16, 512) } else if m.ty != crate::gguf::Q8_0 { (32, 16, 512) } else if m.rows == VOCAB { (128, 4, 256) } else { (32, 4, 128) };
@@ -321,12 +408,12 @@ impl Engine {
         self.place_pictures(pos, n);
         if self.win > 0 && self.first > 0 && self.stage_bufs[0] != 0 && self.stage_prefetched != self.first { self.prefetch_layer(3, parity); }
         self.stage_prefetched = NO_PREFETCH;
-        turn(0, 0, m.blocks[0].norm, !prompt && m.blocks[0].qkgv.ty == Q4_K, 1, 0);
+        turn(0, 0, m.blocks[0].norm, m.blocks[0].mats.sums(), 1, 0);
         for (i, b) in m.blocks.iter().enumerate() {
             // Queued work reaches the GPU only when it is handed over: the first blocks go at once.
             if !prompt && matches!(i, 1 | 6 | 20) { s.hand_over(self.ev[3]); }
             // a_sum and m_turn already leave the block sums of sc.att and sc.x, so Q4_K matmuls take them from there
-            self.mul(&b.qkgv, sc.x, if !prompt && b.qkgv.ty == Q4_K { sc.sx } else { 0 }, sc.y, n, 1.0, prompt);
+            self.mul_qkgv(b, !prompt, n, prompt);
             let mut old = 0;
             if full(i) && self.win > 0 {
                 let fi = full_index(i);
@@ -344,16 +431,16 @@ impl Engine {
             }
             let window = if full(i) { 1 << 30 } else { WINDOW };
             let ring = if full(i) { if self.win > 0 { self.win * KV_POS } else { self.ctx } } else { self.ring };
-            let a = Attn { y: sc.y, wq: b.q_norm, wk: b.k_norm, turns: if full(i) { 0 } else { sc.turns }, k: self.kv[i].0, v: self.kv[i].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, sx: if prompt { 0 } else { sc.sx }, pos: pos as i32, window: window as i32, ring: ring as i32, t: n as i32, tree: self.tree };
+            let a = Attn { y: sc.y, wq: b.q_norm, wk: b.k_norm, turns: if full(i) { 0 } else { sc.turns }, k: self.kv[i].0, v: self.kv[i].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, sx: if prompt || b.mats.mixed() { 0 } else { sc.sx }, pos: pos as i32, window: window as i32, ring: ring as i32, t: n as i32, tree: self.tree };
             s.launch(k.a_prep, ((HEADS + KEYH) as u32, t), 128, &a);
             if blind && i + 1 == LAYERS { return; }
             self.look(&a, i, n, prompt, old);
-            self.mul(&b.out, sc.att, if !prompt && b.out.ty == Q4_K { sc.sx } else { 0 }, sc.y, n, 1.0, prompt);
-            turn(sc.y, b.post, b.ffn_norm, true, 1, 0);
-            self.launch_mul(if prompt { k.p_ffn1 } else { k.d_ffn1 }, &b.pair, Mul { w: b.pair.w, s: 0, x: sc.x, sx: sc.sx, y: sc.mid, sy: sc.sums, t: n as i32, k: H as i32, n: b.pair.n as i32, stride: MIDDLE as i32, scale: 1.0, parts: 1 }, prompt);
-            self.mul(&b.down, sc.mid, sc.sums, sc.y, n, MIDDLE_SCALE, prompt);
+            self.mul_out(b, !prompt, n, prompt);
+            turn(sc.y, b.post, b.ffn_norm, !b.mats.mixed(), 1, 0);
+            self.mul_pair(b, n, prompt);
+            self.mul_down(b, n, prompt);
             let tap = match (&self.flash, TAPS.iter().position(|&l| l == i + 1)) { (Some(f), Some(at)) => f.taps + (at * H * 2) as Ptr, _ => 0 };
-            let next_sums = !prompt && if i + 1 < LAYERS { m.blocks[i + 1].qkgv.ty == Q4_K } else { m.head.ty == Q4_K };
+            let next_sums = if i + 1 < LAYERS { m.blocks[i + 1].mats.sums() } else { m.head.ty == Q4_K && !m.head.mix };
             turn(sc.y, b.ffn_post, if i + 1 < LAYERS { m.blocks[i + 1].norm } else { m.norm }, next_sums, DOWN_PARTS, tap);
         }
     }
@@ -379,6 +466,14 @@ impl Engine {
             if self.win > 0 && full(layer) && self.first > 0 {
                 let sa = AttnS { a, old, first_pos: (self.first * KV_POS) as u32, pad: 0 };
                 if prompt { self.main.launch(self.k.p_attn_s, ((HEADS / 8 * parts) as u32, groups(t, 4)), 128, &sa); } else { self.main.launch(self.k.a_flash_s, ((HEADS / 8 * parts) as u32, t as u32), 64, &sa); }
+            } else if !prompt && a.window > WINDOW as i32 {
+                debug_assert!(t <= WIDEST);
+                let (pos, unit) = (a.pos as usize, unit(a.pos as usize));
+                let a = Attn { window: unit as i32, ..a };
+                let (whole, all) = (pos / unit, (pos + t - 1) / unit + 1);
+                self.main.launch(self.k.a_long, ((HEADS / 8) as u32 * (whole as u32 * groups(t, 4) + ((all - whole) * t) as u32), 1), 128, &a);
+                self.main.launch(self.k.a_long_sum, (HEADS as u32, t as u32), 128, &a);
+                continue;
             } else if prompt { self.main.launch(self.k.p_attn, ((HEADS / 8 * parts) as u32, groups(t, 4)), 128, &a); } else { self.main.launch(self.k.a_flash, ((HEADS / 8 * parts) as u32, t as u32), 64, &a); }
             self.main.launch(if prompt { self.k.p_sum } else { self.k.a_sum }, (HEADS as u32, t as u32), 128, &a);
         }
@@ -387,14 +482,16 @@ impl Engine {
     /// The head when the sums of x are already in sc.sx (decode turns write them), or when it needs none.
     fn head_ready(&self, x: Ptr, n: usize) {
         let m = &self.m.head;
-        if m.ty == crate::gguf::Q4_K {
+        if m.mix {
+            self.mix(&[*m], x, self.sc.logits, LOGITS, n, self.m.scale, false, true);
+        } else if m.ty == crate::gguf::Q4_K {
             self.main.launch(self.k.d_head_k4, (groups(m.n, 128), 1), 256, &Mul { w: m.w, s: m.s, x, sx: self.sc.sx, y: self.sc.logits, sy: 0, t: n as i32, k: H as i32, n: m.n as i32, stride: VOCAB as i32, scale: self.m.scale, parts: 1 });
         } else {
             self.launch_mul(self.k.d_head, m, Mul { w: m.w, s: m.s, x, sx: 0, y: self.sc.logits, sy: 0, t: n as i32, k: H as i32, n: m.n as i32, stride: VOCAB as i32, scale: self.m.scale, parts: 1 }, false);
         }
     }
     fn head(&self, x: Ptr, n: usize) {
-        if self.m.head.ty == crate::gguf::Q4_K { self.sums(x, H, n); }
+        if self.m.head.ty == crate::gguf::Q4_K && !self.m.head.mix { self.sums(x, H, n); }
         self.head_ready(x, n);
     }
     fn wrote(&mut self, pos: usize, n: usize) { self.held = (self.held.0.max((pos + n).saturating_sub(self.ring)), pos + n); }
@@ -617,7 +714,9 @@ impl Engine {
         }
         // without the model's scale and bend: with them, half as many guesses came true
         let h = &self.m.head;
-        if h.ty == crate::gguf::Q4_K {
+        if h.mix {
+            self.mix(&[*h], sc.x, sc.logits, LOGITS, BLOCK, 1.0, false, false);
+        } else if h.ty == crate::gguf::Q4_K {
             self.sums(sc.x, H, BLOCK);
             s.launch(k.f_head_k4, (groups(h.n, 128), 1), 256, &Mul { w: h.w, s: h.s, x: sc.x, sx: sc.sx, y: sc.logits, sy: 0, t: BLOCK as i32, k: H as i32, n: h.n as i32, stride: VOCAB as i32, scale: 1.0, parts: 1 });
         } else {
@@ -633,14 +732,14 @@ impl Engine {
     }
     /// The guesses most likely to come true, at most `deep` tokens ahead: each with the row of the pass it follows. A straight line
     /// where the draft model is sure, branches where it is not.
-    fn grow(&self, deep: usize) -> Vec<(u32, usize)> {
+    fn grow(&self, deep: usize, room: usize) -> Vec<(u32, usize)> {
         let f = self.flash.as_ref().unwrap();
         let flag = unsafe { AtomicU32::from_ptr(f.flag) };
         while flag.load(Acquire) != f.seq { std::hint::spin_loop(); }
         let (best, scores) = unsafe { (std::slice::from_raw_parts(f.best, BLOCK * 16), std::slice::from_raw_parts(f.scores, BLOCK * RANK)) };
         struct Node { p: f32, depth: usize, j: usize, from: usize }
         let (mut open, mut took) = (vec![], vec![Node { p: 1.0, depth: 0, j: 0, from: 0 }]);
-        while took.len() < WIDEST {
+        while took.len() < WIDEST.min(room) {
             let (from, last) = (took.len() - 1, took.last().unwrap());
             if last.depth < deep.min(BLOCK - 1) {
                 let row = &scores[(last.depth + 1) * RANK + last.j * 16..][..16];
@@ -652,6 +751,9 @@ impl Engine {
             let Some(i) = (0..open.len()).max_by(|&a, &b| open[a].p.total_cmp(&open[b].p)) else { break };
             took.push(open.swap_remove(i));
         }
+        // they were taken by falling chance, so the first ones are the best few
+        let hope = |n: &[Node]| n.iter().map(|n| n.p).sum::<f32>();
+        if took.len() > NARROW && self.pace.narrow(hope(&took[..NARROW]), hope(&took)) { took.truncate(NARROW); }
         // the likeliest line first: if it comes true, its keys are where they belong
         let (mut out, mut todo) = (vec![], vec![(0, 0)]);
         while let Some((i, row)) = todo.pop() {
@@ -713,7 +815,9 @@ impl Engine {
     fn timeline(&mut self) {
         if self.win > 0 { println!("timeline: not available with --kv-spill"); return; }
         use crate::gguf::{Q4_K, Q8_0};
-        let bytes = |m: &Mat| m.n * m.k / 32 * if m.ty == Q8_0 { 34 } else if m.ty == Q4_K { 18 } else { 26 } + if m.ty == Q8_0 { 0 } else { m.n * m.k / 64 };
+        let bytes = |m: &Mat| if m.mix { super::mixed::size(m.ty, m.n * m.k) } else { m.n * m.k / 32 * if m.ty == Q8_0 { 34 } else if m.ty == Q4_K { 18 } else { 26 } + if m.ty == Q8_0 { 0 } else { m.n * m.k / 64 } };
+        // sizes of a block's four products
+        let sizes = |b: &Block| match &b.mats { Mats::Same { qkgv, out, pair, down } => [bytes(qkgv), bytes(out), bytes(pair), bytes(down)], Mats::Mixed { qkgv, out, pair, down } => [qkgv.iter().map(bytes).sum(), bytes(out), pair.iter().map(bytes).sum(), bytes(down)] };
         for n in [1usize, 7, 16] {
             let pos = self.tokens.len().max(1);
             let guessing = self.flash.is_some().then(|| (self.lap(|e| e.sketch(1000)), self.lap(|e| e.again(0, pos, n))));
@@ -730,14 +834,11 @@ impl Engine {
                 all += ms;
                 told.push(if size > 0 { format!("{name} {ms:.2} ms ({:.0} GB/s)", size as f64 / ms / 1e6) } else { format!("{name} {ms:.2} ms") });
             };
-            let sum = |f: &dyn Fn(&Block) -> usize| m.blocks.iter().map(f).sum::<usize>();
-            time("QKGV", sum(&|b| bytes(&b.qkgv)), &|| for b in &m.blocks { self.mul(&b.qkgv, sc.x, 0, sc.y, n, 1.0, false); });
-            time("attention out", sum(&|b| bytes(&b.out)), &|| for b in &m.blocks { self.mul(&b.out, sc.att, 0, sc.y, n, 1.0, false); });
-            time("gate and up", sum(&|b| bytes(&b.pair)), &|| for b in &m.blocks { self.launch_mul(k.d_ffn1, &b.pair, Mul { w: b.pair.w, s: 0, x: sc.x, sx: sc.sx, y: sc.mid, sy: sc.sums, t: n as i32, k: H as i32, n: b.pair.n as i32, stride: MIDDLE as i32, scale: 1.0, parts: 1 }, false); });
-            for (name, four) in [("down Q4", true), ("down Q6", false)] {
-                let of = |b: &Block| (b.down.ty == Q4_K) == four;
-                time(name, sum(&|b| if of(b) { bytes(&b.down) } else { 0 }), &|| for b in m.blocks.iter().filter(|b| of(b)) { self.mul(&b.down, sc.mid, sc.sums, sc.y, n, MIDDLE_SCALE, false); });
-            }
+            let sum = |i: usize| m.blocks.iter().map(|b| sizes(b)[i]).sum::<usize>();
+            time("QKGV", sum(0), &|| for b in &m.blocks { self.mul_qkgv(b, false, n, false); });
+            time("attention out", sum(1), &|| for b in &m.blocks { self.mul_out(b, false, n, false); });
+            time("gate and up", sum(2), &|| for b in &m.blocks { self.mul_pair(b, n, false); });
+            time("down", sum(3), &|| for b in &m.blocks { self.mul_down(b, n, false); });
             time("head", bytes(&m.head), &|| self.head(sc.x, n));
             let pos = self.tokens.len().max(1);
             time("attention", 0, &|| for i in 0..LAYERS {
@@ -745,18 +846,45 @@ impl Engine {
                 let (window, ring) = if full(i) { (1 << 30, self.ctx) } else { (WINDOW, self.ring) };
                 let a = Attn { y: sc.y, wq: b.q_norm, wk: b.k_norm, turns: if full(i) { 0 } else { sc.turns }, k: self.kv[i].0, v: self.kv[i].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, sx: 0, pos: pos as i32, window: window as i32, ring: ring as i32, t: n as i32, tree: self.tree };
                 s.launch(k.a_prep, ((HEADS + KEYH) as u32, n as u32), 128, &a);
-                s.launch(k.a_flash, ((HEADS / 8 * PARTS) as u32, n as u32), 64, &a);
-                s.launch(k.a_sum, (HEADS as u32, n as u32), 128, &a);
+                self.look(&a, i, n, false, 0);
             });
             time("between", 0, &|| for b in &m.blocks { for _ in 0..2 { s.launch(k.m_turn, (n as u32, 1), 256, &Turn { y: sc.y, wy: b.post, h: sc.h, wx: b.norm, x: sc.x, sx: sc.sx, tap: 0, parts: 1 }); } });
             if let Some((draft, kept)) = guessing { all += draft + kept; told.push(format!("draft {draft:.2} ms, what it remembers {kept:.2} ms")); }
             println!("{n:2} tokens, {pos} before: {:.1} ms = {}", all, told.join(", "));
         }
+        self.draft_timeline();
         self.prompt_timeline();
+    }
+    /// The same for the parts of a guess.
+    fn draft_timeline(&mut self) {
+        let Some(f) = &self.flash else { return };
+        let (s, sc, k, n, pos) = (&self.main, &self.sc, &self.k, BLOCK as u32, self.tokens.len());
+        let (x2, dyns) = (sc.x + (2 * BLOCK * H * 2) as Ptr, sc.y + (4 << 20));
+        let (mut all, mut told) = (0.0, vec![]);
+        let mut time = |name: &str, f: &dyn Fn()| {
+            f();
+            s.sync();
+            let t = Instant::now();
+            for _ in 0..8 { f(); }
+            s.sync();
+            let ms = t.elapsed().as_secs_f64() * 1000.0 / 8.0;
+            all += ms;
+            told.push(format!("{name} {ms:.2}"));
+        };
+        let each = |g: &dyn Fn(usize, &super::draft::Layer)| for (i, l) in f.d.layers.iter().enumerate() { g(i, l); };
+        time("token", &|| { self.embed(p(f.ids), sc.h, 1, BLOCK); s.launch(k.m_turn, (n, 1), 256, &Turn { y: 0, wy: 0, h: sc.h, wx: f.d.layers[0].norm, x: sc.x, sx: 0, tap: 0, parts: 1 }); });
+        time("factors", &|| each(&|_, l| { self.draft_weight(&l.conv, sc.x, dyns, BLOCK); self.draft_weight(&l.ffn_conv, sc.x, dyns, BLOCK); }));
+        time("convolution", &|| each(&|_, l| for b in [l.base, l.ffn_base] { s.launch(k.f_conv, (n, 1), 256, &Conv { x: sc.x, dyns, base: b, o: x2 }); }));
+        time("QKV", &|| each(&|_, l| { self.draft_mul(&l.qkv, x2, 0, sc.y, BLOCK, 1.0); }));
+        time("attention", &|| each(&|i, _| { let a = self.look_args(f, i, pos, pos.saturating_sub(WINDOW - BLOCK).next_multiple_of(16)); s.launch(k.f_prep, ((HEADS + DKEYS / HD) as u32, n), 128, &a); s.launch(k.f_attn, ((DKEYS / HD * SPLIT) as u32, 1), 128, &a); s.launch(k.f_join, (HEADS as u32, n), 128, &a); }));
+        time("out", &|| each(&|_, l| { self.draft_mul(&l.out, sc.att, 0, sc.y, BLOCK, 1.0); }));
+        time("between", &|| each(&|_, l| for _ in 0..2 { s.launch(k.f_turn, (n, 1), 256, &Mix { y: sc.y, dyns, base: l.base, h: sc.h, wx: l.ffn_norm, x: sc.x, parts: 3 }); }));
+        time("gate and up", &|| each(&|_, l| self.draft_ffn(&l.pair, x2, sc.mid)));
+        time("down", &|| each(&|_, l| { self.draft_mul(&l.down, sc.mid, if l.pair.ty == crate::gguf::Q4_K { sc.sums } else { 0 }, sc.y, BLOCK, MIDDLE_SCALE); }));
+        println!("draft model: {all:.2} ms before the head = {} ms", told.join(", "));
     }
     /// The same for a chunk of a prompt, with the multiply-adds a second.
     fn prompt_timeline(&mut self) {
-        use crate::gguf::Q4_K;
         let (chunk, at) = (self.opt.chunk, self.tokens.len());
         let drafting = self.flash.is_some().then(|| self.lap(|e| e.again(0, at.saturating_sub(chunk), chunk)));
         let (m, k, sc, s, n) = (&self.m, &self.k, &self.sc, &self.main, self.opt.chunk);
@@ -771,14 +899,10 @@ impl Engine {
             all += ms;
             told.push(if size > 0 { format!("{name} {ms:.1} ms ({:.1} T/s)", (size * n) as f64 / ms / 1e9) } else { format!("{name} {ms:.1} ms") });
         };
-        let sum = |f: &dyn Fn(&Block) -> usize| m.blocks.iter().map(f).sum::<usize>();
-        time("QKGV", sum(&|b| b.qkgv.n * b.qkgv.k), &|| for b in &m.blocks { self.mul(&b.qkgv, sc.x, 0, sc.y, n, 1.0, true); });
-        time("attention out", sum(&|b| b.out.n * b.out.k), &|| for b in &m.blocks { self.mul(&b.out, sc.att, 0, sc.y, n, 1.0, true); });
-        time("gate and up", sum(&|b| b.pair.n * b.pair.k), &|| for b in &m.blocks { self.launch_mul(k.p_ffn1, &b.pair, Mul { w: b.pair.w, s: 0, x: sc.x, sx: sc.sx, y: sc.mid, sy: sc.sums, t: n as i32, k: H as i32, n: b.pair.n as i32, stride: MIDDLE as i32, scale: 1.0, parts: 1 }, true); });
-        for (name, four) in [("down Q4", true), ("down Q6", false)] {
-            let of = |b: &Block| (b.down.ty == Q4_K) == four;
-            time(name, sum(&|b| if of(b) { b.down.n * b.down.k } else { 0 }), &|| for b in m.blocks.iter().filter(|b| of(b)) { self.mul(&b.down, sc.mid, sc.sums, sc.y, n, MIDDLE_SCALE, true); });
-        }
+        time("QKGV", LAYERS * QKGV * H, &|| for b in &m.blocks { self.mul_qkgv(b, false, n, true); });
+        time("attention out", LAYERS * H * ATT, &|| for b in &m.blocks { self.mul_out(b, false, n, true); });
+        time("gate and up", LAYERS * 2 * MIDDLE * H, &|| for b in &m.blocks { self.mul_pair(b, n, true); });
+        time("down", LAYERS * H * MIDDLE, &|| for b in &m.blocks { self.mul_down(b, n, true); });
         let pos = (self.tokens.len().max(n) - n) / 16 * 16;
         let look = |i: usize| {
             let b = &m.blocks[i];
@@ -865,10 +989,12 @@ impl Engine {
         let drafts = self.flash.is_some() && self.opt.guess > 0;
         let (mut input, mut got) = (first, 0);
         while got < max {
-            let pos = self.tokens.len();
-            let text: Vec<u32> = if most > 0 { self.look.guess(most.min(max - got - 1)).into_iter().take_while(|&t| word(t) == t).collect() } else { vec![] }; // also judged when not used
+            let (pos, began) = (self.tokens.len(), Instant::now());
+            let room = room_to_step(pos);
+            let text: Vec<u32> = if most > 0 { self.look.guess(most.min(max - got - 1).min(room - 1)).into_iter().take_while(|&t| word(t) == t).collect() } else { vec![] }; // also judged when not used
             let sure = if drafts { 0.8 } else { 0.3 }; // what repeats is better than the draft model's guess only if it nearly always comes true
-            let guess: Vec<(u32, usize)> = if !text.is_empty() && self.look.rate[self.look.class] > sure { text.iter().copied().zip(0..).collect() } else if drafts && got + 1 < max { self.sketch(input); self.grow(max - got - 1) } else { vec![] };
+            let copied = !text.is_empty() && self.look.rate[self.look.class] > sure;
+            let guess: Vec<(u32, usize)> = if copied { text.iter().copied().zip(0..).collect() } else if drafts && got + 1 < max { self.sketch(input); self.grow(max - got - 1, room) } else { vec![] };
             let tree = Tree::of(&guess);
             let ids: Vec<u32> = std::iter::once(input).chain(guess.iter().map(|g| g.0)).collect();
             let us: Vec<f32> = (0..ids.len()).map(|t| uniform(sp.seed, pos + tree.deep(t))).collect();
@@ -906,6 +1032,7 @@ impl Engine {
             self.drawn(ids.len() - 1); // the whole pass must be over before its buffers are used again
             self.settle(pos, &rows);
             self.look.learn(&text, &news);
+            if drafts && !copied { self.pace.learn(ids.len(), began.elapsed().as_secs_f64()); }
             self.stats.passes += 1;
             self.stats.guesses += guess.len() as u64;
             self.stats.right += used as u64 - 1;
@@ -915,7 +1042,10 @@ impl Engine {
     }
     /// Feeds tokens through the decode path, `n` per pass, without drawing. With `logits`, returns them for every token.
     fn feed(&mut self, ids: &[u32], n: usize, mut logits: Option<&mut dyn FnMut(&[f32])>) {
-        for g in ids.chunks(n.min(WIDEST)) {
+        let mut rest = ids;
+        while !rest.is_empty() {
+            let (g, after) = rest.split_at(n.min(WIDEST).min(room_to_step(self.tokens.len())).min(rest.len()));
+            rest = after;
             self.pass(g, None, logits.is_some());
             self.main.sync();
             self.tokens.extend_from_slice(g);

@@ -2,6 +2,37 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.5.12 - 2026-12-25
+
+**Faster**
+- NemoChonk reads very long chats faster: 23% between 284,000 and 452,000 tokens and 28% between 452,000 and 574,000 (RX 7900 XTX). For every new token it looks
+  for the 2,048 most relevant earlier positions, and that search took longer the longer the chat was. From 131,072 tokens on, a sample now gives a limit that the best 2,048 are
+  proven to reach, and everything below it is dropped at once. The choice is the same, to the last bit. RDNA 3 and 4; not measured on a real RDNA 4 card.
+  [Measurements](docs/bench-results/2026-12-25-nemochonk-deep-search/README.md).
+- NemoChonk writes 5% faster in BetterBench, 205 tokens per second, and more right after the start: the busiest experts are on the card before the first word (about 8% in the first round of chats on a 24 GB card, 4% with 16 GB, simulated). On cards with more than
+  18 GB its draft head also chooses among four times as many words, which makes it 2 to 3% faster after that. The model still checks every guess, so the text is as exact as before.
+  By [CodeXTF2](https://github.com/AlienTekOrigin/Pyroclast/pull/68). [Measurements](docs/bench-results/2026-12-25-nemochonk-first-words/README.md).
+
+**New**
+- DeepSeek V4.1 Flash: the attention for prompts on matrix units, which made RDNA 3 faster in 0.5.11, now also exists for RDNA 4 (RX 9000). Its results are checked, its speed is not measured yet, so it is
+  off unless `PYROCLAST_MATRIX_ATTN=1` is set. [How to try it](docs/HARDWARE.md#deepseek-on-an-rx-9000-card-testers-wanted).
+
+The other models run the same code as before on RDNA 3. [Measurements](docs/bench-results/v0.5.12/README.md).
+
+## 0.5.11 - 2026-12-25
+
+**New**
+- [Muse Glimmer 1.5 30B in 3 bits](docs/MODELS.md#the-3-bit-file) (GSQ-RCO IQ3_XXS), for [cards with 16 GB](https://github.com/AlienTekOrigin/Pyroclast/issues/41): there it has room for a chat of about 127,000 tokens, on a
+  24 GB card for 762,000. It writes 240 tokens per second in BetterBench, the INT4 file 198.
+
+**Faster**
+- Muse Glimmer in long chats: after a prompt of 59,000 tokens the INT4 file writes 121 and 148 tokens per second instead of 98 and 118 (an English and a Python text). The tokens of a pass now share
+  the keys and values they look at, instead of each fetching them for itself.
+- Muse Glimmer reads 7 to 13% faster than in 0.5.4, the last version it was measured with: the INT4 file up to 1,651 tokens per second.
+- DeepSeek V4.1 Flash reads long prompts 8 to 16% faster: 2,176 instead of 1,878 tokens per second at 32,000 tokens. Its attention now uses the matrix units of RDNA 3 cards. It writes as fast as before.
+
+The other models run the same code as before. [Measurements and checks](docs/bench-results/v0.5.11/README.md).
+
 ## 0.5.10 - 2026-12-25
 
 **New**

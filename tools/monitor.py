@@ -482,7 +482,7 @@ class Screen:
 # ---------------------------------------------------------------- the settings
 SCRIPT, SAVED, EXE = (os.path.normpath(os.path.join(HERE if WIN else os.path.realpath(HERE), "..", *p)) for p in
                       (("pyroclast.ps1" if WIN else "pyroclast.sh",), ("settings.json",), ("target", "release", "pyroclast.exe" if WIN else "pyroclast")))
-NAMES = {"nemochonk": "NemoChonk Nano 95B", "qwen4": "Qwen4 35B-A3B, 8-bit", "qwen4-4bit": "Qwen4 35B-A3B, 4-bit", "qwen4-3bit": "Qwen4 35B-A3B, 3-bit", "qwen4-unbound": "Qwen4 35B-A3B Unbound", "muse": "Muse Glimmer 1.5 30B", "muse-int4": "Muse Glimmer 1.5 30B, INT4", "flash-next": "Qwen3.8-Flash-Next", "deepseek": "DeepSeek V4.1 Flash"}
+NAMES = {"nemochonk": "NemoChonk Nano 95B", "qwen4": "Qwen4 35B-A3B, 8-bit", "qwen4-4bit": "Qwen4 35B-A3B, 4-bit", "qwen4-3bit": "Qwen4 35B-A3B, 3-bit", "qwen4-unbound": "Qwen4 35B-A3B Unbound", "muse": "Muse Glimmer 1.5 30B", "muse-int4": "Muse Glimmer 1.5 30B, INT4", "muse-3bit": "Muse Glimmer 1.5 30B, 3-bit", "flash-next": "Qwen3.8-Flash-Next", "deepseek": "DeepSeek V4.1 Flash"}
 def gib(*n): return [(str(x), f"{x} GiB") for x in n]
 def plain(*n): return [(str(x), str(x)) for x in n]
 # option, name, models it is for (n, q, m), values (the first one is Pyroclast's own choice and is not passed on), what it does
@@ -516,7 +516,7 @@ OPTIONS = [
     ("belt", "Batches of swaps", "nq", [(None, "automatic")] + plain(1, 2, 4),
      "How many batches of experts are on their way to the card at once. Automatic takes 4 where few experts fit on the card, otherwise 1."),
     ("chunk", "Prompt read in pieces of", "nqm", [(None, "automatic")] + [(str(n), f"{n:,} tokens") for n in (256, 512, 1024, 2048, 4096, 8192, 16384)],
-     "Large pieces read long prompts fastest. Small ones need less graphics memory while a prompt is read. Muse never takes more than 1,024."),
+     "Large pieces read long prompts fastest. Small ones need less graphics memory while a prompt is read. Muse never takes more than 1,536."),
     ("prefill-cpu-cost", "Processor when reading", "nq", [(None, "automatic")] + [(str(n), t) for n, t in ((1, "1, helps most"), (2, "2"), (3, "3"), (5, "5"), (8, "8"), (16, "16, helps least"))],
      "How much the processor helps to read prompts. Pyroclast times it at the start, which is usually best. A higher number leaves more to the graphics card."),
     ("threads", "Processor threads", "nq", [(None, "automatic")] + plain(4, 6, 8, 12, 16),

@@ -113,6 +113,8 @@ impl Cache {
     }
 }
 
+/// How a token is drawn: 0 among the likeliest, 1 the best one, 2 among all (s_gum).
+fn draw_mode(sp: &Sampling) -> i32 { if sp.temp <= 0.0 { 1 } else if sp.top_p >= 1.0 && sp.top_k <= 0 { 2 } else { 0 } }
 /// If slots have classes, a prompt's staging ring cannot borrow any slot: the ones beyond `PARTS` get so many bytes beside the buffers
 /// of a chunk of `t` tokens.
 fn lent(sizes: &Sizes, t: usize) -> usize { if sizes.classes() == 1 { 0 } else { ((t / 128).clamp(PARTS, MAX_PARTS) - PARTS) * STAGE * sizes.large() } }
@@ -1064,7 +1066,7 @@ impl Engine {
     /// Queues the draw of a token from each of the `n` rows of logits at `lg`, one after another in memory.
     fn draw(&self, lg: Ptr, step: u64, n: usize, sp: &Sampling, us: &[f32]) {
         let (k, s, sc, tn) = (self.k, self.main, &self.sc, n as u32);
-        let mode = if sp.temp <= 0.0 { 1 } else if sp.top_p >= 1.0 && sp.top_k <= 0 { 2 } else { 0 };
+        let mode = draw_mode(sp);
         let a = SampleA {
             logits: lg, red: sc.red, list: sc.list, token: sc.token, out: p(self.out_at(step, 0) as *mut Out), seq: step as u32 + 1, mode,
             top_k: sp.top_k, inv_temp: if sp.temp > 0.0 { 1.0 / sp.temp } else { 1.0 }, top_p: sp.top_p, min_p: sp.min_p, u: std::array::from_fn(|t| us.get(t).copied().unwrap_or(0.0)),
@@ -1207,7 +1209,10 @@ impl Engine {
                         if m_draft { self.draft_catch_up(input); }
                         (p(self.h_ids) + 32, text.clone(), vec![])
                     } else {
-                        let (ids, g) = self.draft(input, room.min(self.opt.guess).min(DRAFTS));
+                        // the guesser may use the random numbers of the model's own draw, where that simply adds one to every score
+                let luck = if draw_mode(sp) == 2 { 1.0 / sp.temp } else { 0.0 };
+                let at = self.tokens.len();
+                let (ids, g) = self.draft(input, room.min(self.opt.guess).min(DRAFTS), (luck, std::array::from_fn(|i| uniform(at + i))));
                         (ids, g.iter().map(|x| x.0).collect(), g.iter().map(|x| x.1).collect::<Vec<f32>>())
                     };
                     let drafted = sure.len();
@@ -2174,12 +2179,13 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                 self.part_ready[h].record(&copy);
             }
             main.wait_event(self.part_ready[h].last());
+            self.stamp("waiting for experts from RAM or the SSD");
             for b in w.batches.iter().filter(|b| b.part == Some(i)) { self.run_experts(mi, b, shape); }
+            self.stamp("streamed experts");
             self.part_done[h].record(&main);
             if self.m.store.on_ssd { for &e in part { ssd.read[lay + e] = ssd.pass; } }
             if i >= near { ssd.held.push_back((self.part_ready[h].last(), ssd.pass, part.iter().map(|e| lay + e).collect())); ssd.pump(c, &self.m.store, &svc.fetch, lay); }
         }
-        self.stamp("experts streamed, with waiting for PCIe");
         // Streamed experts are in VRAM now. A busy one stays: it takes over its stage slot, and the slot of the idlest
         // resident expert becomes the new stage slot. Only the last round of the ring is still there.
         let classes = self.sizes.classes() > 1;

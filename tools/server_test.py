@@ -134,7 +134,7 @@ if "--only-slots" in sys.argv:
 h, h2 = get("/health"), get("/health", 8082)
 arch = h2["arch"]  # the test runs against every model
 check("health on both ports", h["status"] == "ok" and arch in ("nemochonk", "qwen4", "muse", "deepseek") and h["arch"] == arch and h["shim"] == arch + "-tools", f"{arch}, context {h['max_ctx']}, {h['vram_experts']} experts in VRAM")
-check("models", get("/v1/models")["data"][0]["id"].startswith({"nemochonk": "NemoChonk", "qwen4": ("Qwen4", "Qwen3.8"), "muse": "Muse", "deepseek": "DeepSeek"}[arch]) and get("/v1/models")["data"][0]["id"] == h["model"], h["model"])
+check("models", any(n in get("/v1/models")["data"][0]["id"] for n in {"nemochonk": ("NemoChonk",), "qwen4": ("Qwen4", "Qwen3.8"), "muse": ("Muse",), "deepseek": ("DeepSeek",)}[arch]) and get("/v1/models")["data"][0]["id"] == h["model"], h["model"])
 
 # who may ask: programs on this PC, also through a proxy that passes on an address; no web pages
 def ask(path, headers):

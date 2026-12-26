@@ -8,6 +8,7 @@
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/ui.css">
 <script src="/ui.js" defer></script>
+<script src="/get.js" defer></script>
 <script src="/chat.js" defer></script>
 </head>
 <body>
@@ -16,7 +17,7 @@
   <canvas id="field" aria-hidden="true"></canvas>
 </header>
 <nav aria-label="Pages">
-  <a href="#status">Status</a><a href="#chat">Chat</a><a href="#models">Models</a><a href="#settings">Settings</a><a href="#setup">Setup check</a>
+  <a href="#status">Status</a><a href="#chat">Chat</a><a href="#models">Models</a><a href="#settings">Settings</a><a href="#setup">Setup</a>
 </nav>
 <p id="strip" hidden><span class="lamp"></span><span id="strip-name"></span><span id="strip-read"></span><span id="strip-write"></span></p>
 <p id="message" role="alert" hidden><span></span><button type="button" class="small">Close</button></p>
@@ -68,10 +69,20 @@
 </section>
 
 <section id="models" class="page" hidden>
-  <!-- "Get models" (a list to download from) belongs here, beside the ones that are on this PC -->
-  <div class="panel"><h2>On this PC</h2>
+  <div class="panel" id="jobs-panel" hidden><h2>Downloads</h2><div class="jobs"></div></div>
+  <div class="panel" id="here-panel"><h2>On this PC</h2>
     <p class="row"><button type="button" id="rescan">Look again</button><span id="scan-text" class="dim" role="status"></span></p>
     <div id="list"></div>
+  </div>
+  <div class="panel" id="get-panel"><h2>Get models</h2>
+    <p class="dim">These were tested with Pyroclast. They come from Hugging Face, and you see every file before the download starts.</p>
+    <p id="no-curl" class="off" hidden>Downloads need the program curl, which was not found on this PC.</p>
+    <div id="offers"></div>
+    <h3>Finetunes and other files</h3>
+    <p class="dim">Other versions of these models run too, if their numbers are stored in a format that Pyroclast knows. That is checked before the download.</p>
+    <form id="search" class="row"><label>Of <select id="family"><option value="qwen4">Qwen4 35B-A3B</option><option value="nemochonk">NemoChonk Nano 95B</option><option value="muse">Muse Glimmer 1.5 30B</option></select></label>
+      <label class="wide">Words in its name, or the address of a project <input id="words" type="text" autocomplete="off" spellcheck="false" placeholder="uncensored, coder, owner/name ..."></label><button type="submit">Search</button></form>
+    <div id="found"></div>
   </div>
   <div class="panel"><h2>Folders</h2>
     <ul id="folders"></ul>
@@ -88,8 +99,9 @@
 </section>
 
 <section id="setup" class="page" hidden>
-  <div class="panel"><h2>Setup check</h2>
-    <p class="row"><button type="button" id="recheck">Check again</button><span class="dim">This only looks. It installs and changes nothing.</span></p>
+  <div class="panel"><h2>Three steps</h2><ol id="steps"></ol></div>
+  <div class="panel"><h2>Your PC</h2>
+    <p class="row"><button type="button" id="recheck">Check again</button><span class="dim">This only looks and changes nothing.</span></p>
     <ul id="checks"></ul>
   </div>
 </section>

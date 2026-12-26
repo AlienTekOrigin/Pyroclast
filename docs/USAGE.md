@@ -89,7 +89,13 @@ It opens `http://127.0.0.1:8090` in your browser. There you can start and stop m
   You can attach text files (code, notes, CSV, up to 4 MiB) and, if the model can see them, pictures. Word, Excel and PDF files cannot be read.
 - **Models:** the GGUF files in the folder `models` and in one more that you can name. Each says whether Pyroclast can run it, and if not, why. It reads only the beginning of the files.
 - **Settings:** those of the [live display](#settings), in the same `settings.json`.
-- **Setup check:** graphics card, driver, ROCm, processor, RAM and room for models. It only looks and installs nothing.
+- **Setup:** three steps for a first start (your PC, a model, start it), and a check of the graphics card, driver, HIP library, processor, RAM and room for models. It opens
+  by itself as long as there is no model.
+- **Get models** (on the Models page): the tested models with their size and whether they fit your PC, and a search for finetunes and other files on Hugging Face. Of those the first
+  megabytes are read, and the same check as at a start says whether they can run, before anything large is downloaded. A draft model and a picture reader come along if the
+  file has none and there is none on the PC.
+- **Downloads** can be paused, go on after a crash or a restart, and are compared with the checksum on Hugging Face. They need the program `curl`, which is part of Windows 10 and 11.
+  Files that ask for a login are not supported.
 
 The window that `pyroclast ui` runs in belongs to the page: closing it also stops the model that was started there. An engine started in another way is shown, but the page does not stop it. Only this PC can open the page.
 

@@ -6,4 +6,5 @@ logs/
 *.eprof
 settings.json
 ui.json
+downloads.json
 /chats/

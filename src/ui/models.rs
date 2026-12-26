@@ -39,12 +39,13 @@ impl Found {
     pub fn key(&self) -> &str { self.known.unwrap_or(&self.name) }
     /// What follows --model.
     pub fn model(&self) -> String { self.known.map_or_else(|| self.file.to_string_lossy().into_owned(), |k| k.into()) }
-    pub fn json(&self, chosen: &super::settings::Chosen, wrote: Option<f64>) -> String {
+    pub fn json(&self, chosen: &super::settings::Chosen, wrote: Option<f64>, (card, ram): (f64, f64)) -> String {
         let v = &self.verdict;
+        let (level, say) = if v.ok { super::hub::fit(v.kind, self.bytes, 0, card, ram) } else { (super::hub::Level::Unknown, String::new()) };
         let chosen: Vec<String> = chosen.iter().map(|(k, v)| format!("{}:{}", q(k), q(v))).collect();
-        format!("{{\"id\":{},\"name\":{},\"title\":{},\"quant\":{},\"bits\":{},\"bytes\":{},\"where\":{},\"group\":{},\"who\":\"{}\",\"known\":{},\"pictures\":{},\"ok\":{},\"why\":{},\"detail\":{},\"chosen\":{{{}}},\"wrote\":{}}}",
+        format!("{{\"id\":{},\"name\":{},\"title\":{},\"quant\":{},\"bits\":{},\"bytes\":{},\"where\":{},\"group\":{},\"who\":\"{}\",\"known\":{},\"pictures\":{},\"ok\":{},\"why\":{},\"detail\":{},\"fit\":\"{}\",\"say\":{},\"chosen\":{{{}}},\"wrote\":{}}}",
             q(&self.id), q(&self.name), q(&self.title), q(&self.quant), self.bits.map_or("null".into(), |b| b.to_string()), self.bytes, q(&self.file.parent().unwrap_or(&self.file).to_string_lossy()), q(v.kind.name()), v.kind.who(),
-            self.known.is_some(), self.pictures, v.ok, q(&v.why), q(&v.detail), chosen.join(","), wrote.map_or("null".into(), |w| format!("{w:.1}")))
+            self.known.map_or("null".into(), q), self.pictures, v.ok, q(&v.why), q(&v.detail), super::hub::word(level), q(&say), chosen.join(","), wrote.map_or("null".into(), |w| format!("{w:.1}")))
     }
 }
 
@@ -62,7 +63,7 @@ fn files(dir: &Path, deep: usize, out: &mut Vec<(PathBuf, u64)>) {
 }
 
 /// "Name-00002-of-00003.gguf" as (Name, 2, 3); a file in one piece as (Name, 1, 1).
-fn part(file: &str) -> (&str, usize, usize) {
+pub fn part(file: &str) -> (&str, usize, usize) {
     let stem = file.get(..file.len().saturating_sub(5)).unwrap_or(file); // without .gguf
     let split = || {
         let (rest, of) = stem.rsplit_once("-of-")?;
@@ -73,7 +74,7 @@ fn part(file: &str) -> (&str, usize, usize) {
 }
 
 /// A file name as (model, quantization, bits): "Qwen4-35B-A3B-UD-Q8_K_XL" is Qwen4-35B-A3B in UD-Q8_K_XL, 8 bits.
-fn quant(name: &str) -> (String, String, Option<u32>) {
+pub fn quant(name: &str) -> (String, String, Option<u32>) {
     let bits = |s: &str| {
         let s = s.to_uppercase();
         let digits = ["MXFP", "NVFP", "FP", "INT", "IQ", "Q", "BF", "F"].iter().find_map(|p| s.strip_prefix(p))?;
@@ -91,7 +92,7 @@ fn quant(name: &str) -> (String, String, Option<u32>) {
 }
 
 /// A name for a path that says nothing about it and stays the same.
-fn id(p: &Path) -> String { format!("{:016x}", p.to_string_lossy().bytes().fold(0xCBF2_9CE4_8422_2325u64, |h, x| (h ^ x as u64).wrapping_mul(0x100_0000_01B3))) }
+pub fn id(p: &Path) -> String { format!("{:016x}", p.to_string_lossy().bytes().fold(0xCBF2_9CE4_8422_2325u64, |h, x| (h ^ x as u64).wrapping_mul(0x100_0000_01B3))) }
 
 /// Every model in these folders, sorted as the page shows them.
 pub fn scan(folders: &[PathBuf]) -> Vec<Found> {
@@ -148,12 +149,15 @@ fn format_name(ty: u32) -> String {
 /// plan the whole file without a card, so what they say holds. For the others this looks at what their loaders look at first and can miss
 /// a detail; then the start fails and says why.
 pub fn check(file: &Path) -> Verdict {
-    let no = |kind, why: &str, detail: String| Verdict { kind, ok: false, why: why.into(), detail };
-    let mut g = match Gguf::open(file) {
-        Ok(g) => g,
-        Err(e) if e.contains("is cut off") || e.contains("file ends in it") => return no(Kind::Other, "The file is incomplete. Was the download interrupted?", e),
-        Err(e) => return no(Kind::Other, "The file cannot be read as a GGUF model.", e),
-    };
+    match Gguf::open(file) {
+        Ok(g) => judge(g),
+        Err(e) if e.contains("is cut off") || e.contains("file ends in it") => no(Kind::Other, "The file is incomplete. Was the download interrupted?", e),
+        Err(e) => no(Kind::Other, "The file cannot be read as a GGUF model.", e),
+    }
+}
+fn no(kind: Kind, why: &str, detail: String) -> Verdict { Verdict { kind, ok: false, why: why.into(), detail } }
+/// The same for a file that is open already, or of which only the beginning is here.
+pub fn judge(mut g: Gguf) -> Verdict {
     let arch = match g.meta.get("general.architecture") { Some(Value::Str(s)) => String::from_utf8_lossy(s).into_owned(), _ => return no(Kind::Other, "The file does not say what kind of model it is, so it is only a part of one or something else.", String::new()) };
     let has = |g: &Gguf, k: &str, want: usize| g.int(&format!("{arch}.{k}")).is_none_or(|v| v as usize == want);
     let another = |kind: Kind| no(Kind::Other, &format!("It is built like {} but has another size, and Pyroclast's GPU code is made for that one alone.", kind.name()), format!("architecture {arch}, embedding_length {:?}, block_count {:?}", g.int(&format!("{arch}.embedding_length")), g.int(&format!("{arch}.block_count"))));
@@ -185,7 +189,10 @@ pub fn check(file: &Path) -> Verdict {
         }
         _ => return no(Kind::Other, "Pyroclast has no GPU code for this kind of model. It runs NemoChonk Nano 95B, Qwen4 35B-A3B, Muse Glimmer 1.5 30B, Qwen3.8-Flash-Next and DeepSeek V4.1 Flash.", format!("architecture {arch}")),
     };
-    if let Err(detail) = formats { return no(kind, "Its numbers are stored in formats that Pyroclast cannot read for this model.", detail); }
+    if let Err(detail) = formats {
+        if detail.contains("no tensor") { return no(kind, "It is not a whole model: something that belongs to one is missing.", detail); }
+        return no(kind, "Its numbers are stored in formats that Pyroclast cannot read for this model.", detail);
+    }
     // a tokenizer with fewer kinds than tokens would trip the loader
     let lists = (g.meta.get("tokenizer.ggml.tokens"), g.meta.get("tokenizer.ggml.token_type"));
     let whole = matches!(lists, (Some(Value::Strs(a)), Some(Value::Ints(b))) if a.len() == b.len());

@@ -9,7 +9,7 @@ const fn o(name: &'static str, label: &'static str, who: &'static str, values: &
 /// Who moves graphics memory to RAM when the card is full.
 const MOVER: &str = if cfg!(windows) { "Windows" } else { "the driver" };
 
-pub const OPTIONS: [Opt; 18] = [
+pub const OPTIONS: [Opt; 19] = [
     o("ctx", "Longest chat", "nqm", &[("", "automatic"), ("16384", "16K tokens"), ("32768", "32K tokens"), ("65536", "64K tokens"), ("98304", "96K tokens"), ("131072", "128K tokens"), ("196608", "192K tokens"), ("262144", "256K tokens"), ("393216", "384K tokens"), ("524288", "512K tokens"), ("786432", "768K tokens"), ("1048576", "1024K tokens")],
         "How long one chat can get. Shorter leaves more room on the card for experts. Your chat program has a limit of its own: it must not be higher than this one."),
     o("kv-spill", "Old chat parts in RAM", "nq", &[("", "off"), ("1", "1 GiB"), ("2", "2 GiB"), ("4", "4 GiB"), ("6", "6 GiB"), ("8", "8 GiB"), ("12", "12 GiB"), ("16", "16 GiB")],
@@ -34,6 +34,8 @@ pub const OPTIONS: [Opt; 18] = [
         "RAM for chats you left for another one, so that they need not be read again when you come back."),
     o("eyes", "Pictures", "nqm", &[("", "on"), ("off", "off")],
         "Whether the model can look at pictures. Its picture reader is only loaded when the first one comes, so switching it off gains little."),
+    o("draft", "Draft model", "nqm", &[("", "on"), ("off", "off")],
+        "The small model or head that does the guessing takes graphics memory. Without it more room is left for the model and the chat, but it writes much more slowly."),
     o("guess", "Words guessed ahead", "nqm", &[("", "automatic (3)"), ("0", "off"), ("1", "1"), ("2", "2")],
         "Pyroclast guesses the next words and checks them together. The text stays the same, only the speed changes. Automatic is nearly always fastest."),
     o("swaps", "Experts swapped at once", "nq", &[("", "automatic"), ("0", "none"), ("4", "4"), ("8", "8"), ("16", "16"), ("24", "24"), ("32", "32")],

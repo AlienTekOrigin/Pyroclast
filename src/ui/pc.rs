@@ -224,8 +224,8 @@ impl Check {
     pub fn json(&self) -> String { format!("{{\"name\":{},\"state\":\"{}\",\"found\":{},\"todo\":{}}}", q(self.name), match self.state { State::Good => "ok", State::Look => "look", State::Bad => "problem" }, q(&self.found), q(&self.todo)) }
 }
 
-/// Looks at the PC. `folders`: where the models are.
-pub fn checks(folders: &[PathBuf]) -> Vec<Check> {
+/// Looks at the PC. `folders`: where the models are. `store`: where downloads go, which need not exist yet.
+pub fn checks(folders: &[PathBuf], store: &Path) -> Vec<Check> {
     use State::*;
     let mut out = vec![];
     let cards = imp::cards();
@@ -247,14 +247,14 @@ pub fn checks(folders: &[PathBuf]) -> Vec<Check> {
             out.push(Check::new("Graphics card", Bad, if others.is_empty() { "No graphics card was found.".into() } else { format!("No AMD card. Found: {others}") }, "Pyroclast needs a Radeon RX 6600 or newer. If there is one in this PC, its driver is missing: install it from amd.com."));
         }
     }
-    let wants = if cfg!(windows) { "Put ROCm 10.2 for Windows in a folder rocm-10.2 beside Pyroclast's folder, or name its folder in the environment variable PYROCLAST_ROCM." } else { "Install ROCm in /opt/rocm or in a folder rocm beside Pyroclast's folder, or name its folder in the environment variable PYROCLAST_ROCM." };
+    let wants = if cfg!(windows) { "They come with AMD's graphics driver: install the current one from amd.com." } else { "Install ROCm in /opt/rocm or in a folder rocm beside Pyroclast's folder, or name its folder in the environment variable PYROCLAST_ROCM." };
     out.push(match (imp::runtime(), imp::other_runtime()) {
         (Some(p), _) => {
             let at = p.parent().and_then(|p| p.parent()).unwrap_or(&p).to_path_buf();
             let version = std::fs::read_to_string(at.join(".info").join("version")).map_or(String::new(), |v| format!("ROCm {}, ", v.trim()));
             Check::new("ROCm libraries", Good, format!("{version}{}", at.display()), "")
         }
-        (None, Some(p)) => Check::new("ROCm libraries", Look, format!("Only the graphics driver's own: {}", p.display()), format!("Pyroclast was tested with ROCm 10.2. {wants}")),
+        (None, Some(p)) => Check::new("ROCm libraries", Good, format!("the graphics driver's own, {}", p.display()), ""),
         _ => Check::new("ROCm libraries", Bad, "They were not found.", wants),
     });
     // the same as cpu::choose, without choosing
@@ -279,7 +279,10 @@ pub fn checks(folders: &[PathBuf]) -> Vec<Check> {
         let small = gib < 15.0; // the smallest model with its helpers, docs/MODELS.md
         out.push(Check::new("Room for models", if small { Look } else { Good }, format!("{gib:.0} GiB free of {:.0} GiB, {}", total as f64 / GIB, f.display()), if small { "The smallest model takes 15 GiB with its draft model and picture reader. Models that are there already are not affected." } else { "" }));
     }
-    if folders.is_empty() { out.push(Check::new("Room for models", Look, "There is no folder with models yet.", "Make a folder models beside Pyroclast's folder, or name another one on the Models page.")); }
+    if folders.is_empty() {
+        let free = super::hub::room(store).map_or(0.0, |r| r as f64 / GIB);
+        out.push(Check::new("Room for models", if free < 15.0 { Look } else { Good }, format!("{free:.0} GiB free. Downloads go to {}", store.display()), "Another folder can be named on the Models page."));
+    }
     out
 }
 

@@ -560,6 +560,8 @@ OPTIONS = [
      "RAM for chats you left for another one, so that they need not be read again when you come back."),
     ("eyes", "Pictures", "nqm", [(None, "on"), ("off", "off")],
      "Whether the model can look at pictures. Its picture reader is only loaded when the first one comes, so switching it off gains little."),
+    ("draft", "Draft model", "nqm", [(None, "on"), ("off", "off")],
+     "The small model or head that does the guessing takes graphics memory. Without it more room is left for the model and the chat, but it writes much more slowly."),
     ("guess", "Words guessed ahead", "nqm", [(None, "automatic (3)"), ("0", "off")] + plain(1, 2),
      "Pyroclast guesses the next words and checks them together. The text stays the same, only the speed changes. Automatic is nearly always fastest."),
     ("swaps", "Experts swapped at once", "nq", [(None, "automatic"), ("0", "none")] + plain(4, 8, 16, 24, 32),

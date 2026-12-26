@@ -4,7 +4,10 @@
 // The page can start programs and read file names, so nobody else may use it: it listens on 127.0.0.1 only, `allowed` refuses other
 // web pages, and models are named by an id from our own scan, never by a path.
 mod chats;
+mod fetch;
+mod hub;
 mod insight;
+mod jobs;
 mod keeper;
 mod models;
 mod pc;
@@ -49,6 +52,8 @@ pub struct Ui {
     kept: Mutex<Kept>,
     asked: Mutex<Option<Instant>>,
     connections: AtomicUsize,
+    hub: hub::Hub,
+    jobs: jobs::Jobs,
 }
 
 pub fn run(a: &crate::Args) -> Result<(), String> {
@@ -67,10 +72,12 @@ pub fn run(a: &crate::Args) -> Result<(), String> {
     let root = exe.ancestors().find(|d| d.join("pyroclast.ps1").is_file() || d.join("pyroclast.sh").is_file()).or(exe.parent()).unwrap_or(&exe).to_path_buf();
     let kept = Kept::load(&root);
     let (tx, rx) = channel();
-    let ui = Arc::new(Ui { port, engine, root, extra, card: pc::card(), keeper: Mutex::new(tx), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::new(kept), asked: Mutex::default(), connections: AtomicUsize::new(0) });
+    let ui = Arc::new(Ui { port, engine, root, extra, card: pc::card(), keeper: Mutex::new(tx), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::new(kept), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default() });
+    ui.jobs.load(&ui.root);
     let go = |name: &str, f: Box<dyn FnOnce() + Send>| std::thread::Builder::new().name(name.into()).spawn(f).map(|_| ()).map_err(|e| e.to_string());
     let u = ui.clone(); go("keeper", Box::new(move || keeper::run(&u, rx)))?;
     let u = ui.clone(); go("watch", Box::new(move || watch::run(&u)))?;
+    let u = ui.clone(); go("downloads", Box::new(move || jobs::Jobs::run(&u)))?;
     rescan(&ui);
     println!("Pyroclast {}: {url}\nThis window belongs to the page. Closing it (or Ctrl+C) also stops the model that was started there.", crate::VERSION);
     if browser && !pc::open(&url) { println!("No browser could be opened. Open the address above yourself."); }
@@ -104,6 +111,20 @@ impl Ui {
         let mut all = models::usual();
         for f in self.extra.iter().cloned().chain((!picked.is_empty()).then(|| picked.into())) { if !all.contains(&f) { all.push(f); } }
         all
+    }
+    /// Where downloads go: the folder the user named, else the first of the usual ones, else a new one: beside Pyroclast's folder, as in the
+    /// docs, or in it if it holds nothing but the program.
+    fn store(&self) -> PathBuf {
+        let picked = PathBuf::from(self.kept.lock().unwrap().folder.clone());
+        if picked.is_dir() { return picked; }
+        if let Some(f) = self.extra.iter().cloned().chain(models::usual()).next() { return f; }
+        let beside = if self.root.join("pyroclast.ps1").is_file() || self.root.join("pyroclast.sh").is_file() { self.root.parent() } else { None };
+        beside.unwrap_or(&self.root).join("models")
+    }
+    /// The card's memory and the PC's in GiB, 0 if not known.
+    fn sizes(&self) -> (f64, f64) {
+        let gib = (1u64 << 30) as f64;
+        (self.card.as_ref().map_or(0.0, |c| (c.memory as f64 / gib).round()), pc::total_ram().map_or(0.0, |r| r as f64 / gib))
     }
     fn limits(&self) -> settings::Limits {
         let gib = (1u64 << 30) as f64;
@@ -181,6 +202,7 @@ fn requests(mut s: TcpStream, ui: &Arc<Ui>) -> std::io::Result<()> {
             "/" => Some(("text/html", include_str!("page/index.html"))),
             "/ui.css" => Some(("text/css", include_str!("page/ui.css"))),
             "/ui.js" => Some(("text/javascript", include_str!("page/ui.js"))),
+            "/get.js" => Some(("text/javascript", include_str!("page/get.js"))),
             "/chat.js" => Some(("text/javascript", include_str!("page/chat.js"))),
             "/icon.svg" => Some(("image/svg+xml", include_str!("page/icon.svg"))),
             _ => None,
@@ -205,14 +227,24 @@ fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<
         ("GET", "/api/state") => Ok(watch::state(ui)),
         ("GET", "/api/models") => {
             let speeds = watch::speeds(ui);
-            let picked = ui.kept.lock().unwrap().folder.clone();
+            let (picked, sizes) = (ui.kept.lock().unwrap().folder.clone(), ui.sizes());
             let s = ui.scan.lock().unwrap();
             let folders: Vec<String> = s.folders.iter().map(|f| format!("{{\"path\":{},\"picked\":{},\"there\":{}}}", q(&f.to_string_lossy()), !picked.is_empty() && *f == PathBuf::from(&picked), f.is_dir())).collect();
-            let list: Vec<String> = s.list.iter().map(|f| f.json(&settings::load(&ui.root, f.key()), speeds.get(&f.name).and_then(|s| s.write).map(|w| w.1))).collect();
+            let list: Vec<String> = s.list.iter().map(|f| f.json(&settings::load(&ui.root, f.key()), speeds.get(&f.name).and_then(|s| s.write).map(|w| w.1), sizes)).collect();
             Ok(format!("{{\"busy\":{},\"folders\":[{}],\"models\":[{}]}}", s.busy, folders.join(","), list.join(",")))
         }
+        ("GET", "/api/get") => {
+            let ((card, ram), store) = (ui.sizes(), ui.store());
+            Ok(format!("{{\"offers\":{},\"jobs\":{},\"folder\":{},\"room\":{},\"curl\":{},\"card\":{card}}}", hub::Hub::offers(card, ram), ui.jobs.json(), q(&store.to_string_lossy()), hub::room(&store).map_or("null".into(), |r| r.to_string()), fetch::there()))
+        }
+        ("GET", "/api/get/jobs") => Ok(ui.jobs.json()),
+        ("POST", "/api/get/search") => sent().and_then(|b| ui.hub.search(&b)),
+        ("POST", "/api/get/project") => sent().and_then(|b| ui.hub.project(&b)),
+        ("POST", "/api/get/plan") => sent().and_then(|b| { let (card, ram) = ui.sizes(); ui.hub.plan(&b, &ui.store(), card, ram) }),
+        ("POST", "/api/get/start") => done(sent().and_then(|b| ui.hub.planned(&b)).and_then(|p| ui.jobs.add(&ui.root, p))),
+        ("POST", "/api/get/change") => done(sent().and_then(|b| ui.jobs.change(&ui.root, &b))),
         ("GET", "/api/options") => Ok(settings::options(&ui.limits())),
-        ("GET", "/api/checks") => Ok(format!("[{}]", pc::checks(&ui.folders()).iter().map(|c| c.json()).collect::<Vec<_>>().join(","))),
+        ("GET", "/api/checks") => Ok(format!("[{}]", pc::checks(&ui.folders(), &ui.store()).iter().map(|c| c.json()).collect::<Vec<_>>().join(","))),
         ("GET", "/api/log") => { let l = |n: &str| keeper::tail(&ui.root, n, 200).iter().map(|x| q(x)).collect::<Vec<_>>().join(","); Ok(format!("{{\"engine\":[{}],\"server\":[{}]}}", l("engine.log"), l("server.log"))) }
         ("GET", "/api/chats") => Ok(chats::list(&ui.root)),
         ("POST", "/api/chats/open") => sent().and_then(|b| chats::open(&ui.root, &b)),
@@ -277,7 +309,7 @@ mod tests {
         let verdict = models::Verdict { kind: models::Kind::Muse, ok: false, why: "no".into(), detail: String::new() };
         let one = models::Found { id: "00ff".into(), file: "m.gguf".into(), name: "m".into(), title: "m".into(), quant: String::new(), bits: None, bytes: 1, known: None, pictures: false, verdict };
         let root = std::env::temp_dir().join(format!("pyroclast-ui-{}-none", std::process::id()));
-        let ui = Arc::new(Ui { port: 1, engine: vec![1], root, extra: None, card: None, keeper: Mutex::new(tx), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::new(Scan { list: vec![one], ..Scan::default() }), kept: Mutex::default(), asked: Mutex::default(), connections: AtomicUsize::new(0) });
+        let ui = Arc::new(Ui { port: 1, engine: vec![1], root, extra: None, card: None, keeper: Mutex::new(tx), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::new(Scan { list: vec![one], ..Scan::default() }), kept: Mutex::default(), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default() });
         let start = |b: &str| answer(&ui, "POST", "/api/start", b.as_bytes()).unwrap().unwrap_err();
         for b in [r#"{"id":"C:\\Windows\\notepad.exe"}"#, r#"{"id":"m.gguf"}"#, r#"{"id":"../m"}"#, r#"{"id":""}"#, r#"{"path":"m.gguf"}"#, "{}"] { assert!(start(b).contains("no longer there"), "{b}"); }
         assert_eq!(start(r#"{"id":"00ff"}"#), "no"); // found, but it cannot run

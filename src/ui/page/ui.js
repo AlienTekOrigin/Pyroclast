@@ -44,9 +44,9 @@ function turn() {
   for (const a of document.querySelectorAll("nav a")) { if (a.hash === "#" + page) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); }
   show($("strip"), page !== "status");
   window.scrollTo(0, 0);
-  if (page === "models") loadModels();
+  if (page === "models") loadModels().then(loadShop).then(watchJobs);
   if (page === "settings") loadModels().then(drawSettings);
-  if (page === "setup") check();
+  if (page === "setup") { check(); loadModels().then(loadShop).then(watchJobs); }
   draw();
 }
 addEventListener("hashchange", turn);
@@ -287,6 +287,7 @@ async function loadModels() {
   try { const m = await get("/api/models"); models = m.models; folders = m.folders; scanning = m.busy; } catch (e) { return; }
   drawFolders();
   draw();
+  drawShop(); drawJobs(); drawSteps(); // in get.js: they show which models are there
   if (scanning) waiting = setTimeout(async () => { await loadModels(); if (page === "settings" && !scanning) drawSettings(); }, 700);
 }
 let drawn = "";
@@ -302,7 +303,7 @@ function drawList() {
   for (const m of models) {
     if (m.group !== group) out.push(el("h3", "", group = m.group));
     const facts = [m.quant || "unknown quantization", m.bits ? `${m.bits}-bit` : null, size(m.bytes), m.ok && m.pictures ? "sees pictures" : null, m.wrote ? `last wrote ${speed(m.wrote)} tokens/s` : null].filter(x => x);
-    const say = m.ok ? (m.known ? null : el("p", "dim", "Should run, going by what is in the file.")) : el("p", "off", m.why);
+    const say = m.ok ? (m.fit === "good" ? null : fitLine(m.fit, m.say)) : el("p", "off", m.why);
     const left = el("div", "", el("h4", "", m.title), el("p", "facts", facts.join("  ·  ")), say, m.detail ? el("p", "where", m.detail) : null, el("p", "where", m.where));
     const right = el("div", "do");
     if (m.ok && isIt(m)) {
@@ -376,6 +377,7 @@ async function check() {
   const MARK = { ok: "✓ OK", look: "! Note", problem: "✕ Problem" };
   try {
     const all = await get("/api/checks");
+    checked = all; drawSteps();
     $("checks").replaceChildren(...all.map(c => el("li", c.state, el("span", "mark", MARK[c.state]), el("strong", "", c.name), el("div", "", el("p", "", c.found), c.todo ? el("p", "dim", c.todo) : null))));
   } catch (e) { complain(GONE); }
 }

@@ -18,6 +18,11 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
   is as fast as the 4-bit file of the original. The files that worked before use the same GPU code as before.
   Measurements: [Qwen4](docs/bench-results/2026-12-26-qwen4-any-format/README.md), [NemoChonk](docs/bench-results/2026-12-26-nemochonk-any-format/README.md).
 - NemoChonk uses the draft head inside a model file if there is no other.
+- **Setup and downloads** on [the page](docs/USAGE.md#page-in-the-browser). Without a model it opens with three steps: check the PC, get a model that suits it, start it. The Models page lists the ten tested
+  models, says whether each fits the PC, and searches Hugging Face for finetunes. Whether one of those can run is checked before the download, by its first megabytes. Downloads can be paused, go on after a
+  crash, and are compared with their checksum.
+- **ROCm is not needed to run Pyroclast on Windows,** only to build it: the current graphics driver brings the library. On an RX 7900 XTX with AMD Software 26.12.1 4-bit Qwen4 writes the same text at the same speed.
+- New setting "Draft model" (`--draft off`): more room on small cards, but much slower writing. Finetunes without a picture reader use that of another model of their family.
 
 ## 0.5.12 - 2026-12-25
 

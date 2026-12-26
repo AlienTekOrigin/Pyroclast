@@ -225,7 +225,7 @@ Added and tested by [D4rkTT](https://github.com/D4rkTT) with one finetune (39.1 
 pyroclast serve --model path/to/model.gguf
 ```
 
-A draft head (`mtp-*.gguf`) and a picture reader (`mmproj-*.gguf`) beside the file are found by themselves.
+A draft head (`mtp-*.gguf`) and a picture reader (`mmproj-*.gguf`) beside the file are found by themselves. Without them, those of another Qwen4 in the folder `models` are used.
 
 - **32 GB of RAM are enough.** RAM holds the word table (19.6 GiB) and about 3 GiB of experts; the other 8,300 to 8,800 experts live in graphics memory alone.
 - **Longer chats with `--chunk`.** With so little RAM, smaller pieces of a prompt leave more graphics memory for the chat. `--chunk 8192` makes room for about
@@ -256,7 +256,7 @@ On a card with 24 GB, `UD-Q3_K_XL` is as fast and closer to the 8-bit file.
 pyroclast serve --model path/to/model-00001-of-00002.gguf
 ```
 
-A picture reader (`mmproj-*.gguf`) beside the file is found by itself.
+A picture reader (`mmproj-*.gguf`) beside the file is found by itself. Without one, that of another model of the same family in the folder `models` is used.
 
 - **All experts fit into graphics memory,** and with the word table on the SSD the start named 524,288 tokens as the longest chat (with version 0.4.1, which allowed no more).
 - **Nothing is rounded** except the experts of the draft head, which have 4 bits in the file and get about 3.6 here. Its guesses are all checked, so this

@@ -2,7 +2,7 @@
 
 [← Start page](../README.md)
 
-[Programs](#programs-that-can-use-it) · [opencode](#opencode) · [Live display](#live-display) · [Start options](#start-options) · [API](#api)
+[Programs](#programs-that-can-use-it) · [opencode](#opencode) · [Page in the browser](#page-in-the-browser) · [Live display](#live-display) · [Start options](#start-options) · [API](#api)
 
 ## Programs that can use it
 
@@ -75,6 +75,32 @@ Add this to `opencode.json` (tested with opencode 2.5.1), then pick the model th
 ```
 
 The `context` of Muse Glimmer depends on what else uses the graphics card. Pyroclast prints the real number when it starts; lower the values here if it is smaller.
+
+## Page in the browser
+
+```powershell
+target\release\pyroclast.exe ui      # Linux: target/release/pyroclast ui
+```
+
+It opens `http://127.0.0.1:8090` in your browser. There you can start and stop models, change their settings and chat, without any other program and without Python:
+
+- **Status:** what the live display shows: the speed, the last minute of reading and writing, what limits it right now, the agents, how busy the PC is and what fills the graphics memory. If a model does not start, it says why.
+- **Chat:** a simple chat with the running model. Earlier chats are at the side; they are kept in the folder `chats` beside `pyroclast.ps1`, on this PC only, until you delete them.
+  You can attach text files (code, notes, CSV, up to 4 MiB) and, if the model can see them, pictures. Word, Excel and PDF files cannot be read.
+- **Models:** the GGUF files in the folder `models` and in one more that you can name. Each says whether Pyroclast can run it, and if not, why. It reads only the beginning of the files.
+- **Settings:** those of the [live display](#settings), in the same `settings.json`.
+- **Setup check:** graphics card, driver, ROCm, processor, RAM and room for models. It only looks and installs nothing.
+
+The window that `pyroclast ui` runs in belongs to the page: closing it also stops the model that was started there. An engine started in another way is shown, but the page does not stop it. Only this PC can open the page.
+
+| | |
+| --- | --- |
+| `--port N` | port of the page, 8090 |
+| `--browser off` | does not open the browser |
+| `--models DIR` | looks for models there too |
+| `--engine-port A,B` | ports of the engine, 8083,8082 |
+
+It has not been tried on Linux yet.
 
 ## Live display
 

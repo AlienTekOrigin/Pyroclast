@@ -5,3 +5,5 @@ logs/
 *.gguf
 *.eprof
 settings.json
+ui.json
+/chats/

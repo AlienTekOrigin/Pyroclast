@@ -38,11 +38,13 @@ function Health {
   return $null
 }
 
+# Our running engines. The page (pyroclast ui) is the same program, but it is not one.
+function Engines { Get-CimInstance Win32_Process -Filter "Name='pyroclast.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -eq $EXE -and $_.CommandLine -notmatch '^("[^"]*"|\S+)\s+ui(\s|$)' } }
 # The ports are free at once, but Windows needs a moment to take back ~70 GB of RAM: wait for that too.
 function StopAll {
   if (Test-Path -LiteralPath "$AI\engines\nemochonk.ps1") { & powershell -NoProfile -ExecutionPolicy Bypass -File "$AI\engines\nemochonk.ps1" -Engine stop }
-  else { Get-Process pyroclast -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $EXE } | Stop-Process -Force }
-  for ($i = 0; $i -lt 60; $i++) { if (-not (Get-Process pyroclast -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $EXE })) { return }; Start-Sleep -Milliseconds 500 }
+  else { Engines | ForEach-Object { Stop-Process -Id $_.ProcessId -Force } }
+  for ($i = 0; $i -lt 60; $i++) { if (-not (Engines)) { return }; Start-Sleep -Milliseconds 500 }
   Say 'the old Pyroclast process has not ended after 30 s'
 }
 

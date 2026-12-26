@@ -57,6 +57,7 @@ pub struct Shared {
     last_prompt: AtomicU64,
     last_gen: AtomicU64,
     last: Mutex<String>,
+    read: Mutex<(u64, f64)>, // tokens read and the milliseconds that took, counted after every portion of a prompt
     connections: AtomicUsize,
     serial: AtomicU64,
     memory: Mutex<prompt::Memory>,
@@ -75,6 +76,7 @@ impl Shared {
         let n = self.slots.load(SeqCst);
         (0..if n > 1 { n } else { 0 }).map(|i| { let l = &self.lanes[i]; format!("{{\"slot\":{i},\"state\":\"{}\",\"prompt\":{},\"read\":{},\"written\":{}}}", DOING[l.doing.load(SeqCst)], l.prompt.load(SeqCst), l.read.load(SeqCst), l.written.load(SeqCst)) }).collect::<Vec<_>>().join(",")
     }
+    fn did_read(&self, tokens: usize, ms: f64) { let mut r = self.read.lock().unwrap(); (r.0, r.1) = (r.0 + tokens as u64, r.1 + ms); }
     /// Requests that wait for a slot.
     fn queued(&self) -> usize {
         let run = if self.slots.load(SeqCst) > 1 { self.reading.load(SeqCst) + self.decoding.load(SeqCst) } else { 1 };
@@ -108,7 +110,7 @@ pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job> }
 impl Server {
     /// Takes the ports. Requests that come in while the model is loading wait for it.
     pub fn open(ports: &[u16], family: Family, name: String, hosts: Vec<String>, https_host: Option<String>, bind: &str) -> Result<Server, String> {
-        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind(family)), name, album: Album::default(), words: OnceLock::new(), hosts, https_host });
+        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind(family)), name, album: Album::default(), words: OnceLock::new(), hosts, https_host });
         let (tx, jobs) = channel();
         // By default this PC only: nothing is reachable from the network. --bind lifts that, and there is no password.
         let ip: std::net::IpAddr = bind.parse().map_err(|e| format!("bind {bind}: {e}"))?;
@@ -151,6 +153,7 @@ impl Server {
             e.sources(texts);
             let read_ms = t.elapsed().as_secs_f64() * 1000.0;
             if job.cancel.load(SeqCst) { println!("{} request cancelled while reading ({} tokens)", clock(), job.ids.len()); continue; }
+            self.shared.did_read(job.ids.len().saturating_sub(cached), read_ms);
             let before = e.stats();
             let (first, max, sp) = (*job.ids.last().unwrap(), job.max, job.sp);
             let mut rules = job.rules.take();
@@ -224,9 +227,13 @@ impl Server {
             // a portion of the newest prompt
             if let Some(p) = reading.last_mut().filter(|p| go.contains(&p.slot)) {
                 e.select(p.slot);
+                let (t, had) = (Instant::now(), e.tokens().len());
                 let (cached, _, done) = e.read(&p.job.ids, if talks.is_empty() { ALONE } else { PORTION });
+                let from = if p.cached.is_none() { cached } else { had };
                 p.cached.get_or_insert(cached);
-                sh.lanes[p.slot].read.store(e.tokens().len().min(p.job.ids.len()), SeqCst);
+                let now = e.tokens().len().min(p.job.ids.len());
+                sh.lanes[p.slot].read.store(now, SeqCst);
+                sh.did_read(if done { p.job.ids.len() } else { now }.saturating_sub(from), t.elapsed().as_secs_f64() * 1000.0);
                 if done && !p.job.cancel.load(SeqCst) {
                     let p = reading.pop().unwrap();
                     e.begin(*p.job.ids.last().unwrap(), p.job.max, &p.job.sp);
@@ -346,7 +353,7 @@ fn now() -> f64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d
 fn clock() -> String { let s = now() as u64; format!("{:02}:{:02}:{:02}Z", s / 3600 % 24, s / 60 % 60, s % 60) }
 
 // ---------------------------------------------------------------- HTTP
-struct Request { method: String, path: String, origin: Option<String>, host: String, keep: bool, body: Vec<u8> }
+pub struct Request { pub method: String, pub path: String, pub origin: Option<String>, pub host: String, pub keep: bool, pub body: Vec<u8> }
 
 fn line(r: &mut impl BufRead, left: &mut usize) -> std::io::Result<String> {
     let mut b = vec![];
@@ -356,7 +363,7 @@ fn line(r: &mut impl BufRead, left: &mut usize) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&b).trim_end().to_string())
 }
 /// Ok(Err(..)): a request that deserves an error answer.
-fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<Request, (u16, &'static str)>> {
+pub fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<Request, (u16, &'static str)>> {
     let mut left = 64 << 10;
     let first = line(r, &mut left)?;
     let mut w = first.split(' ');
@@ -408,7 +415,7 @@ fn welcome(host: &str, origin: Option<&str>, hosts: &[String], https_host: Optio
     };
     Err(format!("only programs on this PC may use this server; if '{who}' is a proxy of yours, start Pyroclast with --hosts {who}"))
 }
-fn reason(code: u16) -> &'static str { match code { 200 => "OK", 204 => "No Content", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 411 => "Length Required", 413 => "Content Too Large", 503 => "Service Unavailable", _ => "Error" } }
+pub fn reason(code: u16) -> &'static str { match code { 200 => "OK", 204 => "No Content", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 411 => "Length Required", 413 => "Content Too Large", 503 => "Service Unavailable", _ => "Error" } }
 fn cors(q: Option<&Request>) -> String {
     q.and_then(|q| q.origin.as_ref()).map_or(String::new(), |o| format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\nAccess-Control-Allow-Headers: content-type, authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n"))
 }
@@ -419,7 +426,7 @@ fn reply(s: &mut TcpStream, q: Option<&Request>, code: u16, body: &str) -> std::
 fn fail(kind: &str, msg: &str) -> String { format!("{{\"error\":{{\"message\":{},\"type\":{},\"code\":null,\"param\":null}}}}", q(msg), q(kind)) }
 
 /// Has the other side closed the connection?
-fn gone(s: &TcpStream) -> bool {
+pub fn gone(s: &TcpStream) -> bool {
     let mut b = [0u8; 1];
     if s.set_nonblocking(true).is_err() { return true; }
     let r = s.peek(&mut b);
@@ -449,7 +456,8 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
                 reply(&mut s, Some(&rq), code, &b)?
             }
             ("GET", "/stats") => {
-                let b = format!("{{\"active\":{},\"decoding\":{},\"slots\":{},\"queued\":{},\"agents\":[{}],\"tokens_total\":{},\"last\":{},\"now\":{:.3}}}", sh.active.load(SeqCst), sh.decoding.load(SeqCst), sh.slots.load(SeqCst), sh.queued(), sh.agents(), sh.tokens.load(SeqCst), sh.last.lock().unwrap(), now());
+                let r = *sh.read.lock().unwrap();
+                let b = format!("{{\"active\":{},\"decoding\":{},\"slots\":{},\"queued\":{},\"agents\":[{}],\"tokens_total\":{},\"read\":[{},{:.1}],\"last\":{},\"now\":{:.3}}}", sh.active.load(SeqCst), sh.decoding.load(SeqCst), sh.slots.load(SeqCst), sh.queued(), sh.agents(), sh.tokens.load(SeqCst), r.0, r.1, sh.last.lock().unwrap(), now());
                 reply(&mut s, Some(&rq), 200, &b)?
             }
             ("GET", "/status") => {

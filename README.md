@@ -98,7 +98,7 @@ $body = @{ messages = @(@{ role = "user"; content = "Hello! Who are you?" }) } |
 (Invoke-RestMethod http://127.0.0.1:8083/v1/chat/completions -Method Post -ContentType application/json -Body $body).choices[0].message.content
 ```
 
-[Set up opencode](docs/USAGE.md#opencode) · [start options](docs/USAGE.md#start-options) · [API](docs/USAGE.md#api)
+[Set up opencode](docs/USAGE.md#opencode) · [start and watch models in the browser](docs/USAGE.md#page-in-the-browser) · [start options](docs/USAGE.md#start-options) · [API](docs/USAGE.md#api)
 
 ## Good to know
 

@@ -170,13 +170,15 @@ fn ple_only(path: &Path) -> bool {
 pub fn is_table(ty: u32) -> bool { matches!(ty, IQ4_NL | Q8_0 | BF16 | F8) }
 /// Those that Qwen4 35B-A3B can use besides, see qwen4/any.rs.
 pub fn is_more_table(ty: u32) -> bool { matches!(ty, Q4_0 | Q4_1 | Q5_0 | Q5_1 | F16) }
-/// A separate n-gram table for a model that has none, or one in a format that cannot be used: a file with "engram" in its name (*.gguf or
-/// *.gguf_file) in the model's folder, in a folder engram there, or the same one folder up.
+/// Whether a file is called an n-gram table: some makers write engram, others ngram, which is in both.
+pub fn is_table_name(name: &str) -> bool { name.to_lowercase().contains("ngram") }
+/// A separate n-gram table for a model that has none, or one in a format that cannot be used: a file with such a name (*.gguf or
+/// *.gguf_file) in the model's folder, in a folder engram or ngram there, or the same one folder up.
 pub fn table_near(dir: &Path) -> Option<PathBuf> {
     let up = dir.parent().unwrap_or(dir);
-    for d in [dir.to_path_buf(), dir.join("engram"), up.to_path_buf(), up.join("engram")] {
+    for d in [dir.to_path_buf(), dir.join("engram"), dir.join("ngram"), up.to_path_buf(), up.join("engram"), up.join("ngram")] {
         let Ok(list) = std::fs::read_dir(d) else { continue };
-        let mut v: Vec<PathBuf> = list.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| { let n = name_of(p).to_lowercase(); n.contains("engram") && (n.ends_with(".gguf") || n.ends_with(".gguf_file")) }).collect();
+        let mut v: Vec<PathBuf> = list.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| { let n = name_of(p).to_lowercase(); is_table_name(&n) && (n.ends_with(".gguf") || n.ends_with(".gguf_file")) }).collect();
         v.sort();
         if let Some(p) = v.into_iter().find(|p| open_one(p).is_ok_and(|(_, _, t)| t.iter().any(|t| t.name == "per_layer_token_embd.weight" && is_table(t.ty)))) { return Some(p); }
     }

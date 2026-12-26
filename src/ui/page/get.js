@@ -33,8 +33,9 @@ function jobText(j) {
     checking: `${much}, comparing it with its checksum`, pausing: `${much}, pausing`, paused: `${much}, paused`, failed: much, done: `${gib(j.bytes).toFixed(1)} GiB, complete and checked` }[j.now];
 }
 function drawJobs() {
-  for (const at of document.querySelectorAll(".jobs")) keep(at, jobs.map(j => [`${j.job}`, j]), () => el("div", "job", el("h4"), bar(), el("p", "facts"), el("p", "off"), el("p", "buttons")), (e, [, j]) => {
-    const [name, much, text, why, row] = e.children;
+  for (const at of document.querySelectorAll(".jobs")) keep(at, jobs.map(j => [`${j.job}`, j]), ([, j]) => el("div", "job", el("h4"), bar(), el("p", "facts"), el("p", "off"), el("p", "buttons"), byHand(j.project)), (e, [, j]) => {
+    const [name, much, text, why, row, hand] = e.children;
+    show(hand, j.now === "failed");
     put(name, j.title); fillBar(much, j.got / Math.max(1, j.bytes), j.now === "failed" ? "bad" : ""); show(much, j.now !== "done");
     put(text, jobText(j)); put(why, j.why); show(why, !!j.why);
     const model = models.find(m => m.id === j.model && m.ok), key = `${j.now} ${!!model} ${running()}`;
@@ -53,12 +54,19 @@ function drawJobs() {
 function sure(text, go) { const b = button(text, "", () => { b.textContent = "Really delete?"; b.onclick = go; setTimeout(() => { b.textContent = text; b.onclick = first; }, 4000); }), first = b.onclick; return b; }
 
 // ---------------------------------------------------------------- the list, and what belongs to a model
+/// For whoever wants to get the files without this page.
+function byHand(project) {
+  const p = el("p", "dim"), a = hugging(project);
+  a.href += "/tree/main"; a.textContent = "See the files on Hugging Face";
+  p.append(a, `. If you download some yourself, put them into a folder of their own in ${shop ? shop.folder : "the folder of your models"}, and look for models again.`);
+  return p;
+}
 /// The files of a model before anything is downloaded.
 function planBox(p) {
   const box = el("div", "plan");
   if (!p) { box.append(el("p", "dim", "Looking at the files on Hugging Face ...")); return box; }
-  if (p.error) { box.append(el("p", "off", p.error), el("p", "buttons", button("Close", "", close))); return box; }
-  if (!p.ok) { box.append(...[el("p", "off", p.why), p.detail ? el("p", "where", p.detail) : null, el("p", "dim", "Nothing was downloaded."), el("p", "buttons", button("Close", "", close))].filter(x => x)); return box; }
+  if (p.error) { box.append(...[el("p", "off", p.error), p.project ? byHand(p.project) : null, el("p", "buttons", button("Close", "", close))].filter(x => x)); return box; }
+  if (!p.ok) { box.append(...[el("p", "off", p.why), p.detail ? el("p", "where", p.detail) : null, el("p", "dim", "Nothing was downloaded."), byHand(p.project), el("p", "buttons", button("Close", "", close))].filter(x => x)); return box; }
   const list = el("ul", "", ...p.files.map(f => el("li", "", el("span", "", f.name), el("span", "dim", f.what), el("span", "right", f.there ? "is here already" : size(f.bytes)))));
   const tight = p.room != null && p.room < p.missing + 2 * 2 ** 30;
   const from = el("p", "dim", "From "); from.append(hugging(p.project), `, to ${p.folder}. ${p.room == null ? "" : `${size(p.room)} are free there.`}`);
@@ -72,7 +80,7 @@ async function plan(at, ask) {
   const mine = open = { at, plan: null };
   const draw = () => { drawShop(); drawFound(); drawSteps(); };
   draw();
-  try { mine.plan = await post("/api/get/plan", ask); } catch (e) { mine.plan = { error: e instanceof TypeError ? GONE : e.message }; }
+  try { mine.plan = await post("/api/get/plan", ask); } catch (e) { mine.plan = { error: e instanceof TypeError ? GONE : e.message, project: ask.project || (shop.offers.find(o => o.id === ask.offer) || {}).project }; }
   if (open === mine) draw();
 }
 const boxAt = at => open && open.at === at ? planBox(open.plan) : null;

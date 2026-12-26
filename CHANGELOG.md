@@ -5,8 +5,8 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
 ## Not released yet
 
 **New**
-- [A page in the browser](docs/USAGE.md#page-in-the-browser): `pyroclast ui` starts and stops models, shows what the live display shows and the reading speed of the last minute, changes the settings, checks the PC and has a simple chat that keeps earlier chats and takes pictures and text files. It needs nothing
-  else installed. On Windows `open-pyroclast.bat` opens it with a double-click. Not tried on Linux yet.
+- [A page in the browser](docs/USAGE.md#page-in-the-browser): it takes the place of the terminal window and opens when a script or opencode starts a model. It starts and stops models, shows what the window showed and the reading speed of the last minute, changes the settings, checks the PC and has a simple chat that keeps earlier chats and takes pictures and text files. It needs nothing
+  else installed. On Windows a double-click on `open-pyroclast.bat` or `pyroclast.exe` opens it. Not tried on Linux yet.
 - [Several agents at once](docs/USAGE.md#several-agents-at-once) ([#69](https://github.com/AlienTekOrigin/Pyroclast/issues/69)): with `--slots 4`, or "Agents at once" in the settings, Pyroclast writes up to four answers
   at the same time, at most 16. On an RX 7900 XTX six agents get 422 tokens per second in total from 4-bit Qwen4 (one alone: 198) and 281 from NemoChonk (145); four get 82 from Qwen3.8-Flash-Next (64).
   Each agent alone is slower than it would be by itself. If the graphics memory gets short, chats take turns. DeepSeek also takes turns instead of sharing passes, and Muse stays at one.
@@ -23,6 +23,13 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
   crash, and are compared with their checksum.
 - **ROCm is not needed to run Pyroclast on Windows,** only to build it: the current graphics driver brings the library. On an RX 7900 XTX with AMD Software 26.12.1 4-bit Qwen4 writes the same text at the same speed.
 - New setting "Draft model" (`--draft off`): more room on small cards, but much slower writing. Finetunes without a picture reader use that of another model of their family.
+
+**Fixed**
+- Word tables with "ngram" in their name are found, not only those with "engram". Several Qwen4 projects with GSQ-RCO files name them that way.
+
+**Gone**
+- The live display in a terminal (`tools/monitor.py`). The page shows the same and more, and needs no Python. `PYROCLAST_MONITOR=0` is now `PYROCLAST_PAGE=0`. Without arguments `pyroclast` opens the page; `pyroclast help`
+  lists the commands.
 
 ## 0.5.12 - 2026-12-25
 
@@ -265,7 +272,7 @@ The answers stay the same: identical test texts with all three models on an RX 7
 - RX 6000 cards (RDNA 2) are supported experimentally, with ordinary instructions in place of the matrix units they lack. The code for RDNA 3 and 4 is the same as before.
 - First report from a real RX 6000 card: an RX 6800 XT with a Ryzen 7 5800X3D runs NemoChonk and 4-bit Qwen4. With the processor timed, it reads NemoChonk prompts at 1,574
   instead of 903 tokens per second. By maxrightgame (#26).
-- A [live display](docs/USAGE.md#live-display) for Windows: a window with the speed, what limits it right now, the PC's load and temperatures, and what fills the graphics memory.
+- A live display for Windows: a window with the speed, what limits it right now, the PC's load and temperatures, and what fills the graphics memory.
 - Qwen4: `--ple FILE` takes the word table for the layers from a file of its own, for model files that come without one, or in place of the model's.
   Besides the model's own format it can be Q8_0 or BF16, and it can stay on the SSD like any other. [More](docs/MODELS.md#a-word-table-from-another-file). By noctrex (#28).
 - Qwen4 files with NVFP4 experts, as they are made for the Ember engine (experts in NVFP4, the word table for the layers in FP8, everything else in

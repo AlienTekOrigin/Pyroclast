@@ -1,5 +1,5 @@
-// What the live display makes of the numbers (tools/monitor.py): the engine's log lines, what limits the speed right now, and the lines
-// that are good to know. Same rules and words as there.
+// What the page makes of the numbers: the engine's log lines, what limits the speed right now, and the lines
+// that are good to know.
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -143,9 +143,6 @@ mod tests {
         assert_eq!(v(Facts { hot: Some(109), ..w.clone() }).1, "The graphics card is too hot");
         assert_eq!(v(Facts { doing: "reading", since: 5.0, load: Some(40), ..w.clone() }).1, "The way from RAM to the card");
         assert_eq!(v(Facts { doing: "idle", ram_free: Some(1.0), ..w }).1, "RAM is almost full");
-        // the words are those of the live display
-        let there = include_str!("../../tools/monitor.py");
-        for x in ["Loading the model", "Graphics memory is full", "The graphics card is too hot", "RAM is almost full", "Nothing, Pyroclast is waiting for you", "The way from RAM to the card", "Experts that are not on the card", "Hard to guess", "The graphics card itself", "Getting to know your topic"] { assert!(there.contains(x), "{x}"); }
         assert_eq!((count(1234.0), count(45678.0), count(1.25e6), commas(1234567.0)), ("1,234".into(), "46K".into(), "1.2M".into(), "1,234,567".into()));
     }
 }

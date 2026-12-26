@@ -1,5 +1,5 @@
-// The engine as a child process: one thread starts it, notices when it ends and stops it. It never touches an engine that somebody else
-// started. The logs go where pyroclast.ps1 puts them, so the live display can read them too.
+// The engine as a child process: one thread starts it, notices when it ends and stops it. An engine that
+// somebody else started it only touches if that is this very program too (pyroclast.ps1, opencode). The logs go where pyroclast.ps1 puts them.
 use super::{settings, watch, Ui};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -26,12 +26,14 @@ pub fn run(ui: &Ui, todo: Receiver<Do>) {
     let mut child: Option<Child> = None;
     loop {
         match todo.recv_timeout(Duration::from_millis(250)) {
-            Ok(Do::Start(s, tell)) => { stop(&mut child); let r = start(ui, *s, String::new(), &mut child); if r.is_err() { ui.own.lock().unwrap().phase = Phase::None; } let _ = tell.send(r); }
+            Ok(Do::Start(s, tell)) => { stop(&mut child); let r = end_theirs(ui).and_then(|_| start(ui, *s, String::new(), &mut child)); if r.is_err() { ui.own.lock().unwrap().phase = Phase::None; } let _ = tell.send(r); }
             Ok(Do::Stop(tell)) => {
                 // after a crash this puts the message away
                 let mut own = ui.own.lock().unwrap();
-                let r = if child.is_some() || own.phase == Phase::Crashed { own.phase = Phase::None; Ok(()) } else { Err("Nothing that this page started is running.".into()) };
+                let ours = child.is_some() || own.phase == Phase::Crashed;
+                if ours { own.phase = Phase::None; }
                 drop(own);
+                let r = if ours { Ok(()) } else { end_theirs(ui).and_then(|any| if any { Ok(()) } else { Err("Nothing that this page can stop is running.".into()) }) };
                 stop(&mut child);
                 let _ = tell.send(r);
             }
@@ -40,9 +42,11 @@ pub fn run(ui: &Ui, todo: Receiver<Do>) {
         }
         let Some(Ok(Some(code))) = child.as_mut().map(|c| c.try_wait()) else { continue };
         child = None;
+        // pyroclast.ps1 or opencode stopped it to start another one: that is no crash
+        if super::pc::sent_away(&code) { ui.own.lock().unwrap().phase = Phase::None; continue; }
         let why = reason(&tail(&ui.root, "engine.log", 200)).unwrap_or_else(|| format!("It ended without a word ({code})."));
         let own = ui.own.lock().unwrap().clone();
-        // new settings it does not start with: back to those before, as the live display does it
+        // new settings it does not start with: back to those before
         if let (Phase::Loading, Some(old)) = (own.phase, own.what.undo.clone()) {
             let again = settings::save(&ui.root, &own.what.key, &old).and_then(|_| start(ui, Start { undo: None, ..own.what }, format!("The model did not start with the new settings, so the ones before are back. Reason: {why}"), &mut child));
             if again.is_ok() { continue; }
@@ -52,6 +56,13 @@ pub fn run(ui: &Ui, todo: Receiver<Do>) {
     }
 }
 
+/// Ends an engine that a script started, if there is one. Whether there was one.
+fn end_theirs(ui: &Ui) -> Result<bool, String> {
+    let Some(pid) = ui.seen.lock().unwrap().theirs() else { return Ok(false) };
+    super::pc::end(pid)?;
+    watch::gone(&mut ui.seen.lock().unwrap());
+    Ok(true)
+}
 fn stop(child: &mut Option<Child>) { if let Some(mut c) = child.take() { let _ = c.kill(); let _ = c.wait(); } }
 
 fn start(ui: &Ui, what: Start, note: String, child: &mut Option<Child>) -> Result<(), String> {

@@ -1,5 +1,5 @@
-// Watches the engine on our port, whoever started it, the way the live display does: /health and /stats a few times per second while a
-// page is open, now and then otherwise. The last speeds of every model are kept in logs/monitor.json, which the live display uses too.
+// Watches the engine on our port, whoever started it: /health and /stats a few times per second while a
+// page is open, now and then otherwise. The last speeds of every model are kept in logs/speeds.json.
 use super::keeper::{self, Phase};
 use super::insight::{self, Facts, Log};
 use super::sensors::{self, Now, Sensors};
@@ -49,7 +49,7 @@ impl Speeds {
 }
 /// The kept speeds of all models, or None if the file cannot be read just now.
 fn all_speeds(ui: &Ui) -> Option<Vec<(String, J)>> {
-    match std::fs::read_to_string(ui.root.join("logs").join("monitor.json")) {
+    match std::fs::read_to_string(ui.root.join("logs").join("speeds.json")) {
         Ok(t) => match J::parse(&t) { Ok(J::Obj(o)) => Some(o), _ => None },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(vec![]),
         Err(_) => None,
@@ -60,7 +60,7 @@ fn keep(ui: &Ui, name: &str, s: &Speeds) {
     let (Some(mut all), Ok(new)) = (all_speeds(ui), J::parse(&s.json())) else { return };
     if let Some(x) = all.iter_mut().find(|x| x.0 == name) { x.1 = new; } else { all.push((name.into(), new)); }
     let _ = std::fs::create_dir_all(ui.root.join("logs"));
-    let _ = super::settings::replace(&ui.root.join("logs").join("monitor.json"), &J::Obj(all).python());
+    let _ = super::settings::replace(&ui.root.join("logs").join("speeds.json"), &J::Obj(all).python());
 }
 
 #[derive(Clone, Default)]
@@ -85,7 +85,9 @@ pub struct Seen {
     marks: Marks, paces: HashMap<usize, Marks>, raw: Option<J>, last: Speeds, chat: usize,
     pc: Pc,
     /// which process `log` and `from` are about; `mine`: it has given our logs folder its lines
-    pid: Option<u32>, mine: bool, from: Option<SystemTime>, log: Log,
+    pid: Option<u32>, mine: bool,
+    /// a script or a terminal started it, but from this very program: then the page may stop it too
+    same: bool, from: Option<SystemTime>, log: Log,
     prompts: (f64, f64), // tokens read, and tokens that were still there
     most: f64, least: f64, // bytes: the most it had on the card, the least it had in RAM as graphics memory
     count: Option<(f64, f64)>, // /stats "read": tokens and milliseconds so far
@@ -143,6 +145,7 @@ impl Seen {
     fn look(&mut self, root: &std::path::Path, pid: Option<u32>, from: Option<SystemTime>, own: bool) {
         if pid.is_some() && pid != self.pid {
             (self.pid, self.mine, self.log, self.most, self.least, self.raw, self.chat) = (pid, false, Log::default(), 0.0, f64::MAX, None, 0);
+            self.same = pid.is_some_and(super::pc::is_us);
             self.past.clear();
             (self.count, self.quick) = (None, None);
         }
@@ -176,6 +179,8 @@ impl Seen {
         Facts { loading, stage, doing, since: self.began.map_or(0.0, |t| t.elapsed().as_secs_f64()), left, hot: self.pc.now.hot, load: self.pc.now.load, ram_free: self.pc.ram.map(|r| r.0 as f64 / GIB), fit: self.fit, experts: self.experts, hit: self.log.hit, step: self.log.step,
             wrote: self.total, read: self.prompts.0, kept: self.prompts.1, energy: self.pc.energy, peak: self.log.peak, card_free: self.pc.vram.map(|v| (v.1 - v.0).max(0.0)), wrote_last: self.last.write.is_some(), pictures: self.sees }
     }
+    /// The process that is not our child but that we may stop.
+    pub fn theirs(&self) -> Option<u32> { self.pid.filter(|_| self.up && self.same) }
     /// Another model: nothing of the one before holds any more.
     fn become_(&mut self, ui: &Ui, name: &str) {
         if self.name == name { return; }
@@ -202,7 +207,7 @@ pub fn run(ui: &Ui) {
         let stats = if ready || matches!(&health, Some(Some(h)) if h.get("status").and_then(J::str) == Some("ok")) { ask(port, "/stats").and_then(|b| J::parse(&b).ok()) } else { None };
         let metrics = if ready && n % 4 == 0 { ask(port, "/metrics") } else { None };
         // somebody else's engine: its process is the one that listens on the port
-        let pid = own_pid.or_else(|| if !up { None } else if known.is_some() && n % 8 != 0 { known } else { sensors::listener(port) });
+        let pid = own_pid.or_else(|| if !up && !matches!(&health, Some(Some(_))) { None } else if known.is_some() && n % 8 != 0 { known } else { sensors::listener(port) });
         let from = pid.and_then(sensors::started);
         let memory = ((watched || up) && sensed.is_none_or(|t| t.elapsed() > Duration::from_secs(1))).then(|| {
             let hours = sensed.replace(Instant::now()).map_or(0.0, |t| t.elapsed().as_secs_f64().min(5.0) / 3600.0);
@@ -223,6 +228,8 @@ pub fn run(ui: &Ui) {
             }
             if own.phase == Phase::Loading && seen.ready { own.phase = Phase::Ready; own.what.undo = None; }
             seen.look(&ui.root, pid, from, own_pid.is_some());
+            // ours has ended and a script has started another one: what ours said last is of no interest any more
+            if own.phase == Phase::Crashed && seen.up && pid.is_some_and(|p| p != own.pid) { own.phase = Phase::None; }
             if let Some(m) = metrics { let get = |k: &str| m.lines().find_map(|l| l.strip_prefix(k)?.trim().parse().ok()).unwrap_or(0.0); seen.prompts = (get("llamacpp:prompt_tokens_total "), get("llamacpp:prompt_tokens_cached_total ")); }
             let fresh = stats.is_some_and(|s| seen.stats(&s));
             seen.remember();
@@ -236,13 +243,16 @@ pub fn run(ui: &Ui) {
         std::thread::sleep(Duration::from_millis(if watched { 350 } else { 2000 }));
     }
 }
-pub fn gone(s: &mut Seen) { (s.up, s.ready, s.doing, s.active, s.queued, s.raw, s.chat) = (false, false, "idle", 0, 0, None, 0); s.agents.clear(); s.marks.clear(); (s.pid, s.from, s.prompts) = (None, None, (0.0, 0.0)); }
+pub fn gone(s: &mut Seen) { (s.up, s.ready, s.doing, s.active, s.queued, s.raw, s.chat) = (false, false, "idle", 0, 0, None, 0); s.agents.clear(); s.marks.clear(); (s.pid, s.same, s.from, s.prompts) = (None, false, None, (0.0, 0.0)); }
 
 /// GiB of graphics memory in use and in all.
 fn vram(ui: &Ui) -> Option<(f64, f64)> {
     let c = ui.card.as_ref().filter(|c| c.memory > 0)?;
     Some((crate::win::of_card(&crate::win::vram_in_use(), c.luid, &c.id)?, c.memory as f64 / GIB))
 }
+
+/// Whether somebody has the page open. A browser asks for a page in the background only once a minute.
+pub fn open(ui: &Ui) -> bool { ui.asked.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(90)) }
 
 /// Everything the status page shows. Unknown things are null: the page leaves them out.
 pub fn state(ui: &Ui) -> String {
@@ -263,7 +273,7 @@ pub fn state(ui: &Ui) -> String {
     let lines = |l: Vec<String>| l.iter().map(|x| q(x)).collect::<Vec<_>>().join(",");
     let secs = |t: Option<Instant>| t.map_or("null".into(), |t| format!("{:.1}", t.elapsed().as_secs_f64()));
     let stage = s.log.stage.unwrap_or("Starting");
-    let mut o = format!("{{\"ui\":\"pyroclast\",\"version\":{},\"port\":{},\"engine\":\"{engine}\",\"own\":{ours},\"id\":{},\"name\":{},", q(crate::VERSION), ui.engine[0], q(&id), q(&name));
+    let mut o = format!("{{\"ui\":\"pyroclast\",\"version\":{},\"port\":{},\"engine\":\"{engine}\",\"own\":{},\"id\":{},\"name\":{},", q(crate::VERSION), ui.engine[0], ours || s.theirs().is_some(), q(&id), q(&name));
     o += &format!("\"since\":{},\"stage\":{},\"why\":{},\"note\":{},\"log\":[{}],", if ours { secs(Some(own.since)) } else { "null".into() }, if engine == "loading" { q(stage) } else { "null".into() },
         q(if crashed { &own.why } else { "" }), q(if ours || crashed { &own.note } else { "" }), if crashed { lines(keeper::last_words(&ui.root)) } else { String::new() });
     o += &format!("\"engine_version\":{},\"pictures\":{},\"ctx\":{},\"fit\":{},\"experts\":{},", q(if live { &s.version } else { "" }), live && s.sees, if live { some(s.ctx) } else { "null".into() }, s.fit, s.experts);

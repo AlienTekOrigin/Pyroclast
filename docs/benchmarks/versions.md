@@ -21,7 +21,7 @@
 | 0.5.4 | [repeated code is written faster](../bench-results/2026-12-23-copies/README.md) | coding answers 8 to 20% faster, the rest the same |
 | 0.5.3 | [NemoChonk and 8-bit Qwen4 with 32 GB of RAM](../bench-results/2026-12-23-experts-on-ssd/README.md) | the same |
 | 0.5.2 | [Qwen4 35B-A3B Unbound](../MODELS.md#qwen4-35b-a3b-unbound) | the same |
-| 0.5.1 | the [live display](../USAGE.md#live-display) on Linux | the same |
+| 0.5.1 | the live display, a terminal window, on Linux | the same |
 | 0.5.0 | settings page in the live display; [old parts of a chat in RAM](../bench-results/2026-12-23-kv-spill/README.md), for small cards | the same |
 | 0.4.2 | [INT4 files of Muse Glimmer](../MODELS.md#the-int4-files) | the same |
 | 0.4.1 | [GSQ-RCO files of Qwen4](../MODELS.md#qwen4-files-with-experts-in-i-quants-gsq-rco) | the same |

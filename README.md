@@ -91,6 +91,8 @@ target\release\pyroclast.exe probe      # does the graphics card work as expecte
 target\release\pyroclast.exe serve --model muse
 ```
 
+Or double-click `pyroclast.exe`: it opens [a page in the browser](docs/USAGE.md#page-in-the-browser) where you can start and watch models, and chat.
+
 **5. Connect your app** to `http://127.0.0.1:8083/v1`, with any API key. Or try it from a second window:
 
 ```powershell

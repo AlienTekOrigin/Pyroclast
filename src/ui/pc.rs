@@ -26,6 +26,11 @@ mod imp {
         fn CreateJobObjectW(sec: H, name: *const u16) -> H;
         fn SetInformationJobObject(job: H, what: i32, info: *const u64, size: u32) -> i32;
         fn AssignProcessToJobObject(job: H, process: H) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> H;
+        fn QueryFullProcessImageNameW(p: H, flags: u32, to: *mut u16, size: *mut u32) -> i32;
+        fn TerminateProcess(p: H, code: u32) -> i32;
+        fn WaitForSingleObject(h: H, ms: u32) -> u32;
+        fn CloseHandle(h: H) -> i32;
     }
     /// MEMORYSTATUSEX
     #[repr(C)]
@@ -101,6 +106,25 @@ mod imp {
             AssignProcessToJobObject(job as H, c.as_raw_handle() as H);
         }
     }
+    /// Does something with a process if it runs this very program. The number cannot pass to another process while it is open here.
+    fn with_us<T>(pid: u32, access: u32, f: impl FnOnce(H) -> T) -> Option<T> {
+        unsafe {
+            let p = OpenProcess(0x1000 | access, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+            if p.is_null() { return None; }
+            let (mut b, mut n) = ([0u16; 1024], 1024u32);
+            let same = QueryFullProcessImageNameW(p, 0, b.as_mut_ptr(), &mut n) != 0 && std::env::current_exe().is_ok_and(|e| e.to_string_lossy().eq_ignore_ascii_case(&String::from_utf16_lossy(&b[..n as usize])));
+            let r = same.then(|| f(p));
+            CloseHandle(p);
+            r
+        }
+    }
+    pub fn is_us(pid: u32) -> bool { with_us(pid, 0, |_| ()).is_some() }
+    pub fn end(pid: u32) -> Result<(), String> {
+        // PROCESS_TERMINATE and SYNCHRONIZE; Windows needs a moment to take back the RAM of a large model
+        match with_us(pid, 0x10_0001, |p| unsafe { TerminateProcess(p, u32::MAX) != 0 && WaitForSingleObject(p, 30_000) == 0 }) { Some(true) => Ok(()), _ => Err("The running model could not be stopped.".into()) }
+    }
+    /// Whether another program ended it on purpose: PowerShell's Stop-Process leaves this code.
+    pub fn sent_away(c: &std::process::ExitStatus) -> bool { c.code() == Some(-1) }
     pub fn open(url: &str) -> bool { unsafe { ShellExecuteW(std::ptr::null_mut(), wide("open").as_ptr(), wide(url).as_ptr(), std::ptr::null(), std::ptr::null(), 1) > 32 } }
     pub fn runtime() -> Option<PathBuf> { crate::hip::rocm_dir().map(|d| d.join("bin").join("amdhip64_7.dll")).filter(|p| p.exists()) }
     /// The one that comes with the graphics driver, which is taken if there is no ROCm folder.
@@ -115,6 +139,7 @@ mod imp {
     extern "C" {
         fn prctl(what: i32, a: usize, b: usize, c: usize, d: usize) -> i32;
         fn getppid() -> i32;
+        fn kill(pid: i32, signal: i32) -> i32;
         fn statvfs(path: *const std::ffi::c_char, to: *mut [u64; 32]) -> i32;
     }
     fn read(p: PathBuf) -> String { std::fs::read_to_string(p).map_or(String::new(), |s| s.trim().to_string()) }
@@ -159,6 +184,22 @@ mod imp {
         unsafe { c.pre_exec(move || { prctl(1, 15, 0, 0, 0); if getppid() != me { return Err(std::io::ErrorKind::Other.into()); } Ok(()) }); } // PR_SET_PDEATHSIG, SIGTERM
     }
     pub fn leash(_: &Child) {}
+    pub fn is_us(pid: u32) -> bool {
+        // that is what Linux adds after a new build
+        let bare = |p: PathBuf| p.to_string_lossy().trim_end_matches(" (deleted)").to_string();
+        std::fs::read_link(format!("/proc/{pid}/exe")).ok().zip(std::env::current_exe().ok()).is_some_and(|(a, b)| bare(a) == bare(b))
+    }
+    pub fn end(pid: u32) -> Result<(), String> {
+        for signal in [15, 9] { // SIGTERM, SIGKILL
+            for i in 0..80 {
+                if !is_us(pid) { return Ok(()); }
+                if i == 0 { unsafe { kill(pid as i32, signal); } }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        }
+        Err("The running model could not be stopped.".into())
+    }
+    pub fn sent_away(c: &std::process::ExitStatus) -> bool { std::os::unix::process::ExitStatusExt::signal(c) == Some(15) }
     pub fn open(url: &str) -> bool {
         use std::process::Stdio;
         if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() { return false; }
@@ -179,7 +220,7 @@ mod imp {
         }
     }
 }
-pub use imp::{leash, open, prepare, room, total_ram};
+pub use imp::{end, is_us, leash, open, prepare, room, sent_away, total_ram};
 
 const GIB: f64 = (1u64 << 30) as f64;
 

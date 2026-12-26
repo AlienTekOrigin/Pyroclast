@@ -1,9 +1,9 @@
-// The settings page: the options of the live display (tools/monitor.py, key S) with the same words and values, kept in the same
-// settings.json, so that both show the same and pyroclast.ps1 and pyroclast.sh pass them on. The tests compare the two lists.
+// The settings page: options for the next start of a model, kept in settings.json. pyroclast.ps1 and pyroclast.sh pass them on too; a test
+// makes sure that they know all of them.
 use crate::json::{q, J};
 use std::path::Path;
 
-/// `who`: the models it is for (n, q, m), as there. `values`: the first one is Pyroclast's own choice, which is not passed on.
+/// `who`: the models it is for (n, q, m). `values`: the first one is Pyroclast's own choice, which is not passed on.
 pub struct Opt { pub name: &'static str, pub label: &'static str, pub who: &'static str, pub values: &'static [(&'static str, &'static str)], pub what: &'static str }
 const fn o(name: &'static str, label: &'static str, who: &'static str, values: &'static [(&'static str, &'static str)], what: &'static str) -> Opt { Opt { name, label, who, values, what } }
 /// Who moves graphics memory to RAM when the card is full.
@@ -94,7 +94,7 @@ pub fn replace(file: &Path, text: &str) -> Result<(), String> {
     let new = file.with_extension("json.new");
     std::fs::write(&new, text).and_then(|_| std::fs::rename(&new, file)).map_err(|e| format!("{}: {e}", file.display()))
 }
-/// Two spaces for each level, as tools/monitor.py writes it.
+/// Two spaces for each level.
 fn pretty(j: &J, deep: usize) -> String {
     match j {
         J::Obj(o) if !o.is_empty() => {
@@ -135,14 +135,9 @@ mod tests {
     const PC: Limits = Limits { cores: 8, card: 16.0, ram: 32.0 };
     fn folder(tag: &str) -> std::path::PathBuf { let d = std::env::temp_dir().join(format!("pyroclast-ui-{}-{tag}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); d }
 
-    #[test] fn same_words_as_the_live_display() {
-        let there = include_str!("../../tools/monitor.py");
-        let list = there.split("\nOPTIONS = [").nth(1).unwrap().split("\n]").next().unwrap();
-        assert_eq!(list.lines().filter(|l| l.starts_with("    (\"")).count(), OPTIONS.len());
-        for o in &OPTIONS {
-            assert!(list.contains(&format!("(\"{}\", \"{}\", \"{}\",", o.name, o.label, o.who)), "{}", o.name);
-            assert!(list.contains(o.what), "{}: another explanation there", o.name);
-        }
+    #[test] fn the_start_scripts_pass_them_on() {
+        let (windows, linux) = (include_str!("../../pyroclast.ps1"), include_str!("../../tools/start.py"));
+        for o in &OPTIONS { assert!(windows.contains(&format!("'{}'", o.name)) && linux.contains(&format!("\"{}\"", o.name)), "{}", o.name); }
     }
     #[test] fn only_known_and_plain_options_start() {
         let c = |x: &[(&str, &str)]| -> Chosen { x.iter().map(|x| (x.0.into(), x.1.into())).collect() };

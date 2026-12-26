@@ -3,8 +3,8 @@
 #   start    http://127.0.0.1:8083/v1 (also 8082, where opencode's engine-switch plugin looks what is running)
 #   stop     stop whatever engine is running
 #   status   print what is running
-#   restart  like start, but also when the model runs already: this is how the live display applies new settings
-# settings.json holds the settings chosen in the live display (key S), for each model; they are passed on as options here.
+#   restart  like start, but also when the model runs already: this applies new settings
+# settings.json holds the settings chosen on the page, for each model; they are passed on as options here.
 # Only one engine fits in VRAM and RAM, so a running one is stopped first (engines\nemochonk.ps1 does that for all of them).
 param([ValidateSet('start', 'stop', 'status', 'restart')][string]$Do = 'start', [ValidateSet('nemochonk', 'qwen4', 'qwen4-4bit', 'qwen4-3bit', 'qwen4-unbound', 'muse', 'muse-int4', 'muse-3bit', 'flash-next', 'deepseek')][string]$Model = 'nemochonk')
 $ErrorActionPreference = 'Continue'
@@ -48,17 +48,17 @@ function StopAll {
   Say 'the old Pyroclast process has not ended after 30 s'
 }
 
-# The live display (tools\monitor.py): one window, however often this is called. PYROCLAST_MONITOR=0 switches it off.
-function OpenMonitor {
-  if ($env:PYROCLAST_MONITOR -eq '0') { return }
-  try { Start-Process -FilePath (Get-Command pythonw.exe -ErrorAction Stop).Source -ArgumentList "`"$PSScriptRoot\tools\monitor.py`" --open" -ErrorAction Stop }
-  catch { Say "the live display could not be opened: $_" }
+# The page in the browser, http://127.0.0.1:8090: opened once, however often this is called. PYROCLAST_PAGE=0 switches it off.
+function OpenPage {
+  if ($env:PYROCLAST_PAGE -eq '0') { return }
+  try { Start-Process -FilePath $EXE -ArgumentList 'ui --aside on' -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -ErrorAction Stop }
+  catch { Say "the page could not be opened: $_" }
 }
 
 $h = Health
 if ($Do -eq 'status') { if ($h) { "running: pyroclast ($($h.status)) $($h.model)" } elseif (Test-Path -LiteralPath "$AI\engines\nemochonk.ps1") { & "$AI\engines\nemochonk.ps1" -Engine status } else { 'nothing is running' }; exit 0 }
 if ($Do -eq 'stop') { StopAll; exit 0 }
-if ($Do -eq 'start' -and $h -and $h.model -like "*$FILE*") { OpenMonitor; Say "already running ($($h.status))"; exit 0 }
+if ($Do -eq 'start' -and $h -and $h.model -like "*$FILE*") { OpenPage; Say "already running ($($h.status))"; exit 0 }
 if (-not (Test-Path -LiteralPath $EXE)) { Say "not built: $EXE (run cargo build --release in $PSScriptRoot)"; exit 1 }
 
 StopAll
@@ -69,7 +69,7 @@ Say "starting Pyroclast ($LABEL) on http://127.0.0.1:8083/v1$(if ($opts) { ", se
 $p = Start-Process -FilePath $EXE -ArgumentList "serve --model $Model$opts" -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -PassThru `
      -RedirectStandardOutput "$LOGS\server.log" -RedirectStandardError "$LOGS\engine.log"
 $null = $p.Handle
-OpenMonitor
+OpenPage
 for ($i = 0; $i -lt 300; $i++) {
   Start-Sleep 1
   if ($p.HasExited) { Say "exited during start (code $($p.ExitCode)); see Pyroclast\logs\engine.log"; Get-Content "$LOGS\engine.log" -Tail 8; exit 1 }

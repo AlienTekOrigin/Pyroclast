@@ -38,8 +38,8 @@ Layout:
   `src/prompt.rs` chat layout and tool calls; `src/tok.rs` tokenizer; `src/json.rs` JSON
 - `src/ui/` the page in the browser (`pyroclast ui`): it loads no model and never touches the card. `mod.rs` serves it and refuses everybody but the
   page itself; `keeper.rs` the engine as a child process; `watch.rs` what `/health`, `/stats` and `/metrics` say; `hub.rs` the list of tested models, the search on Hugging Face and what belongs to a download; `jobs.rs` the queue of downloads; `fetch.rs` loads files through `curl` and checks them; `chats.rs` keeps the chats, one file each; `models.rs` finds GGUF files, and its
-  `check` alone decides from the header whether one can run; `sensors.rs`, `insight.rs` and `settings.rs` follow `tools/monitor.py`: change both, tests
-  compare the options, the names and the main sentences. `page/` is built into the program; nothing is loaded from elsewhere. Without a card: set
+  `check` alone decides from the header whether one can run; `sensors.rs` reads the card and the processor, `insight.rs` says what limits the speed,
+  `settings.rs` has the options. `page/` is built into the program; nothing is loaded from elsewhere. Without a card: set
   `PYROCLAST_UI_ENGINE` to another program that answers like the engine
 - `src/grammar.rs` answers that must be JSON (schema to byte rules); `src/picture.rs` pictures: opening, cutting up, the picture reader
 - `kernels/nemochonk.cpp`, `kernels/qwen4.cpp` (sharing `gemv.h`, `gemm.h`, `tiles.h`, `sample.h`; compiled five times: 8-bit files, `-DK4`

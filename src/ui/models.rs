@@ -4,7 +4,7 @@ use crate::json::q;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// The names --model knows and what the live display calls them (NAMES in tools/monitor.py).
+/// The names --model knows and what the page calls them.
 const KNOWN: [(&str, &str); 10] = [("nemochonk", "NemoChonk Nano 95B"), ("qwen4", "Qwen4 35B-A3B, 8-bit"), ("qwen4-4bit", "Qwen4 35B-A3B, 4-bit"), ("qwen4-3bit", "Qwen4 35B-A3B, 3-bit"), ("qwen4-unbound", "Qwen4 35B-A3B Unbound"),
     ("muse", "Muse Glimmer 1.5 30B"), ("muse-int4", "Muse Glimmer 1.5 30B, INT4"), ("muse-3bit", "Muse Glimmer 1.5 30B, 3-bit"), ("flash-next", "Qwen3.8-Flash-Next"), ("deepseek", "DeepSeek V4.1 Flash")];
 
@@ -13,7 +13,7 @@ const KNOWN: [(&str, &str); 10] = [("nemochonk", "NemoChonk Nano 95B"), ("qwen4"
 pub enum Kind { NemoChonk, Qwen4, Muse, FlashNext, DeepSeek, Other }
 impl Kind {
     pub fn name(self) -> &'static str { match self { Kind::NemoChonk => "NemoChonk Nano 95B", Kind::Qwen4 => "Qwen4 35B-A3B", Kind::Muse => "Muse Glimmer 1.5 30B", Kind::FlashNext => "Qwen3.8-Flash-Next", Kind::DeepSeek => "DeepSeek V4.1 Flash", Kind::Other => "Other files" } }
-    /// Whose settings these are (`who` in settings.rs). The live display has none for the last two, so there are none here.
+    /// Whose settings these are (`who` in settings.rs). There are none for the last two yet.
     pub fn who(self) -> char { match self { Kind::NemoChonk => 'n', Kind::Qwen4 => 'q', Kind::Muse => 'm', _ => '-' } }
 }
 
@@ -105,7 +105,7 @@ pub fn scan(folders: &[PathBuf]) -> Vec<Found> {
     for (p, bytes) in all {
         let n = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
         // helpers of a model that lie beside it: draft models, picture readers, word tables
-        if gguf::is_companion(&n) || n.to_lowercase().contains("engram") { continue; }
+        if gguf::is_companion(&n) || gguf::is_table_name(&n) { continue; }
         let (name, i, of) = part(&n);
         groups.entry((p.parent().unwrap_or(Path::new("")).into(), name.into(), of)).or_default().push((i, p.clone(), bytes));
     }
@@ -209,7 +209,7 @@ fn word_table(g: &mut Gguf) -> Result<(), &'static str> {
     match gguf::table_near(&g.dir) {
         Some(p) => crate::other_table(g, &p.to_string_lossy()).map_err(|_| "Its word table for the layers cannot be read."),
         None if there => Ok(()), // `formats` says what is wrong with it
-        None => Err("Its word table for the layers is missing. That is a file with \"engram\" in its name, and it belongs beside the model."),
+        None => Err("Its word table for the layers is missing. That is a file with \"engram\" or \"ngram\" in its name, and it belongs beside the model."),
     }
 }
 
@@ -283,10 +283,5 @@ mod tests {
         assert_eq!(get("Muse-Q2_K").verdict.kind, Kind::Muse);
         assert!(all.iter().all(|f| f.id.len() == 16 && all.iter().filter(|g| g.id == f.id).count() == 1));
         let _ = std::fs::remove_dir_all(&d);
-    }
-    #[test] fn same_names_as_the_live_display() {
-        let there = include_str!("../../tools/monitor.py").lines().find(|l| l.starts_with("NAMES = {")).unwrap();
-        for (k, name) in KNOWN { assert!(there.contains(&format!("\"{k}\": \"{name}\"")), "{k}"); }
-        assert_eq!(there.matches("\": \"").count(), KNOWN.len());
     }
 }

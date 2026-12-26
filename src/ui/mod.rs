@@ -60,12 +60,19 @@ pub fn run(a: &crate::Args) -> Result<(), String> {
     let port: u16 = a.num("port", PORT)?;
     let engine = match a.str("engine-port") { None => PORTS.to_vec(), Some(p) => p.split(',').map(|p| p.trim().parse().map_err(|_| format!("--engine-port: '{p}' is not a port"))).collect::<Result<_, _>>()? };
     let browser = match a.str("browser").unwrap_or("on") { "on" => true, "off" => false, x => return Err(format!("--browser {x}: it is on or off")) };
+    // a script started an engine and wants it to be seen: no second page beside an open one, no window, and this program ends when it is not needed
+    let aside = match a.str("aside").unwrap_or("off") { "on" => true, "off" => false, x => return Err(format!("--aside {x}: it is on or off")) };
     let extra = a.str("models").map(|d| std::path::absolute(d).ok().filter(|d| d.is_dir()).ok_or_else(|| format!("--models {d}: there is no such folder"))).transpose()?;
     let url = format!("http://127.0.0.1:{port}");
     let listen = match TcpListener::bind(("127.0.0.1", port)) {
         Ok(l) => l,
         // started a second time: show the page that is there
-        Err(_) if watch::ask(port, "/api/state").is_some_and(|s| s.starts_with("{\"ui\":\"pyroclast\"")) => { println!("The page is there already: {url}"); if browser { pc::open(&url); } return Ok(()); }
+        Err(_) if there(port).is_some() => {
+            let open = aside && there(port).is_some_and(|s| s.contains("\"open\":true"));
+            println!("The page is there already: {url}");
+            if browser && !open { pc::open(&url); }
+            return Ok(());
+        }
         Err(e) => return Err(format!("port {port}: {e}\nAnother program uses it. Choose another one with --port N")),
     };
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -79,7 +86,9 @@ pub fn run(a: &crate::Args) -> Result<(), String> {
     let u = ui.clone(); go("watch", Box::new(move || watch::run(&u)))?;
     let u = ui.clone(); go("downloads", Box::new(move || jobs::Jobs::run(&u)))?;
     rescan(&ui);
-    println!("Pyroclast {}: {url}\nThis window belongs to the page. Closing it (or Ctrl+C) also stops the model that was started there.", crate::VERSION);
+    if aside { let u = ui.clone(); go("aside", Box::new(move || leave(&u)))?; }
+    println!("Pyroclast {}: {url}", crate::VERSION);
+    if !aside { println!("This window belongs to the page. Closing it (or Ctrl+C) also stops the model that was started there."); }
     if browser && !pc::open(&url) { println!("No browser could be opened. Open the address above yourself."); }
     for s in listen.incoming() {
         let Ok(s) = s else { std::thread::sleep(Duration::from_millis(50)); continue };
@@ -89,6 +98,19 @@ pub fn run(a: &crate::Args) -> Result<(), String> {
         if go("http", Box::new(move || { let _ = serve(s, &u); u.connections.fetch_sub(1, SeqCst); })).is_err() { ui.connections.fetch_sub(1, SeqCst); }
     }
     Ok(())
+}
+
+/// What our page on a port says, also one from before it knew /api/open.
+fn there(port: u16) -> Option<String> { ["/api/open", "/api/state"].iter().find_map(|p| watch::ask(port, p).filter(|s| s.starts_with("{\"ui\":\"pyroclast\""))) }
+
+/// Ends this program when nobody has had the page open for ten minutes, no engine runs and nothing is being downloaded.
+fn leave(ui: &Ui) {
+    let mut last = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_secs(5));
+        let needed = watch::open(ui) || ui.jobs.busy() || matches!(ui.own.lock().unwrap().phase, Phase::Loading | Phase::Ready) || ui.seen.lock().unwrap().up;
+        if needed { last = Instant::now(); } else if last.elapsed() > Duration::from_secs(600) { std::process::exit(0); }
+    }
 }
 
 impl Kept {
@@ -225,6 +247,8 @@ fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<
     let done = |r: Result<(), String>| r.map(|_| "{}".to_string());
     Some(match (method, path) {
         ("GET", "/api/state") => Ok(watch::state(ui)),
+        ("POST", "/api/closed") => { *ui.asked.lock().unwrap() = None; Ok("{}".into()) }
+        ("GET", "/api/open") => Ok(format!("{{\"ui\":\"pyroclast\",\"open\":{}}}", watch::open(ui))),
         ("GET", "/api/models") => {
             let speeds = watch::speeds(ui);
             let (picked, sizes) = (ui.kept.lock().unwrap().folder.clone(), ui.sizes());
@@ -265,7 +289,7 @@ fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<
             let old = settings::load(&ui.root, f.key());
             let new = settings::check(b.get("values").unwrap_or(&J::Null), f.verdict.kind.who(), &old, &ui.limits())?;
             settings::save(&ui.root, f.key(), &new)?;
-            let runs = { let o = ui.own.lock().unwrap(); matches!(o.phase, Phase::Loading | Phase::Ready) && o.what.id == f.id };
+            let runs = { let o = ui.own.lock().unwrap(); matches!(o.phase, Phase::Loading | Phase::Ready) && o.what.id == f.id } || { let s = ui.seen.lock().unwrap(); s.theirs().is_some() && s.name == f.name };
             if b.get("restart").is_some_and(J::is_true) && runs { ui.start(&f, Some(old)) } else { Ok(()) }
         })),
         _ => return None,

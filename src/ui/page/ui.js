@@ -53,7 +53,7 @@ function turn() {
 addEventListener("hashchange", turn);
 
 // ---------------------------------------------------------------- status
-/// The block digits of the live display: 3 x 5.
+/// Block digits: 3 x 5.
 const DIGITS = { 0: "███ █ █ █ █ █ █ ███", 1: " █  ██   █   █  ███", 2: "███   █ ███ █   ███", 3: "███   █ ███   █ ███", 4: "█ █ █ █ ███   █   █", 5: "███ █   ███   █ ███", 6: "███ █   ███ █ █ ███", 7: "███   █   █   █   █", 8: "███ █ █ ███ █ █ ███", 9: "███ █ █ ███   █ ███" };
 function big(at, n, old) {
   at.to = n; at.old = old;
@@ -384,12 +384,14 @@ async function check() {
 }
 $("recheck").onclick = () => act($("recheck"), check);
 
-// ---------------------------------------------------------------- the banner: a field of experts, as in the terminal
+// ---------------------------------------------------------------- the banner: a field of experts
 // The harder the graphics card works, the more of them glow. While a prompt is read a wave runs through them, while Pyroclast writes
 // sparks fly, the more the faster it writes. At rest it flickers slowly, with a spark now and then.
 const field = $("field");
 const FIRE = [[.56, 46, 35, 29], [.69, 138, 59, 22], [.84, 217, 88, 28], [1, 255, 160, 77], [1.5, 255, 244, 236]]; // heat and colour
-let dots = [], wide = 1, heat = { load: 0, wave: 0, sparks: 0 }, at = 0;
+// Whatever moves has a clock of its own that only runs on, now faster, now slower. Time since the start times a speed would jump whenever the
+// speed changes, and the more the longer the page is open.
+let dots = [], wide = 1, heat = { load: 0, wave: 0, sparks: 0 }, wave = 0, shine = -20, haste = 20, at = 0;
 function lay() {
   const w = field.clientWidth, h = field.clientHeight, k = devicePixelRatio || 1;
   field.width = w * k; field.height = h * k;
@@ -397,7 +399,7 @@ function lay() {
   let seed = 7;
   const random = () => (seed = seed * 16807 % 2147483647) / 2147483647;
   dots = []; wide = Math.max(1, w - from);
-  for (let y = 6; y < h; y += 13) for (let x = from; x < w - 4; x += 13) dots.push({ x, y, u: (x - from) / wide, noise: (random() + random() + random() - 1.5) * .32, pace: .6 + random() * 1.6, phase: random() * 6.3, spark: 0 });
+  for (let y = 6; y < h; y += 13) for (let x = from; x < w - 4; x += 13) dots.push({ x, y, u: (x - from) / wide, noise: (random() + random() + random() - 1.5) * .32, pace: .6 + random() * 1.6, phase: random() * 6.3, hot: 0, spark: 0 });
 }
 function colour(v) {
   if (v <= FIRE[0][0]) return "rgb(46 35 29)";
@@ -406,26 +408,36 @@ function colour(v) {
     return `rgb(${a[1] + (b[1] - a[1]) * p | 0} ${a[2] + (b[2] - a[2]) * p | 0} ${a[3] + (b[3] - a[3]) * p | 0})`;
   }
 }
-function glow(t, dt) {
-  const s = state, c = field.getContext("2d"), k = devicePixelRatio || 1, soft = 1 - Math.exp(-dt / .6);
+function glow(dt) {
+  const s = state, c = field.getContext("2d"), k = devicePixelRatio || 1, soft = 1 - Math.exp(-dt / 1.2);
   const doing = !s ? "" : s.engine === "loading" ? "loading" : s.engine === "ready" ? s.doing : "";
-  const to = { load: s && s.pc.load != null ? s.pc.load / 100 : doing === "writing" || doing === "reading" ? .7 : 0, wave: doing === "reading" || doing === "loading" ? 1 : 0, sparks: doing === "writing" ? Math.min(60, 6 + s.speed / 5) : 2.5 };
-  if (still.matches) to.wave = to.sparks = t = 0; // a still picture that only follows the load
+  const to = { load: s && s.pc.load != null ? s.pc.load / 100 : doing === "writing" || doing === "reading" ? .7 : 0, wave: doing === "reading" || doing === "loading" ? 1 : 0, sparks: doing === "writing" ? Math.min(30, 6 + s.speed / 12) : 2.5 };
+  if (still.matches) to.wave = to.sparks = 0; // a still picture that only follows the load
   for (const x in heat) heat[x] += (to[x] - heat[x]) * soft;
   // each spark is a dot that flares up and cools down
-  for (let n = heat.sparks * dt; n > 0 && dots.length; n--) if (Math.random() < n) dots[Math.random() * dots.length | 0].spark = 1;
-  const wave = (t * (doing === "loading" ? .35 : .8)) % 1.5 - .25;
+  for (let n = heat.sparks * dt; n > 0 && dots.length; n--) if (Math.random() < n) dots[Math.random() * dots.length | 0].hot = 1;
+  if (!still.matches) wave = (wave + dt * (doing === "loading" ? .3 : .45)) % 1.5;
   c.setTransform(k, 0, 0, k, 0, 0);
   c.clearRect(0, 0, field.width, field.height);
   for (const d of dots) {
-    d.spark *= Math.exp(-dt / .35);
-    const near = (d.u + d.y / 400 - wave) / .11;
-    const v = d.u * .62 + d.y / field.clientHeight * .2 + d.noise - .08 + heat.load * .32 + Math.sin(t * d.pace * (1 + heat.load) + d.phase) * (.1 + .03 * heat.load) + heat.wave * .6 * Math.exp(-near * near) + d.spark * .8;
+    d.hot *= Math.exp(-dt / .5); d.spark += (d.hot - d.spark) * (1 - Math.exp(-dt / .09));
+    if (!still.matches) d.phase = (d.phase + dt * d.pace * (1 + heat.load)) % (2 * Math.PI);
+    const near = (d.u + d.y / 400 - wave + .25) / .11;
+    const v = d.u * .62 + d.y / field.clientHeight * .2 + d.noise - .08 + heat.load * .32 + Math.sin(d.phase) * (.1 + .03 * heat.load) + heat.wave * .6 * Math.exp(-near * near) + d.spark * .8;
     c.fillStyle = colour(v);
     c.beginPath(); c.arc(d.x, d.y, 3.2 + .9 * Math.min(1, d.spark), 0, 7); c.fill();
   }
 }
 addEventListener("resize", lay);
+
+/// The light that runs over the name: slowly at rest, twice as fast while Pyroclast works. In letters' cells, 10 wide.
+const SHINE = [$("shine"), $("shine-thin")];
+function shimmer(dt) {
+  const live = state && ["reading", "writing"].includes(state.doing), old = shine;
+  haste += ((live ? 46 : 20) - haste) * (1 - Math.exp(-dt / .8));
+  shine = still.matches ? -20 : shine + dt * haste > 178 ? -12 : shine + dt * haste;
+  if (old < 90 || shine < 90) for (const g of SHINE) g.setAttribute("gradientTransform", `translate(${(shine * 10).toFixed(1)})`);
+}
 
 /// Everything that moves by itself, up to 60 times a second; the browser stops it while the page is not in sight. Who has switched
 /// animations off gets a new picture twice a second.
@@ -434,7 +446,8 @@ function frame(ms) {
   if (ms - at < (still.matches ? 500 : 14)) return;
   const dt = Math.min(.1, (ms - at) / 1000);
   at = ms;
-  glow(ms / 1000, still.matches ? 9 : dt);
+  glow(still.matches ? 9 : dt);
+  shimmer(dt);
   flow(performance.now());
   if (page === "chat") glide(dt);
   if (page !== "status") return;
@@ -451,6 +464,8 @@ async function run() {
   await look();
   setTimeout(run, document.hidden ? 3000 : 500);
 }
+// the next start of a model opens the page again; another tab that is still there says so itself with its next question
+addEventListener("pagehide", () => navigator.sendBeacon("/api/closed"));
 // chat.js comes after this file, so everything begins when both are there
 addEventListener("DOMContentLoaded", () => {
   lay();

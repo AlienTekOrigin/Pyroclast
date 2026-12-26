@@ -1,4 +1,4 @@
-/* The colours of the live display (tools/monitor.py). */
+/* The colours are those of the pictures in the README. */
 :root {
   --paper: #17110e; --ash: #2e231d; --rust: #8a3b16; --ember: #d9581c; --flame: #ffa04d;
   --name: #fff4ec; --title: #ffb87a; --text: #e2cdbf; --dim: #a89488; --line: #4a382e; --warn: #ffd65a; --bad: #ff7a6c;
@@ -17,8 +17,7 @@ p, h1, h2, h3, ul, dl { margin: 0; padding: 0; }
 header { position: relative; height: 104px; overflow: hidden; }
 header h1 { position: relative; line-height: 0; width: 480px; max-width: 100%; padding-top: 12px; }
 .logo { width: 100%; height: auto; }
-.logo .full { fill: var(--ember); }
-.logo .thin { fill: none; stroke: var(--rust); stroke-width: 1.6; }
+.logo .thin { fill: none; stroke-width: 1.6; }
 #field { position: absolute; right: 0; top: 0; width: 100%; height: 100%; }
 
 nav { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 1px solid var(--line); margin: 8px 0 18px; }

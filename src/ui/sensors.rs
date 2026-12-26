@@ -1,5 +1,4 @@
-// What the graphics card and the processor are doing, read the way the live display reads it (Sensors, GraphicsMemory and LinuxCard in
-// tools/monitor.py): from AMD's driver library and Windows' counters, or from the files of the amdgpu driver. It only reads.
+// What the graphics card and the processor are doing, from AMD's driver library and Windows' counters, or from the files of the amdgpu driver. It only reads.
 use super::pc::Card;
 use std::time::{Duration, SystemTime};
 

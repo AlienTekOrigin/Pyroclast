@@ -204,7 +204,8 @@ the table of a complete model:
 target\release\pyroclast.exe serve --model qwen4-4bit --ple path\to\table.gguf
 ```
 
-Without `--ple`, a model that has no such table takes it from a file with "engram" in its name, in its own folder, the one above, or a folder `engram` in either.
+Without `--ple`, a model that has no such table takes it from a file with "engram" or "ngram" in its name, in its own folder, the one above, or a folder `engram` or `ngram` in either.
+Some projects have the table once for all their files. Each of those is then called "part 1 of 2" and is complete with the table.
 
 | Format of the table | Size | Works with |
 | --- | ---: | --- |

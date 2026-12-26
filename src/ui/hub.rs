@@ -241,7 +241,6 @@ impl Hub {
         let list = self.list(repo)?;
         let (_, files) = groups(&list).into_iter().find(|g| g.0 == key).ok_or("This model is no longer in the project.")?;
         let (_, _, of) = models::part(files[0].path.rsplit('/').next().unwrap());
-        if files.len() < of && !key.contains("Paired") { return Err(format!("The project has only {} of its {of} parts.", files.len())); }
         let name = repo.split('/').nth(1).unwrap();
         let inner = files[0].path.rsplit_once('/').map_or("", |p| p.0);
         let dir = under(&folder.join(name), inner);
@@ -254,13 +253,19 @@ impl Hub {
         let mut heads: Vec<Item> = all.iter().map(|x| x.0.clone()).collect();
         let (mut verdict, mut draft_inside) = self.judge(&heads)?;
         if !verdict.ok && verdict.detail == "per_layer_token_embd.weight" {
-            let of_it = own(&|n| { let n = n.to_lowercase(); n.contains("engram") && n.contains("iq4_nl") && (n.ends_with(".gguf") || n.ends_with(".gguf_file")) });
+            let mut of_it = own(&|n| { let l = n.to_lowercase(); gguf::is_table_name(n) && (l.contains("iq4_nl") || l.contains("q8_0")) && (l.ends_with(".gguf") || l.ends_with(".gguf_file")) });
+            of_it.sort_by_key(|r| !r.path.to_lowercase().contains("iq4_nl")); // half the size
             let table = match (of_it.first(), &family(verdict.kind)[2]) { (Some(r), _) => Some((item(r, &dir), Role::Table)), (None, Some(k)) => self.take(k, &dir)?.pop(), _ => None };
             if let Some(t) = table {
                 heads.push(t.0.clone());
                 (verdict, draft_inside) = self.judge(&heads)?;
                 if verdict.ok { all.push(t); }
             }
+        }
+        // some projects have the word table once for all their files, so that every one of them is "part 1 of 2" and still whole
+        if !verdict.ok && files.len() < of && (verdict.why.contains("missing") || verdict.why.contains("only a part")) {
+            verdict.detail = format!("{} {}", verdict.why, verdict.detail).trim().into();
+            verdict.why = format!("This project has only {} of the {of} parts of this model, and it cannot run without the others.", files.len());
         }
         let main: u64 = all.iter().map(|x| x.0.bytes).sum();
         let (mut draft, mut eyes) = (None, None);
@@ -311,7 +316,7 @@ impl Hub {
             });
             got.into_iter().collect::<Result<Vec<_>, _>>()?;
             // a word table of its own takes the place of the model's, as `load` in main.rs does it
-            let (tables, parts): (Vec<_>, Vec<_>) = here.into_iter().partition(|p| p.0.file_name().unwrap().to_string_lossy().to_lowercase().contains("engram"));
+            let (tables, parts): (Vec<_>, Vec<_>) = here.into_iter().partition(|p| gguf::is_table_name(&p.0.file_name().unwrap().to_string_lossy()));
             let g = Gguf::beginnings([parts, tables].concat()).map_err(|e| format!("The file cannot be read as a GGUF model: {}", e.replace(&*dir.to_string_lossy(), "").trim_start_matches(['\\', '/'])))?;
             let inside = [crate::nemochonk::model::BLOCKS, crate::qwen4::model::BLOCKS].iter().any(|b| g.tensors.contains_key(&format!("blk.{b}.nextn.eh_proj.weight")));
             Ok((models::judge(g), inside))
@@ -348,7 +353,7 @@ fn groups(list: &[Remote]) -> Vec<(String, Vec<Remote>)> {
     let mut all: std::collections::BTreeMap<String, Vec<Remote>> = Default::default();
     for r in list {
         let (dir, n) = r.path.rsplit_once('/').unwrap_or(("", &r.path));
-        if !n.to_lowercase().ends_with(".gguf") || gguf::is_companion(n) || n.to_lowercase().contains("engram") || n.to_lowercase().contains("imatrix") { continue; }
+        if !n.to_lowercase().ends_with(".gguf") || gguf::is_companion(n) || gguf::is_table_name(n) || n.to_lowercase().contains("imatrix") { continue; }
         let name = models::part(n).0;
         all.entry(if dir.is_empty() { name.into() } else { format!("{dir}/{name}") }).or_default().push(r.clone());
     }
@@ -402,6 +407,10 @@ mod tests {
         let g = groups(&l);
         assert_eq!(g.iter().map(|g| (g.0.as_str(), g.1.len())).collect::<Vec<_>>(), [("M-Q2_K", 1), ("d/M-Q4_K", 2)]);
         assert!(g[1].1[0].path.contains("00001"));
+    }
+    #[test] fn word_tables_are_no_models() {
+        let l: Vec<Remote> = ["M-IQ3_S-00001-of-00002.gguf", "ngram/M-ngram-Q8_0.gguf", "engram/M-engram-IQ4_NL.gguf", "hotswap/M-ngram-Q8_0-00002-of-00002.gguf"].iter().map(|p| Remote { path: p.to_string(), bytes: 1, sha: String::new() }).collect();
+        assert_eq!(groups(&l).iter().map(|g| g.0.as_str()).collect::<Vec<_>>(), ["M-IQ3_S"]);
     }
     #[test] fn offers_are_the_known_models() {
         for o in &OFFERS {

@@ -1,6 +1,7 @@
 // Experts that fit into neither VRAM nor RAM stay in the model file on the SSD. This brings them into RAM when one is needed, with the
 // loader's own code, so the bytes are the same. The file is only ever read.
 use crate::gguf::{Aligned, Gguf};
+use crate::hip;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex};
@@ -25,11 +26,28 @@ impl Fetch {
         let mut q = self.queue.lock().unwrap();
         loop { if let Some(x) = q.pop_front() { return x; } q = self.wake.wait(q).unwrap(); }
     }
-    /// `read` loads one part of one expert.
+    /// `read` loads one part of one expert on the process-wide GPU.
     pub fn start(self: &Arc<Self>, g: &Gguf, read: Arc<dyn Fn(&Gguf, usize, usize, &mut Aligned) -> Result<(), String> + Send + Sync>) -> Result<(), String> {
+        self.start_on(g, read, None)
+    }
+    /// A rank-local fetch worker must use the same device as the stream captured by `read`.
+    #[allow(dead_code)] // the distributed engine will call this in Phase 4
+    pub fn start_rank(self: &Arc<Self>, g: &Gguf, read: Arc<dyn Fn(&Gguf, usize, usize, &mut Aligned) -> Result<(), String> + Send + Sync>, device: i32) -> Result<(), String> {
+        self.start_on(g, read, Some(device))
+    }
+    fn start_on(self: &Arc<Self>, g: &Gguf, read: Arc<dyn Fn(&Gguf, usize, usize, &mut Aligned) -> Result<(), String> + Send + Sync>, device: Option<i32>) -> Result<(), String> {
         for i in 0..THREADS {
             let (me, g, read) = (self.clone(), g.twin()?, read.clone());
             std::thread::Builder::new().name(format!("experts from the SSD {i}")).spawn(move || {
+                if let Some(device) = device {
+                    if let Err(e) = hip::bind_device(device) {
+                        eprintln!("  expert fetch worker could not bind HIP device {device}: {e}");
+                        me.bad.store(true, Release);
+                        return;
+                    }
+                } else {
+                    hip::bind_thread();
+                }
                 let mut buf = Aligned::new();
                 loop {
                     let (e, p) = me.next();

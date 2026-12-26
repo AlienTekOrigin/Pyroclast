@@ -1,0 +1,32 @@
+reference: single-GPU run on device 0 (logits command), rows at /tmp/pyroclast-ep-ref-66199.bin
+Pyroclast 0.5.5 on AMD Radeon RX 7900 XTX (gfx1100, RDNA 3, 24 GiB), processor with 16 cores, AVX-512 | other programs hold 0.1 GiB of VRAM, reserving 4.00
+  page-locked 0.8 GiB of RAM in 0.0 s
+  weights loaded after 2.7 s (4.31 GiB in VRAM)
+  page-locked 44.6 GiB of RAM in 3.9 s
+  ready after 29.7 s: 4882 of 14336 experts in VRAM, context up to 524288, prompts in chunks of 16384, 269 us per expert over PCIe
+23 rows of 262144 logits in /tmp/pyroclast-ep-ref-66199.bin.decode
+23 rows of 262144 logits in /tmp/pyroclast-ep-ref-66199.bin.prefill
+reference rows ready: 23 per pass
+  two-rank decode exchange: VRAM inboxes (mask 7)
+rank 0: loading on device 0
+rank 1: loading on device 1
+  rank 0: dense TP, 4 FFNs, 6144 of 12288 hidden channels
+  rank 1: dense TP, 4 FFNs, 6144 of 12288 hidden channels
+  rank 0: output TP, 131072 vocabulary rows
+  page-locked 0.8 GiB of RAM in 0.0 s
+  rank 1: output TP, 131072 vocabulary rows
+  page-locked 0.8 GiB of RAM in 0.0 s
+  page-locked 22.3 GiB of RAM in 1.4 s
+  page-locked 22.3 GiB of RAM in 3.2 s
+  rank 0 on device 0: arena 15.86 GiB, 64 expert slots held aside (3.2 MiB each), 41943040 B per KV block, KV window 0, fit 1429504, cap none, model ctx 1048576, --ctx 524288, context up to 524288
+rank 0: engine ready, 5058 of 14336 experts in VRAM
+  rank 1 on device 1: arena 15.86 GiB, 64 expert slots held aside (3.2 MiB each), 41943040 B per KV block, KV window 0, fit 1429504, cap none, model ctx 1048576, --ctx 524288, context up to 524288
+rank 1: engine ready, 5058 of 14336 experts in VRAM
+rank 0: output TP matched single-token passes at every verification width
+rank 1: output TP matched single-token passes at every verification width
+  decode: rank 0 vs the reference: 23 rows, worst KL 0.000 (row 13), argmax disagrees on 0, exact rows not all
+  decode: rank 0 vs rank 1: 23 rows, worst KL 0.000 (row 0), argmax disagrees on 0, exact rows all
+  prefill: rank 0 vs the reference: 23 rows, worst KL 0.001 (row 16), argmax disagrees on 1, exact rows not all
+    1 near-tie flip(s), waived — reference top-2 within 0.05, KL within tol, distributed pick is the reference's top-2: row 16: 1398 vs 1376, KL 0.0006, reference top-2 gap 0.0088
+  prefill: rank 0 vs rank 1: 23 rows, worst KL 0.000 (row 0), argmax disagrees on 0, exact rows all
+ep-smoke passed: the two ranks agree bitwise and both follow the single-GPU reference within KL 0.05 (reference rows kept at /tmp/pyroclast-ep-ref-66199.bin)

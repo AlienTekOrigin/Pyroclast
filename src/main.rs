@@ -1,5 +1,6 @@
 // Pyroclast: a from-scratch inference engine for NemoChonk Nano 95B, Qwen4 35B-A3B and Muse Glimmer 1.5 30B on one Radeon (RDNA 2, 3 or 4) and a Ryzen.
 mod cpu;
+mod dist;
 #[allow(dead_code)] // not wired in yet
 mod deepseek;
 mod fetch;
@@ -23,6 +24,7 @@ mod source;
 mod store;
 mod tok;
 mod ui;
+mod tp;
 mod unicode;
 mod win;
 
@@ -52,6 +54,9 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B or Muse Glimm
   pyroclast tokens TEXT | --file FILE                                token ids
   pyroclast see FILE [--out FILE]                                    reads one picture with the picture reader alone
   pyroclast probe                                                    hardware checks, no model needed
+  pyroclast dist-test [--gpu 0,1]                                    synthetic two-GPU runtime checks, no model needed
+  pyroclast ep-smoke --gpu 0,1 --ids FILE [--from N] [--tol 0.05]    two-rank EP test: rank rows against a single-GPU reference (experimental, M1c)
+  Distributed model: serve --tp 2 --gpu 0,1                        two-rank expert parallel for NemoChonk (experimental: --draft DIR|off)
   pyroclast --version                                                which version this is
 
 Common: --model nemochonk|qwen4|muse|DIR  --ple FILE (Qwen4: n-gram table from a separate GGUF)  --ctx N (longest chat in tokens; without it what the model was made for, if it fits)  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16 (8-bit Qwen4: 32)  --guess 3 (tokens guessed per pass, 0 = off)  --draft DIR|off (draft head or draft model)
@@ -88,7 +93,7 @@ impl Args {
     }
 }
 
-fn model_dir(a: &Args) -> Result<PathBuf, String> {
+pub(crate) fn model_dir(a: &Args) -> Result<PathBuf, String> {
     let (name, file) = match a.str("model").unwrap_or("nemochonk") {
         "nemochonk" => ("NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE", ""),
         // the draft head lies in the same folder, so the first part of the model itself is named
@@ -110,6 +115,47 @@ fn model_dir(a: &Args) -> Result<PathBuf, String> {
 
 fn gpu_wanted(a: &Args) -> Result<Option<usize>, String> { a.str("gpu").map(|_| a.num("gpu", 0)).transpose() }
 
+/// Distributed model execution is opt-in: --tp 2 / --ep 2 name the two ranks of NemoChonk's expert
+/// parallel (docs/NEMOCHONK_TP_PLAN.md). Only the value is checked here; the serve-only limit is
+/// `serve_only_check` and the pair itself is built by `tp::load`. Nothing falls back silently: an
+/// unsupported value is an error, never a whisper towards the single-GPU path.
+fn distributed_model_option(a: &Args) -> Result<(), String> {
+    for key in ["tp", "ep"] {
+        if let Some(value) = a.str(key) {
+            if value != "2" { return Err(format!("--{key} {value}: this prototype supports exactly two ranks")); }
+        }
+    }
+    Ok(())
+}
+
+/// The pair serves alone: chat, bench and the test commands drive a single engine through paths the
+/// ranks cannot answer across threads (feed, prefill_logits, times — src/tp.rs). Refuse loudly
+/// before an engine is built, rather than build a pair that cannot serve the command.
+fn serve_only_check(a: &Args) -> Result<(), String> {
+    if tp::requested(a) && a.pos.first().map(|s| s.as_str()) != Some("serve") {
+        let cmd = a.pos.first().map(|s| s.as_str()).unwrap_or("?");
+        return Err(format!("--tp 2 / --ep 2 is serve-only: '{cmd}' drives a single engine; run `pyroclast serve --tp 2 --gpu 0,1 ...` instead"));
+    }
+    Ok(())
+}
+
+#[test]
+fn distributed_model_options_need_two_ranks_and_serve_alone() {
+    let parse = |s: &str| Args::parse(s.split_whitespace().map(str::to_owned)).and_then(|a| distributed_model_option(&a));
+    assert!(parse("").is_ok());
+    assert!(parse("--tp 2").is_ok());
+    assert!(parse("--ep 2").is_ok());
+    assert!(parse("--tp 1").unwrap_err().contains("exactly two ranks"));
+    assert!(parse("--ep 4").unwrap_err().contains("exactly two ranks"));
+    // the pair serves alone: every other command is refused before an engine is built
+    let chat = Args::parse("chat hi --tp 2".split_whitespace().map(str::to_owned)).unwrap();
+    assert!(serve_only_check(&chat).unwrap_err().contains("serve-only"));
+    let serve = Args::parse("serve --tp 2".split_whitespace().map(str::to_owned)).unwrap();
+    assert!(serve_only_check(&serve).is_ok());
+    let plain = Args::parse("serve".split_whitespace().map(str::to_owned)).unwrap();
+    assert!(serve_only_check(&plain).is_ok());
+}
+
 /// What the model's path says until its own tokenizer is read.
 fn family_guess(a: &Args) -> tok::Family {
     let m = model_dir(a).map_or(String::new(), |m| m.to_string_lossy().to_lowercase());
@@ -117,7 +163,7 @@ fn family_guess(a: &Args) -> tok::Family {
 }
 
 /// The picture reader's file: models\NemoChonk-llama\mmproj-*.gguf, for Qwen4 and Muse mmproj-*.gguf beside the model or one folder up, or --eyes FILE.
-fn eyes_file(a: &Args) -> Option<PathBuf> {
+pub(crate) fn eyes_file(a: &Args) -> Option<PathBuf> {
     match a.str("eyes") { Some("off") => return None, Some(f) => return Some(f.into()), None => {} }
     let model = model_dir(a).ok()?;
     let dir = if model.is_dir() { model } else { model.parent()?.to_path_buf() };
@@ -134,7 +180,7 @@ fn eyes_file(a: &Args) -> Option<PathBuf> {
     find(up.join("NemoChonk-llama"), picture::Kind::Nemo).or_else(|| near(picture::Kind::Nemo, nemochonk::model::H as i64)).or_else(|| find(dir, picture::Kind::Qwen)).or_else(|| find(up, picture::Kind::Qwen))
 }
 
-fn prefill_cost(a: &Args) -> Result<(f64, Option<f64>), String> {
+pub(crate) fn prefill_cost(a: &Args) -> Result<(f64, Option<f64>), String> {
     let positive = |name| {
         let v = a.num(name, 1.0f64)?;
         if v.is_finite() && v > 0.0 { Ok(v) } else { Err(format!("--{name} must be positive and finite")) }
@@ -160,7 +206,7 @@ static NEXT_TESTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 const DECENT: usize = 65536; // tokens of context
 const LONGEST: usize = 1 << 20; // the longest any of the models was made for; each stops at its own limit
 /// Bytes of RAM Pyroclast leaves alone: for Windows and the picture reader.
-fn ram_left(a: &Args) -> usize { ((if eyes_file(a).is_some() { 1.9 } else { 1.0 }) * (1u64 << 30) as f64) as usize }
+pub(crate) fn ram_left(a: &Args) -> usize { ((if eyes_file(a).is_some() { 1.9 } else { 1.0 }) * (1u64 << 30) as f64) as usize }
 
 /// Whether a file with Qwen4's architecture is the wider Qwen3.8-Flash-Next.
 fn is_next(g: &gguf::Gguf) -> bool { g.int("qwen4exp.embedding_length") == Some(flash::model::H as i64) }
@@ -203,6 +249,9 @@ fn table_fits(g: &gguf::Gguf) -> bool {
 }
 
 fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
+    distributed_model_option(a)?;
+    // the two-rank pair: its own limits, its own build (src/tp.rs), and the server's tokenizer from here
+    if tp::requested(a) { let (e, tk) = tp::load(a)?; return Ok((Box::new(e), tk)); }
     let t0 = Instant::now();
     cpu::choose(a.str("simd"))?;
     let (prefill_cpu_cost, prefill_cpu_cost_1k) = prefill_cost(a)?;
@@ -498,6 +547,219 @@ fn kl(a: &[f32], b: &[f32]) -> (f64, bool) {
     (p.iter().zip(&q).map(|(p, q)| p.exp() * (p - q)).sum(), best(a) == best(b))
 }
 
+/// A rendezvous for the two threads of `ep_smoke`: `wait()` blocks until both threads have arrived;
+/// `break_()` releases everyone waiting (and every later wait) with an error, so one rank failing during
+/// its build cannot leave the other waiting forever. The `Barrier` of this toolchain cannot be broken,
+/// and once broken this stays broken — enough for a test that ends at the first failure.
+struct Rendezvous { state: std::sync::Mutex<(usize, u64, bool)>, wake: std::sync::Condvar }
+impl Rendezvous {
+    fn new() -> Rendezvous { Rendezvous { state: std::sync::Mutex::new((0, 0, false)), wake: std::sync::Condvar::new() } }
+    fn wait(&self) -> Result<(), String> {
+        let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let gen = g.1;
+        g.0 += 1;
+        while g.0 < 2 && g.1 == gen && !g.2 { g = self.wake.wait(g).unwrap_or_else(|p| p.into_inner()); }
+        if g.2 { return Err("the peer rank failed".into()); }
+        if g.0 >= 2 { g.0 = 0; g.1 = g.1.wrapping_add(1); self.wake.notify_all(); } // the last one out resets for the next round
+        Ok(())
+    }
+    fn break_(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        g.2 = true;
+        self.wake.notify_all();
+    }
+}
+
+/// The two-rank EP smoke test (docs/NEMOCHONK_TP_PLAN.md, milestone M1c): `pyroclast ep-smoke --gpu 0,1 --ids FILE`.
+/// FILE holds the prompt tokens, comma or newline separated, as for the `logits` command; the tokens of
+/// ids[from..] are fed to every engine one by one (decode) or as a block (prefill), so all of them run
+/// teacher-forced on the very same text and no sampling can drift them apart. The single-GPU reference runs
+/// first in a child process — engine handles never free on drop, so its VRAM leaves only with its process —
+/// and writes rows with the `logits` command; then the two rank engines run the same two passes in lockstep,
+/// one per thread, and their rows are compared: rank 0 against the reference within `--tol` (default 0.05),
+/// rank 0 against rank 1 bitwise (the two ranks add the same two partial sums, and IEEE addition commutes,
+/// so any difference is a race or a stale slot). Experimental until M1c passes on the real model.
+fn ep_smoke(a: &Args) -> Result<(), String> {
+    let gpus = crate::dist::parse_indices(a.str("gpu").ok_or("ep-smoke needs the two rank devices: --gpu 0,1")?)?;
+    let ids_file = a.str("ids").ok_or("ep-smoke needs --ids FILE, the prompt tokens as for the logits command")?;
+    let ids: Vec<u32> = std::fs::read_to_string(ids_file).map_err(|e| format!("{ids_file}: {e}"))?.split([',', '\n', '\r', ' ']).filter(|x| !x.is_empty()).map(|x| x.parse().map_err(|_| format!("bad id {x}"))).collect::<Result<_, _>>()?;
+    let from: usize = a.num("from", 0usize)?;
+    if from >= ids.len() { return Err("--from is at or past the end of --ids".into()); }
+    let tol: f64 = a.num("tol", 0.05)?;
+    cpu::choose(a.str("simd"))?;
+    let (prefill_cpu_cost, prefill_cpu_cost_1k) = prefill_cost(a)?;
+    let dir = model_dir(a)?;
+    let g = gguf::Gguf::open(&dir)?;
+    let tk = tok::Tokenizer::load(&g)?;
+    if !tp::supports(&g, tk.family) { return Err(format!("ep-smoke is for Qwen3.8-Flash-Next and NemoChonk, this file is {:?}", tk.family)); }
+    let usual = &tk.usual();
+    let dir = &dir;
+
+    // The reference: the well-tested single-GPU path, in its own process, with --draft off as the ranks must.
+    // It writes the same rows the rank engines will produce: ids[from..] fed one by one (decode) and the
+    // whole prompt as one block (prefill), each row the raw logits the engine read at that step.
+    // --ref FILE: rows that `logits --out FILE` wrote before.
+    let tmp = a.str("ref").map_or_else(|| std::env::temp_dir().join(format!("pyroclast-ep-ref-{}.bin", std::process::id())), PathBuf::from);
+    if a.str("ref").is_none() {
+    let exe = std::env::current_exe().map_err(|e| format!("finding my own executable: {e}"))?;
+    let mut child = std::process::Command::new(exe);
+    child.args(["logits", "--model", &dir.display().to_string(), "--ids", ids_file, "--out", &tmp.display().to_string(), "--gpu", &gpus[0].to_string(), "--from", &from.to_string(), "--draft", "off"]);
+    for key in ["ctx", "chunk", "ssd", "ram", "kv", "swaps", "guess", "threads", "reserve", "card", "park"] { if let Some(v) = a.str(key) { child.arg(format!("--{key}")).arg(v); } }
+    eprintln!("reference: single-GPU run on device {} (logits command), rows at {}", gpus[0], tmp.display());
+    let status = child.status().map_err(|e| format!("running the reference: {e}"))?;
+    if !status.success() { return Err(format!("the single-GPU reference run on device {} failed with {status}", gpus[0])); }
+    }
+
+    let (vocab, want) = (tk.len(), ids.len() - from);
+    let read_rows = |mode: &str| -> Result<Vec<Vec<f32>>, String> {
+        let f = format!("{}.{}", tmp.display(), mode);
+        let b = std::fs::read(&f).map_err(|e| format!("{f}: {e}"))?;
+        if b.len() % (vocab * 4) != 0 || b.len() / (vocab * 4) != want { return Err(format!("{f}: {} rows of {vocab} logits, expected {want}", b.len() / (vocab * 4))); }
+        Ok(b.chunks_exact(vocab * 4).map(|c| c.chunks_exact(4).map(|w| f32::from_ne_bytes(w.try_into().unwrap())).collect()).collect())
+    };
+    let (ref_dec, ref_pre) = (read_rows("decode")?, read_rows("prefill")?);
+    eprintln!("reference rows ready: {want} per pass");
+
+    // The two rank engines, one per thread: each opens the file, builds on its device, then both run the
+    // same two passes in lockstep. The fin kernels hold each rank to its peer's pace within a pass, so
+    // the barriers only guard the edges: one after the builds (a mailbox must exist before its peer can
+    // write to it), one between the passes (a reset zeroes the flags, which a peer's last fin may still
+    // read), one at the end. break_() releases the peer if one side fails, so a build failure cannot hang
+    // the other rank. (A rank that fails mid-pass still leaves its peer's fin kernel spinning: that is
+    // the design, kill the process.)
+    hip::init(None)?;
+    let card = a.num("card", 1024.0f64)?.min(hip::mem_info().1 as f64 / (1u64 << 30) as f64);
+    let ssd = match a.str("ssd").unwrap_or("auto") { "auto" => None, "on" => Some(true), "off" => Some(false), x => return Err(format!("--ssd {x}: it is auto, on or off")) };
+    let cpu_pace = ["prefill-cpu-cost", "prefill-cpu-cost-1k"].iter().any(|k| a.str(k).is_some()).then_some((1.0, 1.0));
+    let (chunk, ctx) = (a.num("chunk", 16384usize)?.clamp(256, 16384).next_multiple_of(128), a.num("ctx", 524288usize)?);
+    let (reserve, card_bytes) = (a.num("reserve", 4.0f64)?, (card * (1u64 << 30) as f64) as usize);
+    let threads = a.num("threads", if cpu::cores().is_empty() { 16 } else { cpu::cores().len() })?.clamp(1, 16);
+    let (swaps, guess, checkpoints) = (a.num("swaps", 16usize)?, a.num("guess", 3usize)?, a.num("checkpoints", 16usize)?);
+    let (belt, kv) = (a.str("belt").map(|_| a.num("belt", 1usize)).transpose()?, a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?);
+    let (copy, bar, memory) = (a.num("copy", 7usize)?, a.num("bar", 0.35f32)?, a.num("memory", 160.0f32)?);
+    let park = (a.num("park", 8.0f64)? * (1u64 << 30) as f64) as usize;
+    let ids_all = &ids[..];
+    let ids_rest = &ids_all[from..];
+    let (dev0, dev1) = (gpus[0], gpus[1]);
+    hip::init_inbox(&gpus, 15)?;
+    let ram_budget = match a.str("ram") {
+        Some(_) => Some((a.num("ram", 0.0f64)? * (1u64 << 30) as f64) as usize),
+        None => win::free_ram().map(|n| n.saturating_sub(ram_left(a))),
+    };
+    let gate = Rendezvous::new();
+    let gate = &gate;
+    let ran = std::thread::scope(|s| {
+        let build = |r: usize| s.spawn(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>), String> {
+                let dev = [dev0, dev1][r];
+                eprintln!("rank {r}: loading on device {dev}");
+                let g = gguf::Gguf::open(&dir)?;
+                let opt = Options { ssd, ram: ram_budget, cpu_pace, prefill_cpu_cost, prefill_cpu_cost_1k, chunk, reserve, card: card_bytes, threads, ctx, swaps, belt, guess, copy, bar, memory, profile: None, kv, kv_spill: 0, kv_window: 0, slots: 1, checkpoints, park, ctx_asked: false };
+                let mut e = tp::engine(&g, None, opt, r, dev)?;
+                e.set_usual(usual.clone());
+                eprintln!("rank {r}: engine ready, {} of {} experts in VRAM", e.vram_experts(), e.all_experts());
+                let (mut dec, mut pre) = (vec![], vec![]);
+                gate.wait()?;
+                e.reset();
+                if from > 0 { e.prefill(&ids_all[..from]); }
+                { let mut sink = |l: &[f32]| dec.push(l.to_vec()); e.feed(ids_rest, 1, Some(&mut sink)); }
+                let all: Vec<u8> = dec.iter().flatten().flat_map(|x: &f32| x.to_ne_bytes()).collect();
+                eprintln!("rank {r}: decode logits {:016x} state {:016x}", crate::dist::print_of(&all), e.state_print());
+                gate.wait()?;
+                if std::env::var("PYROCLAST_HEAD_TP").as_deref() == Ok("1") {
+                    // Verify the gathered vocabulary and token stride against
+                    // the same rank running one token per pass, before sampling.
+                    for width in 2..=e.widest() {
+                        e.reset();
+                        if from > 0 { e.prefill(&ids_all[..from]); }
+                        let mut i = 0;
+                        let mut bad = None;
+                        e.feed(ids_rest, width, Some(&mut |row| {
+                            if row != dec[i] && bad.is_none() { bad = Some(i); }
+                            i += 1;
+                        }));
+                        eprintln!("rank {r}: width {width} state {:016x}", e.state_print());
+                        if let Some(i) = bad { return Err(format!("rank {r}: width {width} changed decode logits at row {i}")); }
+                        gate.wait()?;
+                    }
+                    eprintln!("rank {r}: output TP matched single-token passes at every verification width");
+                }
+                e.reset();
+                { let mut sink = |l: &[f32]| pre.push(l.to_vec()); e.prefill_logits(ids_all, from, &mut sink); }
+                gate.wait()?;
+                Ok((dec, pre))
+            }));
+            let out = res.unwrap_or_else(|_| Err(format!("rank {r} panicked; the message above says where")));
+            if out.is_err() { gate.break_(); } // never leave the peer waiting on a failed rank
+            out
+        });
+        let (h0, h1) = (build(0), build(1));
+        (h0.join(), h1.join())
+    });
+    // Report what each rank itself failed with before giving up: a rank that dies during its build only
+    // breaks the gate, so the peer comes back with "the peer rank failed" — which says nothing about the
+    // real error. Reading both handles first keeps that error out of the log.
+    let r0 = ran.0.map_err(|_| "rank 0's thread died".to_string()).and_then(|x| x);
+    let r1 = ran.1.map_err(|_| "rank 1's thread died".to_string()).and_then(|x| x);
+    for (r, res) in [(0, r0.as_ref()), (1, r1.as_ref())] { if let Err(e) = res { eprintln!("rank {r} failed: {e}"); } }
+    let (r0, r1) = (r0?, r1?);
+    // --out FILE: rank 0's rows, as `logits` writes them
+    if let Some(f) = a.str("out") { for (name, rows) in [("decode", &r0.0), ("prefill", &r0.1)] {
+        std::fs::write(format!("{f}.{name}"), rows.iter().flatten().flat_map(|x| x.to_ne_bytes()).collect::<Vec<u8>>()).map_err(|e| format!("{f}.{name}: {e}"))?;
+    } }
+
+    let top = |row: &[f32]| (0..row.len()).max_by(|&i, &j| row[i].total_cmp(&row[j])).unwrap_or(0);
+    // The top-1 and top-2 ids with the margin between them. An argmax flip between the top-2 with a
+    // tiny margin is the addition order of the distributed partial sums, not a different computation:
+    // the reference's own decode and prefill paths straddle such positions (first real run, row 16:
+    // decode prefers one token by 0.16, prefill the other by 0.009). A flip is waived as a near-tie
+    // only when the row's KL is inside tolerance, the reference's top-2 margin is under NEAR_TIE, and
+    // the distributed engine picked one of the reference's top-2; a rank gate (tol 0) never waives,
+    // and anything else — a confident flip, a far-off token, KL past tolerance — still fails.
+    let top2 = |row: &[f32]| {
+        let (mut a, mut b, mut ai, mut bi) = (f32::NEG_INFINITY, f32::NEG_INFINITY, 0usize, 0usize);
+        for (i, &x) in row.iter().enumerate() { if x > a { b = a; bi = ai; a = x; ai = i; } else if x > b { b = x; bi = i; } }
+        (ai, bi, a - b)
+    };
+    const NEAR_TIE: f32 = 0.05;
+    let compare = |name: &str, want_rows: &[Vec<f32>], got_rows: &[Vec<f32>], tol: f64, must_be_exact: bool| -> Result<(), String> {
+        if want_rows.len() != got_rows.len() { return Err(format!("{name}: {} rows, expected {}", got_rows.len(), want_rows.len())); }
+        let (mut worst, mut at, mut bad, mut ties) = (0.0f64, 0usize, vec![], vec![]);
+        for (i, (w, g)) in want_rows.iter().zip(got_rows).enumerate() {
+            let (k, same) = kl(w, g);
+            if k > worst { worst = k; at = i; }
+            if !same {
+                let (w1, w2, wg) = top2(w);
+                let gt = top(g);
+                if k < tol && wg < NEAR_TIE && (gt == w1 || gt == w2) { ties.push((i, w1, gt, k, wg)); } else { bad.push((i, top(w), gt, k)); }
+            }
+        }
+        let exact = want_rows.iter().zip(got_rows).all(|(w, g)| w == g);
+        let shown: Vec<String> = bad.iter().take(8).map(|(i, w, g, k)| format!("row {i}: {w} vs {g}, KL {k:.4}, top-2 gap {:.4} vs {:.4}", top2(&want_rows[*i]).2, top2(&got_rows[*i]).2)).collect();
+        let ties_shown: Vec<String> = ties.iter().take(8).map(|(i, w, g, k, wg)| format!("row {i}: {w} vs {g}, KL {k:.4}, reference top-2 gap {wg:.4}")).collect();
+        println!("  {name}: {} rows, worst KL {worst:.3} (row {at}), argmax disagrees on {}, exact rows {}",
+            want_rows.len(), bad.len() + ties.len(), if exact { "all" } else { "not all" });
+        if !ties.is_empty() { println!("    {} near-tie flip(s), waived — reference top-2 within {NEAR_TIE}, KL within tol, distributed pick is the reference's top-2: {}", ties.len(), ties_shown.join(", ")); }
+        if !bad.is_empty() { println!("    real divergence(s): {}", shown.join(", ")); }
+        if !bad.is_empty() { return Err(format!("{name}: the argmax differs on {} rows, first: {}", bad.len(), shown.join(", "))); }
+        if must_be_exact && !exact { return Err(format!("{name}: the two ranks are not bitwise equal — a race or a stale slot in the exchange")); }
+        if tol > 0.0 && worst >= tol { return Err(format!("{name}: worst KL {worst:.3} is past the tolerance {tol}")); }
+        Ok(())
+    };
+    // Every gate runs even after one fails: the point of a failed run is the whole picture — in
+    // particular whether the ranks agree with EACH OTHER bitwise when one disagrees with the reference.
+    let mut failed = vec![];
+    for (name, want, got, t, exact) in [
+        ("decode: rank 0 vs the reference", &ref_dec, &r0.0, tol, false),
+        ("decode: rank 0 vs rank 1", &r0.0, &r1.0, 0.0, true),
+        ("prefill: rank 0 vs the reference", &ref_pre, &r0.1, tol, false),
+        ("prefill: rank 0 vs rank 1", &r0.1, &r1.1, 0.0, true),
+    ] { if let Err(e) = compare(name, want, got, t, exact) { failed.push(e); } }
+    if !failed.is_empty() { return Err(failed.join("\n")); }
+    println!("ep-smoke passed: the two ranks agree bitwise and both follow the single-GPU reference within KL {tol} (reference rows kept at {})", tmp.display());
+    Ok(())
+}
+
 /// Runs ids[from..] through both paths from the same checkpoint: decode (one by one) and prefill (as a block).
 fn both_paths(e: &mut dyn Engine, ids: &[u32], from: usize) -> String {
     let (mut x, mut y) = (vec![], vec![]);
@@ -717,6 +979,7 @@ fn tailscale_discovery() {
 }
 
 fn serve(a: &Args) -> Result<(), String> {
+    distributed_model_option(a)?;
     let ports: Vec<u16> = a.str("port").unwrap_or("8083,8082").split(',').map(|p| p.trim().parse().map_err(|_| format!("--port: '{p}' is not a port"))).collect::<Result<_, _>>()?;
     let hosts = a.str("hosts").unwrap_or("").split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
     let s = server::Server::open(&ports, { model_dir(a)?; family_guess(a) }, served_name(a)?, hosts, tailscale_host(a.str("tailscale"))?, a.str("bind").unwrap_or("127.0.0.1"))?;
@@ -733,8 +996,13 @@ fn serve(a: &Args) -> Result<(), String> {
 fn main() {
     if std::env::args().nth(1).is_some_and(|a| matches!(a.as_str(), "--version" | "-V" | "version")) { return println!("pyroclast {VERSION}"); }
     if std::env::args().nth(1).is_some_and(|a| matches!(a.as_str(), "--help" | "-h" | "help")) { return println!("{USAGE}"); }
-    let r = Args::parse(std::env::args().skip(1)).inspect(|a| NEXT_TESTS.store(a.str("model") == Some("flash-next"), std::sync::atomic::Ordering::Relaxed)).and_then(|a| match a.pos.first().map(|s| s.as_str()) {
+    let r = Args::parse(std::env::args().skip(1)).inspect(|a| NEXT_TESTS.store(a.str("model") == Some("flash-next"), std::sync::atomic::Ordering::Relaxed)).and_then(|a| serve_only_check(&a).map(|()| a)).and_then(|a| match a.str("eyes-on") {
+        None | Some("gpu") => Ok(a),
+        Some("cpu") => { picture::ON_CPU.store(true, std::sync::atomic::Ordering::Relaxed); Ok(a) }
+        Some(x) => Err(format!("--eyes-on is gpu or cpu, not {x}")),
+    }).and_then(|a| match a.pos.first().map(|s| s.as_str()) {
         Some("probe") => gpu_wanted(&a).and_then(probe::run),
+        Some("dist-test") => dist::run(&a),
         Some("chat") => chat(&a),
         Some("serve") => serve(&a),
         Some("ui") => ui::run(&a),
@@ -750,6 +1018,7 @@ fn main() {
         Some("see") => eyes_file(&a).ok_or("no picture reader found: use --eyes FILE".to_string()).and_then(|f| picture::see(&f, a.pos.get(1).ok_or("see needs a file")?, a.str("out"), gpu_wanted(&a)?)),
         Some("bench") => bench(&a),
         Some("logits") => logits(&a),
+        Some("ep-smoke") => ep_smoke(&a),
         Some("plain") => plain(&a),
         Some("check") => check(&a),
         Some("same") => same(&a),

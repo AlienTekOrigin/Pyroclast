@@ -78,6 +78,8 @@ pub struct Model {
     pub draft: Option<Draft>,
     pub blocks: Vec<Block>,
     pub head: Mat,
+    pub draft_head: Mat,
+    pub head_partial: Ptr,
     pub head_read: ReadOp,
     pub store: Store,         // the experts in RAM, by mi * 512 + e
     names: Vec<String>,       // of the experts' tensors, by block and part: for those that stay on the SSD
@@ -99,7 +101,7 @@ unsafe impl Sync for Model {}
 
 enum Job {
     /// rows of a Q8_0 tensor -> rows of a device matrix
-    Q8 { name: String, from: usize, rows: usize, to: Mat, at: usize },
+    Q8 { name: String, from: usize, rows: usize, to: Mat, at: usize, col: usize },
     /// experts e0..e1 of one layer; which = 0 for W1, 1 for W2
     /// `kind`: see any.rs; 0 in files whose experts are all MXFP4
     Experts { name: String, mi: usize, e0: usize, e1: usize, which: usize, kind: usize },
@@ -119,8 +121,8 @@ struct Loader<'a> { g: &'a Gguf, jobs: Vec<Job>, v: Vram, s: Stream, any: bool, 
     round: bool, kinds: Vec<u16> }
 impl Loader<'_> {
     /// `dry`: only to find out whether the file fits: nothing but its header is read, and the graphics card is not touched.
-    fn new(g: &Gguf, any: bool, round: bool, dry: bool) -> Loader<'_> {
-        Loader { g, jobs: vec![], v: if dry { Vram::counting() } else { Vram::new() }, s: if dry { Stream::nowhere() } else { Stream::new() }, any, round, kinds: vec![] }
+    fn new(g: &Gguf, any: bool, round: bool, dry: bool, device: Option<i32>) -> Loader<'_> {
+        Loader { g, jobs: vec![], v: if dry { Vram::counting() } else { device.map_or_else(Vram::new, Vram::new_on) }, s: if dry { Stream::nowhere() } else { device.map_or_else(Stream::new, Stream::new_on) }, any, round, kinds: vec![] }
     }
     /// A small tensor's numbers; zeros if this only plans.
     fn numbers(&self, name: &str) -> Result<Vec<f32>, String> {
@@ -167,7 +169,7 @@ impl Loader<'_> {
             } else {
                 let step = (8 << 20) / k;
                 for from in (0..*rows).step_by(step) {
-                    self.jobs.push(Job::Q8 { name: name.clone(), from, rows: step.min(rows - from), to: m, at: at + from });
+                    self.jobs.push(Job::Q8 { name: name.clone(), from, rows: step.min(rows - from), to: m, at: at + from, col: 0 });
                 }
             }
             at += rows;
@@ -193,7 +195,7 @@ impl Loader<'_> {
                 let step = (8 << 20) / k;
                 for f in (0..*rows).step_by(step) {
                     let (name, r) = (name.clone(), step.min(rows - f));
-                    self.jobs.push(if first == gguf::Q8_0 { Job::Q8 { name, from: f, rows: r, to: Mat { w, s: w + (n * k) as Ptr, k, n }, at: at + f } } else { Job::Rows { name, from: f, rows: r, to: w, n, at, ty: first } });
+                    self.jobs.push(if first == gguf::Q8_0 { Job::Q8 { name, from: f, rows: r, to: Mat { w, s: w + (n * k) as Ptr, k, n }, at: at + f, col: 0 } } else { Job::Rows { name, from: f, rows: r, to: w, n, at, ty: first } });
                 }
                 at += rows;
             }
@@ -201,6 +203,37 @@ impl Loader<'_> {
             i = j;
         }
         Ok(all.mat(k, from, |list| self.dev(list)))
+    }
+    fn head_rows(&mut self, first: usize, n: usize) -> Result<Mat, String> {
+        let name = "output.weight";
+        let t = self.g.tensor(name)?;
+        if t.dims[0] != H || t.count() != VOCAB * H || !matches!(t.ty, gguf::Q8_0 | gguf::BF16 | gguf::F16) {
+            return Err("output.weight: expected the NemoChonk Q8_0/BF16/F16 vocabulary matrix".into());
+        }
+        let w = self.v.get(n * H / 32 * 34);
+        let to = Mat { w, s: w + (n * H) as Ptr, k: H, n };
+        let step = (8 << 20) / H;
+        for at in (0..n).step_by(step) {
+            self.jobs.push(Job::Q8 { name: name.into(), from: first + at, rows: step.min(n - at), to, at, col: 0 });
+        }
+        Ok(to)
+    }
+    fn dense_shard(&mut self, name: String, rank: usize, up: bool) -> Result<Mat, String> {
+        let (rows, cols) = if up { (12288, H) } else { (H, 12288) };
+        let t = self.g.tensor(&name)?;
+        if t.dims[0] != cols || t.count() != rows * cols || !matches!(t.ty, gguf::Q8_0 | gguf::BF16 | gguf::F16) {
+            return Err(format!("{name}: expected {rows} rows of {cols} Q8_0/BF16/F16 values"));
+        }
+        let (n, k, row, col) = dense_slice(rank, up);
+        let w = self.v.get(n * k / 32 * 34);
+        let to = Mat { w, s: w + (n * k) as Ptr, k, n };
+        // Read consecutive source rows in bounded batches. Only the selected
+        // blocks are quantized and uploaded, with compact local strides.
+        let step = (8 << 20) / cols;
+        for at in (0..n).step_by(step) {
+            self.jobs.push(Job::Q8 { name: name.clone(), from: row + at, rows: step.min(n - at), to, at, col });
+        }
+        Ok(to)
     }
     fn attn(&mut self, b: usize, layer: usize) -> Result<Attn, String> {
         let n = |s: &str| format!("blk.{b}.{s}.weight");
@@ -243,9 +276,9 @@ impl Loader<'_> {
         Ok(())
     }
     /// Reads everything that was planned but the experts, whose jobs it returns.
-    fn run(&mut self, threads: usize, embed: *mut u8) -> Result<Vec<Job>, String> {
+    fn run(&mut self, threads: usize, embed: *mut u8, device: Option<i32>) -> Result<Vec<Job>, String> {
         let (later, now) = std::mem::take(&mut self.jobs).into_iter().partition(|j| matches!(j, Job::Experts { .. }));
-        run_all(self.g, now, threads, &Store::none(), embed, false)?;
+        run_all(self.g, now, threads, &Store::none(), embed, false, device)?;
         Ok(later)
     }
     fn vec3(&self, name: &str) -> Result<[f32; 3], String> { self.numbers(name)?.try_into().map_err(|_| format!("{name}: expected 3 values")) }
@@ -257,8 +290,9 @@ impl Loader<'_> {
     }
 }
 
-/// Runs the jobs in file order, so the drive sees long sequential runs.
-fn run_all(g: &Gguf, mut jobs: Vec<Job>, threads: usize, store: &Store, embed: *mut u8, together: bool) -> Result<(), String> {
+/// Runs the jobs in file order, so the drive sees long sequential runs. A rank-local loader supplies
+/// its HIP device instead of relying on whichever device happened to be selected last.
+fn run_all(g: &Gguf, mut jobs: Vec<Job>, threads: usize, store: &Store, embed: *mut u8, together: bool, device: Option<i32>) -> Result<(), String> {
     let key = |j: &Job| { let (n, f) = match j { Job::Q8 { name, from, .. } => (name.as_str(), from * 1000), Job::Experts { name, e0, .. } => (name.as_str(), *e0), Job::Embed { from, .. } | Job::Words { from, .. } => ("token_embd.weight", *from), Job::Rows { name, from, .. } => (name.as_str(), from * 1000) }; let t = g.tensor(n).unwrap(); (t.file, t.off, f) };
     // expert by expert if they need a place only until they are whole
     if together { jobs.sort_by_key(|j| if let Job::Experts { mi, e0, which, .. } = j { (*mi, *e0, *which) } else { (0, 0, 0) }); } else { jobs.sort_by_key(key); }
@@ -268,8 +302,12 @@ fn run_all(g: &Gguf, mut jobs: Vec<Job>, threads: usize, store: &Store, embed: *
     std::thread::scope(|sc| {
         for _ in 0..threads {
             sc.spawn(|| {
-                hip::bind_thread();
-                let s = Stream::new();
+                if let Some(device) = device {
+                    if let Err(e) = hip::bind_device(device) { *err.lock().unwrap() = Some(e); return; }
+                } else {
+                    hip::bind_thread();
+                }
+                let s = match device { Some(device) => Stream::new_on(device), None => Stream::new() };
                 let stage = hip::host_alloc(9 << 20, false);
                 let mut buf = Aligned::new();
                 while let Some(j) = jobs.get(next.fetch_add(1, Relaxed)) {
@@ -283,6 +321,63 @@ fn run_all(g: &Gguf, mut jobs: Vec<Job>, threads: usize, store: &Store, embed: *
     match err.into_inner().unwrap() { Some(e) => Err(e), None => Ok(()) }
 }
 
+/// Keeps only jobs for experts owned by this rank, splitting a job if a boundary crosses it.
+/// Dense and embedding jobs have already run during `Model::load`; accepting one here would send
+/// legacy device pointers through a rank worker and could load them a second time.
+fn retain_owned(jobs: &mut Vec<Job>, owned: &[bool]) -> Result<(), String> {
+    for j in jobs.iter() {
+        let Job::Experts { name, mi, e0, e1, .. } = j else {
+            return Err("rank-local EP received a non-expert loading job".into());
+        };
+        let end = mi.checked_mul(EXPERTS).and_then(|base| base.checked_add(*e1));
+        let outside = match end { Some(end) => end > owned.len(), None => true };
+        if e0 > e1 || *e1 > EXPERTS || outside {
+            return Err(format!("{name}: expert range {e0}..{e1} of block {mi} is outside the rank plan"));
+        }
+    }
+    let mut filtered = Vec::with_capacity(jobs.len());
+    for j in jobs.drain(..) {
+        let Job::Experts { name, mi, e0, e1, which, kind } = j else { unreachable!() };
+        let mut from = e0;
+        while from < e1 {
+            let yes = owned[mi * EXPERTS + from];
+            let mut to = from + 1;
+            while to < e1 && owned[mi * EXPERTS + to] == yes { to += 1; }
+            if yes { filtered.push(Job::Experts { name: name.clone(), mi, e0: from, e1: to, which, kind }); }
+            from = to;
+        }
+    }
+    *jobs = filtered;
+    Ok(())
+}
+
+/// Validates the global plan before any rank-local allocation. `direct` and `skip` use global expert IDs.
+fn check_plan(all: usize, direct: usize, skip: usize) -> Result<(), String> {
+    if direct != all { return Err(format!("expert plan has {direct} direct entries for {all} experts")); }
+    if skip != all { return Err(format!("expert plan has {skip} SSD entries for {all} experts")); }
+    Ok(())
+}
+
+/// Removes selections belonging to the other rank. In particular, a global cache plan may name an
+/// expert whose direct pointer belongs to another rank's arena; it must not be copied by this rank.
+fn filter_rank_selection(direct: &mut [Ptr], skip: &mut [bool], owned: &[bool]) -> Result<(), String> {
+    if direct.len() != owned.len() || skip.len() != owned.len() {
+        return Err(format!("rank selection has {} direct, {} SSD and {} ownership entries", direct.len(), skip.len(), owned.len()));
+    }
+    for id in 0..owned.len() {
+        if !owned[id] { direct[id] = 0; skip[id] = false; }
+    }
+    Ok(())
+}
+
+// Local rows, columns, source row and source column. Each down projection
+// consumes exactly the hidden channels produced by the local up projection.
+fn dense_slice(rank: usize, up: bool) -> (usize, usize, usize, usize) {
+    if up { (6144, H, rank * 6144, 0) } else { (H, 6144, 0, rank * 6144) }
+}
+
+/// What `Model::plan` found places for. `draft_head`: the rows of the head the draft head looks at; the other two are for two ranks.
+struct Plan { blocks: Vec<Block>, head: Mat, draft_head: Mat, head_partial: Ptr, head_read: ReadOp }
 impl Model {
     /// Whether this is NemoChonk Nano 95B, by the numbers in the header.
     fn known(g: &Gguf) -> Result<(), String> {
@@ -302,14 +397,33 @@ impl Model {
     /// Whether the file can be loaded, or why not, by its header alone.
     pub fn fits(g: &Gguf) -> Result<(), String> {
         Self::known(g)?;
-        Self::plan(&mut Loader::new(g, compare() || Self::other(g), false, true)).map(|_| ())
+        Self::plan(&mut Loader::new(g, compare() || Self::other(g), false, true, None), None, None, false).map(|_| ())
     }
     /// `roomy`: the card has room for `Draft::few`.
-    pub fn load(g: &Gguf, draft: Option<&Gguf>, threads: usize, roomy: bool) -> Result<Model, String> {
+    pub fn load(g: &Gguf, draft: Option<&Gguf>, threads: usize, roomy: bool) -> Result<Model, String> { Self::load_on(g, draft, threads, roomy, None, None, None) }
+    /// Split the four dense FFNs; retain the replicated MTP and shared experts.
+    pub fn load_rank(g: &Gguf, draft: Option<&Gguf>, threads: usize, rank: usize, device: i32) -> Result<Model, String> {
+        if rank >= 2 { return Err(format!("EP rank {rank} is outside the two-rank layout")); }
+        let dense = match std::env::var("PYROCLAST_DENSE_TP").as_deref() {
+            Ok("1") => Some(rank),
+            Ok("0") | Err(std::env::VarError::NotPresent) => None,
+            _ => return Err("PYROCLAST_DENSE_TP must be 0 or 1".into()),
+        };
+        if dense.is_some() { eprintln!("  rank {rank}: dense TP, {} FFNs, 6144 of 12288 hidden channels", DENSE.len()); }
+        let head = match std::env::var("PYROCLAST_HEAD_TP").as_deref() {
+            Ok("1") => Some(rank),
+            Ok("0") | Err(std::env::VarError::NotPresent) => None,
+            _ => return Err("PYROCLAST_HEAD_TP must be 0 or 1".into()),
+        };
+        Self::load_on(g, draft, threads, false, Some(device), dense, head)
+    }
+    fn load_on(g: &Gguf, draft: Option<&Gguf>, threads: usize, roomy: bool, device: Option<i32>, dense: Option<usize>, head_rank: Option<usize>) -> Result<Model, String> {
+        if let Some(device) = device { hip::bind_device(device)?; }
         Self::known(g)?;
         let any = compare() || Self::other(g) || draft.is_some_and(Self::other);
-        let mut l = Loader::new(g, any, any && !Self::other(g) && !draft.is_some_and(Self::other), false);
-        let (blocks, head, head_read) = Self::plan(&mut l)?;
+        if any && device.is_some() { return Err("two ranks run only files with Q8_0 (or 16-bit) matrices and MXFP4 experts".into()); }
+        let mut l = Loader::new(g, any, any && !Self::other(g) && !draft.is_some_and(Self::other), false, device);
+        let Plan { blocks, head, draft_head, head_partial, head_read } = Self::plan(&mut l, dense, head_rank, draft.is_some())?;
         let t = g.tensor("token_embd.weight")?;
         let host = if any { any::size(held(t.ty).unwrap(), VOCAB * H).next_multiple_of(4096) } else { VOCAB * 96 * 34 };
         let words = t.ty;
@@ -317,15 +431,15 @@ impl Model {
         let (embed, mut embed_dev) = gpu_host(host)?;
         if any { assert!(embed_dev % 4096 == 0); embed_dev += held(words).unwrap() as Ptr; } // see `any_word`
         mem::told(host, 0, t);
-        let mut later = [l.run(threads, embed)?, vec![]];
+        let mut later = [l.run(threads, embed, device)?, vec![]];
         let mut vram = l.v.total;
-        let draft = match draft { None => None, Some(g) => { let (mut d, n, jobs, kinds) = Draft::load(g, threads, any, l.round)?; l.kinds.extend(kinds); vram += n; later[1] = jobs; if roomy { d.few = Some(if any { few_of(&l.s, l.g, threads, &mut vram)? } else { few(&l.s, &head, threads, &mut vram) }); } Some(d) } };
+        let draft = match draft { None => None, Some(g) => { let (mut d, n, jobs, kinds) = Draft::load(g, threads, any, l.round, device)?; l.kinds.extend(kinds); vram += n; later[1] = jobs; if roomy { d.few = Some(if any { few_of(&l.s, l.g, threads, &mut vram)? } else { few(&l.s, &head, threads, &mut vram) }); } Some(d) } };
         let eps = match g.meta.get("nemochonk.attention.layer_norm_rms_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-5 };
         let ctx = g.int("nemochonk.context_length").unwrap_or(1 << 20) as usize;
-        Ok(Model { draft, blocks, head, head_read, embed_dev, store: Store::none(), names: vec![], source: None, later, host, eps, ctx, vram, any, classes: if any { Sizes::of(&l.kinds.iter().map(|&k| mix::used(k as usize)).collect::<Vec<_>>()) } else { (vec![], Sizes::one(SLOT)) }, kinds: l.kinds })
+        Ok(Model { draft, blocks, head, draft_head, head_partial, head_read, embed_dev, store: Store::none(), names: vec![], source: None, later, host, eps, ctx, vram, any, classes: if any { Sizes::of(&l.kinds.iter().map(|&k| mix::used(k as usize)).collect::<Vec<_>>()) } else { (vec![], Sizes::one(SLOT)) }, kinds: l.kinds })
     }
     /// The plan of the blocks, the head and what the head reads; `l` then has the jobs that load it all.
-    fn plan(l: &mut Loader) -> Result<(Vec<Block>, Mat, ReadOp), String> {
+    fn plan(l: &mut Loader, dense: Option<usize>, head_rank: Option<usize>, drafts: bool) -> Result<Plan, String> {
         let (g, any) = (l.g, l.any);
         let mut blocks = vec![];
         let (mut mi, mut ai) = (0, 0);
@@ -352,7 +466,11 @@ impl Model {
             let fread = l.read(&n("hc_ffn_read"), &n("ffn_norm"))?;
             let fwrite = l.write(&format!("blk.{b}.hc_ffn"))?;
             let ffn = if DENSE.contains(&b) {
-                Ffn::Dense(l.mat(&[(n("ffn_up"), 12288)], H)?, l.mat(&[(n("ffn_down"), H)], 12288)?)
+                if let Some(rank) = dense {
+                    Ffn::Dense(l.dense_shard(n("ffn_up"), rank, true)?, l.dense_shard(n("ffn_down"), rank, false)?)
+                } else {
+                    Ffn::Dense(l.mat(&[(n("ffn_up"), 12288)], H)?, l.mat(&[(n("ffn_down"), H)], 12288)?)
+                }
             } else {
                 let m = l.moe(b, mi, true)?;
                 l.experts(b, mi)?;
@@ -361,14 +479,25 @@ impl Model {
             };
             blocks.push(Block { mixer, ffn, aread, awrite, fread, fwrite });
         }
-        let head = l.mat(&[("output.weight".into(), VOCAB)], H)?;
+        let (head, draft_head, head_partial) = if let Some(rank) = head_rank {
+            let half = VOCAB / 2;
+            let head = l.head_rows(rank * half, half)?;
+            // Only rank one needs a separate copy of the MTP shortlist.
+            let short = if rank == 1 && drafts { l.head_rows(0, SHORT)? }
+                        else { Mat { n: SHORT, ..head } };
+            eprintln!("  rank {rank}: output TP, {half} vocabulary rows");
+            (head, short, l.v.get(8 * half * 4))
+        } else {
+            let head = l.mat(&[("output.weight".into(), VOCAB)], H)?;
+            (head, Mat { n: SHORT, ..head }, 0)
+        };
         let head_read = l.read("hc_head_read.weight", "output_norm.weight")?;
         let t = g.tensor("token_embd.weight")?;
         if t.dims[0] != H || t.count() != VOCAB * H || if any { held(t.ty).is_none() } else { ![gguf::Q8_0, gguf::BF16, gguf::F16, gguf::F32].contains(&t.ty) } {
             return Err(format!("token_embd.weight: type {} {:?} is not supported", t.ty, t.dims));
         }
         for from in (0..VOCAB).step_by(4096) { l.jobs.push(if any { Job::Words { from, rows: 4096 } } else { Job::Embed { from, rows: 4096 } }); }
-        Ok((blocks, head, head_read))
+        Ok(Plan { blocks, head, draft_head, head_partial, head_read })
     }
     /// Whether a file has matrices or words in formats that the kernels for Q8_0 do not take, or experts in others than MXFP4.
     fn other(g: &Gguf) -> bool {
@@ -377,12 +506,35 @@ impl Model {
     /// Loads the experts into `places` places in RAM; the ones with an address in `direct` end up there, in VRAM, and only there.
     /// Those in `skip` stay on the SSD.
     pub fn load_experts(&mut self, g: &Gguf, draft: Option<&Gguf>, threads: usize, places: usize, direct: Vec<Ptr>, skip: &[bool]) -> Result<(), String> {
-        let (t, all) = (std::time::Instant::now(), direct.len());
+        self.load_experts_inner(g, draft, threads, places, direct, skip, None, None)
+    }
+    /// Loads only the experts owned by `rank` on `device`. IDs in `direct` and `skip` remain global;
+    /// each rank owns its target partition and the entire optional MTP block.
+    #[allow(dead_code)] // the distributed engine will call this in Phase 4
+    pub fn load_experts_rank(&mut self, g: &Gguf, draft: Option<&Gguf>, threads: usize, rank: usize, device: i32, places: usize, direct: Vec<Ptr>, skip: &[bool]) -> Result<(), String> {
+        if rank >= 2 { return Err(format!("EP rank {rank} is outside the two-rank layout")); }
+        if self.draft.is_some() != draft.is_some() {
+            return Err("MTP expert file does not match the loaded rank model".into());
+        }
+        let owned: Vec<bool> = (0..self.all()).map(|id| crate::dist::owns_expert(rank, id, MOE * EXPERTS)).collect();
+        self.load_experts_inner(g, draft, threads, places, direct, skip, Some(owned), Some(device))
+    }
+    fn load_experts_inner(&mut self, g: &Gguf, draft: Option<&Gguf>, threads: usize, places: usize, mut direct: Vec<Ptr>, skip: &[bool], owned: Option<Vec<bool>>, device: Option<i32>) -> Result<(), String> {
+        if let Some(device) = device { hip::bind_device(device)?; }
+        let (t, all) = (std::time::Instant::now(), self.all());
+        check_plan(all, direct.len(), skip.len())?;
+        let mut skip = skip.to_vec();
+        if let Some(owned) = owned.as_deref() { filter_rank_selection(&mut direct, &mut skip, owned)?; }
+        let local_all = owned.as_ref().map_or(all, |o| o.iter().filter(|&&x| x).count());
+        let on_ssd = skip.contains(&true);
         let (sizes, class) = (self.places(), if self.any { (0..all).map(|e| self.class(e)).collect() } else { vec![] });
-        let group = if self.any { sizes.group() * if places < all { 1 } else { 8 } } else if places < all { 64 } else { EXPERTS };
-        self.store = Store::sized(sizes, class, places, group, 2, direct, skip.contains(&true))?;
+        let group = if self.any { sizes.group() * if places < all { 1 } else { 8 } } else if places < local_all { 64 } else { EXPERTS };
+        self.store = match owned.as_deref() {
+            Some(owned) => Store::new_rank(SLOT, places, group, 2, direct, on_ssd, owned)?, // these files have experts of one size
+            None => Store::sized(sizes, class, places, group, 2, direct, on_ssd)?,
+        };
         mem::told(self.store.sizes.at(self.store.locked), self.store.places - self.store.locked, t);
-        let [mut main, more] = std::mem::take(&mut self.later);
+        let [mut main, mut more] = std::mem::take(&mut self.later);
         if self.store.on_ssd {
             self.source = Some(g.twin()?);
             self.store.pieces = if self.any { [2, 2] } else { [6, 2] };
@@ -393,12 +545,20 @@ impl Model {
                 j => vec![j],
             }).collect();
         }
-        run_all(g, main, threads, &self.store, std::ptr::null_mut(), places < all)?;
-        if let Some(g) = draft { run_all(g, more, threads, &self.store, std::ptr::null_mut(), places < all)?; }
+        if let Some(owned) = owned.as_deref() {
+            retain_owned(&mut main, owned)?;
+            retain_owned(&mut more, owned)?;
+        }
+        let together = self.store.places < local_all;
+        run_all(g, main, threads, &self.store, std::ptr::null_mut(), together, device)?;
+        if let Some(g) = draft { run_all(g, more, threads, &self.store, std::ptr::null_mut(), together, device)?; }
         Ok(())
     }
     /// Loads part `which` of expert `id` into its place in RAM, by itself.
     pub fn load_part(&self, g: &Gguf, id: usize, which: usize, buf: &mut Aligned, s: &Stream) -> Result<(), String> {
+        if id >= self.all() { return Err(format!("expert {id} is outside the model's {} experts", self.all())); }
+        if which > 7 { return Err(format!("expert {id}: part {which} is outside 0..8")); }
+        if !self.store.owns(id) { return Err(format!("expert {id} is not owned by this rank")); }
         if which >= 6 || self.any {
             let which = if self.any { which } else { which - 6 };
             let j = Job::Experts { name: self.names[id / EXPERTS * 2 + which].clone(), mi: id / EXPERTS, e0: id % EXPERTS, e1: id % EXPERTS + 1, which, kind: self.kind(id / EXPERTS) };
@@ -522,16 +682,17 @@ fn numbers(ty: u32, d: &[u8]) -> Vec<f32> {
 }
 
 impl Draft {
-    fn load(g: &Gguf, threads: usize, any: bool, round: bool) -> Result<(Draft, usize, Vec<Job>, Vec<u16>), String> {
+    fn load(g: &Gguf, threads: usize, any: bool, round: bool, device: Option<i32>) -> Result<(Draft, usize, Vec<Job>, Vec<u16>), String> {
+        if let Some(device) = device { hip::bind_device(device)?; }
         let b = BLOCKS;
         let n = |s: &str| format!("blk.{b}.{s}.weight");
-        let mut l = Loader::new(g, any, round, false);
+        let mut l = Loader::new(g, any, round, false, device);
         let d = Draft {
             e_norm: l.floats(&n("nextn.enorm"))?, h_norm: l.floats(&n("nextn.hnorm"))?, join: l.mat(&[(n("nextn.eh_proj"), H)], 2 * H)?, attn_norm: l.floats(&n("attn_norm"))?,
             attn: l.attn(b, 0)?, ffn_norm: l.floats(&n("ffn_norm"))?, moe: l.moe(b, 0, false)?, norm: l.floats(&n("nextn.shared_head_norm"))?, few: None,
         };
         l.experts(b, MOE)?;
-        let later = l.run(threads, std::ptr::null_mut())?;
+        let later = l.run(threads, std::ptr::null_mut(), device)?;
         Ok((d, l.v.total, later, l.kinds))
     }
 }
@@ -560,25 +721,31 @@ fn q8_block(vals: &[f32; 32]) -> (u16, [i8; 32]) {
 
 fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: &Store, embed: *mut u8) -> Result<(), String> {
     match j {
-        Job::Q8 { name, from, rows, to, at } => {
+        Job::Q8 { name, from, rows, to, at, col } => {
             let k = to.k;
             let t = g.tensor(name)?;
             let n = rows * k;
             let nb = n / 32;
-            let d = g.read(t, from * k, n, buf)?;
+            let stride = t.dims[0];
+            let d = g.read(t, from * stride, rows * stride, buf)?;
+            let source = |b: usize| if stride == k { b } else {
+                (b / (k / 32)) * (stride / 32) + col / 32 + b % (k / 32)
+            };
             let sc = unsafe { stage.add(n) };
             if t.ty == gguf::Q8_0 {
                 for b in 0..nb {
                     unsafe {
-                        std::ptr::copy_nonoverlapping(d.as_ptr().add(b * 34), sc.add(b * 2), 2);
-                        std::ptr::copy_nonoverlapping(d.as_ptr().add(b * 34 + 2), stage.add(b * 32), 32);
+                        let block = d.as_ptr().add(source(b) * 34);
+                        std::ptr::copy_nonoverlapping(block, sc.add(b * 2), 2);
+                        std::ptr::copy_nonoverlapping(block.add(2), stage.add(b * 32), 32);
                     }
                 }
             } else {
                 // BF16 / F16 dense weights: decode, then quantize each 32-element block to Q8_0
                 let mut vals = [0f32; 32];
                 for b in 0..nb {
-                    for i in 0..32 { vals[i] = dec_el(t.ty, d, b * 32 + i); }
+                    let start = source(b) * 32;
+                    for i in 0..32 { vals[i] = dec_el(t.ty, d, start + i); }
                     let (sf, q) = q8_block(&vals);
                     let sfb = sf.to_le_bytes();
                     unsafe {
@@ -692,8 +859,70 @@ fn q8_0(x: &[f32]) -> (Vec<u8>, Vec<u8>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{dec_el, four_bits, q8_0, q8_block};
+    #[test]
+    fn dense_shards_reconstruct_full_projection() {
+        let mut sum = [0i64; 3];
+        let mut full = [0i64; 3];
+        let up = |i: usize| (0..super::H).step_by(32).map(|j| ((i + 3*j) % 13) as i64 - 6).sum::<i64>().max(0);
+        let down = |r: usize, i: usize| ((i*7 + r) % 17) as i64 - 8;
+        for rank in 0..2 {
+            let (rows, cols, first, left) = super::dense_slice(rank, true);
+            let (n, k, row, col) = super::dense_slice(rank, false);
+            assert_eq!((n, cols, row, left), (super::H, super::H, 0, 0));
+            assert_eq!((rows, first, col % 32), (k, col, 0));
+            for i in 0..k {
+                for r in 0..3 { sum[r] += up(first+i) * down(r, col+i); }
+            }
+        }
+        for i in 0..12288 {
+            for r in 0..3 { full[r] += up(i) * down(r, i); }
+        }
+        assert_eq!(sum, full);
+    }
+    use super::{check_plan, dec_el, four_bits, filter_rank_selection, retain_owned, q8_0, q8_block, Job, EXPERTS};
     use crate::gguf;
+
+    #[test]
+    fn rank_jobs_keep_global_ids_and_split_at_ownership_boundaries() {
+        let owned: Vec<bool> = (0..2 * EXPERTS).map(|id| id % EXPERTS < 256).collect();
+        let mut jobs = vec![
+            Job::Experts { name: "up".into(), mi: 1, e0: 248, e1: 264, which: 0, kind: 0 },
+            Job::Experts { name: "down".into(), mi: 1, e0: 256, e1: 264, which: 1, kind: 0 },
+        ];
+        retain_owned(&mut jobs, &owned).unwrap();
+        assert_eq!(jobs.len(), 1);
+        match &jobs[0] {
+            Job::Experts { name, mi, e0, e1, which, .. } => {
+                assert_eq!(name, "up");
+                assert_eq!((*mi, *e0, *e1, *which), (1, 248, 256, 0));
+            }
+            _ => panic!("the owned expert job was lost"),
+        }
+    }
+
+    #[test]
+    fn rank_plan_rejects_bad_lengths_and_non_expert_jobs() {
+        assert!(check_plan(4, 3, 4).is_err());
+        assert!(check_plan(4, 4, 3).is_err());
+        assert!(check_plan(4, 4, 4).is_ok());
+        let owned = [true, false, true, false];
+        let mut jobs = vec![Job::Embed { from: 0, rows: 1 }];
+        assert!(retain_owned(&mut jobs, &owned).is_err());
+        assert_eq!(jobs.len(), 1, "a rejected plan is not partially consumed");
+        let mut jobs = vec![Job::Experts { name: "up".into(), mi: 1, e0: 0, e1: 1, which: 0, kind: 0 }];
+        assert!(retain_owned(&mut jobs, &owned).is_err());
+    }
+
+    #[test]
+    fn rank_selection_drops_the_other_ranks_experts() {
+        let owned = [true, false, true, false];
+        let mut direct = [11, 22, 33, 44];
+        let mut skip = [true, true, false, true];
+        filter_rank_selection(&mut direct, &mut skip, &owned).unwrap();
+        assert_eq!(direct, [11, 0, 33, 0]);
+        assert_eq!(skip, [true, false, false, false]);
+        assert!(filter_rank_selection(&mut direct, &mut skip[..3], &owned).is_err());
+    }
 
     #[test]
     fn f32_becomes_q8_0_blocks() {

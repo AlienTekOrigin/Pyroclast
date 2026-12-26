@@ -90,7 +90,7 @@ fn main() {
                 .args((*name == "qwen4k3").then_some("-DK3"))
                 .args((*name == "qwen4km").then_some("-DKM"))
                 .args((*name == "qwen4n").then_some("-DNV4"))
-                .args(matches!(*name, "deepseek" | "muse").then(|| format!("-I{}", out.display())))
+                .args(matches!(*name, "deepseek" | "muse" | "qwen4f").then(|| format!("-I{}", out.display())))
                 .args((*name == "qwen4i").then(|| ["-DIQ".to_string(), format!("-I{}", out.display())]).into_iter().flatten())
                 .arg(format!("--rocm-path={}", rocm.display()))
                 .arg(format!("--rocm-device-lib-path={}", bitcode.display()))

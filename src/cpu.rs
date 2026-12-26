@@ -186,8 +186,8 @@ pub fn pin(core: usize) {
 pub fn pin(core: usize) { unsafe { find_side(core); if let Some(&m) = cores().get(core) { SetThreadAffinityMask(GetCurrentThread(), m); } SetThreadPriority(GetCurrentThread(), 2); } }
 
 impl Pool {
-    /// `threads` workers including the caller of `run`.
-    pub fn new(threads: usize) -> Pool {
+    /// `threads` workers including the caller, which uses the first core.
+    pub fn new_at(threads: usize, first: usize) -> Pool {
         fn none(_: usize) {}
         let s = Arc::new(Shared {
             next: AtomicU64::new(0), job: std::cell::UnsafeCell::new((&none as &(dyn Fn(usize) + Sync) as Job, 0)),
@@ -196,7 +196,7 @@ impl Pool {
         for c in 1..threads {
             let s = s.clone();
             std::thread::Builder::new().name(format!("expert {c}")).spawn(move || {
-                pin(c);
+                pin(first + c);
                 let mut seen = 0u64;
                 loop {
                     let mut spins = 0u32;
@@ -282,7 +282,7 @@ pub mod tests {
         use crate::{nemochonk::maths as n, qwen4::{experts as q8, iq, kq, maths as q}};
         let threads = cores().len().clamp(1, 16);
         pin(0);
-        let pool = Pool::new(threads);
+        let pool = Pool::new_at(threads, 0);
         pool.hot(true);
         const SETS: usize = 1 << 31;
         let l = std::alloc::Layout::from_size_align(SETS, 4096).unwrap();

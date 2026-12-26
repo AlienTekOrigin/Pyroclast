@@ -1,6 +1,6 @@
 // The recurrence of one head over the tokens of a pass. Included twice by nemochonk.cpp, for one chat and for several (--slots), so that
 // the kernels for one chat stay what they are.
-// GDP_NAME: the function; GDP_HEAD: the head; GDP_FROM: the state before the first token; GDP_TO(t): where the state after token t goes.
+// GDP_SEND: for one of two ranks, see GdpSend. GDP_NAME: the function; GDP_HEAD: the head; GDP_FROM: the state before the first token; GDP_TO(t): where the state after token t goes.
 DEV void GDP_NAME {
     LDS f32 c[704];                                        // q 128 | k 3 x 128 | v 3 x 64
     LDS f32 o[DV];
@@ -75,8 +75,20 @@ DEV void GDP_NAME {
             f32* out = a.out + (i64)t * HEADS * DV;
             out[d0] = g0 * n * a.norm[d0];
             out[d0 + 1] = g1 * n * a.norm[d0 + 1];
+#ifdef GDP_SEND
+            f32* peer = to->peer + (i64)t * HEADS * DV;
+            peer[d0] = g0 * n * a.norm[d0];
+            peer[d0 + 1] = g1 * n * a.norm[d0 + 1];
+#endif
         }
     }
+#ifdef GDP_SEND
+    if (wave == 0) { // the wave that wrote
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+        if (lane == 0 && (__atomic_fetch_add(to->count, (u64)1, __ATOMIC_ACQ_REL) + 1) % (HEADS / 2) == 0) host_store(to->flag, to->seq);
+    }
+#undef GDP_SEND
+#endif
 }
 #undef GDP_NAME
 #undef GDP_HEAD

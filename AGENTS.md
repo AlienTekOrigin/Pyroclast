@@ -143,6 +143,55 @@ Rules of the road:
 - Before calling a change done: `cargo test --release`, `python tools/server_test.py` against a
   running server, and `tools\run.ps1 "same --at 5000" 150` with the server stopped.
 
+## Two-rank NemoChonk engine testing
+
+The TP/EP path is experimental and uses both GPUs. Do not kill `pyroclast` directly: use
+`server-control.sh` or `restart-engine.sh`. The restart helper stops the engine, waits 10 seconds,
+starts it again, and starts one monitor without duplicating an existing one. `server-control.sh`
+also works when no engine is running.
+
+Build and run the unit tests first:
+
+```sh
+PYROCLAST_CHIPS=gfx1100 cargo build --release
+PYROCLAST_CHIPS=gfx1100 cargo test --release
+```
+
+Start or restart the normal two-card server on port 7878 with dense TP (the default):
+
+```sh
+PYROCLAST_DENSE_TP=1 PYROCLAST_TP=1 PYROCLAST_MONITOR=0 ./restart-engine.sh restart
+```
+
+Use `PYROCLAST_DENSE_TP=0` for the baseline. For a manual launch, `./nemo-tp.sh` is the entry point;
+the restart helper is preferred during testing because it owns the stop/pause/restart sequence.
+
+For real-model numerical validation, stop the server and run the two-rank smoke test:
+
+```sh
+./run-dense-smoke.sh
+```
+
+The script uses `ep-ids.txt`, checks decode and prefill against the single-GPU reference, and
+restores the server on exit. The equivalent direct command, with no engine running, is:
+
+```sh
+PYROCLAST_DENSE_TP=1 PYROCLAST_TP=1 PYROCLAST_ROCM=/opt/rocm \
+  ./target/release/pyroclast ep-smoke --gpu 0,1 --ids ep-ids.txt
+```
+
+For matched isolated benchmarks and external server checks on this workstation, run the candidate
+and baseline separately:
+
+```sh
+PYROCLAST_DENSE_TP=1 ./run-isolated-validation.sh
+PYROCLAST_DENSE_TP=0 ./run-isolated-validation.sh
+```
+
+These scripts use `/tmp/opencode/pyrodecode.py`; `tools/server_test.py` expects the isolated server
+on ports 8083/8082, not the normal port 7878 listener. After testing, restore dense TP and wait for
+`/health` to report `status: ok` before doing another engine test.
+
 ## Versions
 
 `version` in `Cargo.toml` is the only place the program takes it from (`--version`, the first line at the start, `/health`). Before 1.0 the second

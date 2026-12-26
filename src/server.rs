@@ -14,6 +14,23 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+// The server runs one prompt at a time. Rank zero reports equivalent tokens
+// at layer boundaries, so large chunks need no extra device synchronizations.
+struct Prefill { started: Instant, total: usize, done: f64 }
+static PREFILL: Mutex<Option<Prefill>> = Mutex::new(None);
+
+pub(crate) fn prefill_start(total: usize) {
+    *PREFILL.lock().unwrap() = Some(Prefill { started: Instant::now(), total, done: 0.0 });
+}
+pub(crate) fn prefill_advance(tokens: f64) {
+    if let Some(p) = PREFILL.lock().unwrap().as_mut() { p.done += tokens; }
+}
+fn prefill_stats() -> String {
+    let current = PREFILL.lock().unwrap();
+    let Some(p) = current.as_ref() else { return "null".into() };
+    format!("{{\"total\":{},\"equivalent_tokens\":{:.3},\"seconds\":{:.6}}}", p.total, p.done.min(p.total as f64), p.started.elapsed().as_secs_f64())
+}
+
 /// Name and kind of the model; programs that look for the engine know them.
 fn model(sh: &Shared) -> (&str, &'static str) {
     (&sh.name, KINDS[sh.kind.load(SeqCst)].1)
@@ -24,6 +41,27 @@ fn model_details(sh: &Shared) -> String {
     format!("{{\"id\":{},\"object\":\"model\",\"created\":0,\"owned_by\":\"pyroclast\",\"context_length\":{ctx},\"max_model_len\":{ctx},\"meta\":{{\"n_ctx\":{ctx}}},\"architecture\":{{\"input_modalities\":{input},\"output_modalities\":[\"text\"]}}}}", q(model(sh).0))
 }
 const KINDS: [(Family, &str); 4] = [(Family::Tekken, "nemochonk"), (Family::Qwen, "qwen4"), (Family::Muse, "muse"), (Family::DeepSeek, "deepseek")];
+
+// Process-wide cumulative counters for the local display. A route is reported
+// only by its owning rank. Keep HTTP serialization off the inference threads.
+const CELL: usize = 32;
+const CELLS: usize = 48 * 512 / CELL; // Qwen3.8-Flash-Next has the most: 48 layers
+static ROUTES: [AtomicU64; CELLS] = [const { AtomicU64::new(0) }; CELLS];
+static RAM_ROUTES: AtomicU64 = AtomicU64::new(0);
+static HISTORY: Mutex<std::collections::VecDeque<String>> = Mutex::new(std::collections::VecDeque::new());
+static SERVED: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn route(id: usize, count: usize, ram: bool) {
+    if let Some(cell) = ROUTES.get(id / CELL) {
+        cell.fetch_add(count as u64, Relaxed);
+        if ram { RAM_ROUTES.fetch_add(count as u64, Relaxed); }
+    }
+}
+fn monitor_stats() -> String {
+    let cells = ROUTES.iter().map(|n| n.load(Relaxed)).collect::<Vec<_>>();
+    let history = HISTORY.lock().unwrap();
+    let rows = history.iter().map(String::as_str).collect::<Vec<_>>().join(",");
+    format!("{{\"cells\":{cells:?},\"group\":{CELL},\"ram\":{},\"served\":{},\"history\":[{rows}]}}", RAM_ROUTES.load(Relaxed), SERVED.load(Relaxed))
+}
 fn kind(f: Family) -> usize { KINDS.iter().position(|k| k.0 == f).unwrap() }
 const MAX_BODY: usize = 256 << 20;
 const MAX_CONNECTIONS: usize = 64;
@@ -150,6 +188,7 @@ impl Server {
             let swapped = e.switch_to(&job.ids);
             // what the answer may copy is made ready meanwhile, so that it does not hold up the first word
             let ((cached, _), texts) = std::thread::scope(|s| { let texts = s.spawn(|| sources.of(&tk, &job.ids)); (e.prepare(&job.ids), texts.join().unwrap_or_default()) });
+            *PREFILL.lock().unwrap() = None;
             e.sources(texts);
             let read_ms = t.elapsed().as_secs_f64() * 1000.0;
             if job.cancel.load(SeqCst) { println!("{} request cancelled while reading ({} tokens)", clock(), job.ids.len()); continue; }
@@ -329,6 +368,12 @@ impl Talk {
         let finish = if !self.over { "length" } else if self.a.calls > 0 { "tool_calls" } else { "stop" };
         let r = Report { finish, prompt: job.ids.len(), cached: self.cached, written: n, thought: self.thought, drafted: told.guesses as usize, accepted: told.right as usize, read_ms: self.read_ms, write_ms: self.first.elapsed().as_secs_f64() * 1000.0 };
         *sh.last.lock().unwrap() = r.timings();
+        {
+            let mut history = HISTORY.lock().unwrap();
+            let id = SERVED.fetch_add(1, Relaxed) + 1;
+            if history.len() == 100 { history.pop_front(); }
+            history.push_back(format!("{{\"id\":{id},\"time\":{},\"finish\":\"{finish}\",\"timings\":{}}}", now(), r.timings()));
+        }
         sh.pp_tokens.fetch_add((r.prompt - r.cached) as u64, Relaxed);
         sh.pp_us.fetch_add((r.read_ms * 1000.0) as u64, Relaxed);
         sh.tg_tokens.fetch_add(r.written as u64, Relaxed); // together with their time, or a rate made of both would jump
@@ -455,9 +500,12 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
                 let b = format!("{{\"status\":{status},\"engine\":\"pyroclast\",\"version\":\"{}\",\"model\":\"{name}\",\"arch\":\"{arch}\",\"shim\":\"{arch}-tools\",\"tools\":true,\"vision\":{},\"max_ctx\":{ctx},\"vram_experts\":{},\"total_experts\":{}}}", crate::VERSION, sh.sees.load(SeqCst), sh.vram_experts.load(SeqCst), sh.all_experts.load(SeqCst));
                 reply(&mut s, Some(&rq), code, &b)?
             }
+            ("GET", "/monitor") if s.peer_addr()?.ip().is_loopback() => {
+                reply(&mut s, Some(&rq), 200, &monitor_stats())?
+            }
             ("GET", "/stats") => {
                 let r = *sh.read.lock().unwrap();
-                let b = format!("{{\"active\":{},\"decoding\":{},\"slots\":{},\"queued\":{},\"agents\":[{}],\"tokens_total\":{},\"read\":[{},{:.1}],\"last\":{},\"now\":{:.3}}}", sh.active.load(SeqCst), sh.decoding.load(SeqCst), sh.slots.load(SeqCst), sh.queued(), sh.agents(), sh.tokens.load(SeqCst), r.0, r.1, sh.last.lock().unwrap(), now());
+                let b = format!("{{\"active\":{},\"decoding\":{},\"slots\":{},\"queued\":{},\"agents\":[{}],\"tokens_total\":{},\"read\":[{},{:.1}],\"last\":{},\"now\":{:.3},\"prefill\":{}}}", sh.active.load(SeqCst), sh.decoding.load(SeqCst), sh.slots.load(SeqCst), sh.queued(), sh.agents(), sh.tokens.load(SeqCst), r.0, r.1, sh.last.lock().unwrap(), now(), prefill_stats());
                 reply(&mut s, Some(&rq), 200, &b)?
             }
             ("GET", "/status") => {

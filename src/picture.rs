@@ -24,6 +24,8 @@ impl Kind {
     pub fn of(g: &Gguf) -> Option<Kind> { match g.meta.get("clip.projector_type").or(g.meta.get("clip.vision.projector_type")) { Some(gguf::Value::Str(s)) if s == b"pixtral" => Some(Kind::Nemo), Some(gguf::Value::Str(s)) if s == b"qwen3vl_merger" => Some(Kind::Qwen), Some(gguf::Value::Str(s)) if s == b"muse-glimmer-1.5" => Some(Kind::Muse), Some(gguf::Value::Str(s)) if s == b"deepseek41v" => Some(Kind::Deep), _ => None } }
     pub fn for_model(f: crate::tok::Family) -> Kind { match f { crate::tok::Family::Tekken => Kind::Nemo, crate::tok::Family::Qwen => Kind::Qwen, crate::tok::Family::Muse => Kind::Muse, crate::tok::Family::DeepSeek => Kind::Deep } }
 }
+/// --eyes-on cpu: the reader of the Qwen models works on the processor and needs no VRAM.
+pub static ON_CPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// A model's picture reader. Each stays in page-locked RAM and borrows VRAM only while it reads.
 pub trait Reader: Sized {
     fn load(file: &Path) -> Result<Self, String>;
@@ -639,7 +641,7 @@ fn see_with<E: Reader>(kind: Kind, reader: &Path, file: &str, out: Option<&str>,
     if !fits(need, used, total) { return Err("not enough free VRAM for this picture now".into()); }
     let e = E::load(reader)?;
     println!("reader loaded in {:.2} s", t.elapsed().as_secs_f64());
-    let (at, main, copy) = (hip::try_malloc(need)?, Stream::new(), Stream::new());
+    let (at, main, copy) = (hip::try_malloc(need.max(4096))?, Stream::new(), Stream::new());
     for _ in 0..2 { // the second time without warm-up
         let q = Picture::new(kind, 0, &img)?;
         let t = std::time::Instant::now();

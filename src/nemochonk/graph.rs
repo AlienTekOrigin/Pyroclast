@@ -61,10 +61,17 @@ const STATE: usize = 32 * (CONV + SSM);
 #[repr(C)] #[derive(Clone, Copy)] struct Wide { st: Ptr, u1: Ptr, u2: Ptr, n1: Ptr, o1: Ptr, n2: Ptr, o2: Ptr, wr: [f32; 3], rt: [f32; 3], r1: [f32; 3], r2: [f32; 3], eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Embed { table: Ptr, ids: Ptr, st: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct Router { gate: Ptr, dw: Ptr, ds: Ptr, x: Ptr, logits: Ptr, lat: Ptr }
-#[repr(C)] #[derive(Clone, Copy)] struct RouteA { logits: Ptr, bias: Ptr, lat: Ptr, table: Ptr, route: Ptr, mail: Ptr, seq: u32, batch: u32 }
+#[repr(C)] #[derive(Clone, Copy)] struct RouteA { logits: Ptr, bias: Ptr, lat: Ptr, table: Ptr, route: Ptr, mail: Ptr, seq: u32, batch: u32, rank: u32, np: u32 }
 #[repr(C)] #[derive(Clone, Copy)] struct FfnA { sw: Ptr, ss: Ptr, sx: Ptr, sy: Ptr, arena: Ptr, route: Ptr, ex: Ptr, ey: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct Merge { route: Ptr, part: Ptr, flag: Ptr, cpu: Ptr, norm: Ptr, out: Ptr, seq: u32, eps: f32 }
+// The two-rank EP exchange: d_ep_sum/d_ep_fin share EpArgs (each uses half of it), d_flag publishes the flag.
+#[repr(C)] #[derive(Clone, Copy)] struct EpA { route: Ptr, part: Ptr, flag: Ptr, seq: u32, cpu: Ptr, mine: Ptr, peer: Ptr, xflag: Ptr, xseq: u32, norm: Ptr, out: Ptr, eps: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PEpA { wts: Ptr, on_gpu: Ptr, part: Ptr, cpu: Ptr, mine: Ptr, peer: Ptr, xflag: Ptr, xseq: u32, norm: Ptr, out: Ptr, eps: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct Flag { flag: Ptr, v: u32 }
 #[repr(C)] #[derive(Clone, Copy)] struct GdpA { x: Ptr, conv: Ptr, a: Ptr, dt: Ptr, norm: Ptr, out: Ptr, st: [Ptr; RING], c: Ptr, s: Ptr, ring: i32, t: i32, eps: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct GdpSend { peer: Ptr, count: Ptr, flag: Ptr, seq: u32, rank: u32 }
+#[repr(C)] #[derive(Clone, Copy)] struct GdpHalf { g: GdpA, to: GdpSend }
+#[repr(C)] #[derive(Clone, Copy)] struct GdpHalfBeside { g: GdpA, to: GdpSend, f: FfnA }
 #[repr(C)] #[derive(Clone, Copy)] struct GdpBeside { g: GdpA, f: FfnA }
 #[repr(C)] #[derive(Clone, Copy)] struct PrepBeside { a: AttnA, f: FfnA }
 /// The same for the rows of several chats; kernels know the sizes.
@@ -79,7 +86,7 @@ const STATE: usize = 32 * (CONV + SSM);
 #[repr(C)] #[derive(Clone, Copy)] struct ExpertA { groups: Ptr, tasks: Ptr, lat: Ptr, inter: Ptr, part: Ptr, /// only for `Model::any`
     kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PMerge { wts: Ptr, on_gpu: Ptr, part: Ptr, cpu: Ptr, norm: Ptr, out: Ptr, eps: f32 }
-#[repr(C)] #[derive(Clone, Copy)] struct PGdp { x: Ptr, c: Ptr, conv: Ptr, a: Ptr, dt: Ptr, norm: Ptr, conv_in: Ptr, conv_out: Ptr, ssm_in: Ptr, ssm_out: Ptr, o: Ptr, t: i32, eps: f32, prep: Ptr }
+#[repr(C)] #[derive(Clone, Copy)] struct PGdp { x: Ptr, c: Ptr, conv: Ptr, a: Ptr, dt: Ptr, norm: Ptr, conv_in: Ptr, conv_out: Ptr, ssm_in: Ptr, ssm_out: Ptr, o: Ptr, t: i32, eps: f32, prep: Ptr, shard: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct AttnA { x: Ptr, kv: Ptr, q: Ptr, iw: Ptr, nw: Ptr, nb: Ptr, y: Ptr, score: Ptr, list: Ptr, dots: Ptr, part: Ptr, layer: i32, pos: i32, t: i32, chunk: i32, stride: i32, eps: f32 }
 /// For the search deep in a long chat, see kernels/search.h.
 #[repr(C)] #[derive(Clone, Copy)] struct Sift { x: Ptr, kv: Ptr, iw: Ptr, v: Ptr, at: Ptr, cnt: Ptr, th: Ptr, few: Ptr, out: Ptr, layer: i32, pos: i32, t: i32, stride: i32, step: i32, nf: i32 }
@@ -141,14 +148,18 @@ impl SpillKernels {
 
 kernels! {
     d_few d_wide p_wide d_embed d_route d_table
-    d_merge d_gdp p_gemm p_gemm_act p_gate p_route p_expert1 p_expert2 p_expert1_wide p_expert2_wide p_merge p_conv p_gdp p_gdp_blocks p_gdp_scan p_gdp_exact p_attn_exact p_gdp_norm d_attn_prep p_attn_prep d_idx_norm
+    d_merge d_ep_sum d_ep_fin p_ep_sum p_ep_fin d_flag d_dense_sum p_dense_partial d_gather_head p_gdp_pack p_gdp_tiled
+    p_gdp_half p_gdp_half_tiled p_gdp_send p_gdp_recv
+    p_shared_wait d_gdp_half d_gdp_take
+    p_up256 p_up256_lds
+    d_gdp p_gemm p_gemm_act p_gate p_route p_expert1 p_expert2 p_expert1_wide p_expert2_wide p_merge p_conv p_gdp p_gdp_blocks p_gdp_scan p_gdp_exact p_attn_exact p_gdp_norm d_attn_prep p_attn_prep d_idx_norm
     p_idx_norm p_idx_score p_idx_tiles p_sift_few p_sift_floor p_sift p_sift_best p_dot_tiles t_row a_dot a_soft a_val d_attn_sum p_attn_sum t_hist t_pick t_count t_emit v_put s_adjust s_max s_gum s_sum s_pick d_token
-    d_copy d_flag d_stamp m_norm m_norm_many m_norm_half m_sum m_pick
+    d_copy d_stamp m_norm m_norm_many m_norm_half m_sum m_pick
     c_gdp c_attn_prep c_dot c_soft c_val c_attn_sum
 }
 
 // Decode kernels that exist once per number of tokens in the pass; index with T - 1.
-batch_kernels! { d_gemv_768 d_gemv_1536 d_gemv_3072 d_gemv_3072_act d_gemv_4096 d_gemv_6144 d_gemv_12288 d_router d_ffn1 d_ffn2 d_idx_score d_gdp_beside d_prep_beside c_gdp_beside c_prep_beside }
+batch_kernels! { d_head_tile d_dense_send d_gdp_proj_half d_gdp_half_beside d_gemv_768 d_gemv_1536 d_gemv_3072 d_gemv_3072_act d_gemv_4096 d_gemv_6144 d_gemv_12288 d_router d_ffn1 d_ffn2 d_idx_score d_gdp_beside d_prep_beside c_gdp_beside c_prep_beside }
 
 /// How prompts are read: PYROCLAST_PROMPT = fp32 (token by token, without the matrix units) or exact (the recurrence and the
 /// attention in f64, slow), both for measuring; otherwise the matrix units.
@@ -718,7 +729,7 @@ pub fn tiles_test() -> Result<(), String> {
         });
         let (dc, dx, da, ddt, din) = (up(c.as_ptr() as _, c.len() * 2), up(x.as_ptr() as _, x.len() * 2), up(a_neg.as_ptr() as _, 96), up(dt.as_ptr() as _, 96), up(ssm.as_ptr() as _, SSM));
         let (dout, dprep, dco) = (hip::malloc(SSM), hip::malloc(t.div_ceil(16) * BLOCK), hip::malloc(t.next_multiple_of(16) * 24 * DV * 2));
-        let a = PGdp { x: dx, c: dc, conv: 0, a: da, dt: ddt, norm: 0, conv_in: 0, conv_out: 0, ssm_in: din, ssm_out: dout, o: dco, t: t as i32, eps: 1e-6, prep: dprep };
+        let a = PGdp { x: dx, c: dc, conv: 0, a: da, dt: ddt, norm: 0, conv_in: 0, conv_out: 0, ssm_in: din, ssm_out: dout, o: dco, t: t as i32, eps: 1e-6, prep: dprep, shard: 0 };
         let read = || {
             let (mut o, mut st) = (vec![0u16; t * 24 * DV], vec![0f32; SSM / 4]);
             s.copy_d2h(o.as_mut_ptr() as _, dco, o.len() * 2);
@@ -1119,8 +1130,42 @@ impl Engine {
     fn spill_args(&self, a: AttnA) -> AttnAS { AttnAS { x: a.x, kv: a.kv, q: a.q, iw: a.iw, nw: a.nw, nb: a.nb, y: a.y, score: a.score, list: a.list, dots: a.dots, part: a.part, layer: a.layer, pos: a.pos, t: a.t, chunk: a.chunk, stride: a.stride, eps: a.eps, win_base: self.win_base, spill: self.spill_dev, win_mask: self.win_mask, first: self.first as u32, stage: self.stage } }
     fn run_experts(&self, layer: usize, b: &Batch, (_, th, first, second): (usize, u32, Kernel, Kernel)) {
         let x = self.expert_args(layer, b);
-        self.main.launch(first, (XG.0, (b.g1 - b.g0) as u32), th, &x);
-        self.main.launch(second, (XG.1, (b.g1 - b.g0) as u32), th, &x);
+        let launch = |args: ExpertA, count: usize, threads, up, down| {
+            if count == 0 { return; }
+            self.main.launch(up, (XG.0, count as u32), threads, &args);
+            self.main.launch(down, (XG.1, count as u32), threads, &args);
+        };
+        // On gfx1100 the 128-row up tile reduces VGPR pressure. Keep the
+        // 256-row down tile and the original kernels for short groups.
+        static WMMA_UP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let tuned = th == XT_WIDE.1 && self.ep.is_some() && hip::gpu().chip == "gfx1100"
+            && *WMMA_UP.get_or_init(|| std::env::var("PYROCLAST_WMMA_UP").as_deref() != Ok("0"));
+        if tuned {
+            let count = (b.mid - b.g0) as u32;
+            static LDS_UP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let swizzle = *LDS_UP.get_or_init(|| std::env::var("PYROCLAST_LDS_UP").as_deref() != Ok("0"));
+            self.main.launch(if swizzle { self.k.p_up256_lds } else { self.k.p_up256 }, (XG.0 * 2, count), th, &x);
+            if swizzle && count > 0 && std::env::var("PYROCLAST_CHECK_LDS_UP").as_deref() == Ok("1") {
+                let groups = unsafe { std::slice::from_raw_parts(self.h_groups.add(b.g0), count as usize) };
+                let bytes = groups.iter().map(|g| (g.off + g.cnt) as usize).max().unwrap() * I * 2;
+                let candidate = grab(self.main, x.inter, bytes);
+                self.main.launch(self.k.p_up256, (XG.0 * 2, count), th, &x);
+                assert!(candidate == grab(self.main, x.inter, bytes), "LDS up mismatch at layer {layer}, batch {}", b.g0);
+            }
+            self.main.launch(second, (XG.1, count), th, &x);
+        } else {
+            launch(x, b.mid - b.g0, th, first, second);
+        }
+        let small = ExpertA { groups: x.groups + ((b.mid - b.g0) * 16) as Ptr, ..x };
+        launch(small, b.g1 - b.mid, XT.1, self.k.p_expert1, self.k.p_expert2);
+        if (tuned || b.mid < b.g1) && std::env::var("PYROCLAST_CHECK_EXPERT_TP").as_deref() == Ok("1") {
+            let bytes = unsafe { std::slice::from_raw_parts(self.h_groups.add(b.g0), b.g1 - b.g0) }
+                .iter().map(|g| (g.off + g.cnt) as usize).max().unwrap() * I * 2;
+            let read = || (grab(self.main, x.inter, bytes), grab(self.main, x.part, self.sc.score_len * 4));
+            let candidate = read();
+            launch(x, b.g1 - b.g0, th, first, second);
+            assert!(candidate == read(), "expert TP changed layer {layer}, batch {}", b.g0);
+        }
     }
     fn expert_args(&self, layer: usize, b: &Batch) -> ExpertA { let sc = &self.sc; ExpertA { groups: sc.groups + (b.g0 * 16) as Ptr, tasks: sc.tasks + (b.t0 * 4) as Ptr, lat: sc.lat, inter: sc.inter, part: sc.part, kind: self.m.kind(layer) as i32 } }
     /// Where the experts are, and what those of a layer are: the kernels for any formats find that in the lower bits.
@@ -1129,6 +1174,46 @@ impl Engine {
     fn expert_shape(&self, t: usize) -> (usize, u32, Kernel, Kernel) {
         if t >= WIDE_FROM { (XT_WIDE.0, XT_WIDE.1, self.k.p_expert1_wide, self.k.p_expert2_wide) } else { (XT.0, XT.1, self.k.p_expert1, self.k.p_expert2) }
     }
+    fn output_logits(&self, x: Ptr, y: Ptr, n: usize) {
+        let head = &self.m.head;
+        if head.n == VOCAB { return self.gemv(head, x, y, n); }
+        #[repr(C)] #[derive(Clone, Copy)] struct Cp { dst: Ptr, src: Ptr }
+        #[repr(C)] #[derive(Clone, Copy)] struct Tile { proj: Gemv, prev: Ptr, mail: Ptr }
+        #[repr(C)] #[derive(Clone, Copy)] struct Gather { local: Ptr, peer: Ptr, flag: Ptr, dst: Ptr, seq: u32, rank: u32, vectors: u32, tokens: u32 }
+        let ep = self.ep.as_ref().unwrap();
+        let bytes = n * head.n * 4;
+        assert!(n <= VT && bytes <= ep.slot && bytes % 4096 == 0 && head.n * 2 == VOCAB);
+        let link = hip::INBOX.get().filter(|b| b.mask & 4 != 0);
+        let (mail, peer, publish, flag, seq) = if let Some(b) = link {
+            let (_, send, recv, publish, flag, v) = b.visit(ep.rank, bytes);
+            (send, recv, publish, flag, v)
+        } else {
+            let v = ep.next();
+            let at = (v as usize % 2 * ep.slot) as Ptr;
+            let (peer, flag) = ep.peer();
+            (ep.mine + at, peer + at, ep.flag, flag, v)
+        };
+        let local = self.m.head_partial;
+        let rows = head.n / 4;
+        let stride = (rows * n * 4) as Ptr;
+        self.gemv(&Mat { n: rows, ..*head }, x, local, n);
+        for i in 1..4 {
+            let first = i * rows * H;
+            let previous = (i - 1) as Ptr * stride;
+            let proj = Gemv { w: head.w + first as Ptr, s: head.s + (first / 16) as Ptr,
+                x, y: local + previous + stride, rows: rows as i32 };
+            self.main.launch(self.kt.d_head_tile[n-1], ((rows / 128 * 33) as u32, 1), 96,
+                &Tile { proj, prev: local + previous, mail: mail + previous });
+        }
+        let grid = ((bytes / 4096) as u32, 1);
+        self.main.launch(self.k.d_copy, (grid.0 / 4, 1), 256,
+            &Cp { dst: mail + 3 * stride, src: local + 3 * stride });
+        self.inbox_shadow(link, ep.rank, seq, local, bytes);
+        self.main.launch(self.k.d_flag, (1, 1), 1, &Flag { flag: publish, v: seq });
+        self.main.launch(self.k.d_gather_head, grid, 256, &Gather { local, peer, flag, dst: y,
+            seq, rank: ep.rank as u32, vectors: (head.n / 4) as u32, tokens: n as u32 });
+        self.inbox_check(link, ep.rank, seq, peer, bytes, "head");
+    }
     fn gemv(&self, m: &Mat, x: Ptr, y: Ptr, t: usize) {
         let (k, per, th) = match m.k { 768 => (self.kt.d_gemv_768, 16, 96), 1536 => (self.kt.d_gemv_1536, 8, 96), 3072 => (self.kt.d_gemv_3072, 4, 96), 4096 => (self.kt.d_gemv_4096, 4, 128), 6144 => (self.kt.d_gemv_6144, 4, 192), 12288 => (self.kt.d_gemv_12288, 4, 384), _ => unreachable!() };
         self.main.launch(k[t - 1], (groups(m.n, per), 1), th, &Gemv { w: m.w, s: m.s, x, y, rows: m.n as i32 });
@@ -1136,6 +1221,45 @@ impl Engine {
     fn gemm(&self, m: &Mat, x: Ptr, y: Ptr, t: usize, act: bool) {
         let (g, rows) = hip::tiles(t, m.n);
         self.main.launch(if act { self.k.p_gemm_act } else { self.k.p_gemm }, g, 128, &Gemm { w: m.w, s: m.s, x, y, t: t as i32, k: m.k as i32, n: m.n as i32, rows: rows as i32 });
+    }
+    // Share the MoE double buffer and sequence, including when a prompt
+    // needs multiple visits. The projection writes this rank's partial directly into
+    // coherent host memory; d_copy used to add a device-to-host copy before the flag.
+    /// Diagnostics: this rank's partial goes to host memory before its flag, for `inbox_check` on the other rank.
+    fn inbox_shadow(&self, link: Option<&hip::Inbox>, rank: usize, v: u32, src: Ptr, bytes: usize) {
+        if let Some((b, p)) = link.and_then(|b| b.shadow.map(|p| (b, p))) {
+            self.main.copy_d2h((p[rank] + (v % 4) as Ptr * b.stride as Ptr) as *mut u8, src, bytes);
+        }
+    }
+    /// Diagnostics: what the GPU found in its inbox has to equal the sender's host copy.
+    fn inbox_check(&self, link: Option<&hip::Inbox>, rank: usize, v: u32, got: Ptr, bytes: usize, what: &str) {
+        if let Some((b, p)) = link.and_then(|b| b.shadow.map(|p| (b, p))) {
+            let got = grab(self.main, got, bytes);
+            let at = p[1 - rank] + (v % 4) as Ptr * b.stride as Ptr;
+            assert!(got == unsafe { std::slice::from_raw_parts(at as *const u8, bytes) }, "{what} inbox mismatch at {v}");
+            use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+            static SEEN: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
+            let i = rank * 3 + match what { "MoE" => 0, "dense" => 1, _ => 2 };
+            let n = SEEN[i].fetch_add(1, Relaxed) + 1;
+            if n.is_power_of_two() { eprintln!("{what} inbox verified rank={rank} exchanges={n}"); }
+        }
+    }
+    fn dense_sum(&self, ep: &Ep, n: usize, out: Ptr, prompt: bool, partial: impl FnOnce(Ptr)) {
+        #[repr(C)] #[derive(Clone, Copy)] struct Sum { local: Ptr, peer: Ptr, flag: Ptr, out: Ptr, seq: u32, prompt: u32 }
+        let bytes = n * H * 4;
+        assert!(bytes <= ep.slot && bytes % 4096 == 0);
+        let seq = ep.next();
+        let at = (seq as usize % 2 * ep.slot) as Ptr;
+        let (peer, flag) = ep.peer();
+        partial(ep.mine + at);
+        // Prompt projections also leave a copy in the now-consumed mixer input.
+        let local = if prompt { self.sc.xa } else { ep.mine + at };
+        if prompt { self.stamp("dense partial"); } else { self.decode_stamp("dense down"); }
+        self.main.launch(self.k.d_flag, (1, 1), 1, &Flag { flag: ep.flag, v: seq });
+        if prompt { self.stamp("dense flag"); } else { self.decode_stamp("dense flag"); }
+        self.main.launch(self.k.d_dense_sum, ((n * H / 256) as u32, 1), 256,
+            &Sum { local, peer: peer + at, flag, out, seq, prompt: prompt as u32 });
+        if prompt { self.stamp("dense wait + sum"); } else { self.decode_stamp("dense wait + sum"); }
     }
     /// Update the streams (if u1), then up to two normalized reads.
     fn wide(&self, k: Kernel, t: usize, up: Option<(Ptr, Ptr, &WriteOp)>, o1: Option<(Ptr, &ReadOp)>, o2: Option<(Ptr, &ReadOp)>) {
@@ -1171,7 +1295,41 @@ impl Engine {
         self.main.launch(self.k.t_row, (t as u32, 1), 256, &Top { v, hist: 0, meta: 0, cnt: 0, out, stride: stride as i32, n0: n0 as i32, inc: 1, level: 0 });
     }
     /// Where a pass leaves what the draft head wants to see of the model.
+    /// Most guesses in a row.
+    fn deepest(&self) -> usize { DRAFTS }
     fn for_draft(&self) -> Ptr { self.sc.xa }
+    /// Decode runs half of the linear attention's heads on each card (inbox mask 8): the inboxes and this rank.
+    fn gdp_split(&self) -> Option<(&'static hip::Inbox, usize)> {
+        let ep = self.ep.as_ref()?;
+        hip::INBOX.get().filter(|b| b.mask & 8 != 0).map(|b| (b, ep.rank))
+    }
+    /// After split decode passes each card has the recurrent state of its own heads only. Prompts, checkpoints and parked
+    /// conversations read all of it: every caller of `pass` ends with this, on both ranks at the same point.
+    fn whole_state(&self) {
+        let Some((b, r)) = self.gdp_split() else { return };
+        #[repr(C)] #[derive(Clone, Copy)]
+        struct Mail { o: Ptr, conv: Ptr, ssm: Ptr, mail: Ptr, flag: Ptr, seq: u32, rank: u32, outputs: u32, count: u32 }
+        let (bytes, st) = ((CONV + SSM) / 2, self.state[self.ring]);
+        for gi in 0..32 {
+            let (_, send, recv, publish, flag, seq) = b.visit(r, bytes);
+            let a = Mail { o: 0, conv: st + (gi * CONV) as Ptr, ssm: st + (32 * CONV + gi * SSM) as Ptr, mail: send, flag, seq, rank: r as u32, outputs: 0, count: (bytes / 16) as u32 };
+            self.main.launch(self.k.p_gdp_send, (groups(bytes, 4096), 1), 256, &a);
+            self.main.launch(self.k.d_flag, (1, 1), 1, &Flag { flag: publish, v: seq });
+            self.main.launch(self.k.p_gdp_recv, (groups(bytes, 4096), 1), 256, &Mail { mail: recv, rank: 1 - r as u32, ..a });
+        }
+        self.main.sync();
+        if b.shadow.is_some() { // diagnostics: both cards now have to hold the same bits
+            static PRINTS: std::sync::Mutex<[VecDeque<u64>; 2]> = std::sync::Mutex::new([const { VecDeque::new() }; 2]);
+            let mine = self.state_print();
+            let mut g = PRINTS.lock().unwrap();
+            g[r].push_back(mine);
+            if !g[0].is_empty() && !g[1].is_empty() {
+                let (x, y) = (g[0].pop_front(), g[1].pop_front());
+                assert!(x == y, "the ranks' recurrent states differ after a merge");
+                eprintln!("recurrent state equal on both ranks at {} tokens: {mine:016x}", self.tokens.len());
+            }
+        }
+    }
     /// Whether one pass can serve several chats, see `Rows` in engine.rs.
     fn shares(&self) -> bool { true }
     /// The 40 blocks for `n` tokens; their final hidden states land in sc.xa. With `rows` they belong to several chats, and `pos` means nothing.
@@ -1182,7 +1340,10 @@ impl Engine {
         s.launch(k.d_embed, (tn, 1), 96, &Embed { table: m.embed_dev, ids, st: sc.st });
         let (r1, r2) = self.next_reads(&m, 0);
         self.wide(k.d_wide, n, None, r1, r2);
+        self.decode_stamp("embed + initial norm");
         let mut gi = 0;
+        // In the two-rank layout the router marks the other rank's experts; single-GPU keeps rank 0 of 1.
+        let (rank, np) = match &self.ep { Some(ep) => (ep.rank as u32, ep.np), None => (0, 1) };
         // the routed experts' first layers run in the mixer's launches, see `beside` in nemochonk.cpp
         let mut beside = FfnA { sw: 0, ss: 0, sx: 0, sy: 0, arena: self.arena, route: sc.route, ex: sc.lat, ey: sc.hid + (VT * I * 4) as Ptr };
         let chats = rows.map(|r| ChatsA { first: std::array::from_fn(|i| r.first.get(i).copied().unwrap_or(n) as i32), chats: r.chats() as i32, from: std::array::from_fn(|i| r.from.get(i).copied().unwrap_or(0)), to: r.to });
@@ -1194,22 +1355,40 @@ impl Engine {
                 s.launch(kt.d_router[i], (128 + 192, 1), 96, &Router { gate: q.gate, dw: q.down.w, ds: q.down.s, x: sc.xr, logits: sc.logits, lat: sc.lat });
                 s.launch(k.d_route, (tn, 1), 32, &RouteA {
                     logits: sc.logits, bias: q.bias, lat: sc.lat, table: self.table + (q.mi * EXPERTS * 4) as Ptr, route: sc.route,
-                    mail: p(self.mails) + (q.mi * VT * 4096) as Ptr, seq: seq_of(step, q.mi), batch: tn,
+                    mail: p(self.mails) + (q.mi * VT * 4096) as Ptr, seq: seq_of(step, q.mi), batch: tn, rank, np,
                 });
             }
+            self.decode_stamp("router + route");
             match &blk.mixer {
                 Mixer::Gdp(g) => {
-                    self.gemv(&g.proj, sc.xa, sc.proj, n);
+                    let split = self.gdp_split();
+                    if let Some((_, r)) = split {
+                        #[repr(C)] #[derive(Clone, Copy)] struct Half { p: Gemv, rank: u32 }
+                        s.launch(kt.d_gdp_proj_half[i], (9312 / 4, 1), 96, &Half { p: Gemv { w: g.proj.w, s: g.proj.s, x: sc.xa, y: sc.proj, rows: g.proj.n as i32 }, rank: r as u32 });
+                    } else { self.gemv(&g.proj, sc.xa, sc.proj, n); }
+                    self.decode_stamp("GDP projection");
                     let x = GdpA { x: sc.proj, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, out: sc.o, st: self.state, c: (gi * CONV) as Ptr, s: (32 * CONV + gi * SSM) as Ptr, ring: self.ring as i32, t: n as i32, eps };
-                    if let Some(c) = chats {
+                    if let Some((b, r)) = split {
+                        #[repr(C)] #[derive(Clone, Copy)] struct Take { inbox: Ptr, out: Ptr, flag: Ptr, seq: u32, rank: u32 }
+                        let (_, send, recv, publish, flag, seq) = b.visit(r, n * 1536 * 4);
+                        let to = GdpSend { peer: send, count: b.count[r], flag: publish, seq, rank: r as u32 };
+                        if moe { s.launch(kt.d_gdp_half_beside[i], (12 + tn * 80, 1), 256, &GdpHalfBeside { g: x, to, f: beside }); }
+                        else { s.launch(k.d_gdp_half, (12, 1), 256, &GdpHalf { g: x, to }); }
+                        self.decode_stamp("GDP recurrence + experts 1");
+                        s.launch(k.d_gdp_take, (tn, 1), 256, &Take { inbox: recv, out: sc.o, flag, seq, rank: r as u32 });
+                        self.decode_stamp("GDP wait + gather");
+                    } else if let Some(c) = chats {
                         let per = 24 * c.chats as u32;
                         if moe { s.launch(kt.c_gdp_beside[i], (per + tn * 80, 1), 256, &GdpBesideChats { g: x, f: beside, c }); } else { s.launch(k.c_gdp, (per, 1), 256, &GdpChats { g: x, c }); }
                     } else if moe { s.launch(kt.d_gdp_beside[i], (24 + tn * 80, 1), 256, &GdpBeside { g: x, f: beside }); } else { s.launch(k.d_gdp, (24, 1), 256, &x); }
+                    self.decode_stamp("GDP recurrence + experts 1");
                     self.gemv(&g.out, sc.o, sc.um, n);
+                    self.decode_stamp("GDP output");
                     gi += 1;
                 }
                 Mixer::Attn(a) => {
                     self.gemv(&a.proj, sc.xa, sc.proj, n);
+                    self.decode_stamp("attention projection");
                     let end = rows.map_or(pos + n, |r| r.end());
                     let mut t = AttnA { x: sc.proj, kv: self.kv_end, q: sc.aq, iw: sc.aiw, nw: a.kw, nb: a.kb, y: sc.o, score: sc.score, list: 0, dots: sc.dots, part: sc.apart, layer: a.layer as i32, pos: pos as i32, t: n as i32, chunk: 32, stride: end as i32, eps: 1e-6 };
                     if let Some(r) = rows {
@@ -1249,6 +1428,7 @@ impl Engine {
                     self.gemv(&a.out, sc.o, sc.um, n);
                 }
             }
+            self.decode_stamp("attention rest");
             let (r1, r2) = self.next_reads(&m, b + 1);
             self.rest(&m, b, n, r1, r2);
         }
@@ -1263,7 +1443,28 @@ impl Engine {
             Ffn::Dense(up, down) => {
                 self.wide(k.d_wide, n, Some((sc.um, 0, &blk.awrite)), Some((xf, &blk.fread)), None);
                 s.launch(kt.d_gemv_3072_act[i], (groups(up.n, 4), 1), 96, &Gemv { w: up.w, s: up.s, x: xf, y: sc.hid, rows: up.n as i32 });
-                self.gemv(down, sc.hid, sc.us, n);
+                self.decode_stamp("dense up");
+                if down.k == 6144 {
+                    let ep = self.ep.as_ref().unwrap();
+                    if let Some(b) = hip::INBOX.get().filter(|b| b.mask & 2 != 0) {
+                        #[repr(C)] #[derive(Clone, Copy)] struct Send { proj: Gemv, peer: Ptr }
+                        #[repr(C)] #[derive(Clone, Copy)] struct Sum { local: Ptr, peer: Ptr, flag: Ptr, out: Ptr, seq: u32, prompt: u32 }
+                        assert!(down.k == 6144 && down.n == H);
+                        let bytes = n * H * 4;
+                        let (mine, send, recv, publish, flag, v) = b.visit(ep.rank, bytes);
+                        s.launch(kt.d_dense_send[i], (groups(H, 4), 1), 192, &Send { proj: Gemv { w: down.w, s: down.s, x: sc.hid, y: mine, rows: H as i32 }, peer: send });
+                        self.inbox_shadow(Some(b), ep.rank, v, mine, bytes);
+                        self.decode_stamp("dense down");
+                        s.launch(k.d_flag, (1, 1), 1, &Flag { flag: publish, v });
+                        s.launch(k.d_dense_sum, ((n * H / 256) as u32, 1), 256, &Sum { local: mine, peer: recv, flag, out: sc.us, seq: v, prompt: 0 });
+                        self.decode_stamp("dense wait + sum");
+                        self.inbox_check(Some(b), ep.rank, v, recv, bytes, "dense");
+                    } else {
+                        self.dense_sum(ep, n, sc.us, false, |local| self.gemv(down, sc.hid, local, n));
+                    }
+                } else {
+                    self.gemv(down, sc.hid, sc.us, n);
+                }
                 self.wide(k.d_wide, n, Some((sc.us, 0, &blk.fwrite)), r1, r2);
             }
             Ffn::Moe(q) => {
@@ -1273,7 +1474,29 @@ impl Engine {
                 s.launch(kt.d_ffn1[i], (if moe { 1024 } else { 1024 + groups(n * 640, 3) }, 1), 96, &f);
                 s.launch(kt.d_ffn2[i], (768 + tn * 60, 1), 128, &FfnA { sw: q.s2.w, ss: q.s2.s, sx: sc.hid, sy: sc.us, ex: eh, ey: sc.part, ..f });
                 let seq = seq_of(step, q.mi);
-                s.launch(k.d_merge, (tn, 1), 256, &Merge { route: sc.route, part: sc.part, flag: p(self.reply_flags) + (q.mi * 64) as Ptr, cpu: p(self.replies) + (q.mi * VT * L * 4) as Ptr, norm: q.norm, out: sc.conv, seq, eps });
+                let (flag, cpu) = (p(self.reply_flags) + (q.mi * 64) as Ptr, p(self.replies) + (q.mi * VT * L * 4) as Ptr);
+                match &self.ep {
+                    None => s.launch(k.d_merge, (tn, 1), 256, &Merge { route: sc.route, part: sc.part, flag, cpu, norm: q.norm, out: sc.conv, seq, eps }),
+                    Some(ep) => {
+                        // One exchange per visit: this rank's weighted partial into its slot, the flag, then the peer's.
+                        let link=hip::INBOX.get().filter(|b|b.mask&1!=0);
+                        let bytes=n*L*4;
+                        let (mine,send,recv,publish,pf,v)=if let Some(b)=link { b.visit(ep.rank,bytes) } else {
+                            let v=ep.next();
+                            let at=((v%2) as usize*ep.slot) as Ptr;
+                            let (pm,pf)=ep.peer();
+                            (ep.mine+at,0,pm+at,ep.flag,pf,v)
+                        };
+                        s.launch(k.d_ep_sum, (tn, 1), 256, &EpA { route: sc.route, part: sc.part, flag, seq, cpu, mine, peer: send, xflag: 0, xseq: 0, norm: 0, out: 0, eps: 0.0 });
+                        self.decode_stamp("MoE partial");
+                        self.inbox_shadow(link, ep.rank, v, mine, bytes);
+                        s.launch(k.d_flag, (1, 1), 1, &Flag { flag: publish, v });
+                        self.decode_stamp("MoE flag");
+                        s.launch(k.d_ep_fin, (tn, 1), 256, &EpA { route: 0, part: 0, flag: 0, seq: 0, cpu: 0, mine, peer: recv, xflag: pf, xseq: v, norm: q.norm, out: sc.conv, eps });
+                        self.inbox_check(link, ep.rank, v, recv, bytes, "MoE");
+                        self.decode_stamp("MoE wait + merge");
+                    }
+                }
                 self.gemv(&q.up, sc.conv, sc.uu, n);
                 self.wide(k.d_wide, n, Some((sc.us, sc.uu, &blk.fwrite)), r1, r2);
             }
@@ -1338,7 +1561,7 @@ impl Engine {
         self.gemv(&d.attn.out, sc.o, sc.um, 1);
         let q = &d.moe;
         s.launch(self.kt.d_router[0], (128 + 192, 1), 96, &Router { gate: q.gate, dw: q.down.w, ds: q.down.s, x: row(sc.nb, H), logits: sc.logits, lat: sc.lat });
-        s.launch(k.d_route, (1, 1), 32, &RouteA { logits: sc.logits, bias: q.bias, lat: sc.lat, table: self.table + (MOE * EXPERTS * 4) as Ptr, route: sc.route, mail, seq: 0, batch: 1 });
+        s.launch(k.d_route, (1, 1), 32, &RouteA { logits: sc.logits, bias: q.bias, lat: sc.lat, table: self.table + (MOE * EXPERTS * 4) as Ptr, route: sc.route, mail, seq: 0, batch: 1, rank: 0, np: 1 });
         let nm = Norm { x: row(sc.res, H), u1: sc.um, u2: 0, n1: d.ffn_norm, o1: sc.na, n2: 0, o2: 0, xs: H as i32, os: H as i32, eps };
         s.launch(k.m_norm, (1, 1), 256, &nm);
         let eh = sc.hid + (VT * I * 4) as Ptr;
@@ -1348,7 +1571,7 @@ impl Engine {
         s.launch(k.d_merge, (1, 1), 256, &Merge { route: sc.route, part: sc.part, flag: 0, cpu: 0, norm: q.norm, out: sc.conv, seq: 0, eps });
         self.gemv(&q.up, sc.conv, sc.uu, 1);
         s.launch(k.m_norm, (1, 1), 256, &Norm { u1: sc.us, u2: sc.uu, n1: d.norm, o1: sc.dh, ..nm });
-        let rows = if let Some((w, by)) = d.few { s.launch(k.d_few, (groups(FEW, 4), 1), 32, &Gemv { w, s: by, x: sc.dh, y: sc.vocab, rows: FEW as i32 }); FEW } else { self.gemv(&Mat { n: SHORT, ..self.m.head }, sc.dh, sc.vocab, 1); SHORT };
+        let rows = if let Some((w, by)) = d.few { s.launch(k.d_few, (groups(FEW, 4), 1), 32, &Gemv { w, s: by, x: sc.dh, y: sc.vocab, rows: FEW as i32 }); FEW } else { self.gemv(&self.m.draft_head, sc.dh, sc.vocab, 1); SHORT };
         s.launch(k.s_max, ((rows / 4096) as u32, 1), 256, &SampleA { logits: sc.vocab, red: sc.red, list: 0, token: 0, out: 0, seq: 0, mode: 1, top_k: 0, inv_temp: 1.0, top_p: 1.0, min_p: 0.0, u: [0.0; ROWS] });
         let ga = Guess { logits: sc.vocab, red: sc.red, token: out, host, n: (rows / 4096) as i32 };
         s.launch(k.m_sum, ((rows / 4096) as u32, 1), 256, &ga);
@@ -1415,7 +1638,7 @@ impl Engine {
         let at = AttnA { x: sc.proj, kv: self.kv_end, q: sc.aq, iw: sc.aiw, nw: a.kw, nb: a.kb, y: sc.o, score: sc.score, list: 0, dots: sc.dots, part: sc.apart, layer: 0, pos: 4095, t: 1, chunk: 32, stride: 4096, eps: 1e-6 };
         t("wide", 69, 0, &|| self.wide(k.d_wide, 1, Some((sc.um, 0, &gb.awrite)), Some((sc.xa, &gb.aread)), Some((sc.xr, &gb.aread))));
         t("router (gate + down)", 28, q.down.bytes() + 512 * H * 4, &|| s.launch(self.kt.d_router[0], (128 + 192, 1), 96, &Router { gate: q.gate, dw: q.down.w, ds: q.down.s, x: sc.xr, logits: sc.logits, lat: sc.lat }));
-        t("route + mail", 28, 0, &|| s.launch(k.d_route, (1, 1), 32, &RouteA { logits: sc.logits, bias: q.bias, lat: sc.lat, table: self.table, route: sc.route + 1024, mail: p(self.mails) + (MOE * VT * 4096 - 4096) as Ptr, seq: 0, batch: 1 }));
+        t("route + mail", 28, 0, &|| s.launch(k.d_route, (1, 1), 32, &RouteA { logits: sc.logits, bias: q.bias, lat: sc.lat, table: self.table, route: sc.route + 1024, mail: p(self.mails) + (MOE * VT * 4096 - 4096) as Ptr, seq: 0, batch: 1, rank: 0, np: 1 }));
         t("GDP projection", 32, g.proj.bytes(), &|| self.gemv(&g.proj, sc.xa, sc.proj, 1));
         t("GDP recurrence", 32, 0, &|| s.launch(k.d_gdp, (24, 1), 256, &GdpA { x: sc.proj, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, out: sc.o, st: self.state, c: 0, s: (32 * CONV) as Ptr, ring: 0, t: 1, eps }));
         t("GDP output", 32, g.out.bytes(), &|| self.gemv(&g.out, sc.o, sc.um, 1));
@@ -1464,7 +1687,7 @@ impl Engine {
         t("route", 56, 0.0, &|| s.launch(k.p_route, (n as u32, 1), 32, &PRoute { logits: sc.logits, bias: q.bias, ids: p(self.h_route), wts: p(self.h_wts) }));
         t("GDP projection", 64, mac(&g.proj), &|| self.gemm(&g.proj, sc.xa, sc.proj, n, false));
         let z = (32 * CONV) as Ptr;
-        let x = PGdp { x: sc.proj, c: sc.conv, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, conv_in: self.state[1], conv_out: self.state[2], ssm_in: self.state[1] + z, ssm_out: self.state[2] + z, o: sc.o, t: n as i32, eps, prep: sc.inter };
+        let x = PGdp { x: sc.proj, c: sc.conv, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, conv_in: self.state[1], conv_out: self.state[2], ssm_in: self.state[1] + z, ssm_out: self.state[2] + z, o: sc.o, t: n as i32, eps, prep: sc.inter, shard: 0 };
         t("GDP convolution", 64, 0.0, &|| s.launch(k.p_conv, (66, groups(n, CONV_T)), 256, &x));
         t("GDP recurrence", 64, 0.0, &|| { s.launch(k.p_gdp_blocks, (24, groups(n, 16)), 64, &x); s.launch(k.p_gdp_scan, (24, 4), 128, &x); });
         t("GDP norm", 64, 0.0, &|| s.launch(k.p_gdp_norm, (24, n as u32), 32, &x));
@@ -1584,6 +1807,51 @@ impl Engine {
     fn restored(&self) {}
     /// Its positions simply count on, pictures or not.
     fn turned(&mut self) {}
+    fn gather_gdp(&self, ep: &Ep, a: &PGdp, last: bool) {
+        #[repr(C)] #[derive(Clone, Copy)]
+        struct Mail { o: Ptr, conv: Ptr, ssm: Ptr, mail: Ptr, flag: Ptr, seq: u32, rank: u32, outputs: u32, count: u32 }
+        let outputs = a.t as usize * 12 * 64 * 2;
+        let bytes = outputs + if last { (CONV + SSM) / 2 } else { 0 };
+        assert!(bytes <= ep.slot && bytes % 16 == 0);
+        let seq = ep.next();
+        let offset = (seq as usize % 2 * ep.slot) as Ptr;
+        let (peer, flag) = ep.peer();
+        let grid = (groups(bytes, 4096), 1);
+        let send = Mail { o: a.o, conv: a.conv_out, ssm: a.ssm_out, mail: ep.mine + offset,
+            flag, seq, rank: ep.rank as u32, outputs: (outputs / 16) as u32, count: (bytes / 16) as u32 };
+        self.main.launch(self.k.p_gdp_send, grid, 256, &send);
+        self.main.launch(self.k.d_flag, (1, 1), 1, &Flag { flag: ep.flag, v: seq });
+        self.main.launch(self.k.p_gdp_recv, grid, 256, &Mail { mail: peer + offset, rank: 1 - send.rank, ..send });
+    }
+    // Sequence parallelism: each rank runs the complete shared FFN on
+    // contiguous token rows. Only its final FP16 output crosses PCIe.
+    fn shared_rows(&self, q: &Moe, start: usize, end: usize) {
+        let sc = &self.sc;
+        for o in (start..end).step_by(TASKS) {
+            let n = TASKS.min(end - o);
+            self.gemm(&q.s1, sc.xr + (o * H * 2) as Ptr, sc.inter, n, true);
+            self.stamp("shared expert, up");
+            self.gemm(&q.s2, sc.inter, sc.us + (o * H * 2) as Ptr, n, false);
+        }
+        self.stamp("shared expert, down");
+    }
+    fn share_output(&self, ep: &Ep, t: usize) {
+        // For odd t both ranks compute the middle row and neither sends it.
+        let bytes = (t / 2) * H * 2;
+        assert!(bytes <= ep.slot);
+        let stride = (t.div_ceil(2) * H * 2) as Ptr;
+        let v = ep.next();
+        let offset = (v as usize % 2 * ep.slot) as Ptr;
+        let (peer, flag) = ep.peer();
+        let back = self.back;
+        ep.shared_ready.record(&self.main);
+        back.wait_event(ep.shared_ready.last());
+        back.copy_d2h((ep.mine + offset) as *mut u8, self.sc.us + ep.rank as Ptr * stride, bytes);
+        back.launch(self.k.d_flag, (1, 1), 1, &Flag { flag: ep.flag, v });
+        back.launch(self.k.p_shared_wait, (1, 1), 1, &Flag { flag, v });
+        back.copy_h2d(self.sc.us + (1 - ep.rank) as Ptr * stride, (peer + offset) as *const u8, bytes);
+        ep.shared_done.record(&back);
+    }
     fn chunk(&mut self, ids: &[u32]) {
         let m = self.m.clone();
         let t = ids.len();
@@ -1598,6 +1866,14 @@ impl Engine {
         self.wide(k.p_wide, t, None, r1, r2);
         let ring0 = self.ring;
         let subs = t.div_ceil(SUB);
+        let check_pack = std::env::var_os("PYROCLAST_CHECK_GDP_PACK").is_some();
+        let pack = self.ep.is_some() && (t >= 8192 || check_pack);
+        let check_shared = std::env::var("PYROCLAST_CHECK_SHARED_TP").as_deref() == Ok("1");
+        let shared = self.ep.is_some() && t >= 2 && (check_shared ||
+            (t >= 4096 && std::env::var("PYROCLAST_SHARED_TP").as_deref() == Ok("1")));
+        let check_split = std::env::var("PYROCLAST_CHECK_GDP_TP").as_deref() == Ok("1");
+        let split_heads = !check_pack && matches!(prompt_kind(), Prompt::Tiles)
+            && (check_split || (t >= 1024 && std::env::var("PYROCLAST_GDP_TP").as_deref() == Ok("1")));
         let mut gi = 0;
         let host0 = Instant::now();
         self.stamp("");
@@ -1635,21 +1911,79 @@ impl Engine {
                 let um = sc.um + (o * H * 2) as Ptr;
                 match &blk.mixer {
                     Mixer::Gdp(g) => {
-                        self.gemm(&g.proj, x, sc.proj, n, false);
+                        let split = self.ep.as_ref().filter(|_| split_heads);
+                        let mut proj = Gemm { w: g.proj.w, s: g.proj.s, x, y: sc.proj,
+                            t: n as i32, k: H as i32, n: GDIM as i32, rows: 0 };
+                        if pack {
+                            // No expert results live during this mixer. The padded
+                            // Q8 tiles fit in part's minimum allocation of 64 MiB.
+                            #[repr(C)] #[derive(Clone, Copy)] struct Pack { w: Ptr, s: Ptr, out: Ptr, scales: Ptr }
+                            const SIZE: usize = GDIM.next_multiple_of(128) * H;
+                            const _: () = assert!(SIZE / 32 * 34 <= 64 << 20);
+                            let scales = sc.part + SIZE as Ptr;
+                            if j == 0 {
+                                s.launch(k.p_gdp_pack, (groups(GDIM * H / 32, 256), 1), 256,
+                                    &Pack { w: g.proj.w, s: g.proj.s, out: sc.part, scales });
+                            }
+                            proj.w = sc.part;
+                            proj.s = scales;
+                        }
+                        if let Some(ep) = split {
+                            #[repr(C)] #[derive(Clone, Copy)] struct Shard { proj: Gemm, rank: i32 }
+                            let (grid, rows) = hip::tiles(n, 9216 + 96);
+                            proj.rows = rows as i32;
+                            s.launch(if pack { k.p_gdp_half_tiled } else { k.p_gdp_half }, grid, 128,
+                                &Shard { proj, rank: ep.rank as i32 });
+                        } else if pack {
+                            let (grid, rows) = hip::tiles(n, GDIM);
+                            proj.rows = rows as i32;
+                            s.launch(k.p_gdp_tiled, grid, 128, &proj);
+                            if check_pack {
+                                let read = || {
+                                    let mut data = vec![0u16; n * GDIM];
+                                    s.copy_d2h(data.as_mut_ptr().cast(), sc.proj, data.len() * 2);
+                                    s.sync();
+                                    data
+                                };
+                                let tiled = read();
+                                self.gemm(&g.proj, x, sc.proj, n, false);
+                                assert!(tiled == read(), "GDP packing changed block {b}, offset {o}");
+                            }
+                        } else {
+                            self.gemm(&g.proj, x, sc.proj, n, false);
+                        }
                         self.stamp("linear attention, projection");
                         let (from, to) = (self.state[(ring0 + j) % RING], self.state[(ring0 + j + 1) % RING]);
                         let (c, z) = ((gi * CONV) as Ptr, (32 * CONV + gi * SSM) as Ptr);
-                        let a = PGdp { x: sc.proj, c: sc.conv, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, conv_in: from + c, conv_out: to + c, ssm_in: from + z, ssm_out: to + z, o: sc.o, t: n as i32, eps, prep: sc.inter };
-                        s.launch(k.p_conv, (66, groups(n, CONV_T)), 256, &a);
+                        let shard = split.map_or(0, |ep| ep.rank as i32 + 1);
+                        let heads = if shard == 0 { 24 } else { 12 };
+                        let a = PGdp { x: sc.proj, c: sc.conv, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, conv_in: from + c, conv_out: to + c, ssm_in: from + z, ssm_out: to + z, o: sc.o, t: n as i32, eps, prep: sc.inter, shard };
+                        s.launch(k.p_conv, (heads * 11 / 4, groups(n, CONV_T)), 256, &a);
                         self.stamp("linear attention, convolution");
                         match prompt_kind() {
-                            Prompt::Tiles => { s.launch(k.p_gdp_blocks, (24, groups(n, 16)), 64, &a); s.launch(k.p_gdp_scan, (24, 4), 128, &a); }
+                            Prompt::Tiles => { s.launch(k.p_gdp_blocks, (heads, groups(n, 16)), 64, &a); s.launch(k.p_gdp_scan, (heads, 4), 128, &a); }
                             Prompt::Fp32 => s.launch(k.p_gdp, (24, 16), 32, &a),
                             Prompt::Exact => s.launch(k.p_gdp_exact, (24, 64), 32, &a),
                         }
                         self.stamp("linear attention, recurrence");
-                        s.launch(k.p_gdp_norm, (24, n as u32), 32, &a);
+                        s.launch(k.p_gdp_norm, (heads, n as u32), 32, &a);
                         self.stamp("linear attention, norm");
+                        if let Some(ep) = split {
+                            // Only the last state escapes this layer's sequence of mixer passes.
+                            self.gather_gdp(ep, &a, j + 1 == subs || check_split);
+                            self.stamp("linear attention, gather");
+                            if check_split {
+                                let read = || (grab(s, a.o, n * 1536 * 2), grab(s, a.conv_out, CONV), grab(s, a.ssm_out, SSM));
+                                let got = read();
+                                let full = PGdp { shard: 0, ..a };
+                                self.gemm(&g.proj, x, sc.proj, n, false);
+                                s.launch(k.p_conv, (66, groups(n, CONV_T)), 256, &full);
+                                s.launch(k.p_gdp_blocks, (24, groups(n, 16)), 64, &full);
+                                s.launch(k.p_gdp_scan, (24, 4), 128, &full);
+                                s.launch(k.p_gdp_norm, (24, n as u32), 32, &full);
+                                assert!(got == read(), "GDP TP changed block {b}, offset {o}");
+                            }
+                        }
                         self.gemm(&g.out, sc.o, um, n, false);
                         self.stamp("linear attention, output");
                     }
@@ -1664,28 +1998,65 @@ impl Engine {
                 Ffn::None => self.wide(k.p_wide, t, Some((sc.um, 0, &blk.awrite)), r1, r2),
                 Ffn::Dense(up, down) => {
                     self.wide(k.p_wide, t, Some((sc.um, 0, &blk.awrite)), Some((xf, &blk.fread)), None);
-                    for o in (0..t).step_by(SUB) {
-                        let n = SUB.min(t - o);
+                    let tp = self.ep.as_ref().filter(|_| down.k == 6144);
+                    let step = tp.map_or(SUB, |ep| SUB.min(ep.slot / (H * 4)));
+                    for o in (0..t).step_by(step) {
+                        let n = step.min(t - o);
                         self.gemm(up, xf + (o * H * 2) as Ptr, sc.inter, n, true);
-                        self.gemm(down, sc.inter, sc.us + (o * H * 2) as Ptr, n, false);
+                        let out = sc.us + (o * H * 2) as Ptr;
+                        if let Some(ep) = tp {
+                            self.dense_sum(ep, n, out, true, |local| {
+                                let (grid, rows) = hip::tiles(n, H);
+                                #[repr(C)] #[derive(Clone, Copy)] struct Partial { proj: Gemm, local: Ptr }
+                                let proj = Gemm { w: down.w, s: down.s, x: sc.inter, y: local,
+                                    t: n as i32, k: down.k as i32, n: H as i32, rows: rows as i32 };
+                                s.launch(k.p_dense_partial, grid, 128, &Partial { proj, local: sc.xa });
+                            });
+                        } else {
+                            self.gemm(down, sc.inter, out, n, false);
+                        }
                     }
                     self.wide(k.p_wide, t, Some((sc.us, 0, &blk.fwrite)), r1, r2);
                 }
                 Ffn::Moe(q) => {
                     self.wide(k.p_wide, t, Some((sc.um, 0, &blk.awrite)), Some((xf, &blk.fread)), None);
                     self.stamp("wide");
-                    for o in (0..t).step_by(TASKS) {
-                        let n = TASKS.min(t - o);
-                        self.gemm(&q.s1, xf + (o * H * 2) as Ptr, sc.inter, n, true);
-                        self.stamp("shared expert, up");
-                        self.gemm(&q.s2, sc.inter, sc.us + (o * H * 2) as Ptr, n, false);
+                    if shared {
+                        let ep = self.ep.as_ref().unwrap();
+                        let start = ep.rank * (t / 2);
+                        self.shared_rows(q, start, start + t.div_ceil(2));
+                        self.share_output(ep, t);
+                    } else {
+                        self.shared_rows(q, 0, t);
                     }
-                    self.stamp("shared expert, down");
                     self.flush();
                     let cpu = self.experts(q.mi, t, seq);
                     self.stamp("waiting for the CPU's experts");
+                    if shared {
+                        // Join before publishing the next mailbox sequence.
+                        s.wait_event(self.ep.as_ref().unwrap().shared_done.last());
+                        self.stamp("shared expert, exchange wait");
+                        if check_shared {
+                            let got = grab(s, self.sc.us, t * H * 2);
+                            self.shared_rows(q, 0, t);
+                            assert!(got == grab(s, self.sc.us, t * H * 2), "shared FFN mismatch at block {b}");
+                        }
+                    }
                     let sc = &self.sc;
-                    s.launch(k.p_merge, (t as u32, 1), 256, &PMerge { wts: p(self.h_wts), on_gpu: p(self.h_on), part: sc.part, cpu: if cpu { p(self.h_cpu) } else { 0 }, norm: q.norm, out: sc.lat, eps });
+                    let cpu_row = if cpu { p(self.h_cpu) } else { 0 };
+                    match &self.ep {
+                        None => s.launch(k.p_merge, (t as u32, 1), 256, &PMerge { wts: p(self.h_wts), on_gpu: p(self.h_on), part: sc.part, cpu: cpu_row, norm: q.norm, out: sc.lat, eps }),
+                        Some(ep) => {
+                            // As in decode: this rank's partial, the flag, then the peer's — the peer's ranks visit
+                            // the same blocks in the same order, so the seqs match.
+                            let v = ep.next();
+                            let at = (v % 2) as usize * ep.slot;
+                            let (pm, pf) = ep.peer();
+                            s.launch(k.p_ep_sum, (t as u32, 1), 256, &PEpA { wts: p(self.h_wts), on_gpu: p(self.h_on), part: sc.part, cpu: cpu_row, mine: ep.mine + at as Ptr, peer: sc.xa, xflag: 0, xseq: 0, norm: 0, out: 0, eps: 0.0 });
+                            s.launch(k.d_flag, (1, 1), 1, &Flag { flag: ep.flag, v });
+                            s.launch(k.p_ep_fin, (t as u32, 1), 256, &PEpA { wts: 0, on_gpu: 0, part: 0, cpu: 0, mine: sc.xa, peer: pm + at as Ptr, xflag: pf, xseq: v, norm: q.norm, out: sc.lat, eps });
+                        }
+                    }
                     self.stamp("merge");
                     self.gemm(&q.up, sc.lat, sc.uu, t, false);
                     self.stamp("up from the experts");

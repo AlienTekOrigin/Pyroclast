@@ -41,7 +41,9 @@ const fn bytes(p: Part) -> usize { full(p.1) * full(p.2) * 2 + full(p.2) * 4 }
 const LAYER: usize = bytes(PARTS[0]) + bytes(PARTS[1]) + bytes(PARTS[2]) + bytes(PARTS[3]) + 4 * D * 4;
 const TAIL: usize = bytes(ENDS[0]) + bytes(ENDS[1]) + 2 * D * 4;
 
-pub struct Eyes { w: *mut u8, locked: bool, first: Vec<f32>, add: Vec<f32>, places: Vec<f32>, eps: f32, k: Kernels }
+#[path = "eyes_cpu.rs"] mod cpu;
+
+pub struct Eyes { cpu: Option<cpu::Cpu>, w: *mut u8, locked: bool, first: Vec<f32>, add: Vec<f32>, places: Vec<f32>, eps: f32, k: Option<Kernels> }
 unsafe impl Send for Eyes {}
 #[derive(Clone, Copy)]
 struct Kernels { norm: Kernel, gemm: Kernel, split: Kernel, dot: Kernel, soft: Kernel, val: Kernel, sum: Kernel, fold: Kernel, act: Kernel }
@@ -77,7 +79,9 @@ impl Reader for Eyes {
         }
         let size = (LAYERS * LAYER + TAIL).next_multiple_of(4096);
         let w = mem::big_host(size)?;
-        let locked = mem::lock(w, 1, size, 256 << 20) == 1;
+        let here = crate::picture::ON_CPU.load(Relaxed);
+        if here && !cpu::able() { return Err("--eyes-on cpu needs a processor with AVX-512".into()); }
+        let locked = !here && mem::lock(w, 1, size, 256 << 20) == 1;
         // (name, inputs, outputs, where it goes)
         let mut jobs: Vec<(String, usize, usize, usize)> = vec![];
         let mut at = 0;
@@ -114,23 +118,26 @@ impl Reader for Eyes {
         let (a, b) = (floats("v.patch_embd.weight", PX * D)?, floats("v.patch_embd.weight.1", PX * D)?);
         let mut first = vec![0f32; PX * D];
         for o in 0..D { for k in 0..PX { first[k * D + o] = a[o * PX + k] + b[o * PX + k]; } }
+        let eps = match g.meta.get("clip.vision.attention.layer_norm_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-6 };
+        let (add, places) = (floats("v.patch_embd.bias", D)?, floats("v.position_embd.weight", SIDE * SIDE * D)?);
+        if here { return Ok(Eyes { cpu: Some(cpu::Cpu::new(w)), w, locked, first, add, places, eps, k: None }); }
         let module = Module::load(hip::gpu().qwen4())?;
         let k = |n: &str| module.get(n);
         let k = Kernels { norm: k("v_norm"), gemm: k("v_gemm"), split: k("v_split"), dot: k("v_dot"), soft: k("v_soft"), val: k("v_val"), sum: k("v_sum"), fold: k("v_fold"), act: k("v_act") };
         std::mem::forget(module);
-        let eps = match g.meta.get("clip.vision.attention.layer_norm_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-6 };
-        Ok(Eyes { w, locked, first, add: floats("v.patch_embd.bias", D)?, places: floats("v.position_embd.weight", SIDE * SIDE * D)?, eps, k })
+        Ok(Eyes { cpu: None, w, locked, first, add, places, eps, k: Some(k) })
     }
 
-    fn room(p: &Picture) -> usize { Self::lay(0, p.gw * p.gh * 4).1 as usize }
+    fn room(p: &Picture) -> usize { if crate::picture::ON_CPU.load(Relaxed) { return 0; } Self::lay(0, p.gw * p.gh * 4).1 as usize }
 
     fn read(&self, pic: &Picture, at: Ptr, main: Stream, copy: Stream, ferry: &Ferry) {
         if pic.seen().is_some() { return; }
         let px = pic.take_patches();
         let (gw, gh) = (pic.gw * 2, pic.gh * 2);
+        if let Some(c) = &self.cpu { return pic.set_seen(c.read(&px, &self.first, &self.add, &self.places, (gw, gh), self.eps)); }
         let n = gw * gh;
         let np = n.next_multiple_of(32);
-        let k = &self.k;
+        let k = self.k.as_ref().expect("loaded for the graphics card");
         let ([wa, wb, x, h, q, kk, v, ta, s, p, z, part, rot], _) = Self::lay(at, n);
         // the first layer on the CPU, in strips of outputs that stay in its cache; then the learned places
         let mut e = vec![0f32; n * D];

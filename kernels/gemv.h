@@ -17,7 +17,7 @@ DEV f32 act(f32 x) { return x; }
 #endif
 
 // ================================================================ weight formats
-enum { Q8, MX4, F16P, BF16P, Q8T, MX4C, K6, K4T, K5T, K6T, NV4T, I3T, I4T, KR4, KR5, XR4, IQ8T, IQ4T, IQ4XT, K8T, K40T, BFW, RAW0, RAW1, RAW2, K51T, ANYT, ANYP, ANYC }; // Q8T: Q8 stored in the tiles that `gemm` reads, see there; MX4C: MXFP4 by columns, NemoChonk's second expert matrix; K*, XR4, NV4T, IQ*: see below
+enum { Q8, MX4, F16P, BF16P, Q8T, MX4C, K6, K4T, K5T, K6T, NV4T, I3T, I4T, KR4, KR5, XR4, IQ8T, IQ4T, IQ4XT, K8T, K40T, BFW, RAW0, RAW1, RAW2, K51T, K44T, ANYT, ANYP, ANYC }; // Q8T: Q8 stored in the tiles that `gemm` reads, see there; MX4C: MXFP4 by columns, NemoChonk's second expert matrix; K*, XR4, NV4T, IQ*: see below
 
 // The K formats of 4-bit files, 4 to 6 bits per weight (see src/qwen4/kq.rs): the low four bits of 32 weights in 16 bytes, byte j
 // holding weights j and j + 16; two bytes per 32 weights to scale them; two f16 per 256 weights of a row; the upper bits.
@@ -26,9 +26,10 @@ enum { Q8, MX4, F16P, BF16P, Q8T, MX4C, K6, K4T, K5T, K6T, NV4T, I3T, I4T, KR4, 
 // and BITS 14 (IQ4_XS: 4 bits pick one of 16 numbers; q is that number + 128).
 // So do two formats of files with mixed experts, whose two bytes per 32 weights are one f16: BITS 8 (Q8_0: a signed byte, its upper four
 // bits apart like the lower ones; e0 is word i of them) and BITS 40 (Q4_0: q - 8).
+// BITS 44 (IQ4_NL): the numbers of BITS 14 with the f16 per 32 weights of BITS 40.
 template <int BITS> DEV u32 kq_codes(u32 low, u32 e0, u32 e1, int i, bool second) {
     u32 q = (second ? low >> 4 : low) & 0x0F0F0F0Fu;
-    if constexpr (BITS == 14) {
+    if constexpr (BITS == 14 || BITS == 44) {
         const u32 c = q & 0x07070707u, top = q >> 3 & 0x01010101u, m = (top << 8) - top;
         return (__builtin_amdgcn_perm(0xF1D9C5B5u, 0xA6998D81u, c) & m) | (__builtin_amdgcn_perm(0x766A5D4Fu, 0x3F2D1801u, c) & ~m);
     }
@@ -44,6 +45,7 @@ template <int BITS, class Two> DEV KScale kq_scale(u32 sc, Two d) {
     if constexpr (BITS == 6) { k.a0 = (f32)d.x * (f32)(i32)(i8)sc; k.a1 = (f32)d.x * (f32)(i32)(i8)(sc >> 8); k.c0 = 32.0f * k.a0; k.c1 = 32.0f * k.a1; }
     else if constexpr (BITS == 3) { const f32 a = (f32)d.x * (f32)(sc & 255); k.a0 = k.a1 = 2.0f * a; k.c0 = k.c1 = 15.0f * a; }
     else if constexpr (BITS == 8 || BITS == 40) { k.a0 = k.a1 = (f32)__builtin_bit_cast(f16, (u16)sc); k.c0 = k.c1 = (BITS == 8 ? 128.0f : 8.0f) * k.a0; }
+    else if constexpr (BITS == 44) { k.a0 = k.a1 = (f32)__builtin_bit_cast(f16, (u16)sc); k.c0 = k.c1 = 128.0f * k.a0; }
     else if constexpr (BITS == 51) { k.a0 = k.a1 = (f32)__builtin_bit_cast(f16, (u16)sc); k.c0 = k.c1 = -(f32)d.x; }
     else if constexpr (BITS == 14) { k.a0 = k.a1 = (f32)d.x * (f32)(i32)(i8)sc; k.c0 = k.c1 = 128.0f * k.a0; }
     else { k.a0 = k.a1 = (f32)d.x * (f32)(sc & 255); k.c0 = k.c1 = (f32)d.y * (f32)(sc >> 8 & 255); }
@@ -68,7 +70,7 @@ DEV f32 e8m0(u8 e) { return as_f32((u32)e << 23); }        // 2^(e-127); e = 0 r
 // NVFP4 (see src/qwen4/nv.rs), in tiles: blocks like MXFP4's, but each half of a block has its own scale, two bytes per block
 // behind all the weights. Half of such a scale: 4 bits of exponent, 3 of mantissa.
 DEV f32 ue4m3(u32 c) { return c < 8 ? (f32)c * (1.0f / 1024.0f) : as_f32((c << 20) + 0x3B800000u); }
-#ifdef IQ
+#if defined(IQ) || defined(NEXT)
 // The i-quants of files with 2 to 3 bits per weight (see src/qwen4/iq.rs), in tiles. 32 weights are 8 bytes of indices, 4 bytes of
 // signs and 2 bytes with their scales; 256 weights of a row share one f32. An index picks the sizes of 8 weights (FORM 0: four
 // u16) or of 4 (FORM 1 and 2: eight bytes, their ninth bits behind the scales) from a codebook: grids.h, which build.rs writes

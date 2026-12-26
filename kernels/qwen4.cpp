@@ -62,9 +62,9 @@ DEV const u8* shared_scales(const u8* w, i64 rows, i64 k) { return w + rows * k;
 DEV constexpr u32 kq_size(u32 bits, u32 n) { return n / 2 + n / 16 + n / 64 + n / 8 * (bits - 4); }
 #ifdef NEXT
 // Qwen3.8-Flash-Next: gate and up in 4 bits or (kind & 1) 5, down as Q5_1 or (kind & 2) Q8_0, both without what kq_size counts for
-// 256 weights: 640 is no multiple of it. The layers' experts differ in size: a slot is the number of the page its expert begins on.
+// 256 weights: 640 is no multiple of it. Kinds 4 and 5: gate and up in IQ3_S or IQ2_S as iq_bytes in gemv.h reads them, down IQ4_NL. The layers' experts differ in size: a slot is the number of the page its expert begins on.
 #define Q8_MORE (X2 / 2 + X2 / 16)                           // where Q8_0's upper bits begin
-#define UP_AT(kind) ((kind) & 2 ? Q8_MORE + X2 / 2 : X2 / 2 + X2 / 8 + X2 / 8)
+#define UP_AT(kind) ((kind) & 4 ? X2 / 2 + X2 / 16 : (kind) & 2 ? Q8_MORE + X2 / 2 : X2 / 2 + X2 / 8 + X2 / 8)
 #define SLOT_BYTES 4096u
 #elif defined(ANY)
 // Files in any other of the common formats (compiled once more, see any.h): down, gate and up are a matrix each, with a format of its own,
@@ -277,7 +277,7 @@ template <int K, int NW, i64 N, class Fin> DEV void tilen(const u8* w, const f32
     });
 }
 
-#ifdef IQ
+#if defined(IQ) || defined(NEXT)
 // The same for a matrix of N weights in i-quants, see iq_bytes.
 template <int FORM, int K, int NW, i64 N, class Fin> DEV void tileq(const u8* w, const f32* x, int r0, Fin fin) {
     constexpr int STEPS = K / 64 / NW;
@@ -615,6 +615,63 @@ KERNEL WG(GH) void d_enter_moe(EnterArgs a) {
         }
     });
 }
+// ---------------------------------------------------------------- two ranks
+// The routed sum split over two GPUs (see nemochonk.cpp for why the buffers may be used in turns). d_ep_sum writes this rank's weighted
+// partial, the CPU's row for its cold experts and the owned ones in VRAM, for itself and into the peer's inbox; d_flag publishes it;
+// d_enter_ep waits for the peer's and goes on like d_enter_moe. Both ranks add the same two numbers, so their streams stay equal to the last bit.
+struct EpSumArgs {
+    const Route* route; const f32* part; const volatile u32* flag; const f32* cpu; f32* mine; f32* peer; // peer: may be 0
+    const f32* wts; const u8* on_gpu; u32 seq;       // the first two: a prompt's
+};
+KERNEL WG(GH) void d_ep_sum(EpSumArgs a) {
+    const int l = tid(), t = gid();
+    const Route* route = a.route + t;
+    const bool cold = route->n_cold != 0;
+    if (cold) {
+        if (l == 0) while ((i32)(host_load(a.flag) - a.seq) < 0) __builtin_amdgcn_s_sleep(1);
+        barrier();
+    }
+    const f32* part = a.part + (i64)t * KX * H;
+    f32 v[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = 0.0f;
+    if (cold)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = a.cpu[t * H + i * GH + l];
+    bool on[KX]; f32 w[KX], q[KX][8];
+#pragma unroll
+    for (int k = 0; k < KX; ++k) { on[k] = route->slots[k] >= 0; w[k] = route->wts[k]; }
+#pragma unroll
+    for (int k = 0; k < KX; ++k)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) q[k][i] = part[k * H + i * GH + l];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        f32 x = v[i];
+#pragma unroll
+        for (int k = 0; k < KX; ++k) { const f32 y = x + w[k] * q[k][i]; x = on[k] ? y : x; }
+        const int r = t * H + i * GH + l;
+        a.mine[r] = x;
+        if (a.peer) a.peer[r] = x;
+    }
+}
+struct EnterEpArgs : EnterArgs { const f32* mine; const f32* theirs; const volatile u32* xflag; u32 xseq; };
+DEV void ep_wait(const EnterEpArgs& a) {
+    if (tid() == 0) while ((i32)(host_load(a.xflag) - a.xseq) < 0) __builtin_amdgcn_s_sleep(1);
+    barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");    // every wave: gfx11 keeps lines of a reused inbox in its first-level caches
+}
+KERNEL WG(GH) void d_enter_ep(EnterEpArgs a) {
+    const int l = tid(), t = gid();
+    ep_wait(a);
+    enter<f32>(a, [&](f32* v) {
+        f32 x[8], y[8], u[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { const int r = t * H + i * GH + l; x[i] = a.mine[r]; y[i] = a.theirs[r]; u[i] = ((const f32*)a.u)[r]; }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = x[i] + y[i] + u[i];
+    });
+}
 // x = the experts' input (f16), gate = the shared expert's own gate row.
 KERNEL WG(GH) void p_enter_moe(EnterArgs a) {
     LDS f32 sums[GW];
@@ -651,6 +708,52 @@ KERNEL WG(GH) void p_enter_moe(EnterArgs a) {
         }
     });
 }
+// The same for a chunk of a prompt. `on_gpu`: 1 an expert this GPU calculated, 0 one its CPU did, 2 one of the other rank's.
+template <bool SMALL> DEV void p_sum(const EpSumArgs& a) {
+    const int l = tid();
+    const i64 t = gid();
+    bool all = true;
+#pragma unroll
+    for (int k = 0; k < KX; ++k) all &= a.on_gpu[t * KX + k] != 0;
+    f32 v[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = 0.0f;
+    if (a.cpu && !all)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = a.cpu[t * H + i * GH + l];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int h = i * GH + l;
+        f32 x = v[i];
+#pragma unroll
+        for (int k = 0; k < KX; ++k) if (a.on_gpu[t * KX + k] == 1) x += a.wts[t * KX + k] * a.part[(t * KX + k) * H + h];
+        if constexpr (SMALL) { const f16 y = (f16)x; a.mine[t * H + h] = (f32)y; ((f16*)a.peer)[t * H + h] = y; } // both ranks add the same two numbers
+        else { a.mine[t * H + h] = x; a.peer[t * H + h] = x; }
+    }
+}
+KERNEL WG(GH) void p_ep_sum(EpSumArgs a) { p_sum<false>(a); }
+KERNEL WG(GH) void p_ep_sum16(EpSumArgs a) { p_sum<true>(a); }
+template <class V> DEV void p_enter_two(const EnterEpArgs& a) {
+    LDS f32 sums[GW];
+    const int l = tid();
+    const i64 t = gid();
+    f32 g = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) g += (f32)((const f16*)a.x)[t * H + i * GH + l] * a.gate[i * GH + l];
+    g = lane_sum<32>(g);
+    if ((l & 31) == 0) sums[l >> 5] = g;
+    ep_wait(a);
+    g = 0;
+#pragma unroll
+    for (int i = 0; i < GW; ++i) g += sums[i];
+    g = sigmoid(g);
+    enter<f16>(a, [&](f32* v) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { const i64 r = t * H + i * GH + l; v[i] = a.mine[r] + (f32)((const V*)a.theirs)[r] + g * (f32)((const f16*)a.u)[r]; }
+    });
+}
+KERNEL WG(GH) void p_enter_ep(EnterEpArgs a) { p_enter_two<f32>(a); }
+KERNEL WG(GH) void p_enter_ep16(EnterEpArgs a) { p_enter_two<f16>(a); }
 
 #if defined(K4) || defined(IQ)
 // Tables in 4-bit files are IQ4_NL: 18 bytes per 32 values, an f16 scale and 4 bits each, which pick one of 16 whole numbers.
@@ -889,6 +992,65 @@ KERNEL WG(256) void c_gdn(GdnChatsArgs all) {
     a.x += (i64)r0 * GDIM; a.out += (i64)r0 * HV * D; a.T = all.c.first[who + 1] - r0;
 #include "gdn.h"
 }
+// Two ranks: one rank's half of the heads. Outputs also go into the peer's inbox; the pass's last head to finish publishes them.
+struct GdnSend { f32* peer; u64* count; volatile u32* flag; u32 seq, rank; };
+#undef GDN_HEAD
+#undef GDN_FROM
+#undef GDN_TO
+#define GDN_HEAD head
+#define GDN_FROM a.st[a.ring]
+#define GDN_TO(t) a.st[(a.ring + 1 + t) % RING]
+#define GDN_SEND
+DEV void gdn_half(const GdnArgs& a, int head, const GdnSend* to) {
+#include "gdn.h"
+#undef GDN_SEND
+}
+// Two ranks: each has the value heads of eight key heads. Which head is number g of a rank's HV / 2:
+DEV int half_head(int g, int rank) { return (g >> 3) * HK + rank * (HK / 2) + (g & 7); }
+// Row 128 * i of a rank's half of the projection: 8 blocks of q, 8 of k, HV / 2 of v, HV / 2 of the gate.
+DEV int half_block(int i, int rank) { return i < 8 ? rank * 8 + i : i < 16 ? 16 + rank * 8 + i - 8 : i < 16 + HV / 2 ? 32 + half_head(i - 16, rank) : 32 + HV + half_head(i - 16 - HV / 2, rank); }
+static_assert(HK == 16 && D == 128);
+struct GdnProjHalf { MulArgs m; i32 rank; };
+template <int T> DEV void gdn_proj(const GdnProjHalf& a) {
+    const int g = gid(), l = tid(), most = (16 + HV) * 32, r0 = g < most ? half_block(g >> 5, a.rank) * 128 + (g & 31) * 4 : GBETA + (g - most) * 4;
+    mulv<Q8, T, HL, HN, HR(4)>(a.m.x, H, [&](int q) { const i64 r = r0 + q; return Row{a.m.w + r * H, a.m.s + r * (H / 16)}; }, [&](auto sum) { if (l < 4 * T) a.m.y[(i64)(l % T) * GDIM + r0 + l / T] = sum(l / T, l % T); });
+}
+#define GDNP(T) KERNEL WG(HG) void d_gdn_proj_t##T(GdnProjHalf a) { gdn_proj<T>(a); }
+PER_T(GDNP)
+struct GdnHalfArgs { GdnArgs g; GdnSend to; };
+KERNEL WG(256) void d_gdn_half(GdnHalfArgs a) { gdn_half(a.g, half_head(gid(), a.to.rank), &a.to); }
+// The peer's heads, from this card's inbox: 1024 values per group.
+struct GdnTake { const f32* inbox; f32* out; const volatile u32* flag; u32 seq, rank; };
+DEV void inbox_wait(const volatile u32* flag, u32 seq) {
+    if (!tid()) while ((i32)(host_load(flag) - seq) < 0) __builtin_amdgcn_s_sleep(1);
+    barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");          // every wave: gfx11 keeps lines of a reused inbox in its first-level caches
+}
+KERNEL WG(256) void d_gdn_take(GdnTake a) {
+    inbox_wait(a.flag, a.seq);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int i = gid() * 1024 + j * 256 + tid();
+        if (i >= HV / 2 * D) return;
+        const i64 at = (i64)gidy() * HV * D + half_head(i >> 7, 1 - a.rank) * D + (i & 127);
+        a.out[at] = a.inbox[at];
+    }
+}
+// A rank's half of a layer's recurrent state, to the peer and from it. In 16-byte pieces: 16 + HV / 2 blocks of 96 of the convolution, HV / 2 heads of 4096.
+struct GdnMail { u32x4* conv; u32x4* ssm; u32x4* mail; const volatile u32* flag; u32 seq, rank; };
+template <bool READ> DEV void gdn_mail(const GdnMail& a) {
+    if constexpr (READ) inbox_wait(a.flag, a.seq);
+    const int i = gid() * 256 + tid(), j = i - (16 + HV / 2) * 96;
+    if (j >= HV / 2 * 4096) return;
+    u32x4* p = j < 0 ? a.conv + half_block(i / 96, a.rank) * 96 + i % 96 : a.ssm + half_head(j >> 12, a.rank) * 4096 + (j & 4095);
+    if constexpr (READ) *p = a.mail[i]; else a.mail[i] = *p;
+}
+KERNEL WG(256) void p_gdn_send(GdnMail a) { gdn_mail<false>(a); }
+KERNEL WG(256) void p_gdn_recv(GdnMail a) { gdn_mail<true>(a); }
+// `count` pieces of 16 bytes to the peer's inbox, or from the own one.
+struct SwapArgs { const u32x4* from; u32x4* to; const volatile u32* flag; u32 seq, count; };
+KERNEL WG(256) void p_swap_send(SwapArgs a) { const u32 i = gid() * 256 + tid(); if (i < a.count) a.to[i] = a.from[i]; }
+KERNEL WG(256) void p_swap_take(SwapArgs a) { inbox_wait(a.flag, a.seq); const u32 i = gid() * 256 + tid(); if (i < a.count) a.to[i] = a.from[i]; }
 
 // ================================================================ linear attention, prompts
 struct PGdnArgs {
@@ -1242,7 +1404,11 @@ DEV void topk8(const f32* logits, u32* ids, f32* wts) {
 }
 // Picks the experts, looks each one up in the on-GPU residency table, and mails the CPU its share.
 // One group per token; the mails of one layer lie 16384 bytes apart.
-struct RouteArgs { const f32* logits; const f32* x; const i32* table; Route* route; u8* mail; u32 seq, batch; };
+// With two ranks each one owns half of every layer's experts, by the expert's number; NOT_OWNED marks the others in the slots, and
+// nobody on this rank calculates them. `np` 1: one GPU, everything is owned.
+#define NOT_OWNED (-(1 << 24))
+DEV bool ep_owned(u32 id, u32 rank, u32 np) { return np <= 1u || id / (EXPERTS / np) % np == rank; }
+struct RouteArgs { const f32* logits; const f32* x; const i32* table; Route* route; u8* mail; u32 seq, batch; u32 rank, np; };
 KERNEL WG(32) void d_route(RouteArgs a) {
     const int lane = tid(), t = gid();
     const f32* x = a.x + t * H;
@@ -1253,7 +1419,7 @@ KERNEL WG(32) void d_route(RouteArgs a) {
     u32 cold = 0;
     i32 slots[KX];
 #pragma unroll
-    for (int k = 0; k < KX; ++k) { slots[k] = a.table[ids[k]]; cold += slots[k] < 0; }
+    for (int k = 0; k < KX; ++k) { slots[k] = ep_owned(ids[k], a.rank, a.np) ? a.table[ids[k]] : NOT_OWNED; cold += slots[k] < 0 && slots[k] != NOT_OWNED; }
     if (cold)
 #pragma unroll 1
         for (int b = 0; b < H / 512; ++b) {
@@ -1294,15 +1460,15 @@ KERNEL WG(32) void d_route_share(RouteShareArgs a) {
     u32 cold = 0;
     i32 slots[KX];
 #pragma unroll
-    for (int k = 0; k < KX; ++k) { slots[k] = a.table[ids[k]]; cold += slots[k] < 0; }
+    for (int k = 0; k < KX; ++k) { slots[k] = ep_owned(ids[k], a.rank, a.np) ? a.table[ids[k]] : NOT_OWNED; cold += slots[k] < 0 && slots[k] != NOT_OWNED; }
     u32 can = 0, take = 0;
 #pragma unroll
-    for (int k = 0; k < KX; ++k) can += slots[k] < -1;
+    for (int k = 0; k < KX; ++k) can += slots[k] < -1 && slots[k] != NOT_OWNED;
 #pragma unroll
     for (int k = 0; k < KX; ++k) if (take < can && a.begin + a.gpu * (f32)(take + 1) <= a.cpu * (f32)(cold - take)) ++take;
     cold -= take;
 #pragma unroll
-    for (int k = 0; k < KX; ++k) if (take && slots[k] < -1) { slots[k] = FROM_RAM | (-2 - slots[k]); --take; }
+    for (int k = 0; k < KX; ++k) if (take && slots[k] < -1 && slots[k] != NOT_OWNED) { slots[k] = FROM_RAM | (-2 - slots[k]); --take; }
     if (cold)
 #pragma unroll 1
         for (int b = 0; b < H / 512; ++b) {
@@ -1432,6 +1598,11 @@ KERNEL WG(GH) void d_ffn1(FfnArgs a) {
     else if (a.kind == 5) tilek<14, H, H / 256, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
     else tilek<4, H, H / 256, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
 #elif defined(K4)
+#ifdef NEXT
+    if (a.kind == 4) tileq<1, H, H / 256, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
+    else if (a.kind == 5) tileq<0, H, H / 256, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
+    else
+#endif
     if (a.kind & 1) tilek<5, H, H / 256, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
     else tilek<4, H, H / 256, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
 #else
@@ -1472,6 +1643,11 @@ KERNEL WG(GH) void d_ffn1_both(FfnBothArgs a) {
     else if (a.kind == 5) tilek<14, H, H / 256, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
     else tilek<4, H, H / 256, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
 #elif defined(K4)
+#ifdef NEXT
+    if (a.kind == 4) tileq<1, H, H / 256, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
+    else if (a.kind == 5) tileq<0, H, H / 256, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
+    else
+#endif
     if (a.kind & 1) tilek<5, H, H / 256, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
     else tilek<4, H, H / 256, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out);
 #else
@@ -1532,7 +1708,8 @@ template <int T, class Args> DEV void ffn2(const Args& a) {
 #elif defined(K4)
     WEIGHTS(p, );
 #ifdef NEXT
-    if (a.kind & 2) tilek<8, XM, XM / 128, X2>(p, a.ey + e * XM, q * 64, out, p + Q8_MORE);
+    if (a.kind & 4) tilek<44, XM, XM / 128, X2>(p, a.ey + e * XM, q * 64, out);
+    else if (a.kind & 2) tilek<8, XM, XM / 128, X2>(p, a.ey + e * XM, q * 64, out, p + Q8_MORE);
     else tilek<51, XM, XM / 128, X2>(p, a.ey + e * XM, q * 64, out);
     return;
 #endif
@@ -1748,6 +1925,11 @@ KERNEL WG(256) void p_expert1(ExpertArgs a) {
     else if (a.kind == 5) gemm<I4T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
     else gemm<K4T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
 #elif defined(K4)
+#ifdef NEXT
+    if (a.kind == 4) gemm<IQ4T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
+    else if (a.kind == 5) gemm<IQ8T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
+    else
+#endif
     if (a.kind & 1) gemm<K5T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
     else gemm<K4T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
 #else
@@ -1794,7 +1976,8 @@ KERNEL WG(256) void p_expert2(ExpertArgs a) {
     gemm<K4T, 2, 4, 4, 4, 64>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
 #elif defined(K4)
 #ifdef NEXT
-    if (a.kind & 2) gemm<K8T, 2, 4, 4, 4, 64>(m, g.expert, g.expert + Q8_MORE, XM, r0, H, g.cnt, x, c);
+    if (a.kind & 4) gemm<K44T, 2, 4, 4, 4, 64>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
+    else if (a.kind & 2) gemm<K8T, 2, 4, 4, 4, 64>(m, g.expert, g.expert + Q8_MORE, XM, r0, H, g.cnt, x, c);
     else gemm<K51T, 2, 4, 4, 4, 64>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
 #else
     if (a.kind & 2) gemm<K6T, 2, 4, 4, 4, 64>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
@@ -4292,3 +4475,21 @@ KERNEL WG(PLE_W / 4) void d_ple_rows_bf16(PleRowArgs a) { ple_row_bf16<f32>(a); 
 KERNEL WG(PLE_W / 4) void p_ple_rows_bf16(PleRowArgs a) { ple_row_bf16<f16>(a); }
 KERNEL WG(PLE_W / 4) void d_ple_here_bf16(PleRowArgs a) { ple_row_bf16<f32, true>(a); }
 KERNEL WG(PLE_W / 4) void p_ple_here_bf16(PleRowArgs a) { ple_row_bf16<f16, true>(a); }
+// Q5_1: 24 bytes per 32 values, an f16 to scale them, an f16 to add, the fifth bits, then byte j with values j and j + 16.
+template <class F, bool HERE = false> DEV void ple_row_q51(const PleRowArgs& a) {
+    const int lane = tid(), i0 = (lane & 7) * 4;
+    const u8* blk = a.table + (ple_which<HERE>(a) * (PLE_W / 32) + (lane >> 3)) * 24;
+    const f32 sc = (f32)((const f16*)blk)[0], low = (f32)((const f16*)blk)[1];
+    const u32 high = ((const u32*)blk)[1] >> i0, four = *(const u32*)(blk + 8 + (i0 & 15)) >> (i0 >> 4) * 4;
+    F* y = (F*)a.y + (i64)gidy() * H + gid() * PLE_W + lane * 4;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) y[i] = (F)__builtin_fmaf(sc, (f32)((four >> i * 8 & 15) | (high >> i & 1) << 4), low);
+}
+KERNEL WG(PLE_W / 4) void d_ple_rows_q51(PleRowArgs a) { ple_row_q51<f32>(a); }
+KERNEL WG(PLE_W / 4) void p_ple_rows_q51(PleRowArgs a) { ple_row_q51<f16>(a); }
+KERNEL WG(PLE_W / 4) void d_ple_here_q51(PleRowArgs a) { ple_row_q51<f32, true>(a); }
+KERNEL WG(PLE_W / 4) void p_ple_here_q51(PleRowArgs a) { ple_row_q51<f16, true>(a); }
+
+#ifdef NEXT
+#include "sketch.h"
+#endif

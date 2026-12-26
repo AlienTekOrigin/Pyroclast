@@ -23,6 +23,12 @@ enum {
 #define W_SCL (4096u * 768u / 32u)
 #define SLOT_BYTES (2u * (W_NIB + W_SCL))
 
+// Two-rank expert parallel: the table entry of an expert the other rank owns. No table value, slot or RAM place
+// comes near it: -1 is none, -2 - place is a RAM place, slots count up from 0.
+#define NOT_OWNED (-16777216)
+// Which rank owns a block-local expert id: the 512 experts of a layer split into `n` consecutive ranges.
+DEV bool ep_owned(u32 id, u32 rank, u32 n) { return n <= 1u || (id / (512u / n)) % n == rank; }
+
 #include "gemv.h"
 #include "gemm.h"
 #include "sample.h"
@@ -50,6 +56,49 @@ struct GemvArgs { const u8* w; const u8* s; const f32* x; f32* y; i32 rows; };  
     GEMV(d_gemv_6144, T, 32, 4, 6, false)                                                                        \
     GEMV(d_gemv_12288, T, 32, 4, 12, false)
 PER_T(GEMVS)
+
+// Dense TP with VRAM inboxes: the partial sum goes to this rank's own copy and, over PCIe, to the peer's inbox.
+struct DenseSend { GemvArgs proj; f32* peer; };
+#define DENSE_SEND(T) KERNEL WG(192) void d_dense_send_t##T(DenseSend a) {                                   \
+        gemvt<Q8, T, 32, 4, 6, false>(a.proj.w, a.proj.s, a.proj.x, gid(), a.proj.rows, [&](int t, int r, f32 v) { \
+            const i64 at = (i64)t * a.proj.rows + r; a.proj.y[at] = v; a.peer[at] = v; });                    \
+    }
+PER_T(DENSE_SEND)
+
+// One copy group per 32 projection groups. Publish the corresponding
+// contiguous 128 rows of the preceding tile while computing this tile.
+struct HeadTile { GemvArgs proj; const u32x4* prev; u32x4* mail; };
+template<int T> DEV void head_tile(HeadTile a) {
+    const int block = gid() / 33, within = gid() % 33;
+    const auto& p = a.proj;
+    if (within == 0) {
+        for (int i = tid(); i < T * 32; i += 96) {
+            const int at = (i / 32) * (p.rows / 4) + block * 32 + (i % 32);
+            a.mail[at] = a.prev[at];
+        }
+        return;
+    }
+    gemvt<Q8, T, 32, 4, 3, false>(p.w, p.s, p.x, block * 32 + within - 1, p.rows,
+        [&](int t, int r, f32 v) { p.y[t * p.rows + r] = v; });
+}
+#define HEAD_TILE(T) KERNEL WG(96) void d_head_tile_t##T(HeadTile a) { head_tile<T>(a); }
+PER_T(HEAD_TILE)
+
+// Both samplers consume the same full FP32 logits in vocabulary order.
+// Local rows stay in VRAM. Read the other half only after its publication.
+struct GatherHead { const u32x4* local; const u32x4* peer; const volatile u32* flag;
+    u32x4* dst; u32 seq, rank, vectors, tokens; };
+KERNEL WG(256) void d_gather_head(GatherHead a) {
+    if (!tid()) while ((i32)(host_load(a.flag) - a.seq) < 0) __builtin_amdgcn_s_sleep(1);
+    barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, ""); // every wave: gfx11 keeps lines of a reused inbox in its first-level caches
+    const u32 i = gid() * 256 + tid();
+    const u32 tile = a.vectors / 4;
+    const u32 t = (i / tile) % a.tokens;
+    const u32 at = t * 2 * a.vectors + (i / tile / a.tokens) * tile + i % tile;
+    a.dst[at + a.rank * a.vectors] = a.local[i];
+    a.dst[at + (1 - a.rank) * a.vectors] = a.peer[i];
+}
 
 // ================================================================ wide residual
 // Optionally adds an update to the three streams, then produces one or two normalized reads of them.
@@ -195,8 +244,9 @@ struct Mail { volatile u32 seq; u32 n_cold; u32 batch; u32 ids[KX]; f32 wts[KX];
 struct Route { u32 n_cold; u32 ids[KX]; f32 wts[KX]; i32 slots[KX]; };
 
 // Picks the experts, looks each one up in the on-GPU residency table, and mails the CPU its share.
-// One group per token; the mails of one layer lie 4096 bytes apart.
-struct RouteArgs { const f32* logits; const f32* bias; const f32* lat; const i32* table; Route* route; u8* mail; u32 seq, batch; };
+// One group per token; the mails of one layer lie 4096 bytes apart. In the two-rank layout `rank`/`np` mark the
+// experts of the other rank NOT_OWNED: no slot, no mail, no CPU work — the peer computes them.
+struct RouteArgs { const f32* logits; const f32* bias; const f32* lat; const i32* table; Route* route; u8* mail; u32 seq, batch; u32 rank, np; };
 KERNEL WG(32) void d_route(RouteArgs a) {
     const int lane = tid(), t = gid();
     const f32* lat = a.lat + t * L;
@@ -207,7 +257,7 @@ KERNEL WG(32) void d_route(RouteArgs a) {
     u32 cold = 0;
     i32 slots[KX];
 #pragma unroll
-    for (int k = 0; k < KX; ++k) { slots[k] = a.table[ids[k]]; cold += slots[k] < 0; }
+    for (int k = 0; k < KX; ++k) { slots[k] = ep_owned(ids[k], a.rank, a.np) ? a.table[ids[k]] : NOT_OWNED; cold += slots[k] < 0 && slots[k] != NOT_OWNED; }
     if (cold) {
         f32 v[L / 32];
 #pragma unroll
@@ -375,6 +425,65 @@ KERNEL WG(256) void d_merge(MergeArgs a) {
     for (int i = 0; i < 3; ++i) a.out[t * L + l + i * 256] = v[i] * s * nm[i];
 }
 
+// ================================================================ Two-rank expert parallel, decode
+// The routed sum split over two ranks. d_ep_sum writes this rank's weighted partial — the CPU's row for the cold experts
+// plus the owned hot ones — into coherent host memory; d_flag then publishes it; d_ep_fin waits for the peer's partial
+// and does the norm d_merge would have. `mine` and `peer` already point at this visit's slot; the seqs count MoE block
+// visits, one per block on every rank in the same order. The two slots alternate, and an overwrite of a slot always
+// trails the peer's read of it: this rank's sum(v+2) follows its fin(v+1), which followed the peer's flag(v+1), set
+// after the peer's sum(v+1), which follows the peer's fin(v) in the peer's stream.
+struct EpArgs {
+    const Route* route; const f32* part;              // this rank's expert outputs (device memory)
+    const volatile u32* flag; u32 seq;                // the CPU's reply: wait here when an expert was cold
+    const f32* cpu;                                   // the CPU's row for them (coherent host memory)
+    f32* mine; f32* peer;                             // the two partial sums (coherent host memory)
+    const volatile u32* xflag; u32 xseq;              // the peer's exchange flag
+    const f32* norm; f32* out; f32 eps;
+};
+KERNEL WG(256) void d_ep_sum(EpArgs a) {
+    const int l = tid(), t = gid();
+    const Route* route = a.route + t;
+    const f32* part = a.part + t * KX * L;
+    const bool cold = route->n_cold != 0 && a.flag;
+    if (cold) {
+        if (l == 0) while ((i32)(host_load(a.flag) - a.seq) < 0) __builtin_amdgcn_s_sleep(1);
+        barrier();
+    }
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        const int r = l + i * 256;
+        f32 x = cold ? a.cpu[t * L + r] : 0.0f;
+#pragma unroll
+        for (int k = 0; k < KX; ++k) if (route->slots[k] >= 0) x += route->wts[k] * part[k * L + r]; // NOT_OWNED is negative: left out
+        a.mine[t * L + r] = x;
+        if (a.peer) a.peer[t * L + r] = x;
+    }
+}
+KERNEL WG(256) void d_ep_fin(EpArgs a) {
+    LDS f32 sums[8];
+    const int l = tid(), wave = l >> 5, t = gid();
+    if (l == 0) while ((i32)(host_load(a.xflag) - a.xseq) < 0) __builtin_amdgcn_s_sleep(1);
+    barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, ""); // every wave: gfx11 keeps lines of a reused inbox in its first-level caches
+    f32 v[3], s = 0;
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        const int r = l + i * 256;
+        f32 x = a.mine[t * L + r] + a.peer[t * L + r];
+        v[i] = x;
+        s += x * x;
+    }
+    s = lane_sum<32>(s);
+    if ((l & 31) == 0) sums[wave] = s;
+    barrier();
+    s = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) s += sums[i];
+    s = rsqrt(s / L + a.eps);
+#pragma unroll
+    for (int i = 0; i < 3; ++i) a.out[t * L + l + i * 256] = v[i] * s * a.norm[l + i * 256];
+}
+
 // ================================================================ GDP (gated delta product), decode
 // One workgroup per head does the whole block: conv + SiLU, three Householder-style delta updates of the 64 x 128
 // state, the read-out and the gated norm. T tokens run one after another with the state in registers. The state after
@@ -407,6 +516,28 @@ DEV void gdp_chats(const GdpArgs& g, const Chats& c) {
     gdp_of(a, c, who);
 }
 KERNEL WG(256) void c_gdp(GdpChatsArgs a) { gdp_chats(a.g, a.c); }
+// Two ranks: one rank's half of the heads. Outputs also go into the peer's inbox; the pass's last head to finish publishes them.
+struct GdpSend { f32* peer; u64* count; volatile u32* flag; u32 seq, rank; };
+#define GDP_NAME gdp_half(const GdpArgs& a, int head, const GdpSend* to)
+#define GDP_HEAD head
+#define GDP_FROM a.st[a.ring]
+#define GDP_TO(t) a.st[(a.ring + 1 + t) % RING]
+#define GDP_SEND
+#include "gdp.h"
+struct GdpHalfArgs { GdpArgs g; GdpSend to; };
+KERNEL WG(256) void d_gdp_half(GdpHalfArgs a) { gdp_half(a.g, gid() + a.to.rank * (HEADS / 2), &a.to); }
+// The peer's heads, from this card's inbox: one group per token.
+struct GdpTake { const f32* inbox; f32* out; const volatile u32* flag; u32 seq, rank; };
+KERNEL WG(256) void d_gdp_take(GdpTake a) {
+    if (!tid()) while ((i32)(host_load(a.flag) - a.seq) < 0) __builtin_amdgcn_s_sleep(1);
+    barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, ""); // every wave: gfx11 keeps lines of a reused inbox in its first-level caches
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const i64 i = (i64)gid() * HEADS * DV + (1 - a.rank) * (HEADS / 2 * DV) + j * 256 + tid();
+        a.out[i] = a.inbox[i];
+    }
+}
 
 // 128 tokens x 128 rows per group; shape picked by measurement
 #ifdef ANY
@@ -416,6 +547,113 @@ KERNEL WG(128) void p_gemm_act(GemmArgs a) { dense_any<true, 2, 2, 4, 4, 32>(a);
 KERNEL WG(128) void p_gemm(GemmArgs a) { dense_gemm<Q8, false, 2, 2, 4, 4, 32>(a); }
 KERNEL WG(128) void p_gemm_act(GemmArgs a) { dense_gemm<Q8, true, 2, 2, 4, 4, 32>(a); }
 #endif
+
+// Transform the decode layout into 128-row by 32-column Q8T tiles.
+// Each entry copies one original Q8 block and its f16 scale without conversion.
+struct GdpPack { const u32x4* w; const u16* s; u32x4* out; u16* scales; };
+KERNEL WG(256) void p_gdp_pack(GdpPack a) {
+    const u32 block = gid() * 256 + tid();
+    const u32 row = block / (H / 32);
+    if (row >= GDIM) return;
+    const u32 dst = (row / 128) * (128 * (H / 32)) + (block % (H / 32)) * 128 + row % 128;
+    a.out[2 * dst] = a.w[2 * block];
+    a.out[2 * dst + 1] = a.w[2 * block + 1];
+    a.scales[dst] = a.s[block];
+}
+KERNEL WG(128) void p_gdp_tiled(GemmArgs a) { dense_gemm<Q8T, false, 2, 2, 4, 4, 32>(a); }
+
+// Each of Q,K0,K1,K2 spans 3072 channels; V0,V1,V2 and gate span
+// 1536 each. Keep the original strides and replicate the 96 scalar rows.
+DEV int gdp_channel(int local, int rank) {
+    if (local < 6144) return local + (local / 1536 + rank) * 1536;
+    return 12288 + local - 6144 + ((local - 6144) / 768 + rank) * 768;
+}
+// Decode: the same rows with the arithmetic of d_gemv_3072, four per group.
+struct GdpProjHalf { GemvArgs p; int rank; };
+#define GDP_PROJ_HALF(T) KERNEL WG(96) void d_gdp_proj_half_t##T(GdpProjHalf a) {                                     \
+        const int i = gid() * 4, r0 = i >= 9216 ? GALPHA + i - 9216 : gdp_channel(i, a.rank);                          \
+        gemvt<Q8, T, 32, 4, 3, false>(a.p.w, a.p.s, a.p.x, r0 / 4, GDIM, [&](int t, int r, f32 v) { a.p.y[(i64)t * GDIM + r] = v; }); \
+    }
+PER_T(GDP_PROJ_HALF)
+struct GdpShard { GemmArgs proj; int rank; };
+template<int F> DEV void gdp_shard(GdpShard a) {
+    const auto& p = a.proj;
+    const int i = (p.rows ? gid() : gidy()) * 128;
+    const int r0 = i == 9216 ? GALPHA : gdp_channel(i, a.rank);
+    const int t0 = (p.rows ? gidy() : gid()) * 128;
+    LDS Tile<128,128,32> tile;
+    Acc<4,4> acc;
+    gemm<F,2,2,4,4,32>(tile, p.w, p.s, H, r0, GDIM, p.T - t0,
+        [&](int t) { return p.x + (i64)(t0 + t) * H; }, acc);
+    gemm_out<2,4,4>(acc, [&](int t, int r, f32 v) {
+        if (t0 + t < p.T && r0 + r < GDIM) p.y[(i64)(t0 + t)*GDIM + r0 + r] = (f16)v;
+    });
+}
+KERNEL WG(128) void p_gdp_half(GdpShard a) { gdp_shard<Q8>(a); }
+KERNEL WG(128) void p_gdp_half_tiled(GdpShard a) { gdp_shard<Q8T>(a); }
+
+// In 16-byte vectors: 96 per token, then (on the final pass) half
+// the convolution history and the 12 contiguous recurrent head states.
+struct GdpMail {
+    u32x4 *o, *conv, *ssm, *mail;
+    const volatile u32* flag;
+    u32 seq, rank, outputs, count;
+};
+template<bool READ> DEV void gdp_mail(GdpMail a) {
+    if constexpr (READ) {
+        if (!tid()) while ((i32)(host_load(a.flag) - a.seq) < 0) __builtin_amdgcn_s_sleep(1);
+        barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+    }
+    const u32 i = gid() * 256 + tid();
+    if (i >= a.count) return;
+    const u32 j = i - a.outputs, history = GCONV / 2 * 3 / 4;
+    u32x4* p;
+    if (i < a.outputs) p = a.o + i + (i / 96 + a.rank) * 96;
+    else if (j < history) p = a.conv + gdp_channel(j / 3 * 4, a.rank) / 4 * 3 + j % 3;
+    else p = a.ssm + a.rank * (12 * DK * DV / 4) + (j - history);
+    if constexpr (READ) *p = a.mail[i];
+    else a.mail[i] = *p;
+}
+KERNEL WG(256) void p_gdp_send(GdpMail a) { gdp_mail<false>(a); }
+KERNEL WG(256) void p_gdp_recv(GdpMail a) { gdp_mail<true>(a); }
+
+struct SharedWait { const volatile u32* flag; u32 seq; };
+KERNEL WG(1) void p_shared_wait(SharedWait a) {
+    while ((i32)(host_load(a.flag) - a.seq) < 0) __builtin_amdgcn_s_sleep(1);
+}
+
+// Dense TP: keep the down projection in FP32 until both halves have been
+// summed. The residual path expects half for prompts and float for decode.
+struct DensePartial { GemmArgs proj; f32* local; };
+KERNEL WG(128) void p_dense_partial(DensePartial args) {
+    const auto& a = args.proj;
+    LDS Tile<128, 128, 32> tile;
+    const int t0 = (a.rows ? gidy() : gid()) * 128, r0 = (a.rows ? gid() : gidy()) * 128;
+    Acc<4, 4> acc;
+    gemm<Q8, 2, 2, 4, 4, 32>(tile, a.w, a.s, a.K, r0, a.N, a.T - t0,
+        [&](int t) { return a.x + (i64)(t0 + t) * a.K; }, acc);
+    gemm_out<2, 4, 4>(acc, [&](int t, int r, f32 v) {
+        if (t0 + t < a.T && r0 + r < a.N) {
+            const i64 i = (i64)(t0 + t) * a.N + r0 + r;
+            ((f32*)a.y)[i] = v;
+            args.local[i] = v;
+        }
+    });
+}
+struct DenseSumArgs {
+    const f32* local; const f32* peer; const volatile u32* flag; void* out;
+    u32 seq, prompt;
+};
+KERNEL WG(256) void d_dense_sum(DenseSumArgs a) {
+    if (!tid()) while ((i32)(host_load(a.flag) - a.seq) < 0) __builtin_amdgcn_s_sleep(1);
+    barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, ""); // every wave: gfx11 keeps lines of a reused inbox in its first-level caches
+    const u32 i = gid() * 256 + tid();
+    const f32 sum = a.local[i] + a.peer[i];
+    if (a.prompt) ((f16*)a.out)[i] = (f16)sum;
+    else ((f32*)a.out)[i] = sum;
+}
 
 struct GateArgs { const f16* gate; const f16* x; f32* y; i32 T; };
 // Eight waves with 4 x 2 blocks each: two sums of 4 x 4 would not fit into a wave's registers, and what the compiler then keeps in memory
@@ -491,6 +729,18 @@ KERNEL WG(256) void p_expert1_wide(ExpertArgs a) {
 #endif
     gemm_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * I + r0 + r] = (f16)act(v); });
 }
+// gfx1100: retain 128 tokens and eight waves, halve the output rows
+// per wave to reduce accumulator pressure without changing the K loop.
+template<bool SWIZZLE> DEV void expert_up256(ExpertArgs a) {
+    LDS Tile<128, 128, 32> m;
+    const Group g = a.groups[gidy()];
+    const int r0 = gid() * 128;
+    Acc<4, 2> c;
+    gemm<MX4, 2, 4, 4, 2, 32, SWIZZLE>(m, g.expert, g.expert + W_NIB, L, r0, I, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
+    gemm_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * I + r0 + r] = (f16)act(v); });
+}
+KERNEL WG(256) void p_up256(ExpertArgs a) { expert_up256<false>(a); }
+KERNEL WG(256) void p_up256_lds(ExpertArgs a) { expert_up256<true>(a); }
 KERNEL WG(256) void p_expert2_wide(ExpertArgs a) {
     LDS Tile<128, 256, 64> m;
     const Group g = a.groups[gidy()];
@@ -504,6 +754,7 @@ KERNEL WG(256) void p_expert2_wide(ExpertArgs a) {
 #endif
     gemm_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * L + r0 + r] = v; });
 }
+
 
 // on_gpu[task] = 1 where `part` holds a GPU result; the CPU's experts are already summed per token in `cpu`.
 struct PMergeArgs { const f32* wts; const u8* on_gpu; const f32* part; const f32* cpu; const f32* norm; f16* out; f32 eps; };
@@ -540,16 +791,77 @@ KERNEL WG(256) void p_merge(PMergeArgs a) {
     for (int i = 0; i < 3; ++i) a.out[t * L + l + i * 256] = (f16)(v[i] * s * a.norm[l + i * 256]);
 }
 
+// The same split for a chunk of the prompt. `on_gpu` marks each pair: 1 an owned expert the GPU computed, 0 one the
+// CPU took (its row is in `cpu`), 2 one the other rank owns — that pair's `part` row is stale and its weight is in
+// the peer's partial, so only `== 1` pairs are summed here. As in decode: no GPU-side wait for the CPU, the host's
+// `experts` has the rows ready before these launch.
+struct PEpArgs {
+    const f32* wts; const u8* on_gpu; const f32* part; const f32* cpu;
+    f32* mine; f32* peer; // sum: publish and local copy; fin: local and peer
+    const volatile u32* xflag; u32 xseq;              // the peer's exchange flag
+    const f32* norm; f16* out; f32 eps;
+};
+KERNEL WG(256) void p_ep_sum(PEpArgs a) {
+    const int l = tid();
+    const i64 t = gid();
+    f32 v[3] = {0, 0, 0};
+    // Only a token that the CPU did something for has a row to fetch over PCIe; a 2 (the peer's) is not one.
+    bool all = true;
+#pragma unroll
+    for (int k = 0; k < KX; ++k) all &= a.on_gpu[t * KX + k] != 0;
+    if (a.cpu && !all) {
+#pragma unroll
+        for (int i = 0; i < 3; ++i) v[i] = a.cpu[t * L + l + i * 256];
+    }
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        const int r = l + i * 256;
+        f32 x = v[i];
+#pragma unroll
+        for (int k = 0; k < KX; ++k) if (a.on_gpu[t * KX + k] == 1) x += a.wts[t * KX + k] * a.part[(t * KX + k) * L + r];
+        a.mine[t * L + r] = x;
+        // The mixer has consumed xa; reuse it for our local FP32 partial.
+        // Only the peer needs to read across PCIe.
+        a.peer[t * L + r] = x;
+    }
+}
+KERNEL WG(256) void p_ep_fin(PEpArgs a) {
+    LDS f32 sums[8];
+    const int l = tid(), wave = l >> 5;
+    const i64 t = gid();
+    if (l == 0) while ((i32)(host_load(a.xflag) - a.xseq) < 0) __builtin_amdgcn_s_sleep(1);
+    barrier();
+    f32 v[3], s = 0;
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        const int r = l + i * 256;
+        f32 x = a.mine[t * L + r] + a.peer[t * L + r];
+        v[i] = x;
+        s += x * x;
+    }
+    s = lane_sum<32>(s);
+    if ((l & 31) == 0) sums[wave] = s;
+    barrier();
+    s = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) s += sums[i];
+    s = rsqrt(s / L + a.eps);
+#pragma unroll
+    for (int i = 0; i < 3; ++i) a.out[t * L + l + i * 256] = (f16)(v[i] * s * a.norm[l + i * 256]);
+}
+
 // ================================================================ GDP, prefill
 struct PGdpArgs {
     const f16* x; f16* c; const f32* conv; const f32* a_neg; const f32* dt_bias; const f32* norm;
     const f32* conv_in; f32* conv_out; const f32* ssm_in; f32* ssm_out; f16* o; i32 T; f32 eps; f16* prep;
+    i32 shard; // 0: full; 1,2: first/second half
 };
 // Causal 4-tap convolution + SiLU, all tokens in parallel, CONV_T in a group: a token needs the three before it, which are then
 // fetched once and not four times. The last token's group writes the new conv state.
 #define CONV_T 8
 KERNEL WG(256) void p_conv(PGdpArgs a) {
-    const int ch = gid() * 256 + tid(), t0 = gidy() * CONV_T;
+    const int local = gid() * 256 + tid(), t0 = gidy() * CONV_T;
+    const int ch = a.shard ? gdp_channel(local, a.shard - 1) : local;
     f32 w[4], x[CONV_T + 3];                               // x[i]: token t0 - 3 + i
 #pragma unroll
     for (int i = 0; i < 4; ++i) w[i] = a.conv[ch * 4 + i];
@@ -620,7 +932,7 @@ KERNEL WG(32) void p_gdp(PGdpArgs a) {
 #define GB_S 4608
 KERNEL WG(64) void p_gdp_blocks(PGdpArgs a) {
     LDS f32 A[48][48], P[16][48], nks[48], nqs[16], ga[16], be[48], g[16];
-    const int h = gid(), ch = gidy(), l = tid(), n = l & 31, w = l >> 5, r = n & 15, t0 = ch * 16;
+    const int h = gid() + (a.shard == 2 ? 12 : 0), ch = gidy(), l = tid(), n = l & 31, w = l >> 5, r = n & 15, t0 = ch * 16;
     auto token = [&](int t) { return t < a.T ? t : a.T - 1; };         // past the end: beta = 0, decay 1, any finite numbers
     f16* out = (f16*)a.prep + (i64)ch * GB + h * GB_HEAD;
     const f16* kr[3];
@@ -736,7 +1048,7 @@ KERNEL WG(128) void p_gdp_scan(PGdpArgs a) {
     LDS f16 kt[4][2][3][256];                              // [wave][16 of its columns][16 updates][key column][update]
     LDS f16 vs[3][256];                                    // [16 updates][update][row]
     LDS f16 ds[3][2][256];                                 // [16 updates][hi, lo][row][update]
-    const int h = gid(), l = tid(), w = l >> 5, n = l & 31, r = n & 15, row = gidy() * 16 + r, blocks = (a.T + 15) / 16;
+    const int h = gid() + (a.shard == 2 ? 12 : 0), l = tid(), w = l >> 5, n = l & 31, r = n & 15, row = gidy() * 16 + r, blocks = (a.T + 15) / 16;
     const bool first = RDNA4 || n < 16;                    // RDNA 3: both halves of a wave hold the same operands, the first one writes
     const i64 base = ((i64)h * DV + row) * DK + w * 32;
     const f32x8 zero = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -885,7 +1197,7 @@ KERNEL WG(32) void p_gdp_exact(PGdpArgs a) {
 }
 // Gated per-head norm, in place on o.
 KERNEL WG(32) void p_gdp_norm(PGdpArgs a) {
-    const int h = gid(), t = gidy(), lane = tid(), d0 = h * DV + lane * 2;
+    const int h = gid() + (a.shard == 2 ? 12 : 0), t = gidy(), lane = tid(), d0 = h * DV + lane * 2;
     const f16* x = a.x + (i64)t * GDIM + GGATE + d0;
     f16* o = a.o + (i64)t * HEADS * DV + d0;
     const f32 g0 = (f32)o[0] * silu((f32)x[0]), g1 = (f32)o[1] * silu((f32)x[1]);
@@ -960,11 +1272,14 @@ template <int T> DEV void beside(const FfnArgs& a, int first) {
 #endif
 }
 struct GdpBesideArgs { GdpArgs g; FfnArgs f; };
+struct GdpHalfBeside { GdpArgs g; GdpSend to; FfnArgs f; };
 struct PrepBesideArgs { AttnArgs a; FfnArgs f; };
 struct GdpBesideChatsArgs { GdpArgs g; FfnArgs f; Chats c; };
 struct PrepBesideChatsArgs { AttnChatsArgs a; FfnArgs f; };
 #define BESIDE(T)                                                                                                       \
     KERNEL WG(256) void d_gdp_beside_t##T(GdpBesideArgs a) { if (gid() < HEADS) gdp(a.g); else beside<T>(a.f, HEADS); }  \
+    KERNEL WG(256) void d_gdp_half_beside_t##T(GdpHalfBeside a) {                                                       \
+        if (gid() < HEADS / 2) gdp_half(a.g, gid() + a.to.rank * (HEADS / 2), &a.to); else beside<T>(a.f, HEADS / 2); } \
     KERNEL WG(256) void d_prep_beside_t##T(PrepBesideArgs a) { if (gid() < T) attn_prep<f32>(a.a); else beside<T>(a.f, T); }
 PER_T(BESIDE)
 #define BESIDE_CHATS(T)                                                                                                 \

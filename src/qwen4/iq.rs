@@ -214,9 +214,9 @@ pub fn round(w: &[f32]) -> Block {
 
 // ---------------------------------------------------------------- experts that are not in VRAM, FP32 sums
 /// 32 rows from row `q` on, times x.
-unsafe fn rows32<const KB: usize>(m: Matrix, q: usize, x: *const f32, out: &mut [f32; 32]) { if wide() { avx512::i_rows32::<KB>(m, q, x, out) } else { avx2::i_rows32::<KB>(m, q, x, out) } }
+pub unsafe fn rows32<const KB: usize>(m: Matrix, q: usize, x: *const f32, out: &mut [f32; 32]) { if wide() { avx512::i_rows32::<KB>(m, q, x, out) } else { avx2::i_rows32::<KB>(m, q, x, out) } }
 /// Y[t][r] = W[r] . X[t] for up to 32 tokens.
-unsafe fn gemm<const KB: usize>(m: Matrix, x: &[*const f32], rows: usize, y: &[*mut f32]) { if wide() { avx512::i_gemm::<KB>(m, x, rows, y) } else { avx2::i_gemm::<KB>(m, x, rows, y) } }
+pub unsafe fn gemm<const KB: usize>(m: Matrix, x: &[*const f32], rows: usize, y: &[*mut f32]) { if wide() { avx512::i_gemm::<KB>(m, x, rows, y) } else { avx2::i_gemm::<KB>(m, x, rows, y) } }
 pub fn up(e: *const u8, kind: usize) -> Matrix { Matrix { m: e, n: N1, form: kind % 3 } }
 pub fn down(e: *const u8, kind: usize) -> Matrix { Matrix { m: unsafe { e.add(DOWN_AT) }, n: N2, form: kind / 3 } }
 
@@ -224,26 +224,26 @@ pub fn down(e: *const u8, kind: usize) -> Matrix { Matrix { m: unsafe { e.add(DO
 pub unsafe fn layer1(e: *const u8, kind: usize, x: *const f32, r0: usize, r1: usize, mid: *mut f32) {
     let (mut g, mut u) = ([0f32; 32], [0f32; 32]);
     for b in (r0..r1).step_by(32) {
-        rows32::<64>(up(e, kind), pair_row(0, b), x, &mut g);
-        rows32::<64>(up(e, kind), pair_row(1, b), x, &mut u);
+        rows32::<{ H / 32 }>(up(e, kind), pair_row(0, b), x, &mut g);
+        rows32::<{ H / 32 }>(up(e, kind), pair_row(1, b), x, &mut u);
         glu(g.as_ptr(), u.as_ptr(), mid.add(b), 32);
     }
 }
 /// Piece `q` of the second layer.
 pub unsafe fn layer2(e: *const u8, kind: usize, mid: *const f32, q: usize, out: *mut f32) {
-    for b in (q * H / PIECES..(q + 1) * H / PIECES).step_by(32) { rows32::<16>(down(e, kind), b, mid, &mut *(out.add(b) as *mut [f32; 32])); }
+    for b in (q * H / PIECES..(q + 1) * H / PIECES).step_by(32) { rows32::<{ M / 32 }>(down(e, kind), b, mid, &mut *(out.add(b) as *mut [f32; 32])); }
 }
 /// One whole expert for up to 32 tokens. `x[t]` and `out[t]` are 2048 floats each.
 pub unsafe fn expert(e: *const u8, kind: usize, x: &[*const f32], out: &[*mut f32], tmp: &mut Vec<f32>) {
     tmp.resize(x.len() * 3 * M, 0.0);
     let base = tmp.as_mut_ptr();
     let both: Vec<*mut f32> = (0..x.len()).map(|t| base.add(t * 3 * M)).collect(); // gate and up as they lie, then the product
-    gemm::<64>(up(e, kind), x, 2 * M, &both);
+    gemm::<{ H / 32 }>(up(e, kind), x, 2 * M, &both);
     let mid: Vec<*const f32> = both.iter().map(|&b| {
         for r in (0..M).step_by(32) { glu(b.add(pair_row(0, r)), b.add(pair_row(1, r)), b.add(2 * M + r), 32); }
         b.add(2 * M) as *const f32
     }).collect();
-    gemm::<16>(down(e, kind), &mid, H, out);
+    gemm::<{ M / 32 }>(down(e, kind), &mid, H, out);
 }
 
 #[cfg(test)]
@@ -384,6 +384,7 @@ pub mod tests {
         assert!(all < 0.12, "{all}");
     }
     #[test] fn one_token_or_many() {
+        if M % 256 != 0 { return; } // Flash-Next has only gate and up like this, see kq.rs
         let mut seed = 1u32;
         let mut next = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed >> 8 };
         for (a, d) in [(IQ1_M, IQ2_XXS), (IQ2_XXS, IQ3_S), (IQ2_XS, IQ2_S), (IQ2_S, IQ3_XXS), (IQ3_XXS, IQ2_XS), (IQ3_S, IQ3_S)] {
@@ -405,6 +406,7 @@ pub mod tests {
         }
     }
     #[test] fn both_kinds_of_kernels_agree() {
+        if M % 256 != 0 { return; }
         use crate::cpu::tests::same;
         if !is_x86_feature_detected!("avx512bw") || !is_x86_feature_detected!("avx512dq") || !is_x86_feature_detected!("avx512vl") { return; }
         let mut seed = 5u32;
@@ -421,13 +423,13 @@ pub mod tests {
                 let mut low = vec![[0f32; 32]; H / 32];
                 let (u, w) = (up(e.as_ptr(), kind), down(e.as_ptr(), kind));
                 if wide {
-                    for (i, o) in one.iter_mut().enumerate() { avx512::i_rows32::<64>(u, i * 32, xp[0], o); }
-                    avx512::i_gemm::<64>(u, &xp, 2 * M, &to);
-                    for (i, o) in low.iter_mut().enumerate() { avx512::i_rows32::<16>(w, i * 32, xp[1], o); }
+                    for (i, o) in one.iter_mut().enumerate() { avx512::i_rows32::<{ H / 32 }>(u, i * 32, xp[0], o); }
+                    avx512::i_gemm::<{ H / 32 }>(u, &xp, 2 * M, &to);
+                    for (i, o) in low.iter_mut().enumerate() { avx512::i_rows32::<{ M / 32 }>(w, i * 32, xp[1], o); }
                 } else {
-                    for (i, o) in one.iter_mut().enumerate() { avx2::i_rows32::<64>(u, i * 32, xp[0], o); }
-                    avx2::i_gemm::<64>(u, &xp, 2 * M, &to);
-                    for (i, o) in low.iter_mut().enumerate() { avx2::i_rows32::<16>(w, i * 32, xp[1], o); }
+                    for (i, o) in one.iter_mut().enumerate() { avx2::i_rows32::<{ H / 32 }>(u, i * 32, xp[0], o); }
+                    avx2::i_gemm::<{ H / 32 }>(u, &xp, 2 * M, &to);
+                    for (i, o) in low.iter_mut().enumerate() { avx2::i_rows32::<{ M / 32 }>(w, i * 32, xp[1], o); }
                 }
                 (one.concat(), many.concat(), low.concat())
             };

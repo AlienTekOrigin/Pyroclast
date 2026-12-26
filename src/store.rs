@@ -8,7 +8,9 @@ use std::sync::Mutex;
 const NONE: u32 = u32::MAX;
 const COMING: u32 = 1 << 31; // with a place: the bytes are still on their way there from the SSD
 /// Places more than experts that need one: for experts on their way out of VRAM, and for those the loader has read in part.
-const SPARE: usize = 128;
+pub const SPARE: usize = 128;
+/// RAM that two ranks will need for something else later (the picture reader): that many more experts go without a copy in RAM.
+pub static KEEP_FREE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// How large the places for experts are, in VRAM and in RAM. Usually all are alike. If the layers of a model differ much, there are a few
 /// classes, and an expert only goes where one of its class was: places of all classes follow each other in a pattern that repeats, so
@@ -18,9 +20,10 @@ pub struct Sizes { /// places of the largest size before the pattern begins
     lead: usize, /// (class, offset) of the places of the pattern
     unit: Vec<(u8, usize)>, /// bytes of the pattern
     bytes: usize, /// bytes of a place, by class
-    size: Vec<usize> }
+    size: Vec<usize>, /// the kernels count in pages, not in places
+    pages: bool }
 impl Sizes {
-    pub fn one(slot: usize) -> Sizes { Sizes { lead: 0, unit: vec![(0, 0)], bytes: slot, size: vec![slot] } }
+    pub fn one(slot: usize) -> Sizes { Sizes { lead: 0, unit: vec![(0, 0)], bytes: slot, size: vec![slot], pages: false } }
     /// For layers whose experts take so many bytes: the class of each layer, and the sizes. The pattern has one place for each layer.
     pub fn of(layers: &[usize]) -> (Vec<u8>, Sizes) {
         const FEW: usize = 4; // classes with fewer layers than this join the next larger one
@@ -39,7 +42,7 @@ impl Sizes {
             unit.push((c as u8, at));
             at += size[c];
         }
-        (class, Sizes { lead: 0, unit, bytes: at, size })
+        (class, Sizes { lead: 0, unit, bytes: at, size, pages: true })
     }
     /// The same with `n` places before the pattern that have room for any expert. Places that are all alike need none.
     pub fn after(self, n: usize) -> Sizes { Sizes { lead: if self.classes() == 1 { 0 } else { n }, ..self } }
@@ -55,8 +58,9 @@ impl Sizes {
     pub fn of_class(&self, class: u8) -> usize { self.size[class as usize] }
     pub fn large(&self) -> usize { *self.size.last().unwrap() }
     pub fn mean(&self) -> usize { self.bytes / self.unit.len() }
-    /// What the GPU's table has for place `s`: its number, or for sizes that came from `of`, where it begins, in pages.
-    pub fn number(&self, s: usize) -> i32 { if self.unit.len() == 1 { s as i32 } else { (self.at(s) / 4096) as i32 } }
+    /// What the GPU's table has for place `s`: its number, or if the layers' sizes were looked at (`of`), where it begins, in pages.
+    /// That holds for a file whose layers all turn out alike too: the kernels do not know.
+    pub fn number(&self, s: usize) -> i32 { if !self.pages { s as i32 } else { (self.at(s) / 4096) as i32 } }
     /// Places in so many bytes.
     pub fn fit(&self, bytes: usize) -> usize {
         let Some(bytes) = bytes.checked_sub(self.lead * self.large()) else { return bytes / self.large() };
@@ -87,39 +91,64 @@ impl Sizes {
 pub struct Store { /// some experts are in neither VRAM nor RAM, but only in the model file
     pub on_ssd: bool, /// in how many pieces one of them is read: when it is needed at once, and when many are
     pub pieces: [u8; 2], pins: Vec<AtomicU8>, base: *mut u8, pub sizes: Sizes, class: Vec<u8>, pub places: usize, pub locked: usize, place: Vec<AtomicU32>, free: Mutex<Vec<Vec<u32>>>, left: Vec<AtomicU8>, direct: Vec<Ptr>, sums: Vec<AtomicU64>, /// by block: bits of its experts that always stay in VRAM, as the processor has them, and how many bytes of each expert
-    pub apart: Vec<(*mut u8, usize)> }
+    pub apart: Vec<(*mut u8, usize)>, /// ownership is empty for the original single-rank store
+    owned: Vec<bool> }
 unsafe impl Send for Store {}
 unsafe impl Sync for Store {}
 impl Store {
     /// Before the experts are loaded.
-    pub fn none() -> Store { Store { on_ssd: false, pieces: [0; 2], pins: vec![], base: std::ptr::null_mut(), sizes: Sizes::one(1), class: vec![], places: 0, locked: 0, place: vec![], free: Mutex::new(vec![vec![]]), left: vec![], direct: vec![], sums: vec![], apart: vec![] } }
+    pub fn none() -> Store { Store { on_ssd: false, pieces: [0; 2], pins: vec![], base: std::ptr::null_mut(), sizes: Sizes::one(1), class: vec![], places: 0, locked: 0, place: vec![], free: Mutex::new(vec![vec![]]), left: vec![], direct: vec![], sums: vec![], apart: vec![], owned: vec![] } }
     /// `direct`: for each expert the VRAM slot it is loaded into and lives in alone, or 0. `parts`: jobs that load one expert.
     /// The first places are page-locked, `group` at a time, as far as Windows allows it.
     /// `on_ssd`: not every expert will be loaded.
     pub fn new(slot: usize, places: usize, group: usize, parts: u8, direct: Vec<Ptr>, on_ssd: bool) -> Result<Store, String> {
-        Store::sized(Sizes::one(slot), vec![], places, group, parts, direct, on_ssd)
+        Self::build(Sizes::one(slot), vec![], places, group, parts, direct, on_ssd, None)
     }
     /// The same for experts of several classes; `class`: that of each expert.
     pub fn sized(sizes: Sizes, class: Vec<u8>, places: usize, group: usize, parts: u8, direct: Vec<Ptr>, on_ssd: bool) -> Result<Store, String> {
+        Self::build(sizes, class, places, group, parts, direct, on_ssd, None)
+    }
+    /// A rank-local store. `direct` and `owned` still use global expert IDs, but only owned experts get places and VRAM slots.
+    /// This keeps the existing cache and loader metadata global without allocating the other rank's experts.
+    pub fn new_rank(slot: usize, places: usize, group: usize, parts: u8, direct: Vec<Ptr>, on_ssd: bool, owned: &[bool]) -> Result<Store, String> {
+        Self::build(Sizes::one(slot), vec![], places, group, parts, direct, on_ssd, Some(owned))
+    }
+    /// The same with places whose size the caller knows.
+    pub fn sized_rank(sizes: Sizes, places: usize, group: usize, parts: u8, direct: Vec<Ptr>, on_ssd: bool, owned: &[bool]) -> Result<Store, String> {
+        Self::build(sizes, vec![], places, group, parts, direct, on_ssd, Some(owned))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn build(sizes: Sizes, class: Vec<u8>, places: usize, group: usize, parts: u8, direct: Vec<Ptr>, on_ssd: bool, owned: Option<&[bool]>) -> Result<Store, String> {
         let all = direct.len();
-        let full = places >= all;
-        let places = if full { all } else { places };
+        if let Some(owned) = owned {
+            if owned.len() != all { return Err(format!("expert ownership has {} entries for {} experts", owned.len(), all)); }
+            if let Some((e, _)) = direct.iter().enumerate().find(|(e, &p)| !owned[*e] && p != 0) {
+                return Err(format!("expert {e} is not owned by this rank but has a direct VRAM slot"));
+            }
+            if sizes.classes() != 1 { return Err("two ranks need experts that all take the same room".into()); }
+        }
+        let count = owned.map_or(all, |o| o.iter().filter(|&&x| x).count());
+        // With SSD fallback, even enough places for every owned expert do not make them all resident initially.
+        let full = if owned.is_some() { places >= count && !on_ssd } else { places >= all };
+        let places = if full { count } else { places.min(count) };
         let base = big_host(sizes.at(places))?;
         let locked = lock(base, places / group, sizes.at(group), ENGINE_PINS) * group;
         // the page-locked ones first
         let mut free: Vec<Vec<u32>> = vec![vec![]; sizes.classes()];
         for p in (0..places as u32).rev() { free[sizes.class(p as usize) as usize].push(p); }
-        let place = (0..all).map(|e| AtomicU32::new(if full { free[class.get(e).map_or(0, |&c| c as usize)].pop().expect("as many places of each class as experts") } else { NONE })).collect();
+        let place = (0..all).map(|e| AtomicU32::new(if full && owned.is_none_or(|o| o[e]) { free[class.get(e).map_or(0, |&c| c as usize)].pop().expect("as many places of each class as experts") } else { NONE })).collect();
         Ok(Store {
             on_ssd, pieces: [parts; 2], pins: (0..all).map(|_| AtomicU8::new(0)).collect(), base, sizes, class, places, locked, direct, place,
             free: Mutex::new(free),
             left: (0..all).map(|_| AtomicU8::new(parts)).collect(),
             sums: if std::env::var_os("PYROCLAST_SUMS").is_some() { (0..all).map(|_| AtomicU64::new(0)).collect() } else { vec![] },
-            apart: vec![],
+            apart: vec![], owned: owned.map_or(vec![], |o| o.to_vec()),
         })
     }
+    /// Whether this rank owns `e`. An empty ownership list is the original single-rank store.
+    pub fn owns(&self, e: usize) -> bool { self.owned.get(e).copied().unwrap_or(self.owned.is_empty()) }
     #[inline] pub fn class(&self, e: usize) -> u8 { self.class.get(e).copied().unwrap_or(0) }
-    fn addr(&self, place: u32) -> *mut u8 { debug_assert!((place as usize) < self.places); unsafe { self.base.add(self.sizes.at(place as usize)) } }
+    fn addr(&self, place: u32) -> *mut u8 { assert!((place as usize) < self.places, "invalid expert RAM place {place} of {}", self.places); unsafe { self.base.add(self.sizes.at(place as usize)) } }
     /// An expert's copy in RAM; it must have one.
     #[inline] pub fn at(&self, e: usize) -> *const u8 { self.addr(self.place[e].load(Acquire)) }
     /// The same if it has one, for a look at bytes that may be replaced meanwhile.
@@ -205,8 +234,23 @@ mod tests {
     fn store(all: usize, places: usize) -> Store {
         let mem = vec![0u8; all * 8].leak().as_mut_ptr();
         let full = places >= all;
-        Store { on_ssd: false, pieces: [1; 2], pins: (0..all).map(|_| AtomicU8::new(0)).collect(), base: mem, sizes: Sizes::one(8), class: vec![], places, locked: 2, place: (0..all).map(|e| AtomicU32::new(if full { e as u32 } else { NONE })).collect(), free: Mutex::new(vec![if full { vec![] } else { (0..places as u32).rev().collect() }]), left: (0..all).map(|_| AtomicU8::new(1)).collect(), direct: vec![0; all], sums: vec![], apart: vec![] }
+        Store { on_ssd: false, pieces: [1; 2], pins: (0..all).map(|_| AtomicU8::new(0)).collect(), base: mem, sizes: Sizes::one(8), class: vec![], places, locked: 2, place: (0..all).map(|e| AtomicU32::new(if full { e as u32 } else { NONE })).collect(), free: Mutex::new(vec![if full { vec![] } else { (0..places as u32).rev().collect() }]), left: (0..all).map(|_| AtomicU8::new(1)).collect(), direct: vec![0; all], sums: vec![], apart: vec![], owned: vec![] }
     }
+    #[test]
+    #[should_panic(expected = "invalid expert RAM place")]
+    fn absent_expert_cannot_form_a_pointer_in_release() {
+        let s = store(4, 2);
+        let _ = s.at(3);
+    }
+    #[test]
+    fn ranks_know_what_they_own() {
+        let owned = [true, false, true, true, false, true];
+        let mut s = Store::none();
+        s.owned = owned.to_vec();
+        assert!(s.owns(0) && !s.owns(1) && s.owns(5));
+        assert!(!s.owns(6));
+    }
+
     #[test]
     fn places_are_never_shared() {
         let s = store(6, 4);
@@ -270,5 +314,9 @@ mod tests {
         // with room for any expert at the beginning
         let l = s.clone().after(24);
         assert_eq!((l.at(24), l.class(23), l.class(24), l.fit(l.at(24) - 1), l.fit(l.at(70))), (24 * l.large(), 4, s.class(0), 23, 70));
-        assert_eq!((l.at(70) - l.at(24), l.number(70), Sizes::one(7).after(24).at(3), Sizes::one(7).number(3)), (s.at(46), (l.at(70) / 4096) as i32, 21, 3));    }
+        assert_eq!((l.at(70) - l.at(24), l.number(70), Sizes::one(7).after(24).at(3), Sizes::one(7).number(3)), (s.at(46), (l.at(70) / 4096) as i32, 21, 3));
+        // all layers alike, but the kernels count in pages
+        let s = Sizes::of(&[8191; 5]).1;
+        assert_eq!((s.classes(), s.at(3), s.number(3)), (1, 24576, 6));
+    }
 }

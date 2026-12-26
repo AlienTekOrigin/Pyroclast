@@ -121,7 +121,7 @@ pub mod tests {
     #[test] #[ignore] fn speed() {
         let threads = std::env::var("THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(cores().len().clamp(1, 16));
         pin(0);
-        let pool = Pool::new(threads);
+        let pool = Pool::new_at(threads, 0);
         pool.hot(true);
         const ROOM: usize = 6 << 30;
         let l = std::alloc::Layout::from_size_align(ROOM, 4096).unwrap();

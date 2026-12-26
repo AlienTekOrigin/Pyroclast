@@ -10,6 +10,11 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
   Each agent alone is slower than it would be by itself. If the graphics memory gets short, chats take turns. DeepSeek also takes turns instead of sharing passes, and Muse stays at one.
   The live display shows every agent with its speed. Without the option everything runs as before. [Measurements](docs/bench-results/2026-12-26-several-chats/README.md).
 
+- **Finetunes.** Any finetune of [Qwen4 35B-A3B](docs/MODELS.md#qwen4-finetunes-and-other-files) and [Muse Glimmer 1.5 30B](docs/MODELS.md#muse-finetunes-and-other-files) in the common formats, not only
+  the listed files: `--model` takes the file. For Qwen4 the experts may have any of eleven formats from 2 to 8 bits, another mix in every layer. By their headers 101 of 104 files on Hugging Face fit, about
+  19 did before. One finetune of each model was run; the Qwen4 one is as fast as the 4-bit file of the original. The files that worked before use the same GPU code as before.
+  [Measurements](docs/bench-results/2026-12-26-qwen4-any-format/README.md).
+
 ## 0.5.12 - 2026-12-25
 
 **Faster**

@@ -2346,7 +2346,9 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         };
         self.lent = at - lent as Ptr;
         self.sc = self.small.sized(&mut |n| { let p = at; at += n.next_multiple_of(4096) as Ptr; p }, c, 0);
-        self.set_ahead((t / AHEAD_TOKENS).min(self.missing() * 4 / 3).min(self.loose() / 8));
+        // these slots take any expert, so all have to be of one size
+        let per = if self.sizes.classes() == 1 { AHEAD_TOKENS } else { usize::MAX };
+        self.set_ahead((t / per).min(self.missing() * 4 / 3).min(self.loose() / 8));
     }
     /// How many experts of a layer are not in VRAM, on average.
     fn missing(&self) -> usize { (MOE * EXPERTS).saturating_sub(self.n_slots).div_ceil(MOE) }

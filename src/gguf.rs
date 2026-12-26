@@ -30,6 +30,7 @@ pub const F32: u32 = 0;
 pub const F16: u32 = 1;
 pub const Q4_0: u32 = 2;
 pub const Q4_1: u32 = 3;
+pub const Q5_0: u32 = 6; // 32 weights: an f16 scale, the fifth bits, then 4 bits each
 pub const Q5_1: u32 = 7; // 32 weights: an f16 scale, an f16 to add, the fifth bits, then 4 bits each
 pub const Q8_0: u32 = 8;
 pub const Q2_K: u32 = 10;
@@ -56,7 +57,7 @@ impl Tensor {
     pub fn count(&self) -> usize { self.dims.iter().product() }
     /// Bytes of `n` consecutive elements (a multiple of the block size).
     pub fn try_bytes_of(&self, n: usize) -> Option<usize> {
-        Some(match self.ty { F32 => n * 4, F16 | BF16 => n * 2, Q8_0 => n / 32 * 34, Q4_1 => n / 32 * 20, Q5_1 => n / 32 * 24, MXFP4 => n / 32 * 17, NVFP4 => n / 64 * 36, F8 => n, Q4_K => n / 256 * 144, Q5_K => n / 256 * 176, Q6_K => n / 256 * 210, Q4_0 | IQ4_NL => n / 32 * 18,
+        Some(match self.ty { F32 => n * 4, F16 | BF16 => n * 2, Q8_0 => n / 32 * 34, Q4_1 => n / 32 * 20, Q5_0 => n / 32 * 22, Q5_1 => n / 32 * 24, MXFP4 => n / 32 * 17, NVFP4 => n / 64 * 36, F8 => n, Q4_K => n / 256 * 144, Q5_K => n / 256 * 176, Q6_K => n / 256 * 210, Q4_0 | IQ4_NL => n / 32 * 18,
             Q2_K => n / 256 * 84, Q3_K => n / 256 * 110, Q2_0 => n / 64 * 18, IQ1_S => n / 256 * 50,
             IQ1_M => n / 256 * 56, IQ2_XXS => n / 256 * 66, IQ2_XS => n / 256 * 74, IQ2_S => n / 256 * 82, IQ3_XXS => n / 256 * 98, IQ3_S => n / 256 * 110, IQ4_XS => n / 256 * 136, _ => return None })
     }
@@ -165,6 +166,8 @@ fn ple_only(path: &Path) -> bool {
 
 /// The formats of n-gram tables that some kind of model can use.
 pub fn is_table(ty: u32) -> bool { matches!(ty, IQ4_NL | Q8_0 | BF16 | F8) }
+/// Those that Qwen4 35B-A3B can use besides, see qwen4/any.rs.
+pub fn is_more_table(ty: u32) -> bool { matches!(ty, Q4_0 | Q4_1 | Q5_0 | Q5_1 | F16) }
 /// A separate n-gram table for a model that has none, or one in a format that cannot be used: a file with "engram" in its name (*.gguf or
 /// *.gguf_file) in the model's folder, in a folder engram there, or the same one folder up.
 pub fn table_near(dir: &Path) -> Option<PathBuf> {
@@ -251,6 +254,9 @@ impl Gguf {
         self.paths.push(path.into());
         Ok(())
     }
+    /// A file of which only the list of tensors is known, for tests.
+    #[cfg(test)]
+    pub fn listed(list: Vec<Tensor>) -> Gguf { Gguf { meta: HashMap::new(), tensors: list.into_iter().map(|t| (t.name.clone(), t)).collect(), files: vec![], paths: vec![], dir: PathBuf::new() } }
     pub fn int(&self, k: &str) -> Option<i64> { match self.meta.get(k) { Some(Value::Int(i)) => Some(*i), _ => None } }
     pub fn tensor(&self, name: &str) -> Result<&Tensor, String> { self.tensors.get(name).ok_or_else(|| format!("the model has no tensor {name}")) }
 

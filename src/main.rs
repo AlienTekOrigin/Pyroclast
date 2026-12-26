@@ -202,7 +202,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     if let Some(file) = a.str("ple") {
         if !qwen && !deepseek { return Err("--ple is only for Qwen4 and DeepSeek models".into()); }
         other_table(&mut g, file)?;
-    } else if (qwen || deepseek) && !g.tensor("per_layer_token_embd.weight").is_ok_and(|t| gguf::is_table(t.ty)) {
+    } else if (qwen || deepseek) && !g.tensor("per_layer_token_embd.weight").is_ok_and(|t| gguf::is_table(t.ty) || qwen && !is_next(&g) && gguf::is_more_table(t.ty)) {
         if let Some(p) = gguf::table_near(&g.dir) { eprintln!("  the word table for the layers comes from {}", p.display()); other_table(&mut g, &p.to_string_lossy())?; }
     }
     // Windows moves VRAM to system RAM when programs together ask for too much, and everything crawls from then on.

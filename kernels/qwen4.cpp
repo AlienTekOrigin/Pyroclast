@@ -66,6 +66,17 @@ DEV constexpr u32 kq_size(u32 bits, u32 n) { return n / 2 + n / 16 + n / 64 + n 
 #define Q8_MORE (X2 / 2 + X2 / 16)                           // where Q8_0's upper bits begin
 #define UP_AT(kind) ((kind) & 2 ? Q8_MORE + X2 / 2 : X2 / 2 + X2 / 8 + X2 / 8)
 #define SLOT_BYTES 4096u
+#elif defined(ANY)
+// Files in any other of the common formats (compiled once more, see any.h): down, gate and up are a matrix each, with a format of its own,
+// 5 bits of `kind` each for gate, up and down. The layers' experts differ in size, so slots are pages here too.
+#define SLOT_BYTES 4096u
+#define XN ((i64)XM * H)                                     // weights of each of the three
+#define VOCAB 248320
+DEV AnyM any_gate(const u8* p, int kind) { return {p + any_size(kind >> 10, XN), kind & 31}; }
+DEV AnyM any_up(const u8* p, int kind) { return {p + any_size(kind >> 10, XN) + any_size(kind & 31, XN), kind >> 5 & 31}; }
+DEV AnyM any_down(const u8* p, int kind) { return {p, kind >> 10}; }
+// The shared experts are whole rows: gate [512][2048], then up, each with its format, and down. The formats come in place of the scales.
+DEV AnyM any_shared(const u8* w, u32 f, bool up) { return up ? AnyM{w + any_size(f & 31, XN), (int)(f >> 5)} : AnyM{w, (int)(f & 31)}; }
 #elif defined(KM)
 // Files with mixed experts (compiled once more): in a slot every expert lies in 4 bits, down first. The upper bits of Q6_K and Q8_0 lie
 // apart and always stay in VRAM, those of a layer behind its shared expert's second matrix: for each expert gate and up's, then down's.
@@ -363,7 +374,22 @@ template <int T> DEV void head6(const MulArgs& a) {
         if (l < 4 * T) a.y[(i64)(l % T) * a.rows + r0 + l / T] = sum(l / T, l % T);
     });
 }
+#ifdef ANY
+// fmt = 64 + the format's number in GGUF files: any that `mulk` does not know.
+template <int T, int NW> DEV void mulk_other(const MulKArgs& a) {
+    constexpr int K = NW * 1024;
+    const i64 r0 = (i64)gid() * 4;
+    const AnyM m = {a.w, a.fmt - 64};
+    mulv_any<T, 32, NW, 4, false>(a.x, K, m, m, a.n, r0, [&](auto sum) {
+#pragma unroll
+        for (int j = tid(); j < 4 * T; j += NW * 32) a.y[(i64)(j % T) * a.rows + r0 + j / T] = sum(j / T, j % T);
+    });
+}
+#endif
 template <int T, int NW> DEV void mulk_any(const MulKArgs& a) {
+#ifdef ANY
+    if (a.fmt >= 64) { mulk_other<T, NW>(a); return; }
+#endif
     switch (a.fmt) {
         case 4: mulk<KR4, T, NW>(a); break;
         case 5: mulk<KR5, T, NW>(a); break;
@@ -655,7 +681,9 @@ KERNEL WG(H / 32) void d_embed(EmbedArgs a) {
     const int t = gid(), b = tid();
     const u32 id = a.ids[t];
     if (b == 0) a.past[t] = id;
-#ifdef IQ
+#ifdef ANY
+    const AnyWord w = any_word(a.table, id, b, VOCAB, H);
+#elif defined(IQ)
     const u32* blk = (const u32*)(a.table + ((u64)id * (H / 32) + b) * 64);
 #else
     const u8* blk = a.table + ((u64)id * (H / 32) + b) * WORD32;
@@ -664,7 +692,9 @@ KERNEL WG(H / 32) void d_embed(EmbedArgs a) {
     f32* st = a.st + (i64)t * WIDE + b * 32;
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
-#ifdef IQ
+#ifdef ANY
+        const f32 v0 = w.v[i * 2], v1 = w.v[i * 2 + 1];
+#elif defined(IQ)
         const f32 v0 = as_f32(blk[i] << 16), v1 = as_f32(blk[i] & 0xFFFF0000u);   // a bf16 number is the upper half of an f32
 #elif defined(K4) && !defined(KM) && !defined(NEXT)
         f32 v0, v1;
@@ -704,7 +734,13 @@ template <class F, bool HERE = false> DEV void ple_row(const PleRowArgs& a) {
         if (g >= 8) m ^= (u64)t2 * 8052911324071ull;
         row = m % size[g] + from[g];
     }
-#ifdef NV4
+#ifdef ANY
+    const int f = (int)as_u32(a.scale);                    // here it is the table's format
+    const f32x4 v = any_table(a.table + row * (f == A_BF16 || f == A_F16 ? PLE_W * 2 : PLE_W / 32 * (f == A_Q80 ? 34 : f == A_Q41 ? 20 : f == A_Q50 ? 22 : f == A_Q51 ? 24 : 18)), f, lane * 4);
+    F* y = (F*)a.y + (i64)t * H + g * PLE_W + lane * 4;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) y[i] = (F)v[i];
+#elif defined(NV4)
     F* y = (F*)a.y + (i64)t * H + g * PLE_W + lane * 4;
     const u32 q = *(const u32*)(a.table + row * 128 + lane * 4);
 #pragma unroll
@@ -1149,6 +1185,13 @@ template <int T> DEV void ffn_a(const FfnAArgs& a) {
     if (g < EXPERTS / 4) mulv<F16P, T, HL, HN, HR(4)>(a.x, H, [&](int q) { return Row{a.router + (i64)(g * 4 + q) * H * 2, 0}; }, [&](auto sum) { if (l < 4 * T) a.logits[(l % T) * EXPERTS + g * 4 + l / T] = sum(l / T, l % T) * a.rscale; });
     else if (g < EXPERTS / 4 + XM / 4) {
         const int r0 = (g - EXPERTS / 4) * 4;
+#ifdef ANY
+        const AnyM gate = any_shared(a.sh, as_u32(a.sscale), false), up = any_shared(a.sh, as_u32(a.sscale), true);
+        mulv_any<T, HL, HN, HR(8), true>(a.x, H, gate, up, XM, r0, [&](auto sum) {
+            if (l < 4 * T) { const int r = l / T, t = l % T; a.sy[t * XM + r0 + r] = silu(sum(r, t)) * sum(4 + r, t); }
+        });
+        return;
+#endif
         mulv<SHARED, T, HL, HN, HR(8)>(a.x, H, [&](int q) { return shared_row(a.sh, 2 * XM, H, pair_row(q >> 2, r0 + (q & 3))); }, [&](auto sum) {
             if (l < 4 * T) { const int r = l / T, t = l % T; a.sy[t * XM + r0 + r] = silu(sum(r, t) * a.sscale) * (sum(4 + r, t) * a.sscale); }
         });
@@ -1374,7 +1417,9 @@ KERNEL WG(GH) void d_ffn1(FfnArgs a) {
     tilen<H, H / 256, X1>(p, a.x + t * H, q * 64, [&](auto sum) { if (l < 32) a.ey[e * XM + q * 32 + l] = silu(sum(l) * fg) * (sum(32 + l) * fu); });
 #else
     const auto out = [&](auto sum) { if (l < 32) a.ey[e * XM + q * 32 + l] = silu(sum(l)) * sum(32 + l); };
-#ifdef KM
+#ifdef ANY
+    tile_any<H, H / 256, XN, true>(any_gate(p, a.kind), any_up(p, a.kind), a.x + t * H, q * 32, out);
+#elif defined(KM)
     const u8* up = more_of(a.sh, a.kind, a.route[t].ids[e % KX]).up;
     switch (km_up(a.kind)) {
         case 4: tilek<4, H, H / 256, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out); break;
@@ -1412,7 +1457,9 @@ KERNEL WG(GH) void d_ffn1_both(FfnBothArgs a) {
     tilen<H, H / 256, X1>(p, a.x + t * H, q * 64, [&](auto sum) { if (l < 32) a.ey[e * XM + q * 32 + l] = silu(sum(l) * fg) * (sum(32 + l) * fu); });
 #else
     const auto out = [&](auto sum) { if (l < 32) a.ey[e * XM + q * 32 + l] = silu(sum(l)) * sum(32 + l); };
-#ifdef KM
+#ifdef ANY
+    tile_any<H, H / 256, XN, true>(any_gate(p, a.kind), any_up(p, a.kind), a.x + t * H, q * 32, out);
+#elif defined(KM)
     const u8* up = more_of(a.sh, a.kind, a.route[t].ids[e % KX]).up;
     switch (km_up(a.kind)) {
         case 4: tilek<4, H, H / 256, X1>(p + UP_AT(a.kind), a.x + t * H, q * 64, out); break;
@@ -1436,6 +1483,14 @@ KERNEL WG(GH) void d_ffn1_both(FfnBothArgs a) {
 template <int T, class Args> DEV void ffn2(const Args& a) {
     const int g = gid(), l = tid();
     if (g < H / 64) {
+#ifdef ANY
+        const AnyM down = {a.sh, (int)as_u32(a.scale)};
+        mulv_any<T, 4, XM / 128, 8, false>(a.sy, XM, down, down, H, g * 64, [&](auto sum) {
+#pragma unroll
+            for (int j = l; j < 64 * T; j += XM / 4) a.us[(j % T) * H + g * 64 + j / T] = sum(j / T, j % T) * a.sg[j % T];
+        });
+        return;
+#endif
         mulv<SHARED, T, 4, XM / 128, 8>(a.sy, XM, [&](int q) { return shared_row(a.sh, H, XM, g * 64 + q); }, [&](auto sum) {
 #pragma unroll
             for (int j = l; j < 64 * T; j += XM / 4) a.us[(j % T) * H + g * 64 + j / T] = sum(j / T, j % T) * a.scale * a.sg[j % T];
@@ -1459,7 +1514,10 @@ template <int T, class Args> DEV void ffn2(const Args& a) {
     tilen<XM, XM / 128, X2>(nv + NV_DOWN, a.ey + e * XM, q * 64, [&](auto sum) { if (l < 64) a.part[(i64)e * H + q * 64 + l] = sum(l) * fd; });
 #else
     const auto out = [&](auto sum) { if (l < 64) a.part[(i64)e * H + q * 64 + l] = sum(l); };
-#ifdef KM
+#ifdef ANY
+    WEIGHTS(p, );
+    tile_any<XM, XM / 128, XN, false>(any_down(p, a.kind), any_down(p, a.kind), a.ey + e * XM, q * 64, out);
+#elif defined(KM)
     WEIGHTS(p, );
     const u8* more = more_of(a.sh, a.kind, a.route[e / KX].ids[e % KX]).down;
     switch (km_down(a.kind)) {
@@ -1511,6 +1569,10 @@ KERNEL WG(128) void p_mul_k(PMulKArgs a) {
     const int t0 = (a.rows ? gidy() : gid()) * 128, r0 = (a.rows ? gid() : gidy()) * 128;
     Acc<4, 4> c;
     const auto x = [&](int t) { return a.x + (i64)(t0 + t) * a.K; };
+#ifdef ANY
+    if (a.fmt >= 64) gemm<ANYT, 2, 2, 4, 4, 32>(m, a.w, 0, a.K, r0, a.N, a.T - t0, x, c, 0, AnyRows<false, false>{{a.w, a.fmt - 64}, {}, a.N, a.K, r0});
+    else
+#endif
     switch (a.fmt) {
         case 4: gemm<KR4, 2, 2, 4, 4, 32>(m, a.w, 0, a.K, r0, a.N, a.T - t0, x, c); break;
         case 5: gemm<KR5, 2, 2, 4, 4, 32>(m, a.w, 0, a.K, r0, a.N, a.T - t0, x, c); break;
@@ -1626,6 +1688,12 @@ KERNEL WG(128) void p_shared1(PSharedArgs a) {
     LDS Tile<128, 128, 32> m;
     const int t0 = gidy() * 128, g = gid();
     Acc<4, 4> c;
+#ifdef ANY
+    const AnyM gate = any_shared(a.w, as_u32(a.scale), false), up = any_shared(a.w, as_u32(a.scale), true);
+    gemm<ANYT, 2, 2, 4, 4, 32>(m, a.w, 0, H, g * 128, 2 * XM, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * H; }, c, 0, AnyRows<true, false>{gate, up, XM, H, g * 64});
+    pair_out<2>(c, 1.0f, [&](int t, int r, f32 v) { if (t0 + t < a.T) a.y[(i64)(t0 + t) * XM + g * 64 + r] = (f16)v; });
+    return;
+#endif
     gemm<SHARED, 2, 2, 4, 4, 32>(m, a.w, shared_scales(a.w, 2 * XM, H), H, g * 128, 2 * XM, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * H; }, c);
     pair_out<2>(c, a.scale, [&](int t, int r, f32 v) { if (t0 + t < a.T) a.y[(i64)(t0 + t) * XM + g * 64 + r] = (f16)v; });
 }
@@ -1664,7 +1732,10 @@ KERNEL WG(256) void p_expert1(ExpertArgs a) {
     const f32* f = (const f32*)(g.expert + NV_FACTORS);
     pair_out2<2>(c, f[0], f[1], [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * XM + y * 128 + r] = (f16)v; });
 #else
-#ifdef KM
+#ifdef ANY
+    const AnyM gate = any_gate(g.expert, a.kind), up = any_up(g.expert, a.kind);
+    gemm<ANYT, 2, 4, 4, 4, 64>(m, g.expert, 0, H, y * 256, 2 * XM, g.cnt, x, c, 0, AnyRows<true, true>{gate, up, XM, H, y * 128});
+#elif defined(KM)
     const u8* up = more_of(a.sh, a.kind, id).up;
     switch (km_up(a.kind)) {
         case 4: gemm<K4T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c); break;
@@ -1708,7 +1779,10 @@ KERNEL WG(256) void p_expert2(ExpertArgs a) {
     const f32 fd = ((const f32*)(g.expert + NV_FACTORS))[2];
     gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * H + r0 + r] = v * fd; });
 #else
-#ifdef KM
+#ifdef ANY
+    const AnyM down = any_down(g.expert, a.kind);
+    gemm<ANYT, 2, 4, 4, 4, 64>(m, g.expert, 0, XM, r0, H, g.cnt, x, c, 0, AnyRows<false, true>{down, {}, H, XM, r0});
+#elif defined(KM)
     const u8* more = more_of(a.sh, a.kind, id).down;
     switch (km_down(a.kind)) {
         case 4: gemm<K4T, 2, 4, 4, 4, 64>(m, g.expert, 0, XM, r0, H, g.cnt, x, c); break;
@@ -4012,7 +4086,9 @@ template <class F> DEV void join(const JoinArgs& a) {
     const int l = tid();
     const i64 t = gid();
     F* y = (F*)a.y + t * STREAMS * 2 * H + l * 8;
-#ifdef IQ
+#ifdef ANY
+    const AnyWord w = any_word(a.table, a.ids[t], l >> 2, VOCAB, H);
+#elif defined(IQ)
     const u32* blk = (const u32*)(a.table + (u64)a.ids[t] * (H * 2)) + l * 4;
 #else
     const u8* blk = a.table + ((u64)a.ids[t] * (H / 32) + (l >> 2)) * WORD32;
@@ -4021,7 +4097,11 @@ template <class F> DEV void join(const JoinArgs& a) {
     f32 v[8], q = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-#ifdef IQ
+#ifdef ANY
+        v[i * 2] = v[i * 2 + 1] = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) if (j == (l & 3)) { v[i * 2] = w.v[j * 8 + i * 2]; v[i * 2 + 1] = w.v[j * 8 + i * 2 + 1]; }
+#elif defined(IQ)
         v[i * 2] = as_f32(blk[i] << 16); v[i * 2 + 1] = as_f32(blk[i] & 0xFFFF0000u);
 #elif defined(K4) && !defined(KM) && !defined(NEXT)
         two_values(blk, (l & 3) * 8 + i * 2, sc, v[i * 2], v[i * 2 + 1]);

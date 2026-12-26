@@ -2,9 +2,9 @@
 
 [← Start page](../README.md)
 
-[Which one?](#which-one) · [Folders](#folders) · [NemoChonk](#nemochonk-nano-95b) · [Qwen4](#qwen4-35b-a3b) · [Muse Glimmer](#muse-glimmer-15-30b) · [Qwen3.8-Flash-Next](#qwen38-flash-next) · [DeepSeek](#deepseek-v41-flash) · [Pictures](#pictures)
+[Which one?](#which-one) · [Folders](#folders) · [NemoChonk](#nemochonk-nano-95b) · [Qwen4](#qwen4-35b-a3b) ([finetunes](#qwen4-finetunes-and-other-files)) · [Muse Glimmer](#muse-glimmer-15-30b) · [Qwen3.8-Flash-Next](#qwen38-flash-next) · [DeepSeek](#deepseek-v41-flash) · [Pictures](#pictures)
 
-One model runs at a time. Every model needs its own GPU code, so models and files that are not listed here do not work.
+One model runs at a time. Every model needs its own GPU code, so other models do not work. Finetunes do, if they are of [Qwen4 35B-A3B](#qwen4-finetunes-and-other-files) or [Muse Glimmer 1.5 30B](#muse-finetunes-and-other-files).
 
 ## Which one?
 
@@ -144,11 +144,38 @@ hf download nokeepai/Qwen4-35B-A3B-Unbound-GGUF Q4_K_M-Paired/Qwen4-35B-A3B-Unbo
 
 Start it with `--model qwen4-unbound`, or name the first file. The table and the picture reader are found in the folders above.
 
-- **Take the "Paired" file.** In the plain Q4_K_M file the first two matrices of some experts have different formats, and Pyroclast says so and stops.
+- **Take the "Paired" file.** It is the one that was tested. The plain Q4_K_M file should load too, see [below](#qwen4-finetunes-and-other-files).
 - The second part of the model on that page (`00002-of-00002`) is not needed. It has the word table in a format that Pyroclast does not know.
 - With 24 GB, 8,573 of its 10,240 experts are on the card. The upper bits of its larger experts always are, about 2 GiB, so that every expert takes the same small space.
 
 [Numbers and checks](bench-results/2026-12-23-qwen4-unbound/README.md)
+
+### Qwen4 finetunes and other files
+
+A finetune is a finished model with more training on top: the same size, other numbers. Any finetune of Qwen4 35B-A3B can run, and any other file of it, if its formats
+are among these. Every layer may have another mix, and the three matrices of an expert may differ too:
+
+| Part | Formats |
+| --- | --- |
+| Experts | Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, Q5_0, IQ3_S, IQ4_XS, Q2_0 |
+| Other matrices | the same; also F16 and BF16, except for a few small ones that must be Q8_0, F16 or BF16 or are turned into 16 bits |
+| Word table for the layers | IQ4_NL, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, F16, BF16; if the file has none, see [below](#a-word-table-from-another-file) |
+
+Name the file, `--model path/to/model.gguf`. A file that does not fit says which tensor is the reason.
+
+| | |
+| --- | --- |
+| **Tested** | one finetune, [OpenUncensored Q4_K_M](https://huggingface.co/bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF) (34.7 GiB, five kinds of experts), on an RX 7900 XTX: it reads and writes as fast as UD-Q4_K_XL, and the text is the same with and without guesses |
+| **Should work** | 101 of 104 files on Hugging Face by their headers, 13 of them with a word table from another file. The formats are tested one by one, these files were not run |
+| **Does not work** | IQ1 and IQ2 experts outside of [files with i-quants](#qwen4-files-with-experts-in-i-quants-gsq-rco), experts in 16 bits |
+
+- **As fast as the listed files.** Files that had GPU code of their own before still use it. With `PYROCLAST_ANY=1` they take the general one instead: 4-bit Qwen4 then reads as fast,
+  and a step of writing takes about 1.5% longer.
+- **Nothing is rounded, with one exception.** In a few files the small matrices that mix a layer's streams have 4 to 6 bits. They are turned into 16 bits, which rounds as the
+  reading of prompts does anyway. A draft head may be rounded too: the model checks its guesses.
+- **Quality and memory** are the file's own: more bits are more exact, and leave room for fewer experts on the card.
+
+[Numbers and checks](bench-results/2026-12-26-qwen4-any-format/README.md)
 
 ### A word table from another file
 
@@ -163,7 +190,7 @@ Without `--ple`, a model that has no such table takes it from a file with "engra
 
 | Format of the table | Size | Works with |
 | --- | ---: | --- |
-| IQ4_NL | 10.7 GiB | 3- and 4-bit files, files with i-quants |
+| IQ4_NL | 10.7 GiB | 3- and 4-bit files, files with i-quants, finetunes |
 | FP8 | 19.1 GiB | NVFP4 files |
 | Q8_0 | 20.3 GiB | all |
 | BF16 | 38.1 GiB | all |
@@ -202,7 +229,7 @@ of 14.5 GiB (without the word table for the layers) on Linux with an RX 7900 XTX
 | IQ3_XXS | yes, tested |
 | IQ3_S | should, all its formats are supported, but nobody has tried it |
 | IQ2_S, Q2_K_XL | no, they contain IQ1_S |
-| Q3_K_XXS, Q3_K, Q3_K_XL, Q4_K_S | no, their experts have other formats |
+| Q3_K_XXS, Q3_K, Q3_K_XL, Q4_K_S | should, as [any other file](#qwen4-finetunes-and-other-files), but nobody has tried it |
 
 The word table is a file of its own there. Put it beside the model under the model's name with `00002-of-00002`, or name it with `--ple`.
 On a card with 24 GB, `UD-Q3_K_XL` is as fast and closer to the 8-bit file.
@@ -307,6 +334,11 @@ hf download meta-models/Muse-Glimmer-1.5-30B-GGUF dflash-Muse-Glimmer-1.5-30B-IN
 16 and 12 GB were tried by limiting a 24 GB card; nobody has reported a real one yet. Without the draft model it writes much more slowly.
 Given a long list and a question about it, it sometimes repeats the list in its thoughts first, as the INT4 file does.
 Other files of that page may work, because all formats from 1 to 8 bits are supported now, but only this one was tried. [Numbers and checks](bench-results/v0.5.11/README.md).
+
+### Muse finetunes and other files
+
+Any finetune of Muse Glimmer 1.5 30B can run, in all formats from 1 to 8 bits: name its file. Its matrices may have different formats, and its words may too. A finetune
+without a draft model uses the one of another Muse folder beside it. Tested with [AtomicChat's Uncensored Q3_K_M](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF).
 
 ## Qwen3.8-Flash-Next
 

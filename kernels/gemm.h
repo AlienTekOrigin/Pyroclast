@@ -4,6 +4,9 @@
 #ifdef RAW
 #include "raw.h"
 #endif
+#ifdef ANY
+#include "any.h"
+#endif
 
 // ================================================================ prefill GEMM on the WMMA units
 // Each wave computes P*16 tokens x Q*16 weight rows in registers; TW x NW waves share one staged tile of KS columns in LDS.
@@ -182,6 +185,21 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
 #pragma unroll
                 for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
             }
+#endif
+#ifdef ANY
+        } else if constexpr (FMT == ANYT) {                // `at_row`: an AnyRows of any.h. A wave's rows are all of one matrix
+            any_pick<RowAt::wide>(__builtin_amdgcn_readfirstlane(at_row.f(l / (KS / 32))), [&](auto F) {
+#pragma unroll
+                for (int q = l; q < NN * (KS / 32); q += NT) {
+                    const int r = q / (KS / 32), off = (q % (KS / 32)) * 32;
+                    f16x8 e[4];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) e[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
+                    at_row.template fill<decltype(F)::f>(r, k0 + off, e);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
+                }
+            });
 #endif
         } else if constexpr (FMT == BFW) {                 // bf16 weights, times 16: f16 then holds all but the tiniest exactly
 #pragma unroll

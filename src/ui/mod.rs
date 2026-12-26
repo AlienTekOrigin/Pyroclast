@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Where the engine listens if nothing else is said, as in `serve`.
-const PORTS: [u16; 2] = [8083, 8082];
+const PORTS: [u16; 2] = [7878, 8082];
 const PORT: u16 = 8090;
 
 /// What the page remembers: a folder with models that the user named, and the model that ran last (id and name). In ui.json.

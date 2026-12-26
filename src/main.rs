@@ -38,7 +38,7 @@ use std::time::Instant;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B or Muse Glimmer 1.5 30B on this PC, with one Radeon (RDNA 2, 3 or 4)
 
-  pyroclast serve [--port 8083,8082] [--park 8]                      OpenAI-compatible server (--park: GiB of RAM for conversations set aside)
+  pyroclast serve [--port 7878,8082] [--park 8]                      OpenAI-compatible server (--park: GiB of RAM for conversations set aside)
                  [--slots 1]                                        chats at once; more requests than that wait in line
                   [--tailscale on|off]                               discover this machine's Tailscale Serve name (default off)
                   [--hosts NAME,NAME]                                names under which a proxy on this PC is reached
@@ -980,7 +980,7 @@ fn tailscale_discovery() {
 
 fn serve(a: &Args) -> Result<(), String> {
     distributed_model_option(a)?;
-    let ports: Vec<u16> = a.str("port").unwrap_or("8083,8082").split(',').map(|p| p.trim().parse().map_err(|_| format!("--port: '{p}' is not a port"))).collect::<Result<_, _>>()?;
+    let ports: Vec<u16> = a.str("port").unwrap_or("7878,8082").split(',').map(|p| p.trim().parse().map_err(|_| format!("--port: '{p}' is not a port"))).collect::<Result<_, _>>()?;
     let hosts = a.str("hosts").unwrap_or("").split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
     let s = server::Server::open(&ports, { model_dir(a)?; family_guess(a) }, served_name(a)?, hosts, tailscale_host(a.str("tailscale"))?, a.str("bind").unwrap_or("127.0.0.1"))?;
     // Without the engine nothing can be answered: if one of its threads fails, the whole program ends and says why.

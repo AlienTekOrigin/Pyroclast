@@ -3,10 +3,13 @@ import glob
 import json
 import math
 import os
+import subprocess
 import sys
 import textwrap
 import threading
 import time
+import urllib.request
+import webbrowser
 from collections import deque
 
 import cairo
@@ -22,6 +25,8 @@ ORANGE, PEACH = "ff8648", "ffb284"
 
 LOW_SWITCH = (712, 14, 216, 30)
 LOW_CHANGE = (936, 16, 72, 26)
+WEB = (1056, 16, 84, 26)
+PAGE = "http://127.0.0.1:8090"
 
 
 def switch_tip(view, x, y):
@@ -68,6 +73,36 @@ def tip_card(title, why, rows, footer):
     card.add(label(footer, PEACH))
     card.show_all()
     return card
+
+
+def web_page(m):
+    """Opens the page in the browser that comes with the engine; starts it first if it does not run. Closing this window leaves it open."""
+    def there():
+        try:
+            with urllib.request.urlopen(PAGE + "/api/state", timeout=2) as r:
+                return json.loads(r.read()).get("ui") == "pyroclast"
+        except (OSError, ValueError, AttributeError):
+            return False
+    try:
+        if not there():
+            exe = os.path.join(m.LOW.ROOT, "target", "release", "pyroclast")
+            env = {k: v for k, v in os.environ.items() if not k.startswith("PYROCLAST_") or k == "PYROCLAST_ROCM"}
+            line = m.LOW.engine()[1]  # a restart from the page keeps the address the server listens on
+            if "--bind" in line[:-1]:
+                env["PYROCLAST_BIND"] = line[line.index("--bind") + 1]
+            # --aside: it ends by itself when no model runs and nobody has had it open for ten minutes
+            subprocess.Popen([exe, "ui", "--aside", "on", "--browser", "off", "--engine-port", str(m.PORT)], cwd=m.LOW.ROOT, env=env, start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for _ in range(40):
+                time.sleep(.25)
+                if there():
+                    break
+            else:
+                return m.LOW.say(m.BAD, "The web page did not start. Port 8090 may be used by another program.")
+        if not webbrowser.open(PAGE):
+            m.LOW.say(m.WARN, f"No browser could be opened. The page is at {PAGE}")
+    except OSError as error:
+        m.LOW.say(m.BAD, f"The web page did not start: {error}")
 
 
 def available():
@@ -371,6 +406,9 @@ class Dashboard:
             hot = usable and self.over(change)
             self.rect(*change, "3a4246" if hot else LINE)
             self.text(945, 34, "Change", 14, INK if usable else DIM, mono=False)
+        self.buttons.append((WEB, lambda: threading.Thread(target=web_page, args=(self.m,), daemon=True).start()))
+        self.rect(*WEB, "3a4246" if self.over(WEB) else LINE)
+        self.text(1098-24, 34, "Web UI", 14, INK, mono=False)
         self.pill(884, 19, 38, 20, (ORANGE if usable else "8b4e2e") if on else "3a4246" if lit else LINE)
         self.pill(904 if on else 886, 21, 16, 16, INK if usable else DIM)
 
@@ -438,7 +476,7 @@ class Dashboard:
         f(231,34,model or "Loading model",15,mono=False)
         status = {"idle":"Ready","loading":"Loading","reading":"Prefill","writing":"Decoding","stopped":"Offline"}[state]
         f(508,34,"●  "+status,14,PEACH,mono=False)
-        f(1304,34,f"Console    /    localhost:{self.m.PORT}",14,SUB,True)
+        f(1304,34,f"localhost:{self.m.PORT}",14,SUB,True)
         self.low_ram_switch()
         self.rect(0,56,W,1,LINE)
         f(36,97,"DECODE",13,SUB,bold=True)
@@ -565,7 +603,15 @@ def run(m):
     layout.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.POINTER_MOTION_MASK)
     layout.connect("button-press-event",pointer)
     layout.connect("motion-notify-event",pointer)
+    own = [False]
     def refresh():
+        # All engines use one port. When the engine of another folder takes over, that one brings its own window.
+        folder = m.LOW.engine()[2]
+        if folder == m.LOW.ROOT:
+            own[0] = True
+        elif folder and own[0] and not m.LOW.working:
+            win.close()
+            return False
         if m.S.gone and time.time()-m.S.gone > 30 and not m.LOW.working:
             win.close()
             return False

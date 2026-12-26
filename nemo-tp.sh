@@ -10,6 +10,7 @@
 #   PYROCLAST_TP=0 ./nemo-tp.sh          # single-GPU fallback
 #   PYROCLAST_MONITOR=0 ./nemo-tp.sh     # skip the live display
 #   PYROCLAST_LEAN=0 ./nemo-tp.sh        # ignore the display's low RAM switch once (or: experts per GPU without a RAM copy)
+#   PYROCLAST_PAGE_START=1               # set by the page in the browser (pyroclast ui) when it starts this script
 #   PYROCLAST_DRY_RUN=1 ./nemo-tp.sh     # print the arguments, start nothing
 #
 # Both modes use 131072 context and a LAN listener on 7878. Distributed
@@ -191,6 +192,8 @@ if [[ "${PYROCLAST_FORCE:-0}" != 1 ]]; then
   if [[ "$TP_MODE" == "1" ]]; then
     IFS=',' read -ra TP_LIST <<< "$TP_GPUS"
     for id in "${TP_LIST[@]}"; do
+      # The page has just ended another engine: its memory may take a moment to come back.
+      if [[ "${PYROCLAST_PAGE_START:-0}" == 1 ]]; then for _ in $(seq 40); do check_gpu_free "$id" 2>/dev/null && break; sleep .5; done; fi
       if ! check_gpu_free "$id"; then
         echo "Stop the other engine first, or set PYROCLAST_FORCE=1 to launch anyway." >&2
         hold_open 1
@@ -231,5 +234,10 @@ status=0
     echo "===== launch $(date '+%Y-%m-%d %H:%M:%S') NemoChonk-MXFP4_MOE mode=single-gpu-fallback tp=$TP gpu=$GPU reserve=$RESERVE port=$PORT ctx=$CTX bind=$BIND mmproj=${MMPROJ:-off}(host-RAM) draft=off ====="
   fi
 } >> "$LOG"
+if [[ "${PYROCLAST_PAGE_START:-0}" == 1 ]]; then
+  # Started by the page in the browser: this process becomes the engine, with the page's settings ("$@") after those above.
+  # The page reads logs/engine.log, which is our output; the live display reads $LOG.
+  exec ./target/release/pyroclast "${args[@]}" "$@" > >(exec tee -a "$LOG") 2> >(exec tee -a "$LOG" >&2)
+fi
 ./target/release/pyroclast "${args[@]}" 2>&1 | tee -a "$LOG" || status=$?
 hold_open "$status"

@@ -768,10 +768,10 @@ mod tests {
     fn only_this_pc_and_trusted_names() {
         let mine = ["llm.lan".to_string()];
         let ok = |h: &str, o: Option<&str>| welcome(h, o, &mine, None).is_ok();
-        for h in ["127.0.0.1:8083", "localhost", "LOCALHOST:8083", "[::1]:8083", "192.168.1.5:8080", "[fe80::1]:8080", "llm.lan:8080"] { assert!(ok(h, None), "{h}"); }
-        for h in ["", "evil.example:8083", "127.0.0.1.evil.example", "localhost.evil.example", "1.2.3", "[evil]", "x.llm.lan"] { assert!(!ok(h, None), "{h}"); }
-        for o in ["http://localhost:3000", "http://127.0.0.1", "https://llm.lan"] { assert!(ok("127.0.0.1:8083", Some(o)), "{o}"); }
-        for o in ["https://evil.example", "null", "http://192.168.1.5:8080", "http://6.6.6.6"] { assert!(!ok("127.0.0.1:8083", Some(o)), "{o}"); }
+        for h in ["127.0.0.1:7878", "localhost", "LOCALHOST:7878", "[::1]:7878", "192.168.1.5:8080", "[fe80::1]:8080", "llm.lan:8080"] { assert!(ok(h, None), "{h}"); }
+        for h in ["", "evil.example:7878", "127.0.0.1.evil.example", "localhost.evil.example", "1.2.3", "[evil]", "x.llm.lan"] { assert!(!ok(h, None), "{h}"); }
+        for o in ["http://localhost:3000", "http://127.0.0.1", "https://llm.lan"] { assert!(ok("127.0.0.1:7878", Some(o)), "{o}"); }
+        for o in ["https://evil.example", "null", "http://192.168.1.5:8080", "http://6.6.6.6"] { assert!(!ok("127.0.0.1:7878", Some(o)), "{o}"); }
         assert!(welcome("llm.lan", None, &[], None).is_err());
     }
 }

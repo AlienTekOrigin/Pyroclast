@@ -80,8 +80,15 @@ fn start(ui: &Ui, what: Start, note: String, child: &mut Option<Child>) -> Resul
     // PYROCLAST_UI_ENGINE: another program in place of this one, its words separated by |, for tests without a graphics card
     let other = std::env::var("PYROCLAST_UI_ENGINE").unwrap_or_default();
     let mut c = if other.is_empty() { Command::new(std::env::current_exe().map_err(|e| e.to_string())?) } else { let mut w = other.split('|'); let mut c = Command::new(w.next().unwrap_or_default()); c.args(w); c };
-    c.args(["serve", "--model", &what.model]).args(settings::args(&settings::load(&ui.root, &what.key)));
-    if ui.engine != super::PORTS { c.args(["--port", &ui.engine.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",")]); }
+    let two = launcher(&ui.root, &what.name).filter(|_| other.is_empty());
+    if let Some(script) = &two {
+        c = Command::new(script);
+        c.env("PYROCLAST_PAGE_START", "1").env("PYROCLAST_PORT", ui.engine[0].to_string());
+        if std::env::var_os("PYROCLAST_BIND").is_none() { c.env("PYROCLAST_BIND", "127.0.0.1"); } // as everything the page starts
+        #[cfg(unix)] std::os::unix::process::CommandExt::process_group(&mut c, 0); // the scripts that stop a server end its whole group: not this page
+    } else { c.args(["serve", "--model", &what.model]); }
+    c.args(settings::args(&settings::load(&ui.root, &what.key)));
+    if two.is_none() && ui.engine != super::PORTS { c.args(["--port", &ui.engine.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",")]); }
     c.current_dir(&ui.root).stdin(Stdio::null()).stdout(out).stderr(err);
     super::pc::prepare(&mut c);
     let new = c.spawn().map_err(|e| format!("the engine could not be started: {e}"))?;
@@ -93,6 +100,24 @@ fn start(ui: &Ui, what: Start, note: String, child: &mut Option<Child>) -> Resul
     watch::gone(&mut ui.seen.lock().unwrap()); // what is known is about the one before
     *own = Own { phase: Phase::Loading, what, since: Instant::now(), why: String::new(), note, serial: own.serial + 1, pid };
     Ok(())
+}
+
+/// The scripts that start a model on both graphics cards, and the names of those models. With PYROCLAST_PAGE_START=1 a script becomes the
+/// engine itself (exec), so it is our child as any other, and puts the options of the page after its own: the last one counts.
+const LAUNCHERS: [(&str, &str); 2] = [("nemo-tp.sh", "NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE"), ("qwen-tp.sh", "Qwen3.8-Flash-Next-AD-4.27bpw-Q4_K_M-M64")];
+/// Each engine has a folder of its own, side by side. All use one port and one page, so the page of one starts the model of the other too.
+const FOLDERS: [&str; 2] = ["Pyroclast_TP", "Pyroclast_TP_Qwen"];
+fn launcher(root: &Path, name: &str) -> Option<std::path::PathBuf> {
+    let script = LAUNCHERS.iter().find(|l| l.1 == name)?.0;
+    let beside = FOLDERS.iter().filter_map(|f| Some(root.parent()?.join(f)));
+    std::iter::once(root.to_path_buf()).chain(beside).map(|d| d.join(script)).find(|p| cfg!(unix) && p.is_file())
+}
+/// Whether `other` is the engine of the folder beside that of `mine`: the page may stop that one as well.
+pub fn beside(mine: &Path, other: &Path) -> bool {
+    let root = |p: &Path| p.ancestors().nth(3).map(Path::to_path_buf); // FOLDER/target/release/pyroclast
+    let (Some(a), Some(b)) = (root(mine), root(other)) else { return false };
+    let known = |d: &Path| d.file_name().is_some_and(|n| FOLDERS.iter().any(|f| n == *f)) && LAUNCHERS.iter().any(|l| d.join(l.0).is_file());
+    a.parent() == b.parent() && known(&a) && known(&b) && other.file_name() == mine.file_name()
 }
 
 /// The last lines of a log, without colours.
@@ -127,12 +152,19 @@ pub fn last_words(root: &Path) -> Vec<String> { tail(root, "engine.log", LAST) }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn two_cards_by_script() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(LAUNCHERS.iter().any(|l| launcher(root, l.1).is_some()));
+        assert!(launcher(root, "Qwen4-35B-A3B-UD-Q4_K_M").is_none() && launcher(Path::new("/nowhere"), LAUNCHERS[0].1).is_none());
+        assert!(!beside(Path::new("/a/Pyroclast_TP/target/release/pyroclast"), Path::new("/b/Pyroclast_TP_Qwen/target/release/pyroclast")));
+        for l in LAUNCHERS { if let Ok(s) = std::fs::read_to_string(root.join(l.0)) { assert!(s.contains("PYROCLAST_PAGE_START") && s.contains(l.1), "{}", l.0); } }
+    }
     #[test] fn finds_the_reason() {
         let l = |s: &str| s.lines().map(bare).collect::<Vec<_>>();
         assert_eq!(bare("\x1b[1;31mred\x1b[0m and\x07 plain  "), "red and plain");
         assert_eq!(reason(&l("Pyroclast 1\n  not enough VRAM for the model: x\n  bye")).unwrap(), "not enough VRAM for the model: x");
         assert_eq!(reason(&l("thread 'main' panicked at src/hip.rs:85:9:\nHIP kernel launch failed: x (719)\nnote: run with `RUST_BACKTRACE=1`")).unwrap(), "HIP kernel launch failed: x (719)");
-        assert_eq!(reason(&l("port 8083: in use\nnote: x")).unwrap(), "port 8083: in use");
+        assert_eq!(reason(&l("port 7878: in use\nnote: x")).unwrap(), "port 7878: in use");
         assert_eq!(reason(&[]), None);
     }
 }

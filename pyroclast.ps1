@@ -1,6 +1,6 @@
 # Start or stop the Pyroclast server (text, pictures, tools).
 #   -Model   nemochonk (NemoChonk Nano 95B), qwen4 (Qwen4 35B-A3B, 8-bit), qwen4-4bit, qwen4-3bit, qwen4-unbound (Qwen4 35B-A3B Unbound v2.0), muse (Muse Glimmer 1.5 30B Unbound), muse-int4 (the official INT4 file), muse-3bit (GSQ-RCO IQ3_XXS), flash-next (Qwen3.8-Flash-Next) or deepseek (DeepSeek V4.1 Flash, 2-bit)
-#   start    http://127.0.0.1:8083/v1 (also 8082, where opencode's engine-switch plugin looks what is running)
+#   start    http://127.0.0.1:7878/v1 (also 8082, where opencode's engine-switch plugin looks what is running)
 #   stop     stop whatever engine is running
 #   status   print what is running
 #   restart  like start, but also when the model runs already: this applies new settings
@@ -33,7 +33,7 @@ function Chosen {
 # While the model loads, /health answers with code 503, which Invoke-RestMethod treats as an error: the answer is in ErrorDetails then.
 function Health {
   $h = $null
-  try { $h = Invoke-RestMethod 'http://127.0.0.1:8083/health' -TimeoutSec 3 } catch { $b = $_.ErrorDetails.Message; if ($b) { try { $h = ConvertFrom-Json $b } catch { } } }
+  try { $h = Invoke-RestMethod 'http://127.0.0.1:7878/health' -TimeoutSec 3 } catch { $b = $_.ErrorDetails.Message; if ($b) { try { $h = ConvertFrom-Json $b } catch { } } }
   if ($h.engine -eq 'pyroclast') { return $h }
   return $null
 }
@@ -65,7 +65,7 @@ StopAll
 $null = New-Item -ItemType Directory -Force $LOGS
 foreach ($f in 'server', 'engine') { if (Test-Path -LiteralPath "$LOGS\$f.log") { Move-Item -LiteralPath "$LOGS\$f.log" -Destination "$LOGS\$f.prev.log" -Force } }
 $opts = Chosen
-Say "starting Pyroclast ($LABEL) on http://127.0.0.1:8083/v1$(if ($opts) { ", settings:$opts" })"
+Say "starting Pyroclast ($LABEL) on http://127.0.0.1:7878/v1$(if ($opts) { ", settings:$opts" })"
 $p = Start-Process -FilePath $EXE -ArgumentList "serve --model $Model$opts" -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -PassThru `
      -RedirectStandardOutput "$LOGS\server.log" -RedirectStandardError "$LOGS\engine.log"
 $null = $p.Handle

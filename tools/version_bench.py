@@ -21,7 +21,7 @@ MODELS = {  # folder or first file, context, quantization
     "flash-next": ("Qwen3.8-Flash-Next-UD-Q4_K_XL-GGUF/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf", 262144, "UD-Q4_K_XL"),
     "deepseek": ("DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00005.gguf", 1048576, "GSQ-RCO IQ2_XXS"),
 }
-PORT = 8083
+PORT = 7878
 
 
 def main():

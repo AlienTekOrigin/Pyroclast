@@ -187,7 +187,7 @@ mod imp {
     pub fn is_us(pid: u32) -> bool {
         // that is what Linux adds after a new build
         let bare = |p: PathBuf| p.to_string_lossy().trim_end_matches(" (deleted)").to_string();
-        std::fs::read_link(format!("/proc/{pid}/exe")).ok().zip(std::env::current_exe().ok()).is_some_and(|(a, b)| bare(a) == bare(b))
+        std::fs::read_link(format!("/proc/{pid}/exe")).ok().zip(std::env::current_exe().ok()).is_some_and(|(a, b)| { let (a, b) = (bare(a), bare(b)); a == b || super::super::keeper::beside(Path::new(&b), Path::new(&a)) })
     }
     pub fn end(pid: u32) -> Result<(), String> {
         for signal in [15, 9] { // SIGTERM, SIGKILL

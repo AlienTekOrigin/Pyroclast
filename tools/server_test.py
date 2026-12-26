@@ -1,13 +1,13 @@
 """Tests a running Pyroclast server from outside, the way opencode uses it. Prints one line per check."""
 import base64, http.client, json, socket, struct, sys, threading, time, urllib.error, urllib.parse, urllib.request, zlib
 
-B = "http://127.0.0.1:8083"
+B = "http://127.0.0.1:7878"
 bad = 0
 def check(name, ok, info=""):
     global bad
     bad += not ok
     print(("ok      " if ok else "FAILED  ") + name + (f"  | {info}" if info else ""), flush=True)
-def get(p, port=8083): return json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}{p}", timeout=10))
+def get(p, port=7878): return json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}{p}", timeout=10))
 def post(body, headers={}, timeout=300):
     r = urllib.request.Request(B + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json", **headers})
     try: return 200, json.load(urllib.request.urlopen(r, timeout=timeout))
@@ -104,7 +104,7 @@ def slots_test():
     for gone in range(n):
         res = {}
         ts = [threading.Thread(target=lambda i=i: res.__setitem__(i, crowd([count(i + 1, 60)])[0])) for i in range(n) if i != gone]
-        k = http.client.HTTPConnection("127.0.0.1", 8083)
+        k = http.client.HTTPConnection("127.0.0.1", 7878)
         for i in range(n):
             if i == gone: k.request("POST", "/v1/chat/completions", json.dumps({"messages": [u("Write a very long novel.")], "stream": True}), {"Content-Type": "application/json"})
             else: ts[i - (i > gone)].start()
@@ -138,10 +138,10 @@ check("models", any(n in get("/v1/models")["data"][0]["id"] for n in {"nemochonk
 
 # who may ask: programs on this PC, also through a proxy that passes on an address; no web pages
 def ask(path, headers):
-    k = http.client.HTTPConnection("127.0.0.1", 8083, timeout=10); k.putrequest("GET", path, skip_host=True)
+    k = http.client.HTTPConnection("127.0.0.1", 7878, timeout=10); k.putrequest("GET", path, skip_host=True)
     for x in headers.items(): k.putheader(*x)
     k.endheaders(); r = k.getresponse(); r.read(); return r.status
-codes = [ask("/health", x) for x in ({"Host": "localhost:8083"}, {"Host": "192.168.1.5:8080"}, {"Host": "evil.example:8083"}, {"Host": "127.0.0.1:8083", "Origin": "https://evil.example"}, {"Host": "192.168.1.5:8080", "Origin": "http://192.168.1.5:8080"})]
+codes = [ask("/health", x) for x in ({"Host": "localhost:7878"}, {"Host": "192.168.1.5:8080"}, {"Host": "evil.example:7878"}, {"Host": "127.0.0.1:7878", "Origin": "https://evil.example"}, {"Host": "192.168.1.5:8080", "Origin": "http://192.168.1.5:8080"})]
 check("web pages refused, proxies served", codes == [200, 200, 403, 403, 403], codes)
 
 # answers
@@ -212,7 +212,7 @@ else:
     check("wrong limits get error 400", [post({**puzzle, "reasoning_budget_tokens": x})[0] for x in (-2, 1.5, "many")] == [400] * 3)
 
 # OpenAI's Responses API
-def responses(body, port=8083):
+def responses(body, port=7878):
     r = urllib.request.Request(B + "/v1/responses", json.dumps(body).encode(), {"Content-Type": "application/json"})
     try: f = urllib.request.urlopen(r, timeout=300)
     except urllib.error.HTTPError as e: return e.code, json.load(e)
@@ -295,7 +295,7 @@ check("damaged pictures and links get error 400", not h["vision"] or [post({"mes
 
 # a client that leaves: while writing, and while a long prompt is read
 def leave(body, wait):
-    k = http.client.HTTPConnection("127.0.0.1", 8083); k.request("POST", "/v1/chat/completions", json.dumps({**body, "stream": True}), {"Content-Type": "application/json"}); time.sleep(wait)
+    k = http.client.HTTPConnection("127.0.0.1", 7878); k.request("POST", "/v1/chat/completions", json.dumps({**body, "stream": True}), {"Content-Type": "application/json"}); time.sleep(wait)
     k.sock.shutdown(socket.SHUT_RDWR) if k.sock else None; k.close()
     t = time.time()
     while get("/stats")["active"] and time.time() - t < 60: time.sleep(0.1)

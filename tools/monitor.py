@@ -1,7 +1,7 @@
 """Pyroclast's live display: what the engine is doing, what holds it back, and good-to-know numbers.
 
 Opened by pyroclast.ps1 (Windows) or pyroclast.sh (Linux) when Pyroclast starts (PYROCLAST_MONITOR=0 switches that off). It only reads: the server's /health, /stats
-and /metrics (port 8083), the logs, and the sensors of the system and the graphics driver. Closing it (or Q) does not stop Pyroclast; when Pyroclast stops, it closes by itself.
+and /metrics (port 7878), the logs, and the sensors of the system and the graphics driver. Closing it (or Q) does not stop Pyroclast; when Pyroclast stops, it closes by itself.
 Only the settings page (S) changes something: it writes settings.json, which those scripts read, and restarts the model when told to.
 The low RAM switch (L, or a click in the dashboard) does the same for the two-GPU server of nemo-tp.sh, with the file .low-ram-mode.
 Needs Python with psutil.
@@ -15,7 +15,7 @@ else: import fcntl, select, termios, tty
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOGS = os.path.join(HERE, "..", "logs")
-PORT = int(os.environ.get("PYROCLAST_PORT", "8083").split(",")[0])
+PORT = int(os.environ.get("PYROCLAST_PORT", "7878").split(",")[0])
 SERVER_LOG = os.environ.get("PYROCLAST_LOG")
 URL = f"http://127.0.0.1:{PORT}"
 W, H = 108, 39
@@ -643,7 +643,7 @@ class LowRam:
     A change restarts the server; if it does not come back, once more with the mode it had."""
     ROOT = os.path.normpath(os.path.join(os.path.realpath(HERE), "..")); FLAG = os.path.join(ROOT, ".low-ram-mode")
     AMOUNTS = (500, 1000, 2000, 3000); EACH = 9.7 / 3000  # GiB of RAM for one expert
-    SKIP = ("PYROCLAST_LEAN", "PYROCLAST_MONITOR", "PYROCLAST_LOG_START")
+    SKIP = ("PYROCLAST_LEAN", "PYROCLAST_PAGE_START", "PYROCLAST_MONITOR", "PYROCLAST_LOG_START")
 
     def __init__(s): s.asked = None; s.working = False; s.target = 0; s.began = s.until = 0; s.said = (DIM, ""); s.known = (None, {}, [], "")
 

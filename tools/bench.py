@@ -4,7 +4,7 @@ Beats a running Pyroclast server over loopback HTTP, streaming, one request at a
 Prompt and decode rates come from the server's own timings (prompt_n/prompt_ms, predicted_n/predicted_ms,
 the llama.cpp field names), never from counting stream chunks. TTFT and total time are client wall clock.
 
-    python tools/bench.py [--base http://127.0.0.1:8083] [--rounds 3] [--skip-sanity]
+    python tools/bench.py [--base http://127.0.0.1:7878] [--rounds 3] [--skip-sanity]
                           [--gpu "AMD Radeon RX 7900 XTX"] [--cpu "..."] [--ram-gib 96]
 
 Writes docs/bench-results/<date>-pyroclast-<gpu>-<run-id>/{results.json, outputs.jsonl, README.md}.
@@ -172,7 +172,7 @@ def fmt(stat, unit="", digits=1):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--base", default="http://127.0.0.1:8083")
+    ap.add_argument("--base", default="http://127.0.0.1:7878")
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--skip-sanity", action="store_true")
     ap.add_argument("--gpu", default="not recorded")

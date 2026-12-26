@@ -22,6 +22,7 @@ mod server;
 mod source;
 mod store;
 mod tok;
+mod ui;
 mod unicode;
 mod win;
 
@@ -40,6 +41,7 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B or Muse Glimm
                   [--tailscale on|off]                               discover this machine's Tailscale Serve name (default off)
                   [--hosts NAME,NAME]                                names under which a proxy on this PC is reached
                   [--bind ADDR]                                      address to listen on (default 127.0.0.1: this PC only; 0.0.0.0: the network)
+  pyroclast ui [--port 8090] [--browser off] [--models DIR]           a page in the browser: start and stop models, settings, chat
   pyroclast chat TEXT [--file DOCUMENT] [--picture FILE] [--system TEXT] [--effort none|low|high|max]   one answer, printed as it is written
   pyroclast bench [--pp 4096] [--tg 256] [--rounds 3]                speed of reading and writing
   pyroclast logits --ids FILE --from N --out FILE [--mode decode|prefill]   raw logits of both paths
@@ -722,6 +724,7 @@ fn main() {
         Some("probe") => gpu_wanted(&a).and_then(probe::run),
         Some("chat") => chat(&a),
         Some("serve") => serve(&a),
+        Some("ui") => ui::run(&a),
         Some("prompt") => {
             let tk = tok::Tokenizer::load(&gguf::Gguf::open(&model_dir(&a)?)?)?;
             for f in &a.pos[1..] {

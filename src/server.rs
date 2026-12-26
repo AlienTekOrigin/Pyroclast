@@ -346,7 +346,7 @@ fn now() -> f64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d
 fn clock() -> String { let s = now() as u64; format!("{:02}:{:02}:{:02}Z", s / 3600 % 24, s / 60 % 60, s % 60) }
 
 // ---------------------------------------------------------------- HTTP
-struct Request { method: String, path: String, origin: Option<String>, host: String, keep: bool, body: Vec<u8> }
+pub struct Request { pub method: String, pub path: String, pub origin: Option<String>, pub host: String, pub keep: bool, pub body: Vec<u8> }
 
 fn line(r: &mut impl BufRead, left: &mut usize) -> std::io::Result<String> {
     let mut b = vec![];
@@ -356,7 +356,7 @@ fn line(r: &mut impl BufRead, left: &mut usize) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&b).trim_end().to_string())
 }
 /// Ok(Err(..)): a request that deserves an error answer.
-fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<Request, (u16, &'static str)>> {
+pub fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<Request, (u16, &'static str)>> {
     let mut left = 64 << 10;
     let first = line(r, &mut left)?;
     let mut w = first.split(' ');
@@ -408,7 +408,7 @@ fn welcome(host: &str, origin: Option<&str>, hosts: &[String], https_host: Optio
     };
     Err(format!("only programs on this PC may use this server; if '{who}' is a proxy of yours, start Pyroclast with --hosts {who}"))
 }
-fn reason(code: u16) -> &'static str { match code { 200 => "OK", 204 => "No Content", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 411 => "Length Required", 413 => "Content Too Large", 503 => "Service Unavailable", _ => "Error" } }
+pub fn reason(code: u16) -> &'static str { match code { 200 => "OK", 204 => "No Content", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 411 => "Length Required", 413 => "Content Too Large", 503 => "Service Unavailable", _ => "Error" } }
 fn cors(q: Option<&Request>) -> String {
     q.and_then(|q| q.origin.as_ref()).map_or(String::new(), |o| format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\nAccess-Control-Allow-Headers: content-type, authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n"))
 }
@@ -419,7 +419,7 @@ fn reply(s: &mut TcpStream, q: Option<&Request>, code: u16, body: &str) -> std::
 fn fail(kind: &str, msg: &str) -> String { format!("{{\"error\":{{\"message\":{},\"type\":{},\"code\":null,\"param\":null}}}}", q(msg), q(kind)) }
 
 /// Has the other side closed the connection?
-fn gone(s: &TcpStream) -> bool {
+pub fn gone(s: &TcpStream) -> bool {
     let mut b = [0u8; 1];
     if s.set_nonblocking(true).is_err() { return true; }
     let r = s.peek(&mut b);

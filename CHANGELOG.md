@@ -5,6 +5,8 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
 ## Not released yet
 
 **New**
+- [A page in the browser](docs/USAGE.md#page-in-the-browser): `pyroclast ui` starts and stops models, shows what the live display shows, changes the settings, checks the PC and has a simple chat. It needs nothing
+  else installed. Not tried on Linux yet.
 - [Several agents at once](docs/USAGE.md#several-agents-at-once) ([#69](https://github.com/AlienTekOrigin/Pyroclast/issues/69)): with `--slots 4`, or "Agents at once" in the settings, Pyroclast writes up to four answers
   at the same time, at most 16. On an RX 7900 XTX six agents get 422 tokens per second in total from 4-bit Qwen4 (one alone: 198) and 281 from NemoChonk (145); four get 82 from Qwen3.8-Flash-Next (64).
   Each agent alone is slower than it would be by itself. If the graphics memory gets short, chats take turns. DeepSeek also takes turns instead of sharing passes, and Muse stays at one.

@@ -623,7 +623,8 @@ pub fn see(reader: &Path, file: &str, out: Option<&str>, card: Option<usize>) ->
     }
 }
 /// Whether `need` more bytes fit on the card beside `used` GiB, with some left for Windows.
-fn fits(need: usize, used: f64, total: usize) -> bool { let g = (1u64 << 30) as f64; used + need as f64 / g <= total as f64 / g - 0.6 }
+/// On Windows WDDM starts moving allocations to system RAM about 1.5 GiB below the card's total.
+fn fits(need: usize, used: f64, total: usize) -> bool { let g = (1u64 << 30) as f64; used + need as f64 / g <= total as f64 / g - if cfg!(windows) { 1.5 } else { 0.6 } }
 /// The same as things are now.
 pub fn fits_now(need: usize) -> bool { fits(need, crate::win::of_card(&crate::win::vram_in_use(), hip::gpu().luid, &hip::gpu().pci).unwrap_or(0.0), hip::mem_info().1) }
 fn see_with<E: Reader>(kind: Kind, reader: &Path, file: &str, out: Option<&str>, card: Option<usize>) -> Result<(), String> {
@@ -715,5 +716,11 @@ mod tests {
         // an even picture stays even
         let p = a.patches.lock().unwrap();
         assert!(p.iter().enumerate().all(|(i, x)| { let c = i % PX / 196; (x - (9.0 / 255.0 - MEAN[c]) / STD[c]).abs() < 1e-5 }));
+    }
+    #[test] fn fits_leaves_wddm_headroom() {
+        let total = 24usize << 30;
+        let need = (0.92 * (1u64 << 30) as f64) as usize;
+        assert_eq!(fits(need, 22.44, total), !cfg!(windows));
+        assert!(fits(need, 21.5, total));
     }
 }

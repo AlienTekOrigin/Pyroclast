@@ -209,8 +209,9 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let others = win::of_card(&before, gpu.luid, &gpu.pci).unwrap_or(2.0);
     let card = a.num("card", 1024.0f64)?.min(hip::mem_info().1 as f64 / (1u64 << 30) as f64);
     // (least reserve, what stays free besides the other programs' share): cards with little VRAM cannot spare as much
-    // Muse takes all its VRAM at the start and fetches nothing later: the driver's share and a little are enough
-    let (least, more) = if tk.family == tok::Family::Muse { (3.0, 1.25) } else if card > 19.0 { (4.0, 2.0) } else if card > 14.0 { (2.5, 2.0) } else { (1.5, 1.25) };
+    // Muse takes all its VRAM at the start and fetches nothing later: the driver's share and a little are enough.
+    // On Windows WDDM starts paging to system RAM about 1.5 GiB below the card's total (plus ~0.9 GiB of HIP overhead), so 3.0 was too tight.
+    let (least, more) = if tk.family == tok::Family::Muse { if cfg!(windows) { (3.25, 2.0) } else { (3.0, 1.25) } } else if card > 19.0 { (4.0, 2.0) } else if card > 14.0 { (2.5, 2.0) } else { (1.5, 1.25) };
     let reserve = a.num("reserve", f64::max(least, ((others + more) * 4.0).ceil() / 4.0))?;
     eprintln!("Pyroclast {VERSION} on {} ({}, {}, {card:.0} GiB), processor with {} cores, {} | other programs hold {others:.1} GiB of VRAM, reserving {reserve:.2}", gpu.name, gpu.chip, gpu.family(), cpu::cores().len(), cpu::kind());
     enum Loaded { N(nemochonk::model::Model), Q(qwen4::model::Model), F(flash::model::Model), M(muse::model::Model, Option<muse::draft::Draft>), D(deepseek::model::Model) }

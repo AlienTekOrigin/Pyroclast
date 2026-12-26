@@ -137,6 +137,11 @@ Add this to `opencode.json` (tested with opencode 2.5.1), then pick the model th
 
 The `context` of Muse Glimmer depends on what else uses the graphics card. Pyroclast prints the real number when it starts; lower the values here if it is smaller.
 
+## The page and two cards
+
+The page starts NemoChonk MXFP4_MOE with `nemo-tp.sh` and Flash-Next AD-Q4_K_M with `qwen-tp.sh`, whichever of the two folders it belongs to; other models start on one card. The engine takes the page's settings after
+those of the script. "Agents at once" and "Old chat parts in RAM" have no effect on two cards. The "Web UI" button of the live display opens the page.
+
 ## Start options
 
 For `pyroclast serve`, `chat` and the other commands. Most of them are also on the page, under [Settings](#settings).

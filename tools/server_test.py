@@ -202,7 +202,7 @@ c, r = post({"messages": [u("word " * (h["max_ctx"] + 50000))]})
 check("too long a prompt", c == 400 and "exceeds the available context size" in r["error"]["message"], r["error"]["message"][:80])
 # a limit for the thoughts
 puzzle = {"messages": [u("Three friends share 47 sweets so that each gets a different prime number of them. How many ways are there? Think it through carefully.")], "temperature": 0, "max_tokens": 900, "reasoning_effort": "high"}
-if arch == "muse": check("a limit for the thoughts is refused", post({**puzzle, "reasoning_budget_tokens": 40})[0] == 400)
+if arch == "muse": check("a limit for the thoughts is taken as an effort", post({**{k: v for k, v in puzzle.items() if k != "reasoning_effort"}, "reasoning_budget_tokens": 40})[0] == 200)
 else:
     most = lambda n: post({**puzzle, "reasoning_budget_tokens": n, "max_tokens": 300})[1]["choices"][0]["message"]
     a, z = most(40), most(0)

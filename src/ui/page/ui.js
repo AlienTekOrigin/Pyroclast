@@ -395,6 +395,7 @@ function glow(t, dt) {
   const s = state, c = field.getContext("2d"), k = devicePixelRatio || 1, soft = 1 - Math.exp(-dt / .6);
   const doing = !s ? "" : s.engine === "loading" ? "loading" : s.engine === "ready" ? s.doing : "";
   const to = { load: s && s.pc.load != null ? s.pc.load / 100 : doing === "writing" || doing === "reading" ? .7 : 0, wave: doing === "reading" || doing === "loading" ? 1 : 0, sparks: doing === "writing" ? Math.min(60, 6 + s.speed / 5) : 2.5 };
+  if (still.matches) to.wave = to.sparks = t = 0; // a still picture that only follows the load
   for (const x in heat) heat[x] += (to[x] - heat[x]) * soft;
   // each spark is a dot that flares up and cools down
   for (let n = heat.sparks * dt; n > 0 && dots.length; n--) if (Math.random() < n) dots[Math.random() * dots.length | 0].spark = 1;

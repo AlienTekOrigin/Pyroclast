@@ -177,7 +177,7 @@ function drawAgents(s) {
   });
   put($("queue"), `${busy} of ${s.slots} at work${s.speed > 0 ? ` · ${speed(s.speed)} tokens/s in all` : ""}${s.queued ? ` · ${s.queued} in line` : ""}`);
 }
-/// What the terminal window shows below the speeds.
+/// Everything below the speeds: agents, graphs, what limits, the PC, the model and the graphics memory.
 function drawDetails(s) {
   const live = s.engine === "ready", p = s.pc, busy = s.doing !== "idle";
   show($("agents-panel"), live && s.slots > 1);

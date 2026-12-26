@@ -2,12 +2,73 @@
 
 [← Start page](../README.md)
 
-[Programs](#programs-that-can-use-it) · [opencode](#opencode) · [Page in the browser](#page-in-the-browser) · [Start options](#start-options) · [API](#api)
+[Page in the browser](#page-in-the-browser) · [Programs](#programs-that-can-use-it) · [opencode](#opencode) · [Start options](#start-options) · [Several agents](#several-agents-at-once) · [API](#api)
+
+## Page in the browser
+
+<img src="img/page.png" width="820" alt="The Status page of Pyroclast with 4-bit Qwen4 at work: reading 5,879 and writing 433 tokens per second in total, four agents with their speeds, graphs of the last minute, what limits the speed, the load of the PC and what fills the graphics memory">
+
+On this page you get models, start and stop them, change their settings, chat, and see what Pyroclast is doing. It is part of `pyroclast.exe`: nothing else has to be installed.
+
+**To open it,** double-click `open-pyroclast.bat` or `pyroclast.exe`, or run `pyroclast ui`. Its address is `http://127.0.0.1:8090`. It also opens by itself when `pyroclast.ps1` (Windows),
+`pyroclast.sh` (Linux) or opencode, if you set it up to call one of them, starts a model, unless you have it open already. `PYROCLAST_PAGE=0` switches that off.
+
+| | |
+| --- | --- |
+| **Status** | reading and writing speed, graphs of the last minute, every agent, what limits the speed right now, how busy the PC is and what fills the graphics memory. If a model does not start, it says why |
+| **Chat** | a simple chat with the running model |
+| **Models** | the GGUF files in the folder `models` and in one more that you can name. Each says whether Pyroclast can run it, and if not, why |
+| **Get models** | the tested models, whether they fit your PC, and a search for finetunes on Hugging Face |
+| **Settings** | how a model starts: longest chat, graphics memory left for other programs, agents at once and 16 more (fewer for Muse Glimmer), each one explained. [More](#settings) |
+| **Setup** | three steps for a first start (your PC, a model, start it), and a check of the graphics card, driver, HIP library, processor, RAM and room for models. It opens by itself as long as there is no model |
+
+### Chat
+
+<img src="img/page-chat.png" width="820" alt="The Chat page: earlier chats at the side, an answer with Python code, and its speed below">
+
+Earlier chats are at the side. They are kept in the folder `chats` beside `pyroclast.ps1`, on this PC only, until you delete them. You can attach text files (code, notes, CSV, up to 4 MiB)
+and, if the model can see them, pictures. Word, Excel and PDF files cannot be read.
+
+### Get models
+
+<img src="img/page-get.png" width="820" alt="The page Get models: a search for finetunes and the tested models with their size and whether they are on this PC">
+
+- **Finetunes:** before anything large is downloaded, the first megabytes of a file are read, and the same check as at a start says whether it can run. A draft model and a picture reader
+  come along if the file has none and there is none on the PC.
+- **Downloads** can be paused, go on after a crash or a restart, and are compared with the checksum on Hugging Face. They need the program `curl`, which is part of Windows 10 and 11.
+  Files that ask for a login are not supported.
+
+### Settings
+
+The settings are kept in `settings.json` beside `pyroclast.ps1` and `pyroclast.sh`, for each model. They are the [start options](#start-options) below and count for every start from the page, from these scripts and from opencode, but not for
+`pyroclast serve`. Saving them for the running model restarts it, which takes 10 to 30 seconds. If it does not start with the new ones, the ones before come back. Options that open Pyroclast to a network are left out on purpose: they are only for the command line.
+
+### Good to know
+
+- **Closing its window stops the model.** The window that `pyroclast ui` runs in belongs to the page, and the model that was started there ends with it. Closing only the browser stops nothing.
+- **A page that a script opened** has no window. It ends by itself when no model runs and nobody has had it open for ten minutes, and a model that the script started runs on without it.
+  The page can stop and restart that one too, but not a model of another copy of Pyroclast.
+- **Only this PC can open it.** Without a desktop, for example over SSH, open it on your own PC through a tunnel: `ssh -L 8090:127.0.0.1:8090 NAME`.
+- **It has not been tried on Linux yet.** If something looks wrong there, please open an issue.
+
+| Option of `pyroclast ui` | |
+| --- | --- |
+| `--port N` | port of the page, 8090 |
+| `--browser off` | does not open the browser |
+| `--models DIR` | looks for models there too |
+| `--engine-port A,B` | ports of the engine, 8083,8082 |
+
+On Linux a script starts a model in the background and opens the page:
+
+```sh
+./pyroclast.sh start qwen4-4bit     # the other names: nemochonk, qwen4, qwen4-3bit, qwen4-unbound, flash-next, deepseek, muse, muse-int4, muse-3bit
+./pyroclast.sh stop                 # also: status, restart
+```
 
 ## Programs that can use it
 
 <table>
-<tr><td nowrap><b>opencode</b></td><td>Tested with NemoChonk, including tools and pictures, and briefly with both Qwen4 files. Not tried with Muse Glimmer yet</td></tr>
+<tr><td nowrap><b>opencode</b></td><td>Tested with NemoChonk, including tools and pictures, with Qwen4 and with Muse Glimmer</td></tr>
 <tr><td nowrap><b>Other OpenAI-compatible apps</b></td><td>Should work with the address <code>http://127.0.0.1:8083/v1</code> and any API key</td></tr>
 <tr><td><b>Apps that need <code>/v1/completions</code> or embeddings</b></td><td>These endpoints are not offered</td></tr>
 </table>
@@ -76,54 +137,9 @@ Add this to `opencode.json` (tested with opencode 2.5.1), then pick the model th
 
 The `context` of Muse Glimmer depends on what else uses the graphics card. Pyroclast prints the real number when it starts; lower the values here if it is smaller.
 
-## Page in the browser
-
-<img src="img/page.png" width="820" alt="The page while Pyroclast writes: the model, reading and writing speed, the agents and the last minute">
-
-The page shows what Pyroclast is doing. You can also start and stop models there, change their settings, get new models and chat. It needs no Python, and nothing has to be installed for it.
-
-It opens by itself when `pyroclast.ps1` (Windows), `pyroclast.sh` (Linux) or opencode starts a model, once: if you have it open already, nothing new appears. `PYROCLAST_PAGE=0` switches that off. You can also open it
-yourself, before any model runs: double-click `open-pyroclast.bat` or `pyroclast.exe`, or start `pyroclast ui`. Its address is `http://127.0.0.1:8090`.
-
-- **Status:** the speed, the last minute of reading and writing, what limits it right now, the agents, how busy the PC is and what fills the graphics memory. If a model does not start, it says why.
-- **Chat:** a simple chat with the running model. Earlier chats are at the side; they are kept in the folder `chats` beside `pyroclast.ps1`, on this PC only, until you delete them.
-  You can attach text files (code, notes, CSV, up to 4 MiB) and, if the model can see them, pictures. Word, Excel and PDF files cannot be read.
-- **Models:** the GGUF files in the folder `models` and in one more that you can name. Each says whether Pyroclast can run it, and if not, why. It reads only the beginning of the files.
-- **Settings:** how a model starts: longest chat, graphics memory left for other programs, agents at once and 16 more (fewer for Muse Glimmer). Each one is explained. If a running model does not start with
-  new settings, the ones before come back. [More](#settings)
-- **Setup:** three steps for a first start (your PC, a model, start it), and a check of the graphics card, driver, HIP library, processor, RAM and room for models. It opens
-  by itself as long as there is no model.
-- **Get models:** the tested models with their size and whether they fit your PC, and a search for finetunes and other files on Hugging Face. Of those the first
-  megabytes are read, and the same check as at a start says whether they can run, before anything large is downloaded. A draft model and a picture reader come along if the
-  file has none and there is none on the PC.
-- **Downloads** can be paused, go on after a crash or a restart, and are compared with the checksum on Hugging Face. They need the program `curl`, which is part of Windows 10 and 11.
-  Files that ask for a login are not supported.
-
-The window that `pyroclast ui` runs in belongs to the page: closing it also stops the model that was started there. A page that a script opened has no window. It ends by itself
-when no model runs and nobody has had it open for ten minutes, and a model that the script started runs on without it. The page can stop and restart that one too, but not a model of another copy of Pyroclast. Only this PC can open the page.
-
-| | |
-| --- | --- |
-| `--port N` | port of the page, 8090 |
-| `--browser off` | does not open the browser |
-| `--models DIR` | looks for models there too |
-| `--engine-port A,B` | ports of the engine, 8083,8082 |
-
-It has not been tried on Linux yet.
-
-```sh
-./pyroclast.sh start qwen4-4bit     # Linux; the other names: nemochonk, qwen4, qwen4-3bit, qwen4-unbound, flash-next, deepseek, muse, muse-int4, muse-3bit
-./pyroclast.sh stop                 # also: status, restart
-```
-
-Without a desktop, for example over SSH, open the page on your own PC through a tunnel: `ssh -L 8090:127.0.0.1:8090 NAME`.
-
-### Settings
-
-The settings are kept in `settings.json` beside `pyroclast.ps1` and `pyroclast.sh`, for each model. They are the options below and count for every start from the page, from these scripts and from opencode, but not for
-`pyroclast serve`. Saving them for the running model restarts it, which takes 10 to 30 seconds. Options that open Pyroclast to a network are left out on purpose: they are only for the command line.
-
 ## Start options
+
+For `pyroclast serve`, `chat` and the other commands. Most of them are also on the page, under [Settings](#settings).
 
 | Option | Default | Meaning |
 | --- | --- | --- |

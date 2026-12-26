@@ -130,7 +130,7 @@ mod tests {
         assert_eq!(new_lines(&f, &mut at), "new\n");
         let _ = std::fs::remove_file(&f);
     }
-    #[test] fn judges_like_the_live_display() {
+    #[test] fn judges_what_limits_the_speed() {
         let w = Facts { doing: "writing", fit: 6000, experts: 10000, hit: Some(0.7), step: Some(2.5), load: Some(90), ..Facts::default() };
         let v = |f: Facts| { let v = verdict(&f); (v.0, v.1) };
         assert_eq!(v(w.clone()), ("warn", "Experts that are not on the card".into()));

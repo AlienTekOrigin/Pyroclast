@@ -2,41 +2,51 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
-## 0.6.1 - not released yet
+## 0.6.1 - 2026-12-26
 
-**New**
-- [A page in the browser](docs/USAGE.md#page-in-the-browser): it takes the place of the terminal window and opens when a script or opencode starts a model. It starts and stops models, shows what the window showed and the reading speed of the last minute, changes the settings, checks the PC and has a simple chat that keeps earlier chats and takes pictures and text files. It needs nothing
-  else installed. On Windows a double-click on `open-pyroclast.bat` or `pyroclast.exe` opens it. Not tried on Linux yet.
-- [Several agents at once](docs/USAGE.md#several-agents-at-once) ([#69](https://github.com/AlienTekOrigin/Pyroclast/issues/69)): with `--slots 4`, or "Agents at once" in the settings, Pyroclast writes up to four answers
-  at the same time, at most 16. On an RX 7900 XTX six agents get 422 tokens per second in total from 4-bit Qwen4 (one alone: 198) and 281 from NemoChonk (145); four get 82 from Qwen3.8-Flash-Next (64).
-  Each agent alone is slower than it would be by itself. If the graphics memory gets short, chats take turns. DeepSeek also takes turns instead of sharing passes, and Muse stays at one.
-  The page shows every agent with its speed. Without the option everything runs as before. [Measurements](docs/bench-results/2026-12-26-several-chats/README.md).
+<img src="docs/img/page.png" width="600" alt="The new page in the browser with 4-bit Qwen4 at work">
 
-- **Finetunes.** Any finetune of [NemoChonk Nano 95B](docs/MODELS.md#nemochonk-finetunes-and-other-files), [Qwen4 35B-A3B](docs/MODELS.md#qwen4-finetunes-and-other-files) and [Muse Glimmer 1.5 30B](docs/MODELS.md#muse-finetunes-and-other-files) in the common formats, not only
-  the listed files: `--model` takes the file. For Qwen4 the experts may have any of eleven formats from 2 to 8 bits, another mix in every layer. By their headers 101 of 104 files on Hugging Face fit, about
-  19 did before. For NemoChonk 39 of 75 files fit; most others have experts of 1 to 3 bits in formats that are still missing. One finetune each of Qwen4 and Muse Glimmer was run; the Qwen4 one
-  is as fast as the 4-bit file of the original. The files that worked before use the same GPU code as before.
+**New: a page in the browser**
+- [The page](docs/USAGE.md#page-in-the-browser) takes the place of the terminal window. A double-click on `open-pyroclast.bat` or `pyroclast.exe` opens it, and so does a start with `pyroclast.ps1` or `pyroclast.sh`.
+  It shows the speed with graphs of the last minute, every agent, what limits the speed, the PC and the graphics memory. It starts and stops models and changes their settings. Not tried on Linux yet.
+- **Setup:** without a model it opens with three steps: check the PC, get a model that suits it, start it.
+- **Get models:** the ten tested models, whether each fits the PC, and a search for finetunes on Hugging Face. Whether one of those can run is checked before the download, by its first megabytes.
+  Downloads can be paused, go on after a crash, and are compared with their checksum.
+- **Chat:** a simple chat that keeps earlier chats and takes pictures and text files.
+
+**New: several agents at once** ([#69](https://github.com/AlienTekOrigin/Pyroclast/issues/69))
+- With `--slots 4`, or "Agents at once" in the settings, Pyroclast [writes up to four answers at the same time](docs/USAGE.md#several-agents-at-once), at most 16. On an RX 7900 XTX six agents get 422 tokens per
+  second in total from 4-bit Qwen4 (one alone: 198) and 281 from NemoChonk (145); four get 82 from Qwen3.8-Flash-Next (64). [Measurements](docs/bench-results/2026-12-26-several-chats/README.md).
+- Each agent alone is slower than it would be by itself. If the graphics memory gets short, chats take turns. DeepSeek also takes turns instead of sharing passes, and Muse stays at one.
+  Without the option everything runs as before.
+
+**New: finetunes**
+- Any finetune of [NemoChonk Nano 95B](docs/MODELS.md#nemochonk-finetunes-and-other-files), [Qwen4 35B-A3B](docs/MODELS.md#qwen4-finetunes-and-other-files) and [Muse Glimmer 1.5 30B](docs/MODELS.md#muse-finetunes-and-other-files) in the
+  common formats, not only the listed files: `--model` takes the file. For Qwen4 the experts may have any of eleven formats from 2 to 8 bits, another mix in every layer. By their headers 101 of 104 files on
+  Hugging Face fit, about 19 did before. For NemoChonk 39 of 75 files fit; most others have experts of 1 to 3 bits in formats that are still missing.
+- One finetune each of Qwen4 and Muse Glimmer was run; the Qwen4 one is as fast as the 4-bit file of the original. The files that worked before use the same GPU code as before.
   Measurements: [Qwen4](docs/bench-results/2026-12-26-qwen4-any-format/README.md), [NemoChonk](docs/bench-results/2026-12-26-nemochonk-any-format/README.md).
-- NemoChonk uses the draft head inside a model file if there is no other.
-- **Setup and downloads** on [the page](docs/USAGE.md#page-in-the-browser). Without a model it opens with three steps: check the PC, get a model that suits it, start it. The page "Get models" lists the ten tested
-  models, says whether each fits the PC, and searches Hugging Face for finetunes. Whether one of those can run is checked before the download, by its first megabytes. Downloads can be paused, go on after a
-  crash, and are compared with their checksum.
-- **ROCm is not needed to run Pyroclast on Windows,** only to build it: the current graphics driver brings the library. On an RX 7900 XTX with AMD Software 26.12.1 4-bit Qwen4 writes the same text at the same speed.
-- New setting "Draft model" (`--draft off`): more room on small cards, but much slower writing. Finetunes without a picture reader use that of another model of their family.
+- NemoChonk uses the draft head inside a model file if there is no other. Finetunes without a picture reader use that of another model of their family.
+
+**Easier to run**
+- ROCm is not needed to run Pyroclast on Windows, only to build it: the current graphics driver brings the library. On an RX 7900 XTX with AMD Software 26.12.1 4-bit Qwen4 writes the same text at the same speed.
+- When building, [ROCm is found](https://github.com/AlienTekOrigin/Pyroclast/issues/71) by `HIP_PATH` or `ROCM_PATH`, if it is in none of the usual folders.
+- Muse Glimmer takes a thinking budget, as llama.cpp's chat page sends for Low, Medium and High, and chooses the effort by it. By [ppkrol](https://github.com/AlienTekOrigin/Pyroclast/pull/78).
+- New setting "Draft model" (`--draft off`): more room on small cards, but much slower writing.
+- After error 719 at the start on a PC with graphics inside the processor, the message [says how to hide them](https://github.com/AlienTekOrigin/Pyroclast/issues/48).
 
 **Fixed**
-- [Pictures with Muse Glimmer on a full card](https://github.com/AlienTekOrigin/Pyroclast/issues/79): Windows moved the memory they were read in to system RAM, and a picture of 832 x 1472 pixels took 19 to 24 seconds instead of 2 to 3. It is now read where the first
-  weights of the model lie, which come back from RAM afterwards. That works at every context length, and no picture is refused for lack of graphics memory any more. The chat's memory is in several pieces, so that
-  Windows moves less of it if the card is too full: after a prompt of 40,000 tokens the Unbound file then writes 125 tokens per second instead of 85. Found and measured by ppkrol.
-  [Measurements](docs/bench-results/2026-12-26-muse-full-card/README.md).
-- Muse Glimmer takes a thinking budget, as llama.cpp's chat page sends for Low, Medium and High, and chooses the effort by it. By [ppkrol](https://github.com/AlienTekOrigin/Pyroclast/pull/78).
-- The page shows load, clock and power of the card also in PCs with graphics inside the processor. Found by [CodeXTF2](https://github.com/AlienTekOrigin/Pyroclast/pull/74).
-- [ROCm is found](https://github.com/AlienTekOrigin/Pyroclast/issues/71) by `HIP_PATH` or `ROCM_PATH` when building, if it is in none of the usual folders.
+- [Pictures with Muse Glimmer on a full card](https://github.com/AlienTekOrigin/Pyroclast/issues/79): Windows moved the memory they were read in to system RAM, and a picture of 832 x 1472 pixels took 19 to 24 seconds instead of 2 to 3.
+  It is now read where the first weights of the model lie, which come back from RAM afterwards. That works at every context length, and no picture is refused for lack of graphics memory any more. Found and measured by ppkrol.
+- Muse Glimmer writes faster if the card is too full: after a prompt of 40,000 tokens the Unbound file writes 125 tokens per second instead of 85, because the chat's memory is in several pieces and Windows
+  moves less of it. [Measurements of both](docs/bench-results/2026-12-26-muse-full-card/README.md).
+- Load, clock and power are those of the graphics card also in PCs with graphics inside the processor. Found by [CodeXTF2](https://github.com/AlienTekOrigin/Pyroclast/pull/74).
 - Word tables with "ngram" in their name are found, not only those with "engram". Several Qwen4 projects with GSQ-RCO files name them that way.
 
 **Gone**
-- The live display in a terminal (`tools/monitor.py`). The page shows the same and more, and needs no Python. `PYROCLAST_MONITOR=0` is now `PYROCLAST_PAGE=0`. Without arguments `pyroclast` opens the page; `pyroclast help`
-  lists the commands.
+- The terminal window (`tools/monitor.py`) and with it the need for Python. `PYROCLAST_MONITOR=0` is now `PYROCLAST_PAGE=0`. Without arguments `pyroclast` opens the page; `pyroclast help` lists the commands.
+
+With one chat the speed is that of 0.5.12: [ten models compared](docs/bench-results/2026-12-26-page-and-downloads/README.md). [More cards were tested](docs/HARDWARE.md#graphics-cards) by their owners: RX 9070 XT, RX 9060 XT, RX 7800 XT and RX 6800 XT.
 
 ## 0.5.12 - 2026-12-25
 
@@ -168,7 +178,7 @@ The other models write the same texts and are as fast as before. All of them wer
 
 **New**
 - The live display and its settings page also run on Linux. `./pyroclast.sh start qwen4-4bit` starts a model in the background and opens the window; `stop`, `status` and `restart` do what they
-  say. Tried on Ubuntu 22.04 and 24.04 in seven terminal programs, but not yet with a real graphics card: if a number looks wrong, please open an issue. [More](docs/USAGE.md#live-display).
+  say. Tried on Ubuntu 22.04 and 24.04 in seven terminal programs, but not yet with a real graphics card: if a number looks wrong, please open an issue.
 
 Only scripts have changed: the engine is the same as in 0.5.0.
 

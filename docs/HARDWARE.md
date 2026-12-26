@@ -4,7 +4,7 @@
 
 [Graphics cards](#graphics-cards) · [Graphics memory](#how-much-graphics-memory) · [RAM and system](#ram-and-system) · [Processors](#processors)
 
-Pyroclast was built on one PC with Windows and has been tested on [two with Linux](LINUX-PORT.md), [one with an RX 6800 XT](bench-results/2026-12-22-rx-6800-xt/README.md) and [one with an RX 7900 XT](https://github.com/AlienTekOrigin/Pyroclast/issues/29). The further yours is from these, the less certain it is to work.
+Pyroclast was built on one PC with Windows and has been tested on [two with Linux](LINUX-PORT.md), [one with an RX 6800 XT](bench-results/2026-12-22-rx-6800-xt/README.md), [one with an RX 7900 XT](https://github.com/AlienTekOrigin/Pyroclast/issues/29) and by the owners of the other cards marked ✅. The further yours is from these, the less certain it is to work.
 
 ## Graphics cards
 
@@ -41,7 +41,7 @@ Pyroclast was built on one PC with Windows and has been tested on [two with Linu
   shows these cards as not supported by ROCm.
 - ⚠️ **8 GB is very tight.** It starts only if other programs use hardly any graphics memory, and may need `--reserve 2`.
 
-Pyroclast finds the card by itself. **Have one that is not tested?** Please run `pyroclast.exe probe` and open an issue with what it prints.
+Pyroclast finds the card by itself, and **Setup** on [the page](USAGE.md#page-in-the-browser) says what it makes of your PC. **Have one that is not tested?** Please run `pyroclast.exe probe` and open an issue with what it prints.
 It needs no model.
 
 The checks for cards other than the RX 7900 XTX were made with NemoChonk. The other models have been compiled for all of these chips; where nothing else is said above, they have run only on the RX 7900 XTX.

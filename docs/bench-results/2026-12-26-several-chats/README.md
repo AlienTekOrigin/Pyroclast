@@ -15,7 +15,7 @@ Each agent got a short question of its own and wrote 350 tokens. Tokens per seco
 Output of the runs: [nemochonk.txt](nemochonk.txt), [qwen4-4bit.txt](qwen4-4bit.txt), [flash-next.txt](flash-next.txt).
 
 **A real job.** opencode with 4-bit Qwen4 and `--slots 5`: a lead agent planned a browser game and started four helpers, each for its own files. All five wrote at the same time, at 411 tokens
-per second in total and 81 to 83 each (read off the live display once, with 21,000 to 34,000 tokens in each chat). It measures the engine, not the game: in the game no ball was ever served.
+per second in total and 81 to 83 each (read off the status window once, with 21,000 to 34,000 tokens in each chat). It measures the engine, not the game: in the game no ball was ever served.
 
 **Why more agents are not always faster.** Different chats need different experts, so each added chat brings more work for the processor and the graphics card. From three agents on, guessing words ahead no
 longer pays, so it is off then. At most six chats share a pass; with more, full groups take turns.

@@ -64,8 +64,12 @@ installed WIC codec.
 export PYROCLAST_ROCM=/path/to/rocm        # a ROCm SDK: llvm/bin/clang++ to build, lib/libamdhip64.so* to run
 cargo build --release                      # or: PYROCLAST_CHIPS=gfx1100 cargo build --release
 ./run.sh probe                             # card recognized, kernels behave as expected
-./run.sh serve                             # or: ./run.sh chat "..."
+./run.sh ui                                # the page: get a model, start it, chat (http://127.0.0.1:8090)
+./run.sh serve                             # or without the page; also: ./run.sh chat "..."
 ```
+
+[The page in the browser](USAGE.md#page-in-the-browser) is new in 0.6.1 and **has not been tried on Linux yet**, only compiled. If something looks wrong, please open an issue; `serve` does not need it.
+`./pyroclast.sh start qwen4-4bit` starts a model in the background and opens the page.
 
 `PYROCLAST_ROCM` may be omitted when a `rocm` folder sits beside the repository, the SDK is in `/opt/rocm`, or `HIP_PATH` or `ROCM_PATH` names its folder. Models are
 found in `../models/` as on Windows (see the README), and the same command-line options apply.

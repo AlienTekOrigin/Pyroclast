@@ -17,12 +17,21 @@
   <a href="#documentation">Documentation</a>
 </p>
 
-> [!NOTE]
-> **New, and in need of testers:** [NemoChonk and 8-bit Qwen4 with 32 GB of RAM](docs/bench-results/2026-12-23-experts-on-ssd/README.md) and an SSD, so far only measured by limiting a bigger PC. Also 4-bit Qwen4 on [PCs with 32 GB of RAM](docs/bench-results/2026-12-22-table-on-ssd/README.md) and a card with 12 GB or more. It works on [an RX 7900 XT](https://github.com/AlienTekOrigin/Pyroclast/issues/29); 12 and 16 GB were only measured by limiting a bigger PC
-> ([tell us how it goes](https://github.com/AlienTekOrigin/Pyroclast/issues/29)), and experimental support for the [RX 6000 series](docs/HARDWARE.md#testing-on-an-rx-6000).
-
 Pyroclast runs large AI models on your own PC with one AMD Radeon card. It is written from scratch in Rust, with its own GPU code for every
-model it supports. Chat apps and coding tools connect to it as they would to OpenAI, except that nothing leaves your computer.
+model it supports. You use it on a page in your browser: get a model there, start it, chat, and watch what it does. Chat apps and coding tools connect to it as they would to OpenAI,
+except that nothing leaves your computer.
+
+<p align="center">
+  <a href="docs/USAGE.md#page-in-the-browser"><img src="docs/img/page.png" width="820" alt="The Status page of Pyroclast with 4-bit Qwen4 at work: reading 5,879 and writing 433 tokens per second in total, four agents with their speeds, graphs of the last minute, what limits the speed, the load of the PC and what fills the graphics memory"></a><br>
+  <sub>Version 0.6.1 with 4-bit Qwen4 and four agents at once on an RX 7900 XTX. <a href="docs/USAGE.md#page-in-the-browser">More about the page</a></sub>
+</p>
+
+**New in 0.6.1:** this page, [several agents at once](docs/USAGE.md#several-agents-at-once), and any finetune of three model families. [What else changed](CHANGELOG.md#061---2026-12-26)
+
+> [!NOTE]
+> **Testers wanted:** the page on Linux, where it has not been tried yet; [NemoChonk and 8-bit Qwen4 with 32 GB of RAM](docs/bench-results/2026-12-23-experts-on-ssd/README.md) and an SSD, and
+> [4-bit Qwen4 with 32 GB](docs/bench-results/2026-12-22-table-on-ssd/README.md) and a 12 or 16 GB card, both only measured by limiting a bigger PC ([tell us how it goes](https://github.com/AlienTekOrigin/Pyroclast/issues/29));
+> and the [RX 6000 series](docs/HARDWARE.md#testing-on-an-rx-6000).
 
 ## Models
 
@@ -39,8 +48,8 @@ model it supports. Chat apps and coding tools connect to it as they would to Ope
 | **[Qwen3.8-Flash-Next](docs/MODELS.md#qwen38-flash-next)** 🆕 | 107 GiB | 96 GB of RAM, a 24 GB card and an SSD | 262,144 tokens | `--model flash-next` |
 | **[DeepSeek V4.1 Flash, 2-bit](docs/MODELS.md#deepseek-v41-flash)** 🆕 | 241 GiB | 96 GB of RAM, a 24 GB card and a fast SSD | 1,048,576 tokens | `--model deepseek` |
 
-All of them read pictures, call tools, answer in JSON and think before they answer, if you want. Only these files work;
-[the models page](docs/MODELS.md) has the download commands. The longest chat is what fitted on a card with 24 GB; `--ctx` sets another length.
+All of them read pictures, call tools, answer in JSON and think before they answer, if you want. These files are tested. Finetunes and other files of NemoChonk, Qwen4 and Muse Glimmer
+run too, if Pyroclast knows their format: the page checks that before a download. [More about the models](docs/MODELS.md). The longest chat is what fitted on a card with 24 GB; `--ctx` sets another length.
 
 ## Benchmarks
 
@@ -61,46 +70,55 @@ One quick run each, so small differences mean nothing. Avalon cannot run DeepSee
 
 | | Graphics card | Processor | System |
 | --- | --- | --- | --- |
-| ✅ **Tested** | RX 7900 XTX, RX 7900 XT (4-bit Qwen4), RX 6800 XT (NemoChonk and 4-bit Qwen4) | Ryzen 9 9950X3D and 5950X, Ryzen 7 5700X, 5800X3D and 7700 | Windows 11, Windows 10 (one report), Linux (not Muse Glimmer yet) |
+| ✅ **Tested**, some with [certain models only](docs/HARDWARE.md#graphics-cards) | RX 7900 XTX, RX 7900 XT, RX 7800 XT, RX 9070 XT, RX 9060 XT, RX 6800 XT | Ryzen 9 9950X3D and 5950X, Ryzen 7 5700X, 5800X3D and 7700 | Windows 11, Windows 10 (one report), Linux (the page not yet) |
 | 🟡 **Should work** | other RX 7000 and Radeon PRO W7000 | any other with AVX2 | |
-| 🧪 **Experimental** | other RX 6000 from the RX 6600 up, RX 9000, graphics inside Ryzen processors | | |
+| 🧪 **Experimental** | other RX 6000 from the RX 6600 up, other RX 9000, graphics inside Ryzen processors | | |
 | ❌ **No** | RX 6500 XT, RX 6400, RX 5000 and older, NVIDIA, Intel | without AVX2, ARM | macOS |
 
-You also need ROCm 10.2. [Every card, processor and memory size in detail](docs/HARDWARE.md)
+Building it needs ROCm 10.2. On Windows, running it needs only a current graphics driver. [Every card, processor and memory size in detail](docs/HARDWARE.md)
 
 ## Getting started
 
-For Windows. On Linux, get a model as in step 2, then follow [Pyroclast on Linux](docs/LINUX-PORT.md).
+For Windows. On Linux, follow [Pyroclast on Linux](docs/LINUX-PORT.md#building-and-running).
 
 **1. Make a folder** `AI` with ROCm 10.2 for Windows in `AI\rocm-10.2`. If you have installed ROCm already, skip that: `HIP_PATH`, which its installer sets, is enough.
 
-**2. Download a model** into `AI\models`: [commands for each model](docs/MODELS.md#folders).
-
-**3. Build Pyroclast.** You need [Rust](https://rustup.rs). In the `AI` folder:
+**2. Build Pyroclast.** You need [Rust](https://rustup.rs). In the `AI` folder:
 
 ```powershell
 git clone https://github.com/AlienTekOrigin/Pyroclast
 cd Pyroclast
 cargo build --release
-target\release\pyroclast.exe probe      # does the graphics card work as expected?
 ```
 
-**4. Start it,** with the model you have. Close programs that use a lot of graphics memory first.
+**3. Double-click `open-pyroclast.bat`.** The page opens in your browser and leads through the rest: it checks your PC, shows which models fit, downloads the one you
+choose and starts it. Close programs that use a lot of graphics memory first.
+
+**4. Use it:** in the page's own chat, or connect your app to `http://127.0.0.1:8083/v1`, with any API key.
+
+[More about the page](docs/USAGE.md#page-in-the-browser) · [set up opencode](docs/USAGE.md#opencode) · [several agents at once](docs/USAGE.md#several-agents-at-once) · [API](docs/USAGE.md#api)
+
+<details>
+<summary><b>Without the page, from the command line</b></summary>
+<br>
+
+[Download a model](docs/MODELS.md#folders) into `AI\models`, then:
 
 ```powershell
-target\release\pyroclast.exe serve --model muse
+target\release\pyroclast.exe probe               # does the graphics card work as expected?
+target\release\pyroclast.exe serve --model muse   # start a model
 ```
 
-Or double-click `pyroclast.exe`: it opens [a page in the browser](docs/USAGE.md#page-in-the-browser) where you can start and watch models, and chat.
-
-**5. Connect your app** to `http://127.0.0.1:8083/v1`, with any API key. Or try it from a second window:
+And from a second window:
 
 ```powershell
 $body = @{ messages = @(@{ role = "user"; content = "Hello! Who are you?" }) } | ConvertTo-Json -Depth 5
 (Invoke-RestMethod http://127.0.0.1:8083/v1/chat/completions -Method Post -ContentType application/json -Body $body).choices[0].message.content
 ```
 
-[Set up opencode](docs/USAGE.md#opencode) · [start and watch models in the browser](docs/USAGE.md#page-in-the-browser) · [start options](docs/USAGE.md#start-options) · [API](docs/USAGE.md#api)
+[All start options](docs/USAGE.md#start-options)
+
+</details>
 
 ## Good to know
 
@@ -117,7 +135,7 @@ $body = @{ messages = @(@{ role = "user"; content = "Hello! Who are you?" }) } |
 | --- | --- |
 | [Models](docs/MODELS.md) | downloads, folders, formats, pictures |
 | [Hardware](docs/HARDWARE.md) | graphics cards, processors, memory |
-| [Using it](docs/USAGE.md) | opencode, start options, API |
+| [Using it](docs/USAGE.md) | the page, opencode, start options, API |
 | [Benchmarks](docs/BENCHMARKS.md) | every number and how it was measured |
 | [Quality](docs/QUALITY.md) | how exactly it calculates, against Avalon and Strata |
 | [How it works](docs/HOW-IT-WORKS.md) | why it is fast |

@@ -26,7 +26,8 @@ const SSD_CHUNK: usize = 8192; // the longest chunk of a prompt if some experts 
 const MAX_PARTS: usize = 12; // of the staging ring while a prompt is read
 const ABATCH: usize = 128; // prompt tokens per attention batch
 const SEEN: usize = 2048; // pairs the draft head attends to
-use super::model::{FEW, SHORT}; // the draft head only proposes the most common tokens: the first rows of the output head
+use super::model::{FEW, SHORT}; // the draft head proposes the most common tokens: the first rows of the output head
+const EXTRA: usize = 4096; // rare words, from behind those rows, that it may propose besides because the chats have shown them; whole groups of `s_max`
 const KV_BLOCK: usize = 8 * KV_POS * 1280;
 /// Bytes of a block of 4096 positions of context. Keys and values at 4 bits are Qwen4's alone.
 fn kv_block(kv: Kv) -> Result<usize, String> { if kv == Kv::F16 { Ok(KV_BLOCK) } else { Err(format!("--kv {}: NemoChonk keeps its keys and values as f16 only", kv.name())) } }
@@ -88,6 +89,9 @@ const STATE: usize = 32 * (CONV + SSM);
 #[repr(C)] #[derive(Clone, Copy)] struct Ahead { w: Ptr, s: Ptr, stop: Ptr, rows: i32, batch: u32, groups: u32, rank: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct MergeAhead { m: Merge, a: Ahead }
 #[repr(C)] #[derive(Clone, Copy)] struct EpAhead { e: EpA, a: Ahead }
+#[repr(C)] #[derive(Clone, Copy)] struct Learn { w: [Ptr; 2], s: [Ptr; 2], ids: Ptr, at: Ptr, tw: Ptr, ts: Ptr, half: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct OwnRows { w: Ptr, s: Ptr, x: Ptr, y: Ptr, tw: Ptr, ts: Ptr, rows: i32, own: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PickOwn { g: Guess, ids: Ptr, few: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PEpA { wts: Ptr, on_gpu: Ptr, part: Ptr, cpu: Ptr, mine: Ptr, peer: Ptr, xflag: Ptr, xseq: u32, norm: Ptr, out: Ptr, eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Flag { flag: Ptr, v: u32 }
 #[repr(C)] #[derive(Clone, Copy)] struct GdpA { x: Ptr, conv: Ptr, a: Ptr, dt: Ptr, norm: Ptr, out: Ptr, st: [Ptr; RING], c: Ptr, s: Ptr, ring: i32, t: i32, eps: f32 }
@@ -169,14 +173,14 @@ impl SpillKernels {
 #[repr(C)] #[derive(Clone, Copy)] struct Norm { x: Ptr, u1: Ptr, u2: Ptr, n1: Ptr, o1: Ptr, n2: Ptr, o2: Ptr, xs: i32, os: i32, eps: f32 }
 
 kernels! {
-    d_few d_wide p_wide d_embed d_route d_table
+    d_few d_few_own d_short_own d_learn d_wide p_wide d_embed d_route d_table
     d_merge d_merge_ahead d_ep_sum d_ep_sum_ahead d_ep_fin d_ep_fin_ahead p_ep_sum p_ep_fin d_flag d_dense_sum p_dense_partial d_gather_head p_gdp_pack p_gdp_tiled
     p_gdp_half p_gdp_half_tiled p_gdp_send p_gdp_recv
     p_shared_wait d_gdp_half d_gdp_take
     p_up256 p_up256_lds
     d_gdp p_gemm p_gemm_act p_gate p_route p_expert1 p_expert2 p_expert1_wide p_expert2_wide p_merge p_conv p_gdp p_gdp_blocks p_gdp_scan p_gdp_exact p_attn_exact p_gdp_norm d_attn_prep p_attn_prep d_idx_norm
     p_idx_norm p_idx_score p_idx_tiles p_sift_few p_sift_floor p_sift p_sift_best p_dot_tiles t_row a_dot a_soft a_val d_attn_sum p_attn_sum t_hist t_pick t_count t_emit v_put s_adjust s_max s_gum s_sum s_pick d_token
-    d_copy d_stamp m_norm m_norm_many m_norm_half m_sum m_pick
+    d_copy d_stamp m_norm m_norm_many m_norm_half m_sum m_pick m_pick_own
     c_gdp c_attn_prep c_dot c_soft c_val c_attn_sum
 }
 
@@ -552,11 +556,13 @@ fn any_speed(s: &Stream, module: &Module) -> Result<(), String> {
 }
 
 /// `pyroclast beside-test`: the experts' first layers inside the launches of the mixer, alone on made-up weights, against the
-/// separate launches: the bits must be equal.
+/// separate launches: the bits must be equal. Then the merges that read ahead, whose answer comes while they do, against those that only
+/// wait, and the draft head's look at rare words against the whole output head.
 pub fn beside_test() -> Result<(), String> {
     use super::any as mix;
     beside_of(None)?;
     ahead_test()?;
+    rare_test()?;
     for kind in mix::some() { beside_of(Some(kind))?; }
     println!("beside-test: PASS");
     Ok(())
@@ -610,6 +616,58 @@ fn ahead_test() -> Result<(), String> {
     for x in [df, w, by, stop, sum, sent] { hip::free(x); }
     println!("reading ahead during a merge: {}", if bad.is_empty() { "same bits" } else { "DIFFERENT" });
     if bad.is_empty() { Ok(()) } else { Err(format!("ahead-test: {}", bad.join("; "))) }
+}
+/// Rows of rare words learned from both halves of a head, and their scores, against the scores of the whole head.
+fn rare_test() -> Result<(), String> {
+    const ALL: usize = 8192; // rows of the head here, of which the draft head always looks at the first BASE
+    const BASE: usize = 4096;
+    let module = Module::load(hip::gpu().nemochonk())?;
+    let s = Stream::new();
+    let up = |v: *const u8, n: usize| { let p = hip::malloc(n); s.copy_h2d(p, v, n); s.sync(); p };
+    let read = |p: Ptr, n: usize| { let mut v = vec![0u32; n]; s.copy_d2h(v.as_mut_ptr() as _, p, n * 4); s.sync(); v };
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+    let w: Vec<u64> = (0..ALL * H / 8).map(|_| rnd()).collect();
+    let by: Vec<u16> = (0..ALL * H / 32).map(|_| crate::gguf::f32_to_f16(1e-3 + (rnd() % 1000) as f32 * 1e-6)).collect();
+    let x: Vec<f32> = (0..H).map(|_| (rnd() >> 40) as f32 / 8388608.0 - 1.0).collect();
+    let (dw, ds, dx) = (up(w.as_ptr() as _, ALL * H), up(by.as_ptr() as _, by.len() * 2), up(x.as_ptr() as _, H * 4));
+    let (full, y, rare) = (hip::malloc(ALL * 4), hip::malloc((BASE + EXTRA) * 4), hip::malloc(EXTRA * RARE));
+    let (ids, at) = (hip::host_alloc(EXTRA * 4, true) as *mut u32, hip::host_alloc(EXTRA * 4, true) as *mut u32);
+    let mut bad = vec![];
+    let whole = Gemv { w: dw, s: ds, x: dx, y: full, rows: ALL as i32 };
+    s.launch(module.get("d_gemv_3072_t1"), (groups(ALL, 4), 1), 96, &whole);
+    let want = read(full, ALL);
+    for own in [1, 2, 5, 37, 1000, EXTRA] {
+        for i in 0..own { unsafe { ids.add(i).write_volatile(BASE as u32 + ((i * 2731 + own) % (ALL - BASE)) as u32); at.add(i).write_volatile((own - 1 - i) as u32); } }
+        let half = ALL / 4 * 3; // words from both parts
+        let l = Learn { w: [dw, dw + (half * H) as Ptr], s: [ds, ds + (half * H / 16) as Ptr], ids: p(ids), at: p(at), tw: rare, ts: rare + (EXTRA * H) as Ptr, half: half as i32 };
+        s.zero(rare, EXTRA * RARE);
+        s.launch(module.get("d_learn"), (own as u32, 1), 256, &l);
+        s.fill(y, 0xFE, (BASE + EXTRA) * 4);
+        let a = OwnRows { w: dw, s: ds, x: dx, y, tw: rare, ts: rare + (EXTRA * H) as Ptr, rows: BASE as i32, own: own as i32 };
+        s.launch(module.get("d_short_own"), (groups(BASE, 4) + groups(own, 4), 1), 96, &a);
+        let got = read(y, BASE + EXTRA);
+        let id = |i: usize| unsafe { ids.add(i).read_volatile() } as usize;
+        if got[..BASE] != want[..BASE] || (0..own).any(|i| got[BASE + i] != want[id(i)]) || got[BASE + own..].iter().any(|&v| v != 0xFEFE_FEFE) { bad.push(format!("d_short_own, {own} words")); }
+        // the 4-bit rows are made up, only what comes behind them counts; its additions have another order
+        s.fill(y, 0xFE, (BASE + EXTRA) * 4);
+        s.launch(module.get("d_few_own"), ((BASE / 4 + own) as u32, 1), 32, &a);
+        let got = read(y, BASE + EXTRA);
+        let off = (0..own).map(|i| (f32::from_bits(got[BASE + i]) - f32::from_bits(want[id(i)])).abs()).fold(0.0, f32::max);
+        if !(off < 1e-3) || got[BASE + own..].iter().any(|&v| v != 0xFEFE_FEFE) { bad.push(format!("d_few_own, {own} words, off by {off}")); }
+    }
+    // the best row: a common word, then a learned one
+    let (token, host) = (hip::malloc(64), hip::host_alloc(64, true) as *mut u32);
+    for (row, word) in [(77, 77), (BASE as u32 + 3, unsafe { ids.add(3).read_volatile() })] {
+        let red: [u32; 8] = [1f32.to_bits(), 5, 0.5f32.to_bits(), 0, 2f32.to_bits(), row, 1.5f32.to_bits(), 0];
+        let red = up(red.as_ptr() as _, 32);
+        s.launch(module.get("m_pick_own"), (1, 1), 1, &PickOwn { g: Guess { logits: 0, red, token, host: p(host), n: 2 }, ids: p(ids), few: BASE as i32 });
+        if read(token, 1)[0] != word || unsafe { host.read_volatile() } != word || unsafe { host.add(1).read_volatile() } != 0.5f32.to_bits() { bad.push(format!("m_pick_own, row {row}")); }
+        hip::free(red);
+    }
+    for x in [dw, ds, dx, full, y, rare, token] { hip::free(x); }
+    println!("rare words of the draft head: {}", if bad.is_empty() { "the whole head's scores" } else { "DIFFERENT" });
+    if bad.is_empty() { Ok(()) } else { Err(format!("rare-test: {}", bad.join("; "))) }
 }
 /// `kind`: experts of any formats, see any.rs.
 fn beside_of(kind: Option<usize>) -> Result<(), String> {
@@ -1159,7 +1217,7 @@ pub fn spill_test() -> Result<(), String> {
 struct Scratch {
     st: Ptr, xa: Ptr, xr: Ptr, um: Ptr, us: Ptr, uu: Ptr, logits: Ptr, lat: Ptr, inter: Ptr, part: Ptr, proj: Ptr, conv: Ptr, o: Ptr,
     iq: Ptr, aq: Ptr, aiw: Ptr, route: Ptr, hid: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr, list: Ptr, red: Ptr, vocab: Ptr, token: Ptr, groups: Ptr, tasks: Ptr,
-    join: Ptr, res: Ptr, na: Ptr, nb: Ptr, dh: Ptr, dkv: Ptr, // draft head
+    join: Ptr, res: Ptr, na: Ptr, nb: Ptr, dh: Ptr, dkv: Ptr, guessed: Ptr, rare: Ptr, // draft head
     score: Ptr, score_len: usize, dots: Ptr, apart: Ptr, abatch: usize,
 }
 
@@ -1168,7 +1226,7 @@ impl Scratch {
     fn fixed(v: &mut Vram) -> Scratch {
         Scratch { st: 0, xa: 0, xr: 0, um: 0, us: 0, uu: 0, logits: 0, lat: 0, inter: 0, part: 0, proj: 0, conv: 0, o: 0, iq: 0, aq: 0, aiw: 0, list: 0, groups: 0, tasks: 0, score: 0, score_len: 0, dots: 0, apart: 0, abatch: 0,
             route: v.get(2048), hid: v.get(VT * (KX * I + 12288) * 4), hist: v.get(ABATCH * 2048 * 4), meta: v.get(ABATCH * 16), cnt: v.get(ABATCH * 1024), red: v.get(VT * 2048), vocab: v.get(VT * VOCAB * 4), token: v.get(256),
-            join: v.get(VT * 2 * H * 4), res: v.get(VT * H * 4), na: v.get(VT * H * 4), nb: v.get(VT * H * 4), dh: v.get(H * 4), dkv: v.get(KV_POS * 1280),
+            join: v.get(VT * 2 * H * 4), res: v.get(VT * H * 4), na: v.get(VT * H * 4), nb: v.get(VT * H * 4), dh: v.get(H * 4), dkv: v.get(KV_POS * 1280), guessed: v.get((FEW + EXTRA) * 4), rare: v.get(EXTRA * RARE),
         }
     }
     /// The same scratch with the buffers whose size depends on the number of tokens `c` in a chunk taken from `get`.
@@ -1188,10 +1246,57 @@ impl Scratch {
     fn size(self, c: usize) -> usize { let mut at = 0usize; self.sized(&mut |n| { at += n.next_multiple_of(4096); 0 }, c, 0); at }
 }
 
-/// NemoChonk has no table that could stay on the SSD (see qwen4/graph.rs).
-#[derive(Default)]
-struct Near;
-impl Near { fn new(_: &Model, _: usize) -> Near { Near } }
+/// Bytes of a row of the output head: weights and scales.
+const RARE: usize = H + H / 32 * 2;
+/// NemoChonk has no table that could stay on the SSD (see qwen4/graph.rs). What it has here are the rare words that its chats have shown, for the
+/// draft head: `ids`, of which the first `n` count. Rare is what lies behind the `base` rows that it always looks at. When all places are taken, the
+/// word learned first makes room. `fresh`: places whose row is not yet in `Scratch::rare`; `at` hands them to the GPU.
+/// Two ranks learn the same words in the same order, since they write the same text: their guesses must stay equal.
+struct Near { on: bool, base: usize, ids: *mut u32, at: *mut u32, slot: Vec<u16>, fresh: Vec<u32>, n: usize, next: usize, filled: bool }
+impl Near {
+    const NONE: u16 = u16::MAX;
+    /// Off for heads in other formats than Q8_0, and where the other card's half of the head is out of reach. PYROCLAST_RARE=0: for measuring.
+    fn new(m: &Model, _: usize) -> Near {
+        let on = m.draft.is_some() && !m.any && (m.head.n == VOCAB || hip::INBOX.get().is_some()) && std::env::var("PYROCLAST_RARE").as_deref() != Ok("0");
+        let base = if m.draft.as_ref().is_some_and(|d| d.few.is_some()) { FEW } else { SHORT };
+        let room = || if on { hip::host_alloc(EXTRA * 4, true) as *mut u32 } else { std::ptr::null_mut() };
+        Near::over(on, base, room(), room())
+    }
+    /// `ids` and `at`: room for EXTRA numbers each, page-locked unless no GPU is to read them.
+    fn over(on: bool, base: usize, ids: *mut u32, at: *mut u32) -> Near {
+        Near { on, base, ids, at, slot: vec![Self::NONE; if on { VOCAB - base } else { 0 }], fresh: vec![], n: 0, next: 0, filled: false }
+    }
+    /// Only while nothing is queued. The scores of the words that go must not stay: `filled`.
+    fn forget(&mut self) { self.slot.fill(Self::NONE); self.fresh.clear(); (self.n, self.next, self.filled) = (0, 0, false); }
+    fn learn(&mut self, t: u32) {
+        let t = t as usize;
+        if !(self.base..VOCAB).contains(&t) || self.slot[t - self.base] != Self::NONE { return; } // common, no word at all, or known
+        let at = if self.n < EXTRA { self.n += 1; self.n - 1 } else {
+            let at = self.next;
+            self.next = (at + 1) % EXTRA;
+            let old = unsafe { self.ids.add(at).read_volatile() } as usize;
+            self.slot[old - self.base] = Self::NONE;
+            at
+        };
+        self.slot[t - self.base] = at as u16;
+        unsafe { self.ids.add(at).write_volatile(t as u32); }
+        self.fresh.push(at as u32);
+    }
+    /// The rare words of the chat and of the texts to copy from, as far as they are new since the last time.
+    fn hear(&mut self, l: &mut Lookup) {
+        for &t in l.ready.text[l.heard[1]..].iter().chain(&l.said.text[l.heard[0]..]) { self.learn(t); }
+        l.heard = [l.said.text.len(), l.ready.text.len()];
+    }
+    /// Writes the places with new words to `at`, each once, and returns how many there are.
+    fn hand(&mut self) -> usize {
+        self.fresh.sort_unstable();
+        self.fresh.dedup();
+        for (i, &x) in self.fresh.iter().enumerate() { unsafe { self.at.add(i).write_volatile(x); } }
+        let n = self.fresh.len();
+        self.fresh.clear();
+        n
+    }
+}
 /// What each chat has of its own besides its state: the draft head's keys and values.
 #[derive(Default)]
 struct Own { dkv: Ptr }
@@ -1652,8 +1757,26 @@ impl Engine {
         let sc = &self.sc;
         AttnA { x: sc.proj, kv: sc.dkv + KV_BLOCK as Ptr, q: sc.aq, iw: sc.aiw, nw: d.attn.kw, nb: d.attn.kb, y: sc.o, score: 0, list: 0, dots: sc.dots, part: sc.apart, layer: 0, pos: (at % SEEN) as i32, t: n as i32, chunk: 32, stride: 0, eps: 1e-6 }
     }
-    /// For `reset`: the words that end reading ahead, since the ranks' exchange may count from 0 again.
-    fn forget(&mut self) { for at in STOPS { self.main.zero(self.sc.token + at, 4); } }
+    /// Before the first draft step of a pass, whose predecessors are over: the rare words that came since the last time.
+    fn hear(&mut self) {
+        if !self.near.on { return; }
+        self.near.hear(&mut self.look);
+        let n = self.near.hand();
+        if n == 0 { return; }
+        let (head, sc) = (self.m.head, &self.sc);
+        // -1.7e38 where no word is yet: never the best, and nothing in the sum
+        if !self.near.filled { self.near.filled = true; self.main.fill(sc.guessed + (self.near.base * 4) as Ptr, 0xFE, EXTRA * 4); }
+        let halves = match &self.ep { Some(ep) if head.n < VOCAB => crate::dist::head_halves(ep.rank, head.w, head.s), _ => [(head.w, head.s); 2] };
+        self.main.launch(self.k.d_learn, (n as u32, 1), 256, &Learn { w: halves.map(|h| h.0), s: halves.map(|h| h.1), ids: p(self.near.ids), at: p(self.near.at), tw: sc.rare, ts: sc.rare + (EXTRA * H) as Ptr, half: head.n as i32 });
+    }
+    /// For `reset`. The words outlast a chat, because the next one often has the same. But measurements write the same answers several times
+    /// (`tune` once per value of a setting), and the later ones would know their rare words from the first.
+    /// Also the words that end reading ahead: the ranks' exchange may count from 0 again.
+    fn forget(&mut self) {
+        self.near.forget();
+        self.look.heard = [0; 2];
+        for at in STOPS { self.main.zero(self.sc.token + at, 4); }
+    }
     /// One guess: takes in `n` pairs, then puts the most likely token after the last one at `out` and into `host`.
     /// The hidden state that led to it goes to sc.dh. Nothing here touches the model's own state.
     fn draft_step(&self, d: &Draft, ids: Ptr, hs: Ptr, n: usize, at: usize, out: Ptr, host: Ptr, mail: Ptr) {
@@ -1680,15 +1803,25 @@ impl Engine {
         s.launch(k.d_merge, (1, 1), 256, &Merge { route: sc.route, part: sc.part, flag: 0, cpu: 0, norm: q.norm, out: sc.conv, seq: 0, eps });
         self.gemv(&q.up, sc.conv, sc.uu, 1);
         s.launch(k.m_norm, (1, 1), 256, &Norm { u1: sc.us, u2: sc.uu, n1: d.norm, o1: sc.dh, ..nm });
-        let rows = if let Some((w, by)) = d.few { s.launch(k.d_few, (groups(FEW, 4), 1), 32, &Gemv { w, s: by, x: sc.dh, y: sc.vocab, rows: FEW as i32 }); FEW } else { self.gemv(&self.m.draft_head, sc.dh, sc.vocab, 1); SHORT };
-        s.launch(k.s_max, ((rows / 4096) as u32, 1), 256, &SampleA { logits: sc.vocab, red: sc.red, list: 0, token: 0, out: 0, seq: 0, mode: 1, top_k: 0, inv_temp: 1.0, top_p: 1.0, min_p: 0.0, u: [0.0; ROWS] });
-        let ga = Guess { logits: sc.vocab, red: sc.red, token: out, host, n: (rows / 4096) as i32 };
+        let (own, short) = (self.near.n, self.m.draft_head);
+        let with = |w: Ptr, by: Ptr, rows: usize| OwnRows { w, s: by, x: sc.dh, y: sc.guessed, tw: sc.rare, ts: sc.rare + (EXTRA * H) as Ptr, rows: rows as i32, own: own as i32 };
+        let base = if d.few.is_some() { FEW } else { SHORT };
+        match d.few {
+            Some((w, by)) if own > 0 => s.launch(k.d_few_own, ((FEW / 4 + own) as u32, 1), 32, &with(w, by, FEW)),
+            Some((w, by)) => s.launch(k.d_few, (groups(FEW, 4), 1), 32, &Gemv { w, s: by, x: sc.dh, y: sc.guessed, rows: FEW as i32 }),
+            None if own > 0 => s.launch(k.d_short_own, (groups(SHORT, 4) + groups(own, 4), 1), 96, &with(short.w, short.s, SHORT)),
+            None => self.gemv(&short, sc.dh, sc.guessed, 1),
+        }
+        let rows = base + if own > 0 { EXTRA } else { 0 };
+        s.launch(k.s_max, ((rows / 4096) as u32, 1), 256, &SampleA { logits: sc.guessed, red: sc.red, list: 0, token: 0, out: 0, seq: 0, mode: 1, top_k: 0, inv_temp: 1.0, top_p: 1.0, min_p: 0.0, u: [0.0; ROWS] });
+        let ga = Guess { logits: sc.guessed, red: sc.red, token: out, host, n: (rows / 4096) as i32 };
         s.launch(k.m_sum, ((rows / 4096) as u32, 1), 256, &ga);
-        s.launch(k.m_pick, (1, 1), 1, &ga);
+        if own > 0 { s.launch(k.m_pick_own, (1, 1), 1, &PickOwn { g: ga, ids: p(self.near.ids), few: base as i32 }); } else { s.launch(k.m_pick, (1, 1), 1, &ga); }
     }
     /// Guesses up to `most` tokens after `input`, going on while the chance that all of them are right is good enough.
     /// Returns where the pass finds [input, guesses], and the guesses with the draft head's own confidence.
     fn draft(&mut self, input: u32, most: usize, _: (f32, [f32; ROWS])) -> (Ptr, Vec<(u32, f32)>) {
+        if most > 0 { self.hear(); }
         let m = self.m.clone();
         let d = m.draft.as_ref().unwrap();
         let c = self.new_pairs(input);
@@ -2307,5 +2440,54 @@ mod layout_tests {
         assert_eq!((KV_KV_BLOCK, KV_IDX_BLOCK), (32 << 20, 8 << 20));
         assert_eq!((KV_IDX_LAYER, KV_IDX_BLOCK), (1 << 20, 8 << 20));
         assert_eq!((KV_KV_LAYER, KV_KV_BLOCK), (4 << 20, 32 << 20));
+    }
+    fn near(base: usize, ids: &mut Vec<u32>, at: &mut Vec<u32>) -> Near { Near::over(true, base, ids.as_mut_ptr(), at.as_mut_ptr()) }
+    #[test] fn rare_words_are_learned_and_make_room() {
+        for few in [FEW, SHORT] {
+            let (mut ids, mut list) = (vec![0u32; EXTRA], vec![0u32; EXTRA]);
+            let mut near = near(few, &mut ids, &mut list);
+            let few = few as u32;
+            let (at, to) = (near.ids, near.at);
+            let id = |i: usize| unsafe { at.add(i).read_volatile() };
+            for t in [0, few - 1, few + 7, few + 7, VOCAB as u32 - 1, VOCAB as u32, 1 << 31, u32::MAX] { near.learn(t); }
+            assert_eq!((near.n, id(0), id(1)), (2, few + 7, VOCAB as u32 - 1)); // common ones, pictures and ends of texts are none
+            assert_eq!((near.hand(), near.hand()), (2, 0));
+            // full: the word learned first goes, and may come back in place of the next one
+            for t in 0..EXTRA as u32 - 2 { near.learn(few + 100 + t); }
+            assert_eq!((near.n, near.next), (EXTRA, 0));
+            near.learn(few + 50000);
+            assert_eq!((near.n, id(0), id(1)), (EXTRA, few + 50000, VOCAB as u32 - 1));
+            near.learn(few + 50000);
+            near.learn(few + 7);
+            assert_eq!((near.next, id(0), id(1), id(2)), (2, few + 50000, few + 7, few + 100));
+            assert_eq!(near.hand(), EXTRA); // places 0 and 1 again, all others for the first time
+            // more new words at once than there are places: each place is handed over once
+            for t in 0..2 * EXTRA as u32 + 5 { near.learn(few + 60000 + t); }
+            assert_eq!(near.hand(), EXTRA);
+            assert!((0..EXTRA).all(|i| unsafe { to.add(i).read_volatile() } as usize == i));
+            for i in 0..EXTRA { assert_eq!(near.slot[id(i) as usize - few as usize] as usize, i); }
+            assert_eq!(near.slot.iter().filter(|&&s| s != Near::NONE).count(), EXTRA);
+            near.forget();
+            assert!(near.n == 0 && !near.filled && near.slot.iter().all(|&s| s == Near::NONE));
+            near.learn(few + 3);
+            assert_eq!((near.n, id(0), near.hand()), (1, few + 3, 1));
+        }
+    }
+    #[test] fn rare_words_are_heard_once_in_every_chat() {
+        let (mut ids, mut list) = (vec![0u32; EXTRA], vec![0u32; EXTRA]);
+        let (mut near, mut l, few) = (near(SHORT, &mut ids, &mut list), Lookup::default(), SHORT as u32);
+        l.sources(vec![vec![5, few + 1]]);
+        l.start(&[1, few + 2], 3);
+        near.hear(&mut l);
+        assert_eq!((near.n, l.heard), (2, [3, 3])); // a text and its end
+        l.push(few + 3);
+        near.hear(&mut l);
+        assert_eq!((near.n, l.heard), (3, [4, 3]));
+        // another chat, the same up to its first word: what comes after that is looked through again, and the old words stay
+        l.sources(vec![]);
+        l.start(&[1, few + 4], few + 5);
+        assert_eq!(l.heard, [1, 0]);
+        near.hear(&mut l);
+        assert_eq!((near.n, l.heard), (5, [3, 0]));
     }
 }

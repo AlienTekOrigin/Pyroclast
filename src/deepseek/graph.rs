@@ -379,7 +379,7 @@ impl Engine {
             }
         }
     }
-    /// Only NemoChonk has something to start afresh here.
+    /// Only NemoChonk's draft head keeps words of earlier chats.
     fn forget(&mut self) {}
     /// Before a pass with guesses from the text: the guesser still has to see the tokens of the last pass.
     fn draft_catch_up(&mut self, _: u32) {

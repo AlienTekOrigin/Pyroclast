@@ -1855,6 +1855,42 @@ KERNEL WG(256) void m_norm_many(PNormArgs a) { norm_many<f32>(a); }
 KERNEL WG(256) void m_norm_half(PNormArgs a) { norm_many<f16>(a); }
 // The draft head's look at the first rows of the output head, in 4 bits (see `few` in model.rs): the model checks every guess anyway.
 KERNEL WG(32) void d_few(GemvArgs a) { gemv<MX4, 32, 3, 4, 1, false>(a.w, a.s, a.x, gid(), a.rows, [&](int r, f32 v) { a.y[r] = v; }); }
+// Rare words that the chats have shown: their rows of the output head (8 bits) lie side by side in a table of their own, `tw` and `ts`, since
+// with two cards each has only one half of the head. Group g copies the row of word ids[at[g]] to place at[g]; shard k has the rows from
+// k * half on, and may be in the other card's VRAM.
+struct LearnArgs { const u8* w[2]; const u8* s[2]; const u32* ids; const u32* at; u8* tw; u8* ts; i32 half; };
+KERNEL WG(256) void d_learn(LearnArgs a) {
+    constexpr int W = H / 16, S = H / 32 * 2 / 16;          // u32x4 of weights and of scales in a row
+    const int l = tid(), at = (int)a.at[gid()], id = (int)a.ids[at], k = id >= a.half;
+    const i64 row = id - k * a.half;
+    if (l < W) ((u32x4*)a.tw)[(i64)at * W + l] = ((const u32x4*)a.w[k])[row * W + l];
+    else if (l < W + S) ((u32x4*)a.ts)[(i64)at * S + l - W] = ((const u32x4*)a.s[k])[row * S + l - W];
+}
+// The draft head's look at the first `rows` rows of the output head, and behind them at the first `own` of that table: place i's score goes to
+// y[rows + i]. d_few_own like d_few, d_short_own like d_gemv_3072.
+struct OwnArgs { const u8* w; const u8* s; const f32* x; f32* y; const u8* tw; const u8* ts; i32 rows, own; };
+KERNEL WG(32) void d_few_own(OwnArgs a) {
+    const int g = gid(), i = g - a.rows / 4;
+    if (i < 0) gemv<MX4, 32, 3, 4, 1, false>(a.w, a.s, a.x, g, a.rows, [&](int r, f32 v) { a.y[r] = v; });
+    else gemv<Q8, 32, 3, 1, 1, false>(a.tw, a.ts, a.x, i, a.own, [&](int r, f32 v) { a.y[a.rows + r] = v; });
+}
+KERNEL WG(96) void d_short_own(OwnArgs a) {
+    const int g = gid(), i = g - a.rows / 4;
+    const bool own = i >= 0;
+    f32* y = own ? a.y + a.rows : a.y;
+    gemvt<Q8, 1, 32, 4, 3, false>(own ? a.tw : a.w, own ? a.ts : a.s, a.x, own ? i : g, own ? a.own : a.rows, [&](int, int r, f32 v) { y[r] = v; });
+}
+// m_pick for those scores: from row `few` on, a row stands for the word ids[row - few].
+struct PickOwnArgs { GuessArgs g; const u32* ids; i32 few; };
+KERNEL WG(1) void m_pick_own(PickOwnArgs a) {
+    f32 m = -3.4e38f, z = 0; u32 tok = 0;
+    for (int i = 0; i < a.g.n; ++i) { z += a.g.red[i * 4 + 2]; if (a.g.red[i * 4] > m) { m = a.g.red[i * 4]; tok = ((const u32*)a.g.red)[i * 4 + 1]; } }
+    if (tok >= (u32)a.few) tok = host_load(a.ids + (tok - (u32)a.few));
+    *a.g.token = tok;
+    a.g.host[1] = as_u32(1.0f / z);
+    __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "");
+    host_store(a.g.host, tok);
+}
 // Softmax sums of the n groups s_max looked at, for the probability of a guess.
 // For `pyroclast probe`: one MXFP4 expert layer per launch.
 KERNEL WG(32) void x_mx1(GemvArgs a) { gemv<MX4, 8, 3, 16, 1, true>(a.w, a.s, a.x, gid(), a.rows, [&](int r, f32 v) { a.y[r] = v; }); }

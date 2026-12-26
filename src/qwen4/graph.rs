@@ -2715,7 +2715,7 @@ impl Engine {
         self.sketched.guess = (self.sketched.guess.0 + started.elapsed().as_secs_f64(), self.sketched.guess.1 + 1);
         (p(self.h_ids) + 32, out)
     }
-    /// Only NemoChonk has something to start afresh here.
+    /// Only NemoChonk's draft head keeps words of earlier chats.
     fn forget(&mut self) {}
     /// Before a pass with guesses from the text: the draft head still has to see the pairs of the last pass.
     fn draft_catch_up(&mut self, input: u32) {

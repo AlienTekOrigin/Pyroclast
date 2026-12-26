@@ -64,6 +64,20 @@ pub fn ep_peer(rank: usize) -> (*mut u8, *mut u8) {
     }
 }
 
+/// Where each rank's half of the output head lies in its VRAM (weights, scales), for the other rank's `d_learn`.
+static HEADS: std::sync::Mutex<[Option<(crate::hip::Ptr, crate::hip::Ptr)>; EP_RANKS]> = std::sync::Mutex::new([None; EP_RANKS]);
+/// Posts this rank's half and waits (bounded) for the peer's; returns both, by rank.
+pub fn head_halves(rank: usize, w: crate::hip::Ptr, s: crate::hip::Ptr) -> [(crate::hip::Ptr, crate::hip::Ptr); EP_RANKS] {
+    let look = || HEADS.lock().unwrap_or_else(|p| p.into_inner());
+    look()[rank] = Some((w, s));
+    let start = std::time::Instant::now();
+    loop {
+        if let [Some(a), Some(b)] = *look() { return [a, b]; }
+        if start.elapsed().as_secs() > 60 { panic!("the other rank never posted its half of the output head: are both rank engines running?"); }
+        std::thread::yield_now();
+    }
+}
+
 /// One rank's device and its ordered command stream.
 pub struct Rank {
     pub device: Device,

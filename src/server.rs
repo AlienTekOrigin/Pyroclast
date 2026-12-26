@@ -598,7 +598,10 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
         }
         if let Err(why) = welcome(&rq.host, rq.origin.as_deref(), &sh.hosts, sh.https_host.as_deref()) { return reply(&mut s, None, 403, &fail("forbidden", &why)); }
         // the page and the root that leads to it carry no data; the page asks for the key
-        let open_path = rq.path == "/" || rq.path.starts_with("/monitor") || rq.path.starts_with("/web/");
+        // The health endpoint is the liveness contract: llama-swap polls it while the model loads and a
+        // launcher checks it before it talks to the engine. It says the engine is there, and nothing
+        // else, so it needs no key; everything that carries data still does.
+        let open_path = rq.path == "/" || rq.path == "/health" || rq.path.starts_with("/monitor") || rq.path.starts_with("/web/");
         if let Some(k) = sh.api_key.as_deref() {
             if !open_path && !bearer_ok(&rq, k) { return reply(&mut s, Some(&rq), 401, &fail("invalid_request_error", "Invalid API key")); }
         }

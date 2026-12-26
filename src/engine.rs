@@ -810,6 +810,7 @@ impl Engine {
         e.lanes = (0..e.opt.belt.unwrap().max(1)).map(|_| (Event::new_on(dev), if bounce { hip::host_alloc(DETOURS * size, false) } else { std::ptr::null_mut() })).collect();
         // only ever copied: ordinary RAM will do if Windows allows no more page-locked RAM
         e.spare = (0..e.opt.checkpoints).map(|_| hip::try_host_alloc(STATE, false).unwrap_or_else(|_| Box::leak(vec![0u8; STATE].into_boxed_slice()).as_mut_ptr())).collect();
+        e.forget();
         e.main.sync();
         e.pcie = e.time_pcie();
         if e.opt.cpu_pace.is_none() { e.opt.cpu_pace = Some(e.time_cpu()); }
@@ -2454,8 +2455,10 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         self.restored();
         (self.pairs, self.last_n) = (0, 0); // the draft head starts afresh: that costs a few guesses, no correctness
     }
+    /// Back to an empty context. Only measurements and checks call this; the server goes from chat to chat with `prepare`.
     pub fn reset(&mut self) {
         self.main.sync();
+        self.forget();
         self.main.zero(self.state[self.ring], STATE);
         self.main.sync();
         self.tokens.clear();

@@ -379,6 +379,8 @@ impl Engine {
             }
         }
     }
+    /// Only NemoChonk has something to start afresh here.
+    fn forget(&mut self) {}
     /// Before a pass with guesses from the text: the guesser still has to see the tokens of the last pass.
     fn draft_catch_up(&mut self, _: u32) {
         let m = self.m.clone();

@@ -54,6 +54,23 @@ const FEW_STATES: usize = RING; // the same on every card
 const ONE_STATE: bool = false;
 const SHOWN: usize = H * 4; // bytes per token of what the draft head sees of the model
 const ROOMY: usize = 0;
+/// Workgroups of `d_merge_ahead` and its like that read the next projection while the pass waits. More keep VRAM busier, but have more reads
+/// on their way when the answer comes, and the pass waits for those.
+const FETCHERS: u32 = 32;
+/// Which waits read ahead: 1 = for the CPU's experts, 2 = for the other card's. PYROCLAST_READ_AHEAD says otherwise, for measuring.
+/// Only where the Infinity Cache holds the projection (60.5 MB; half of it with two cards) and the 11 MB of other weights that are read before it.
+/// HIP does not tell the size, so this goes by AMD's table: of the gfx1100 cards those with 20 or 24 GB have 80 or 96 MB, with 48 GB 96, but
+/// with 16 or 32 GB 64. RDNA 2 (gfx1030) has 128 MB, but nobody has measured it there. Only the RX 7900 XTX is tested.
+fn reads_ahead() -> u32 {
+    static S: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        let (g, gib) = (hip::gpu(), hip::gpu().total as f64 / (1u64 << 30) as f64);
+        if g.chip != "gfx1100" || !((18.0..28.0).contains(&gib) || gib > 40.0) { return 0; }
+        std::env::var("PYROCLAST_READ_AHEAD").ok().and_then(|v| v.parse().ok()).unwrap_or(3)
+    })
+}
+/// Words in `Scratch::token` that say a wait is over, for the CPU's experts and for the other card's: they count differently. Nobody else uses these.
+const STOPS: [Ptr; 2] = [128, 192];
 const CONV: usize = 16896 * 3 * 4;
 const SSM: usize = 24 * 64 * 128 * 4;
 const STATE: usize = 32 * (CONV + SSM);
@@ -67,6 +84,10 @@ const STATE: usize = 32 * (CONV + SSM);
 #[repr(C)] #[derive(Clone, Copy)] struct Merge { route: Ptr, part: Ptr, flag: Ptr, cpu: Ptr, norm: Ptr, out: Ptr, seq: u32, eps: f32 }
 // The two-rank EP exchange: d_ep_sum/d_ep_fin share EpArgs (each uses half of it), d_flag publishes the flag.
 #[repr(C)] #[derive(Clone, Copy)] struct EpA { route: Ptr, part: Ptr, flag: Ptr, seq: u32, cpu: Ptr, mine: Ptr, peer: Ptr, xflag: Ptr, xseq: u32, norm: Ptr, out: Ptr, eps: f32 }
+/// What to read while waiting. `rank`: -1 for the whole matrix, else the card whose half of `d_gdp_proj_half` it is.
+#[repr(C)] #[derive(Clone, Copy)] struct Ahead { w: Ptr, s: Ptr, stop: Ptr, rows: i32, batch: u32, groups: u32, rank: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct MergeAhead { m: Merge, a: Ahead }
+#[repr(C)] #[derive(Clone, Copy)] struct EpAhead { e: EpA, a: Ahead }
 #[repr(C)] #[derive(Clone, Copy)] struct PEpA { wts: Ptr, on_gpu: Ptr, part: Ptr, cpu: Ptr, mine: Ptr, peer: Ptr, xflag: Ptr, xseq: u32, norm: Ptr, out: Ptr, eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Flag { flag: Ptr, v: u32 }
 #[repr(C)] #[derive(Clone, Copy)] struct GdpA { x: Ptr, conv: Ptr, a: Ptr, dt: Ptr, norm: Ptr, out: Ptr, st: [Ptr; RING], c: Ptr, s: Ptr, ring: i32, t: i32, eps: f32 }
@@ -149,7 +170,7 @@ impl SpillKernels {
 
 kernels! {
     d_few d_wide p_wide d_embed d_route d_table
-    d_merge d_ep_sum d_ep_fin p_ep_sum p_ep_fin d_flag d_dense_sum p_dense_partial d_gather_head p_gdp_pack p_gdp_tiled
+    d_merge d_merge_ahead d_ep_sum d_ep_sum_ahead d_ep_fin d_ep_fin_ahead p_ep_sum p_ep_fin d_flag d_dense_sum p_dense_partial d_gather_head p_gdp_pack p_gdp_tiled
     p_gdp_half p_gdp_half_tiled p_gdp_send p_gdp_recv
     p_shared_wait d_gdp_half d_gdp_take
     p_up256 p_up256_lds
@@ -535,9 +556,60 @@ fn any_speed(s: &Stream, module: &Module) -> Result<(), String> {
 pub fn beside_test() -> Result<(), String> {
     use super::any as mix;
     beside_of(None)?;
+    ahead_test()?;
     for kind in mix::some() { beside_of(Some(kind))?; }
     println!("beside-test: PASS");
     Ok(())
+}
+/// Every merge that reads ahead, for 1 to VT tokens, with and without a wait, over a whole projection and over each card's half.
+fn ahead_test() -> Result<(), String> {
+    let module = Module::load(hip::gpu().nemochonk())?;
+    let s = Stream::new();
+    let up = |v: *const u8, n: usize| { let p = hip::malloc(n); s.copy_h2d(p, v, n); s.sync(); p };
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 40) as f32 / 8388608.0 - 1.0 };
+    let floats: Vec<f32> = (0..VT * KX * L).map(|_| rnd()).collect();
+    let df = up(floats.as_ptr() as _, floats.len() * 4);
+    // exactly as large as the real projection, so that a wrong row would fault
+    let (w, by) = (hip::malloc(GDIM * H), hip::malloc(GDIM * H / 32 * 2));
+    let (flag, stop, sum, sent) = (hip::host_alloc(64, true) as *mut u32, hip::malloc(256), hip::malloc(VT * L * 4), hip::malloc(VT * L * 4));
+    let read = |p: Ptr, n: usize| { let mut v = vec![0u32; n]; s.copy_d2h(v.as_mut_ptr() as _, p, n * 4); s.sync(); v };
+    let mut bad = vec![];
+    for t in 1..=VT { for waits in [false, true] { for rank in [-1, 0, 1] { for kind in ["d_merge", "d_ep_sum", "d_ep_fin"] {
+        // the last token waits, and of the others every second
+        let r: Vec<u32> = (0..VT).flat_map(|i| { let cold = waits && i % 2 == (t - 1) % 2; let mut r = vec![0u32; 31]; r[0] = cold as u32; for k in 0..KX { r[11 + k] = (0.1f32 + k as f32 / 100.0).to_bits(); } if cold { r[21] = u32::MAX; } r }).collect();
+        let route = up(r.as_ptr() as _, r.len() * 4);
+        let m = Merge { route, part: df, flag: p(flag), cpu: df, norm: df, out: sum, seq: 1, eps: 1e-6 };
+        let e = EpA { route, part: df, flag: p(flag), seq: 1, cpu: df, mine: if kind == "d_ep_sum" { sum } else { df }, peer: if kind == "d_ep_sum" { sent } else { df + 4096 }, xflag: p(flag), xseq: 1, norm: df, out: sum, eps: 1e-6 };
+        let a = Ahead { w, s: by, stop, rows: if rank < 0 { GDIM as i32 } else { 9312 }, batch: t as u32, groups: FETCHERS, rank };
+        let mut got = vec![];
+        for ahead in [false, true] {
+            for x in [sum, sent] { s.zero(x, VT * L * 4); }
+            s.zero(stop, 256);
+            s.sync();
+            unsafe { flag.write_volatile(!ahead as u32); }
+            let k = module.get(&format!("{kind}{}", if ahead { "_ahead" } else { "" }));
+            let g = (t as u32 + if ahead { FETCHERS } else { 0 }, 1);
+            match (kind, ahead) {
+                ("d_merge", false) => s.launch(k, g, 256, &m),
+                ("d_merge", true) => s.launch(k, g, 256, &MergeAhead { m, a }),
+                (_, false) => s.launch(k, g, 256, &e),
+                (_, true) => s.launch(k, g, 256, &EpAhead { e, a }),
+            }
+            if ahead {
+                s.record(Event::new());                            // hands it to the GPU
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                unsafe { flag.write_volatile(1); }
+            }
+            got.push([read(sum, VT * L), read(sent, VT * L)].concat());
+        }
+        let told = waits || kind == "d_ep_fin"; // that one always waits
+        if got[0] != got[1] || got[0][..t * L].iter().all(|v| *v == 0) || read(stop, 1)[0] != told as u32 { bad.push(format!("{kind}, {t} tokens, waits {waits}, rank {rank}")); }
+        hip::free(route);
+    } } } }
+    for x in [df, w, by, stop, sum, sent] { hip::free(x); }
+    println!("reading ahead during a merge: {}", if bad.is_empty() { "same bits" } else { "DIFFERENT" });
+    if bad.is_empty() { Ok(()) } else { Err(format!("ahead-test: {}", bad.join("; "))) }
 }
 /// `kind`: experts of any formats, see any.rs.
 fn beside_of(kind: Option<usize>) -> Result<(), String> {
@@ -1446,6 +1518,14 @@ impl Engine {
             self.rest(&m, b, n, r1, r2);
         }
     }
+    /// What to read while block `b` waits for the CPU (`wait` 0) or for the other card (1): the first projection of the block after it, if that is
+    /// linear attention, as far as this card will read it.
+    fn ahead(&self, m: &Model, b: usize, batch: u32, wait: usize) -> Option<Ahead> {
+        if m.any || reads_ahead() >> wait & 1 == 0 { return None; } // in files of other formats a matrix is a list of parts
+        let Some(Block { mixer: Mixer::Gdp(g), .. }) = m.blocks.get(b + 1) else { return None };
+        let (rows, rank) = match self.gdp_split() { Some((_, r)) => (9312, r as i32), None => (g.proj.n as i32, -1) };
+        Some(Ahead { w: g.proj.w, s: g.proj.s, stop: self.sc.token + STOPS[wait], rows, batch, groups: FETCHERS, rank })
+    }
     /// Block `b` from the mixer's output on: the experts, and what the next block reads.
     fn rest(&self, m: &Model, b: usize, n: usize, r1: Option<(Ptr, &ReadOp)>, r2: Option<(Ptr, &ReadOp)>) {
         let (k, kt, s, sc, blk) = (self.k, self.kt, self.main, &self.sc, &m.blocks[b]);
@@ -1489,7 +1569,13 @@ impl Engine {
                 let seq = seq_of(step, q.mi);
                 let (flag, cpu) = (p(self.reply_flags) + (q.mi * 64) as Ptr, p(self.replies) + (q.mi * VT * L * 4) as Ptr);
                 match &self.ep {
-                    None => s.launch(k.d_merge, (tn, 1), 256, &Merge { route: sc.route, part: sc.part, flag, cpu, norm: q.norm, out: sc.conv, seq, eps }),
+                    None => {
+                        let merge = Merge { route: sc.route, part: sc.part, flag, cpu, norm: q.norm, out: sc.conv, seq, eps };
+                        match self.ahead(m, b, tn, 0) {
+                            Some(a) => s.launch(k.d_merge_ahead, (tn + FETCHERS, 1), 256, &MergeAhead { m: merge, a }),
+                            None => s.launch(k.d_merge, (tn, 1), 256, &merge),
+                        }
+                    }
                     Some(ep) => {
                         // One exchange per visit: this rank's weighted partial into its slot, the flag, then the peer's.
                         let link=hip::INBOX.get().filter(|b|b.mask&1!=0);
@@ -1500,12 +1586,20 @@ impl Engine {
                             let (pm,pf)=ep.peer();
                             (ep.mine+at,0,pm+at,ep.flag,pf,v)
                         };
-                        s.launch(k.d_ep_sum, (tn, 1), 256, &EpA { route: sc.route, part: sc.part, flag, seq, cpu, mine, peer: send, xflag: 0, xseq: 0, norm: 0, out: 0, eps: 0.0 });
+                        let e = EpA { route: sc.route, part: sc.part, flag, seq, cpu, mine, peer: send, xflag: 0, xseq: 0, norm: 0, out: 0, eps: 0.0 };
+                        match self.ahead(m, b, tn, 0) {
+                            Some(a) => s.launch(k.d_ep_sum_ahead, (tn + FETCHERS, 1), 256, &EpAhead { e, a }),
+                            None => s.launch(k.d_ep_sum, (tn, 1), 256, &e),
+                        }
                         self.decode_stamp("MoE partial");
                         self.inbox_shadow(link, ep.rank, v, mine, bytes);
                         s.launch(k.d_flag, (1, 1), 1, &Flag { flag: publish, v });
                         self.decode_stamp("MoE flag");
-                        s.launch(k.d_ep_fin, (tn, 1), 256, &EpA { route: 0, part: 0, flag: 0, seq: 0, cpu: 0, mine, peer: recv, xflag: pf, xseq: v, norm: q.norm, out: sc.conv, eps });
+                        let e = EpA { route: 0, part: 0, flag: 0, seq: 0, cpu: 0, mine, peer: recv, xflag: pf, xseq: v, norm: q.norm, out: sc.conv, eps };
+                        match self.ahead(m, b, tn, 1) {
+                            Some(a) => s.launch(k.d_ep_fin_ahead, (tn + FETCHERS, 1), 256, &EpAhead { e, a }),
+                            None => s.launch(k.d_ep_fin, (tn, 1), 256, &e),
+                        }
                         self.inbox_check(link, ep.rank, v, recv, bytes, "MoE");
                         self.decode_stamp("MoE wait + merge");
                     }
@@ -1558,6 +1652,8 @@ impl Engine {
         let sc = &self.sc;
         AttnA { x: sc.proj, kv: sc.dkv + KV_BLOCK as Ptr, q: sc.aq, iw: sc.aiw, nw: d.attn.kw, nb: d.attn.kb, y: sc.o, score: 0, list: 0, dots: sc.dots, part: sc.apart, layer: 0, pos: (at % SEEN) as i32, t: n as i32, chunk: 32, stride: 0, eps: 1e-6 }
     }
+    /// For `reset`: the words that end reading ahead, since the ranks' exchange may count from 0 again.
+    fn forget(&mut self) { for at in STOPS { self.main.zero(self.sc.token + at, 4); } }
     /// One guess: takes in `n` pairs, then puts the most likely token after the last one at `out` and into `host`.
     /// The hidden state that led to it goes to sc.dh. Nothing here touches the model's own state.
     fn draft_step(&self, d: &Draft, ids: Ptr, hs: Ptr, n: usize, at: usize, out: Ptr, host: Ptr, mail: Ptr) {

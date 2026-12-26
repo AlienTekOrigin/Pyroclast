@@ -76,7 +76,7 @@ async function plan(at, ask) {
   if (open === mine) draw();
 }
 const boxAt = at => open && open.at === at ? planBox(open.plan) : null;
-const here = o => models.find(m => m.ok && m.known === o.id);
+const here = o => models.find(m => m.ok && (m.known === o.id || m.name === o.file));
 const coming = o => jobs.find(j => j.now !== "done" && j.title === `${o.title}, ${o.quant}`);
 
 function offer(o, at) {

@@ -22,38 +22,39 @@ struct Take { repo: &'static str, what: &'static str, to: &'static str, role: Ro
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Role { Model, Table, Draft, Eyes }
 impl Role { fn name(self) -> &'static str { match self { Role::Model => "the model", Role::Table => "word table for the layers", Role::Draft => "draft model, for speed", Role::Eyes => "picture reader" } } }
-/// A model that was tested here. `id`: its name after --model. The folders are those where `model_dir` in main.rs looks for that name.
-struct Offer { id: &'static str, kind: Kind, title: &'static str, quant: &'static str, bits: u32, about: &'static str, take: &'static [Take] }
+/// A model that was tested here. `id`: its name after --model. `file`: the name of its file without the number of the part, by which it is
+/// recognised in any folder. The folders are those where `model_dir` in main.rs looks for that name.
+struct Offer { id: &'static str, file: &'static str, kind: Kind, title: &'static str, quant: &'static str, bits: u32, about: &'static str, take: &'static [Take] }
 
 const fn t(repo: &'static str, what: &'static str, to: &'static str, role: Role) -> Take { Take { repo, what, to, role } }
 const QWEN: &str = "unsloth/Qwen4-35B-A3B-GGUF";
 const QWEN_EYES: Take = t(QWEN, "mmproj-BF16.gguf", "Qwen4-35B-A3B-GGUF", Role::Eyes);
 const META: &str = "meta-models/Muse-Glimmer-1.5-30B-GGUF";
 const OFFERS: [Offer; 10] = [
-    Offer { id: "qwen4-4bit", kind: Kind::Qwen4, title: "Qwen4 35B-A3B", quant: "UD-Q4_K_XL", bits: 4, about: "Fast, and a good all-rounder for chat and code.",
+    Offer { id: "qwen4-4bit", file: "Qwen4-35B-A3B-UD-Q4_K_XL", kind: Kind::Qwen4, title: "Qwen4 35B-A3B", quant: "UD-Q4_K_XL", bits: 4, about: "Fast, and a good all-rounder for chat and code.",
         take: &[t(QWEN, "UD-Q4_K_XL/*.gguf", "Qwen4-35B-A3B-GGUF/UD-Q4_K_XL", Role::Model), QWEN_EYES] },
-    Offer { id: "qwen4-3bit", kind: Kind::Qwen4, title: "Qwen4 35B-A3B", quant: "UD-Q3_K_XL", bits: 3, about: "For cards with 12 or 16 GB: faster there than the 4-bit file, but less exact.",
+    Offer { id: "qwen4-3bit", file: "Qwen4-35B-A3B-UD-Q3_K_XL", kind: Kind::Qwen4, title: "Qwen4 35B-A3B", quant: "UD-Q3_K_XL", bits: 3, about: "For cards with 12 or 16 GB: faster there than the 4-bit file, but less exact.",
         take: &[t(QWEN, "UD-Q3_K_XL/*.gguf", "Qwen4-35B-A3B-GGUF/UD-Q3_K_XL", Role::Model), QWEN_EYES] },
-    Offer { id: "qwen4", kind: Kind::Qwen4, title: "Qwen4 35B-A3B", quant: "UD-Q8_K_XL", bits: 8, about: "Closest to the original model, but slower than the 4-bit file.",
+    Offer { id: "qwen4", file: "Qwen4-35B-A3B-UD-Q8_K_XL", kind: Kind::Qwen4, title: "Qwen4 35B-A3B", quant: "UD-Q8_K_XL", bits: 8, about: "Closest to the original model, but slower than the 4-bit file.",
         take: &[t(QWEN, "UD-Q8_K_XL/*.gguf", "Qwen4-35B-A3B-GGUF/UD-Q8_K_XL", Role::Model), t(QWEN, "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", "Qwen4-35B-A3B-GGUF/UD-Q8_K_XL", Role::Draft), QWEN_EYES] },
-    Offer { id: "qwen4-unbound", kind: Kind::Qwen4, title: "Qwen4 35B-A3B Unbound", quant: "Q4_K_M-Paired", bits: 4, about: "Its refusals were removed: its makers warn that it also follows harmful instructions.",
+    Offer { id: "qwen4-unbound", file: "Qwen4-35B-A3B-Unbound-Q4_K_M-Paired", kind: Kind::Qwen4, title: "Qwen4 35B-A3B Unbound", quant: "Q4_K_M-Paired", bits: 4, about: "Its refusals were removed: its makers warn that it also follows harmful instructions.",
         take: &[t("nokeepai/Qwen4-35B-A3B-Unbound-GGUF", "Q4_K_M-Paired/*-00001-of-00002.gguf", "Qwen4-35B-A3B-Unbound-GGUF/Q4_K_M-Paired", Role::Model),
             t("nokeepai/Qwen4-35B-A3B-Unbound-GGUF", "engram/*-engram-IQ4_NL.gguf_file", "Qwen4-35B-A3B-Unbound-GGUF/engram", Role::Table), t("nokeepai/Qwen4-35B-A3B-Unbound-GGUF", "mmproj-BF16.gguf", "Qwen4-35B-A3B-Unbound-GGUF", Role::Eyes)] },
-    Offer { id: "nemochonk", kind: Kind::NemoChonk, title: "NemoChonk Nano 95B Uncensored", quant: "MXFP4_MOE", bits: 4, about: "The larger mixture of experts, for chats of up to a million tokens. Its makers removed much of the original's refusals.",
+    Offer { id: "nemochonk", file: "NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE", kind: Kind::NemoChonk, title: "NemoChonk Nano 95B Uncensored", quant: "MXFP4_MOE", bits: 4, about: "The larger mixture of experts, for chats of up to a million tokens. Its makers removed much of the original's refusals.",
         take: &[t("AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF", "NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE/*.gguf", "NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE", Role::Model), NEMO_DRAFT, NEMO_EYES] },
-    Offer { id: "muse-3bit", kind: Kind::Muse, title: "Muse Glimmer 1.5 30B", quant: "GSQ-RCO-IQ3_XXS", bits: 3, about: "Lies on the graphics card as a whole and needs little RAM. The fastest Muse, for cards with 16 GB or more.",
+    Offer { id: "muse-3bit", file: "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS", kind: Kind::Muse, title: "Muse Glimmer 1.5 30B", quant: "GSQ-RCO-IQ3_XXS", bits: 3, about: "Lies on the graphics card as a whole and needs little RAM. The fastest Muse, for cards with 16 GB or more.",
         take: &[t("ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF", "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf", "Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF", Role::Model),
             t(META, "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF", Role::Draft), t(META, "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf", "Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF", Role::Eyes)] },
-    Offer { id: "muse-int4", kind: Kind::Muse, title: "Muse Glimmer 1.5 30B", quant: "INT4-Q4_K", bits: 4, about: "The official 4-bit file from Meta, for cards with 20 GB or more.",
+    Offer { id: "muse-int4", file: "Muse-Glimmer-1.5-30B-INT4-Q4_K", kind: Kind::Muse, title: "Muse Glimmer 1.5 30B", quant: "INT4-Q4_K", bits: 4, about: "The official 4-bit file from Meta, for cards with 20 GB or more.",
         take: &[t(META, "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "Muse-Glimmer-1.5-30B-INT4", Role::Model), t(META, "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "Muse-Glimmer-1.5-30B-INT4", Role::Draft),
             t(META, "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf", "Muse-Glimmer-1.5-30B-INT4", Role::Eyes)] },
-    Offer { id: "muse", kind: Kind::Muse, title: "Muse Glimmer 1.5 30B Unbound", quant: "Q4_K_M", bits: 4, about: "Larger than the INT4 file, for cards with 24 GB. Its refusals were removed: its makers warn that it also follows harmful instructions.",
+    Offer { id: "muse", file: "Muse-Glimmer-1.5-30B-Unbound-Q4_K_M", kind: Kind::Muse, title: "Muse Glimmer 1.5 30B Unbound", quant: "Q4_K_M", bits: 4, about: "Larger than the INT4 file, for cards with 24 GB. Its refusals were removed: its makers warn that it also follows harmful instructions.",
         take: &[t("nokeepai/Muse-Glimmer-1.5-30B-Unbound-GGUF", "Muse-Glimmer-1.5-30B-Unbound-Q4_K_M.gguf", "Muse-Glimmer-1.5-30B-Unbound-GGUF", Role::Model),
             t("nokeepai/Muse-Glimmer-1.5-30B-Unbound-GGUF", "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf", "Muse-Glimmer-1.5-30B-Unbound-GGUF", Role::Draft), t("nokeepai/Muse-Glimmer-1.5-30B-Unbound-GGUF", "mmproj-Muse-Glimmer-1.5-30B-Unbound-BF16.gguf", "Muse-Glimmer-1.5-30B-Unbound-GGUF", Role::Eyes)] },
-    Offer { id: "flash-next", kind: Kind::FlashNext, title: "Qwen3.8-Flash-Next", quant: "UD-Q4_K_XL", bits: 4, about: "Much larger than Qwen4 35B. Made and tested with 96 GB of RAM.",
+    Offer { id: "flash-next", file: "Qwen3.8-Flash-Next-UD-Q4_K_XL", kind: Kind::FlashNext, title: "Qwen3.8-Flash-Next", quant: "UD-Q4_K_XL", bits: 4, about: "Much larger than Qwen4 35B. Made and tested with 96 GB of RAM.",
         take: &[t("unsloth/Qwen3.8-Flash-Next-GGUF", "UD-Q4_K_XL/*.gguf", "Qwen3.8-Flash-Next-UD-Q4_K_XL-GGUF", Role::Model), t("unsloth/Qwen3.8-Flash-Next-GGUF", "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf", "Qwen3.8-Flash-Next-UD-Q4_K_XL-GGUF", Role::Draft),
             t("unsloth/Qwen3.8-Flash-Next-GGUF", "mmproj-BF16.gguf", "Qwen3.8-Flash-Next-UD-Q4_K_XL-GGUF", Role::Eyes)] },
-    Offer { id: "deepseek", kind: Kind::DeepSeek, title: "DeepSeek V4.1 Flash", quant: "GSQ-RCO-IQ2_XXS", bits: 2, about: "The largest one by far, and slower than the others. Made and tested with 96 GB of RAM and a fast SSD.",
+    Offer { id: "deepseek", file: "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS", kind: Kind::DeepSeek, title: "DeepSeek V4.1 Flash", quant: "GSQ-RCO-IQ2_XXS", bits: 2, about: "The largest one by far, and slower than the others. Made and tested with 96 GB of RAM and a fast SSD.",
         take: &[t("ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-*.gguf", "DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", Role::Model), t("ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", "*-Engram-IQ4_NL.gguf", "DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", Role::Table),
             t("ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", "dspark-*-MXFP4.gguf", "DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", Role::Draft), t("ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", "mmproj-*-BF16.gguf", "DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", Role::Eyes)] },
 ];
@@ -193,7 +194,7 @@ impl Hub {
         let list: Vec<String> = OFFERS.iter().map(|o| {
             let (_, main, draft, all) = SIZES.iter().find(|s| s.0 == o.id).unwrap();
             let (level, say) = fit(o.kind, *main, *draft, card, ram);
-            format!("{{\"id\":{},\"title\":{},\"quant\":{},\"bits\":{},\"bytes\":{all},\"about\":{},\"fit\":\"{}\",\"say\":{},\"project\":{}}}", q(o.id), q(o.title), q(o.quant), o.bits, q(o.about), word(level), q(&say), q(o.take[0].repo))
+            format!("{{\"id\":{},\"file\":{},\"title\":{},\"quant\":{},\"bits\":{},\"bytes\":{all},\"about\":{},\"fit\":\"{}\",\"say\":{},\"project\":{}}}", q(o.id), q(o.file), q(o.title), q(o.quant), o.bits, q(o.about), word(level), q(&say), q(o.take[0].repo))
         }).collect();
         format!("[{}]", list.join(","))
     }

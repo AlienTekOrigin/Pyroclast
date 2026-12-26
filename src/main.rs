@@ -60,7 +60,7 @@ Common: --model nemochonk|qwen4|muse|DIR  --ple FILE (Qwen4: n-gram table from a
         --table auto|ram|disk (Qwen4: whether its word table for the layers lies in RAM or stays on the SSD)
         --threads N (default: the processor's cores, at most 16)  --simd avx2|avx512 (default: the best the processor has)
 Prefill: --prefill-cpu-cost 1  [--prefill-cpu-cost-1k N]            CPU cost relative to the model estimate
-        --kv f16|int8|nvfp4|q4_0 (Qwen4: keys and values of the context in 16 bits, or in 8 or 4: not exact, 1.7 or 2.6 times as many tokens fit)
+        --kv f16|int8|nvfp4|q4_0 (keys and values of the context in 16 bits by default, or in 8 or 4: not exact; Qwen4 takes all, Muse Glimmer also takes int8 on its full layers)
         --kv-spill GIB (stream old KV blocks to page-locked RAM, default 0 = off)  --kv-window N (blocks of 4096 positions kept in VRAM, default auto)
 Sampling: --n 2048  --temp 0.7  --top-p 0.95  --min-p 0.005  --top-k 0  --seed N  --repeat 1.0 --window 64  --frequency 0  --presence 0";
 

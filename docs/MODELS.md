@@ -354,6 +354,8 @@ hf download meta-models/Muse-Glimmer-1.5-30B-GGUF dflash-Muse-Glimmer-1.5-30B-IN
 Given a long list and a question about it, it sometimes repeats the list in its thoughts first, as the INT4 file does.
 The larger IQ3_S [passed `check` on an RX 9060 XT](https://github.com/AlienTekOrigin/Pyroclast/issues/76), with room for 57,344 tokens. Other files of that page may work too, because all formats from 1 to 8 bits are supported. [Numbers and checks](bench-results/v0.5.11/README.md).
 
+By default keys and values are kept as f16. `--kv int8` keeps the keys and values of the 12 full-context blocks in 8 bits (one scale per position and head), about twice as many tokens as f16, so `--ctx 131072` should fit with `--reserve 2` on the IQ3_S. The 36 sliding blocks keep their 2,048-position ring regardless, and the draft model's keys and values stay f16. **Not exact:** answers can differ from f16.
+
 ### Muse finetunes and other files
 
 Any finetune of Muse Glimmer 1.5 30B can run, in all formats from 1 to 8 bits: name its file. Its matrices may have different formats, and its words may too. A finetune

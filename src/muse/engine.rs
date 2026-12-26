@@ -34,9 +34,8 @@ const MIX_ROWS: usize = 32; // 16 MIX_Q in kernels/mix.h
 const UNITS: usize = 64; // most units of a chat in attention: BATCH * PARTS results have room for 16 tokens
 const NARROW: usize = 8; // tokens for which its faster kernels do
 const MIDDLE_SCALE: f32 = 16.0; // 1 / MID in kernels/muse.cpp
-const SLOT: usize = KEYS * 2; // bytes of the keys, and of the values, of one position in one block
 const SLIDING: usize = LAYERS / 4 * 3;
-const HELD: usize = (WINDOW + 32) * 2 * SLOT * SLIDING; // bytes of a checkpoint; the draft model needs DHELD more
+// bytes of one position in one block: f16, or 128 int8 codes and an f16 scale per head (src/muse/kv.rs)
 const LEAST: f32 = 0.02; // chance that a guess and all before it are right
 const FLAT: f32 = 0.7; // the draft model is surer than it is right: its scores are taken this much flatter
 const DSLOT: usize = DKEYS * 2;
@@ -53,7 +52,7 @@ const SPLIT: usize = 8; // DSPLIT in kernels/dflash.h
 #[repr(C)] #[derive(Clone, Copy)] struct Bf16Mul { w: Ptr, x: Ptr, y: Ptr, t: i32, k: i32, n: i32, stride: i32, scale: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Turn { y: Ptr, wy: Ptr, h: Ptr, wx: Ptr, x: Ptr, sx: Ptr, tap: Ptr, parts: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Tree { way: [u64; WIDEST], depth: [u8; WIDEST], on: i32, pad: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct Kept { k: Ptr, v: Ptr, ring: i32, width: i32, from: i32, pad: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct Kept { k: Ptr, v: Ptr, ring: i32, width: i32, from: i32, fmt: i32 } // width in bytes; fmt 1: int8
 #[repr(C)] #[derive(Clone, Copy)] struct Move { kept: Ptr, way: u64, pos: i32, n: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Attn { y: Ptr, wq: Ptr, wk: Ptr, turns: Ptr, k: Ptr, v: Ptr, q: Ptr, part: Ptr, dots: Ptr, x: Ptr, sx: Ptr, pos: i32, window: i32, ring: i32, t: i32, tree: Tree }
 #[repr(C)] #[derive(Clone, Copy)] struct Conv { x: Ptr, dyns: Ptr, base: Ptr, o: Ptr }
@@ -67,7 +66,7 @@ const SPLIT: usize = 8; // DSPLIT in kernels/dflash.h
 #[repr(C, align(64))] struct Out { seq: AtomicU32, token: u32, overflow: u32, max_logit: f32 }
 
 macro_rules! kernels { ($($n:ident)*) => { struct Kernels { $($n: Kernel,)* } impl Kernels { fn new(m: &Module) -> Kernels { Kernels { $($n: m.get(stringify!($n)),)* } } } } }
-kernels! { d_mul_q8 d_mul_k4 d_mul_k6 d_head d_head_k4 d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_ffn1 p_mul_q8_tall p_mul_k4_tall p_mul_k6_tall p_ffn1_tall d_mix d_mix_ffn d_mix8 d_mix8_ffn p_mix p_mix_ffn m_embed_bf16 m_embed_mix p_turn p_attn p_sum m_embed m_embed_k4 m_sums m_turn a_prep a_flash a_sum a_long a_long_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_mul_k4 f_mul_wide_k4 f_ffn_k4 f_head f_head_k4 f_mul_bf16 f_conv f_turn f_prep f_attn f_join f_top f_pick f_score f_score_bf16 d_flag v_put }
+kernels! { d_mul_q8 d_mul_k4 d_mul_k6 d_head d_head_k4 d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_ffn1 p_mul_q8_tall p_mul_k4_tall p_mul_k6_tall p_ffn1_tall d_mix d_mix_ffn d_mix8 d_mix8_ffn p_mix p_mix_ffn m_embed_bf16 m_embed_mix p_turn p_attn p_attn8 p_sum m_embed m_embed_k4 m_sums m_turn a_prep a_prep8 a_flash a_flash8 a_sum a_long a_long8 a_long_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_mul_k4 f_mul_wide_k4 f_ffn_k4 f_head f_head_k4 f_mul_bf16 f_conv f_turn f_prep f_attn f_join f_top f_pick f_score f_score_bf16 d_flag v_put }
 
 /// No branches: every token follows the one before it.
 const LINE: Tree = Tree { way: [0; WIDEST], depth: [0; WIDEST], on: 0, pad: 0 };
@@ -133,6 +132,7 @@ pub struct Engine {
     main: Stream,
     sc: Scratch,
     kv: Vec<(Ptr, Ptr)>, // keys and values of every block
+    slot: usize, // bytes of one position in one block, f16 or int8
     ctx: usize,
     ring: usize,         // positions the blocks with a window keep
     tree: Tree,          // how the tokens of the pass follow each other
@@ -172,7 +172,8 @@ fn wait(o: &Out, seq: u32) { let t = Instant::now(); while o.seq.load(Acquire) !
 
 impl Engine {
     pub fn new(m: Model, draft: Option<Draft>, opt: Options) -> Result<Engine, String> {
-        if opt.kv != crate::run::Kv::F16 { return Err(format!("--kv {}: Muse keeps its keys and values as f16 only", opt.kv.name())); }
+        if !matches!(opt.kv, crate::run::Kv::F16 | crate::run::Kv::Int8) { return Err(format!("--kv {}: Muse keeps its keys and values as f16 or int8 only", opt.kv.name())); }
+        let slot = super::kv::slot_bytes(opt.kv == crate::run::Kv::Int8);
         if opt.kv_spill != 0 || opt.kv_window != 0 { return Err("--kv-spill and --kv-window: Muse keeps its whole context in VRAM and has no host spill".into()); }
         hip::bind_thread();
         if crate::hip::gpu().rdna4() || crate::hip::gpu().rdna2() { crate::probe::matrix_units()?; } // rather no answer than a wrong one
@@ -180,9 +181,9 @@ impl Engine {
         let k = Kernels::new(&module);
         let own = std::cell::Cell::new(m.vram + draft.as_ref().map_or(0, |d| d.vram));
         let budget = opt.card.saturating_sub((opt.reserve * (1u64 << 30) as f64) as usize);
-        let each = MIDDLE * 2 + H * 6 + QKGV * 4 + 2 * SLIDING * SLOT + draft.as_ref().map_or(0, |d| TAPS.len() * H * 2 + 2 * d.layers.len() * DSLOT); // what a token of a chunk takes
+        let each = MIDDLE * 2 + H * 6 + QKGV * 4 + 2 * SLIDING * slot + draft.as_ref().map_or(0, |d| TAPS.len() * H * 2 + 2 * d.layers.len() * DSLOT); // what a token of a chunk takes
         let left = budget.saturating_sub(own.get()).min(hip::mem_info().0.saturating_sub(256 << 20)).saturating_sub((64 << 20) + (WINDOW + LONG_CHUNK) * each);
-        let roomy = left / ((LAYERS - SLIDING) * 2 * SLOT) >= ROOMY.min(opt.ctx).min(m.ctx);
+        let roomy = left / ((LAYERS - SLIDING) * 2 * slot) >= ROOMY.min(opt.ctx).min(m.ctx);
         let chunk = opt.chunk.clamp(256, if roomy { LONG_CHUNK } else { CHUNK });
         let get = |n: usize| -> Result<Ptr, String> { let n = n.next_multiple_of(256); own.set(own.get() + n); hip::try_malloc(n).map_err(|e| format!("not enough VRAM: {e}")) };
         // queries and the attention's result are done with when the middle of the feed-forward is written: they share its memory
@@ -194,7 +195,7 @@ impl Engine {
         };
         let ring = (WINDOW + chunk + 32).next_multiple_of(16);
         let mut kv = vec![(0, 0); LAYERS];
-        for (i, x) in kv.iter_mut().enumerate() { if !full(i) { *x = (get(ring * SLOT)?, get(ring * SLOT)?); } }
+        for (i, x) in kv.iter_mut().enumerate() { if !full(i) { *x = (get(ring * slot)?, get(ring * slot)?); } }
         let mut flash = None;
         if let Some(d) = draft {
             let mut kv = vec![];
@@ -203,20 +204,20 @@ impl Engine {
         }
         let gib = |n: usize| n as f64 / (1u64 << 30) as f64;
         let room = budget.saturating_sub(own.get()).min(hip::mem_info().0.saturating_sub(256 << 20));
-        let ctx = (room / ((LAYERS - SLIDING) * 2 * SLOT)).min(opt.ctx).min(m.ctx) / 1024 * 1024;
+        let ctx = (room / ((LAYERS - SLIDING) * 2 * slot)).min(opt.ctx).min(m.ctx) / 1024 * 1024;
         if ctx < 8192 { return Err(format!("not enough VRAM: the model takes {:.1} GiB, and with {:.1} GiB left for other programs there is room for {ctx} tokens only (8192 are needed). Close other programs or use a smaller --reserve", gib(own.get()), opt.reserve)); }
-        let desk = (LAYERS - SLIDING) * 2 * ctx * SLOT;
+        let desk = (LAYERS - SLIDING) * 2 * ctx * slot;
         if ctx < opt.ctx.min(m.ctx) {
             eprintln!("  graphics memory: {:.1} GiB, less {:.1} for other programs (--reserve) and {:.1} for the model and its working memory: {:.1} are left for the chat, {ctx} of {} tokens. Every GiB more holds {} more",
-                gib(opt.card), opt.reserve, gib(own.get()), gib(desk), opt.ctx.min(m.ctx), (1 << 30) / ((LAYERS - SLIDING) * 2 * SLOT) / 1000 * 1000);
+                gib(opt.card), opt.reserve, gib(own.get()), gib(desk), opt.ctx.min(m.ctx), (1 << 30) / ((LAYERS - SLIDING) * 2 * slot) / 1000 * 1000);
         }
         // Each block its own piece: if Windows finds no room for all of them on the card, it moves whole pieces to system RAM.
-        for (_, x) in kv.iter_mut().enumerate().filter(|x| full(x.0)) { *x = (get(ctx * SLOT)?, get(ctx * SLOT)?); }
+        for (_, x) in kv.iter_mut().enumerate().filter(|x| full(x.0)) { *x = (get(ctx * slot)?, get(ctx * slot)?); }
         let main = Stream::new();
         let mut kept = vec![];
-        let own_keys = kv.iter().enumerate().map(|(i, &x)| (x, if full(i) { ctx } else { ring }, KEYS));
-        for (x, ring, width) in own_keys.chain(flash.iter().flat_map(|f: &Flash| f.kv.iter().map(|&x| (x, ring, DKEYS)))) {
-            for from in (0..width).step_by(256) { kept.push(Kept { k: x.0, v: x.1, ring: ring as i32, width: width as i32, from: from as i32, pad: 0 }); }
+        let own_keys = kv.iter().enumerate().map(|(i, &x)| (x, if full(i) { ctx } else { ring }, slot, (opt.kv == crate::run::Kv::Int8) as i32));
+        for (x, ring, width, fmt) in own_keys.chain(flash.iter().flat_map(|f: &Flash| f.kv.iter().map(|&x| (x, ring, DSLOT, 0)))) {
+            for from in (0..width).step_by(256) { kept.push(Kept { k: x.0, v: x.1, ring: ring as i32, width: width as i32, from: from as i32, fmt }); }
         }
         let kept_at = get(std::mem::size_of_val(&kept[..]))?;
         main.copy_h2d(kept_at, kept.as_ptr() as _, std::mem::size_of_val(&kept[..]));
@@ -226,10 +227,11 @@ impl Engine {
         main.copy_h2d(sc.logits, none.as_ptr() as _, none.len() * 4);
         main.zero(sc.hist, WIDEST * 2048 * 4);
         main.sync();
-        let spare = (0..opt.checkpoints.clamp(2, 8)).map(|_| hip::try_host_alloc(HELD + if flash.is_some() { DHELD } else { 0 }, false)).collect::<Result<_, _>>()?;
+        let held = (WINDOW + 32) * 2 * slot * SLIDING + if flash.is_some() { DHELD } else { 0 };
+        let spare = (0..opt.checkpoints.clamp(2, 8)).map(|_| hip::try_host_alloc(held, false)).collect::<Result<_, _>>()?;
         Ok(Engine {
             flash,
-            k, _module: module, main, sc, kv, ctx, ring, tree: LINE, kept: (kept_at, kept.len() as u32), held: (0, 0), tokens: vec![], marks: vec![], spare, parked: vec![], clock: 0, pictures: vec![], eyes: None, first: std::ptr::null_mut(), splits: vec![],
+            k, _module: module, main, sc, kv, slot, ctx, ring, tree: LINE, kept: (kept_at, kept.len() as u32), held: (0, 0), tokens: vec![], marks: vec![], spare, parked: vec![], clock: 0, pictures: vec![], eyes: None, first: std::ptr::null_mut(), splits: vec![],
             h_ids: hip::try_host_alloc((ctx + WIDEST) * 4, true)? as _, outs: hip::try_host_alloc(WIDEST * 64, true)? as _, h_adjust: std::ptr::null_mut(),
             step: 0, ev: std::array::from_fn(|_| Event::new()), look: Lookup::default(), pace: Pace::default(), usual: 0..VOCAB as u32, cancel: Arc::default(),
             opt: Options { chunk, park: opt.park.min(opt.ram.map_or(usize::MAX, |r| r / 2)), ..opt }, own: own.get(), m, stats: Stats::default(), times: [0.0; 6],
@@ -329,7 +331,7 @@ impl Engine {
             self.mul_qkgv(b, !prompt, n, prompt);
             let (window, ring) = if full(i) { (1 << 30, self.ctx) } else { (WINDOW, self.ring) };
             let a = Attn { y: sc.y, wq: b.q_norm, wk: b.k_norm, turns: if full(i) { 0 } else { sc.turns }, k: self.kv[i].0, v: self.kv[i].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, sx: if prompt || b.mats.mixed() { 0 } else { sc.sx }, pos: pos as i32, window: window as i32, ring: ring as i32, t: n as i32, tree: self.tree };
-            s.launch(k.a_prep, ((HEADS + KEYH) as u32, t), 128, &a);
+            s.launch(if self.int8() { k.a_prep8 } else { k.a_prep }, ((HEADS + KEYH) as u32, t), 128, &a);
             if blind && i + 1 == LAYERS { return; }
             self.look(&a, n, prompt);
             self.mul_out(b, !prompt, n, prompt);
@@ -365,11 +367,11 @@ impl Engine {
                 let (pos, unit) = (a.pos as usize, unit(a.pos as usize));
                 let a = Attn { window: unit as i32, ..a };
                 let (whole, all) = (pos / unit, (pos + t - 1) / unit + 1);
-                self.main.launch(self.k.a_long, ((HEADS / 8) as u32 * (whole as u32 * groups(t, 4) + ((all - whole) * t) as u32), 1), 128, &a);
+                self.main.launch(if self.int8() { self.k.a_long8 } else { self.k.a_long }, ((HEADS / 8) as u32 * (whole as u32 * groups(t, 4) + ((all - whole) * t) as u32), 1), 128, &a);
                 self.main.launch(self.k.a_long_sum, (HEADS as u32, t as u32), 128, &a);
                 continue;
             }
-            if prompt { self.main.launch(self.k.p_attn, ((HEADS / 8 * parts) as u32, groups(t, 4)), 128, &a); } else { self.main.launch(self.k.a_flash, ((HEADS / 8 * parts) as u32, t as u32), 64, &a); }
+            if prompt { self.main.launch(if self.int8() { self.k.p_attn8 } else { self.k.p_attn }, ((HEADS / 8 * parts) as u32, groups(t, 4)), 128, &a); } else { self.main.launch(if self.int8() { self.k.a_flash8 } else { self.k.a_flash }, ((HEADS / 8 * parts) as u32, t as u32), 64, &a); }
             self.main.launch(if prompt { self.k.p_sum } else { self.k.a_sum }, (HEADS as u32, t as u32), 128, &a);
         }
     }
@@ -604,7 +606,7 @@ impl Engine {
                 let b = &m.blocks[i];
                 let (window, ring) = if full(i) { (1 << 30, self.ctx) } else { (WINDOW, self.ring) };
                 let a = Attn { y: sc.y, wq: b.q_norm, wk: b.k_norm, turns: if full(i) { 0 } else { sc.turns }, k: self.kv[i].0, v: self.kv[i].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, sx: 0, pos: pos as i32, window: window as i32, ring: ring as i32, t: n as i32, tree: self.tree };
-                s.launch(k.a_prep, ((HEADS + KEYH) as u32, n as u32), 128, &a);
+                s.launch(if self.int8() { k.a_prep8 } else { k.a_prep }, ((HEADS + KEYH) as u32, n as u32), 128, &a);
                 self.look(&a, n, false);
             });
             time("between", 0, &|| for b in &m.blocks { for _ in 0..2 { s.launch(k.m_turn, (n as u32, 1), 256, &Turn { y: sc.y, wy: b.post, h: sc.h, wx: b.norm, x: sc.x, sx: sc.sx, tap: 0, parts: 1 }); } });
@@ -668,7 +670,7 @@ impl Engine {
             let (window, ring) = if full(i) { (1 << 30, self.ctx) } else { (WINDOW, self.ring) };
             Attn { y: sc.y, wq: b.q_norm, wk: b.k_norm, turns: if full(i) { 0 } else { sc.turns }, k: self.kv[i].0, v: self.kv[i].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, sx: 0, pos: pos as i32, window: window as i32, ring: ring as i32, t: n as i32, tree: self.tree }
         };
-        time("keys and queries", 0, &|| for i in 0..LAYERS { s.launch(k.a_prep, ((HEADS + KEYH) as u32, n as u32), 128, &look(i)); });
+        time("keys and queries", 0, &|| for i in 0..LAYERS { s.launch(if self.int8() { k.a_prep8 } else { k.a_prep }, ((HEADS + KEYH) as u32, n as u32), 128, &look(i)); });
         for (name, all) in [("attention, windows", false), ("attention, whole", true)] {
             time(name, 0, &|| for i in (0..LAYERS).filter(|&i| full(i) == all) { self.look(&look(i), n, true); });
         }
@@ -879,7 +881,8 @@ impl Engine {
         self.bring_back(p, keep);
         true
     }
-    fn held_bytes(&self) -> usize { HELD + if self.flash.is_some() { DHELD } else { 0 } }
+    fn int8(&self) -> bool { self.opt.kv == crate::run::Kv::Int8 }
+    fn held_bytes(&self) -> usize { (WINDOW + 32) * 2 * self.slot * SLIDING + if self.flash.is_some() { DHELD } else { 0 } }
     fn weight(&self, p: &Parked) -> usize { p.size + p.marks.len() * self.held_bytes() }
     /// Buffers for checkpoints go back to the pile, or to the system if there are enough.
     fn recycle(&mut self, marks: Vec<Checkpoint>) {
@@ -889,8 +892,8 @@ impl Engine {
     /// Copies the first `n` positions of the blocks without a window to `buf`, or `back` from there; `room`: positions `buf` is laid out for.
     fn whole(&self, n: usize, room: usize, buf: *mut u8, back: bool) {
         for (i, part) in self.kv.iter().enumerate().filter(|x| full(x.0)).flat_map(|x| [x.1.0, x.1.1]).enumerate() {
-            let at = unsafe { buf.add(i * room * SLOT) };
-            if back { self.main.copy_h2d(part, at, n * SLOT); } else { self.main.copy_d2h(at, part, n * SLOT); }
+            let at = unsafe { buf.add(i * room * self.slot) };
+            if back { self.main.copy_h2d(part, at, n * self.slot); } else { self.main.copy_d2h(at, part, n * self.slot); }
         }
     }
     /// `other`: bytes of a conversation that is about to come back and may stay in RAM as well.
@@ -901,7 +904,7 @@ impl Engine {
         let last = self.marks.len().saturating_sub(3);
         let keeps = self.marks.iter().enumerate().filter(|(i, m)| m.base || *i >= last).count();
         let (room, each) = (len.next_multiple_of(16), self.held_bytes());
-        let size = room * SLOT * 2 * (LAYERS - SLIDING);
+        let size = room * self.slot * 2 * (LAYERS - SLIDING);
         let need = size + keeps * each;
         if need + other > self.opt.park { return; }
         // an earlier copy of the same conversation is of no more use
@@ -958,7 +961,7 @@ impl Engine {
         let (from, to) = (pos.saturating_sub(WINDOW) / 16 * 16, pos.next_multiple_of(16));
         let mut at = buf;
         let drafts = self.flash.iter().flat_map(|f| f.kv.iter().map(|kv| (kv, DSLOT)));
-        for (kv, size) in self.kv.iter().enumerate().filter(|x| !full(x.0)).map(|x| (x.1, SLOT)).chain(drafts) {
+        for (kv, size) in self.kv.iter().enumerate().filter(|x| !full(x.0)).map(|x| (x.1, self.slot)).chain(drafts) {
             for part in [kv.0, kv.1] {
                 let mut a = from;
                 while a < to { // in one piece, or two around the ring's end
@@ -971,7 +974,7 @@ impl Engine {
                 }
             }
         }
-        debug_assert!(at as usize - buf as usize <= HELD + if self.flash.is_some() { DHELD } else { 0 });
+        debug_assert!(at as usize - buf as usize <= self.held_bytes());
     }
     /// Keeps a checkpoint at the present position.
     fn mark(&mut self, base: bool) {

@@ -21,23 +21,130 @@ enum {
 // One expert slot: [W1 nibbles][W1 scales][W2 nibbles][W2 scales]. W2 lies column by column, see nemochonk/experts.rs.
 #define W_NIB (4096u * 768u / 2u)
 #define W_SCL (4096u * 768u / 32u)
+#ifdef IQ
+// Files with experts in i-quants (GSQ-RCO): every layer has formats of its own, and an expert is W1, then W2, each as formats.h says, row after
+// row. Slots differ in size, so what the tables call a slot is where it begins, in pages. The draft head's experts are MXFP4.
+#define MIXED 100                                          // `gemm` with a format of formats.h: this and its number
+#define SLOT_BYTES 4096u
+#else
 #define SLOT_BYTES (2u * (W_NIB + W_SCL))
+#endif
 
 #include "gemv.h"
+#ifdef IQ
+#include "formats.h"
+#endif
 #include "gemm.h"
 #include "sample.h"
 #include "tiles.h"
 
 #define PER_T(M) M(1) M(2) M(3) M(4) M(5) M(6) M(7) M(8)
+#ifdef IQ
+// The large matrices have other formats too, every part of a fused one its own: rows of a part follow each other (formats.h has the order within
+// a row's blocks). `fmt` 0 in the first part: all of it is Q8, at w and s.
+struct MixPart { const u8* w; i32 rows, fmt; };
+constexpr int PARTS = 5;
+struct GemvArgs { const u8* w; const u8* s; const f32* x; f32* y; i32 rows; MixPart m[PARTS]; };
+DEV MixPart part_of(const MixPart* m, int& row) { int i = 0; while (i < PARTS - 1 && row >= m[i].rows) row -= m[i++].rows; return m[i]; }
+template <class Do> DEV void with_part(int fmt, Do f) {
+    switch (fmt) {
+        case F_Q8: f(Mix<F_Q8>()); break;
+        case F_Q4K: f(Mix<F_Q4K>()); break;
+        case F_IQ4XS: f(Mix<F_IQ4XS>()); break;
+        case F_IQ3S: f(Mix<F_IQ3S>()); break;
+        case F_IQ3XXS: f(Mix<F_IQ3XXS>()); break;
+        case F_IQ2S: f(Mix<F_IQ2S>()); break;
+        case F_IQ2XS: f(Mix<F_IQ2XS>()); break;
+        case F_IQ2XXS: f(Mix<F_IQ2XXS>()); break;
+        default: f(Mix<F_IQ1>());
+    }
+}
+// As `gemvt`, with the same shapes and the same order of additions for every T.
+template <int F, int T, int LPR, int RW, int NW> DEV void mix_rows(const u8* w, i64 n, const f32* x, int first, f32 (&part)[NW][RW * (32 / LPR)][T]) {
+    constexpr int PER = 32 / LPR, K = LPR * 32 * NW, B = T <= 6 ? T : 4;
+    const int l = tid(), lane = l & 31, wave = l >> 5, sub = lane & (LPR - 1), blk = wave * LPR + sub;
+#pragma unroll 1
+    for (int t0 = 0; t0 < T; t0 += B) {
+        f32 xr[B][32], sum[B][2];                          // sum: of the inputs that each scale meets
+#pragma unroll
+        for (int t = 0; t < B; ++t) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const f32x4 v = ((const f32x4*)(x + (t0 + t < T ? t0 + t : T - 1) * K + blk * 32))[i];
+                xr[t][i * 4] = v.x; xr[t][i * 4 + 1] = v.y; xr[t][i * 4 + 2] = v.z; xr[t][i * 4 + 3] = v.w;
+            }
+            if constexpr (MIX_LOW<F>) {
+                sum[t][0] = sum[t][1] = 0;
+#pragma unroll
+                for (int i = 0; i < 32; ++i) sum[t][i >> 4] += xr[t][i];
+            }
+        }
+#pragma unroll 1
+        for (int r = 0; r < RW; ++r) {
+            const i64 at = (i64)(first + r * PER + lane / LPR) * (K / 32) + blk;
+            MixRaw m;
+            mix_load<F, false>(m, w, n, at, at >> 3, 0, 0);
+            const MixScale c = mix_scale<F>(m);
+            f32 d[B][2];
+#pragma unroll
+            for (int t = 0; t < B; ++t) d[t][0] = d[t][1] = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                f16x2 v[4];
+                mix_eight<F, false>(m, c.signs, j >> 1, j & 1, v, FarBook<F>());
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const f32 a = (f32)v[i].x, b = (f32)v[i].y;
+#pragma unroll
+                    for (int t = 0; t < B; ++t) { d[t][j >> 1] += a * xr[t][j * 8 + i * 2]; d[t][j >> 1] += b * xr[t][j * 8 + i * 2 + 1]; }
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < B; ++t) {
+                f32 v = d[t][0] * c.a[0] + d[t][1] * c.a[1];
+                if constexpr (MIX_LOW<F>) v -= sum[t][0] * c.c[0] + sum[t][1] * c.c[1];
+                v = lane_sum<LPR>(v);
+                if (sub == 0 && t0 + t < T) part[wave][r * PER + lane / LPR][t0 + t] = v;
+            }
+        }
+    }
+}
+template <int T, int LPR, int RW, int NW, bool ACT, class Store> DEV void mixv(const MixPart* parts, int group, int rows, const f32* x, Store store) {
+    constexpr int PER = 32 / LPR, K = LPR * 32 * NW;
+    LDS f32 part[NW][RW * PER][T];
+    int first = group * RW * PER;
+    const MixPart m = part_of(parts, first);
+    with_part(m.fmt, [&](auto f) { mix_rows<decltype(f)::FMT, T, LPR, RW, NW>(m.w, (i64)m.rows * K, x, first, part); });
+    barrier();
+#pragma unroll
+    for (int j = tid(); j < RW * PER * T; j += NW * 32) {
+        const int t = j % T, q = j / T, row = group * RW * PER + q;
+        f32 v = 0;
+#pragma unroll
+        for (int i = 0; i < NW; ++i) v += part[i][q][t];
+        if (row < rows) store(t, row, ACT ? act(v) : v);
+    }
+}
+#define GEMV_ANY(name, T, LPR, RW, NW)                                                                           \
+    KERNEL WG(NW * 32) void name##_t##T(GemvArgs a) {                                                            \
+        auto put = [&](int t, int r, f32 v) { a.y[(i64)t * a.rows + r] = v; };                                   \
+        if (a.m[0].fmt) mixv<T, LPR, RW, NW, false>(a.m, gid(), a.rows, a.x, put);                               \
+        else gemvt<Q8, T, LPR, RW, NW, false>(a.w, a.s, a.x, gid(), a.rows, put);                                \
+    }
+#else
 struct GemvArgs { const u8* w; const u8* s; const f32* x; f32* y; i32 rows; };   // x [T][columns], y [T][rows]
+#endif
 #define GEMV(name, T, LPR, RW, NW, ACT)                                                                          \
     KERNEL WG(NW * 32) void name##_t##T(GemvArgs a) {                                                            \
         gemvt<Q8, T, LPR, RW, NW, ACT>(a.w, a.s, a.x, gid(), a.rows, [&](int t, int r, f32 v) { a.y[(i64)t * a.rows + r] = v; }); \
     }
+#ifndef IQ
+#define GEMV_ANY(name, T, LPR, RW, NW) GEMV(name, T, LPR, RW, NW, false)
+#endif
 #define GEMVS(T)                                                                                                 \
     GEMV(d_gemv_768, T, 8, 4, 3, false)                    /* 16 rows per group */                               \
-    GEMV(d_gemv_1536, T, 16, 4, 3, false)                  /* 8 rows per group */                                \
-    GEMV(d_gemv_3072, T, 32, 4, 3, false)                  /* 4 rows per group, as the rest */                   \
+    GEMV_ANY(d_gemv_1536, T, 16, 4, 3)                     /* 8 rows per group */                                \
+    GEMV_ANY(d_gemv_3072, T, 32, 4, 3)                     /* 4 rows per group, as the rest */                   \
     GEMV(d_gemv_3072_act, T, 32, 4, 3, true)                                                                     \
     GEMV(d_gemv_4096, T, 32, 4, 4, false)                                                                        \
     GEMV(d_gemv_6144, T, 32, 4, 6, false)                                                                        \
@@ -220,11 +327,86 @@ KERNEL WG(32) void d_route(RouteArgs a) {
 struct FfnArgs {
     const u8* sw; const u8* ss; const f32* sx; f32* sy;    // shared expert
     const u8* arena; const Route* route; const f32* ex; f32* ey;
+#ifdef IQ
+    i32 kind;                                              // the format of W1, and 256 times that of W2
+    MixPart sm;                                            // the shared expert's matrix, if it is not Q8
+#endif
 };
+#ifdef IQ
+constexpr int F_MX = 39;
+template <class Do> DEV void with_iq(int fmt, Do f) {
+    switch (fmt) {
+        case F_IQ1: f(Mix<F_IQ1>()); break;
+        case F_IQ2XXS: f(Mix<F_IQ2XXS>()); break;
+        case F_IQ2XS: f(Mix<F_IQ2XS>()); break;
+        case F_IQ2S: f(Mix<F_IQ2S>()); break;
+        case F_IQ3XXS: f(Mix<F_IQ3XXS>()); break;
+        default: f(Mix<F_IQ3S>());
+    }
+}
+DEV u64 mix_size(int fmt) { u64 n = 0; with_iq(fmt, [&](auto f) { constexpr int F = decltype(f)::FMT; n = (u64)(I * L / 32) * (MIX_A<F> + MIX_B<F> + MIX_C<F>) + (u64)(I * L / 256) * MIX_S<F>; }); return n; }
+// Rows row0 .. of a matrix in i-quants with kb blocks of 32 columns, times x: LPR lanes work on a row, each on BPL blocks, and NW waves share it
+// (with NW = 1 every wave has rows of its own). RW steps. store(row, value).
+template <int F, int LPR, int BPL, int NW, int RW, class Store> DEV void iq_gemv(const u8* w, int kb, const f32* x, int row0, int wave, Store store) {
+    constexpr int PER = 32 / LPR;
+    const int lane = tid() & 31, sub = lane & (LPR - 1), blk0 = ((NW > 1 ? wave : 0) * LPR + sub) * BPL;
+    f32x4 xv[BPL * 8];
+#pragma unroll
+    for (int i = 0; i < BPL * 8; ++i) xv[i] = ((const f32x4*)(x + blk0 * 32))[i];
+    LDS f32 part[NW][RW * PER];
+#pragma unroll 1
+    for (int r = 0; r < RW; ++r) {
+        const int q = r * PER + lane / LPR;
+        const i64 at = (i64)(row0 + q) * kb + blk0;
+        MixRaw m[BPL];
+#pragma unroll
+        for (int b = 0; b < BPL; ++b) mix_load<F, false>(m[b], w, I * L, at + b, (at + b) >> 3, 0, 0);
+        f32 v = 0;
+#pragma unroll
+        for (int b = 0; b < BPL; ++b) {
+            const MixScale c = mix_scale<F>(m[b]);
+            f32 d[2] = {0, 0};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                f16x2 e[4];
+                mix_eight<F, false>(m[b], c.signs, j >> 1, j & 1, e, FarBook<F>());
+                const f32x4 y = xv[b * 8 + j * 2], z = xv[b * 8 + j * 2 + 1];
+                f32& s = d[j >> 1];
+                s += (f32)e[0].x * y.x; s += (f32)e[0].y * y.y; s += (f32)e[1].x * y.z; s += (f32)e[1].y * y.w;
+                s += (f32)e[2].x * z.x; s += (f32)e[2].y * z.y; s += (f32)e[3].x * z.z; s += (f32)e[3].y * z.w;
+            }
+            if constexpr (MIX_TWO<F>) v += d[0] * c.a[0] + d[1] * c.a[1]; else v += (d[0] + d[1]) * c.a[0];
+        }
+        v = lane_sum<LPR>(v);
+        if constexpr (NW > 1) { if (sub == 0) part[wave][q] = v; } else if (sub == 0) store(row0 + q, v);
+    }
+    if constexpr (NW > 1) {
+        barrier();
+#pragma unroll
+        for (int q = tid(); q < RW * PER; q += NW * 32) {
+            f32 v = 0;
+#pragma unroll
+            for (int i = 0; i < NW; ++i) v += part[i][q];
+            store(row0 + q, v);
+        }
+    }
+}
+// Rows unit * 64 .. + 64 of a routed expert's first layer: one wave.
+DEV void first_layer(const FfnArgs& a, const u8* p, const f32* x, int unit, f32* y) {
+    if ((a.kind & 255) != F_MX) {
+        with_iq(a.kind & 255, [&](auto f) { iq_gemv<decltype(f)::FMT, 8, 3, 1, 16>(p, L / 32, x, unit * 64, 0, [&](int r, f32 v) { y[r] = act(v); }); });
+        return;
+    }
+    gemv<MX4, 8, 3, 16, 1, true>(p, p + W_NIB, x, unit, I, [&](int r, f32 v) { y[r] = v; });
+}
+#endif
 // Experts of token t: route[t], input ex + t * columns, output ey[t][expert][rows]. Every wave of a group has its own rows.
 template <int T> DEV void ffn1(const FfnArgs& a) {
     const int g = gid();
     if (g < 1024) {
+#ifdef IQ
+        if (a.sm.fmt) { mixv<T, 32, 4, 3, true>(&a.sm, g, I, a.sx, [&](int t, int r, f32 v) { a.sy[t * I + r] = v; }); return; }
+#endif
         gemvt<Q8, T, 32, 4, 3, true>(a.sw, a.ss, a.sx, g, I, [&](int t, int r, f32 v) { a.sy[t * I + r] = v; });
         return;
     }
@@ -232,8 +414,12 @@ template <int T> DEV void ffn1(const FfnArgs& a) {
     if (t >= T) return;
     const i32 slot = a.route[t].slots[k];
     if (slot < 0) return;
+#ifdef IQ
+    first_layer(a, a.arena + (u64)slot * SLOT_BYTES, a.ex + t * L, unit % 64, a.ey + e * I);
+#else
     const u8* p = a.arena + (u64)slot * SLOT_BYTES;
     gemv<MX4, 8, 3, 16, 1, true>(p, p + W_NIB, a.ex + t * L, unit % 64, I, [&](int r, f32 v) { a.ey[e * I + r] = v; });
+#endif
 }
 // Rows q * 128 .. + 128 of an expert's second layer, from the columns whose input is not zero: usually one in six. Each of the
 // four waves takes a quarter of the columns. Waiting for memory is what takes long here, so 32 columns are fetched at a time,
@@ -289,6 +475,22 @@ DEV void columns(const u8* w, const f32* x, int q, f32* y) {
     o[0] = a[0]; o[1] = a[1]; o[64] = a[2]; o[65] = a[3];
 }
 template <int T> DEV void ffn2(const FfnArgs& a) {
+#ifdef IQ
+    if (a.kind >> 8 != F_MX) {                              // no zero can be skipped in rows of groups: 16 rows per group, all of them
+        constexpr int G = L / 16;
+        const int g = gid(), e = g / G, t = e / KX, k = e % KX;
+        if (t >= T) {
+            if (a.sm.fmt) { mixv<T, 32, 4, 4, false>(&a.sm, g - T * KX * G, H, a.sx, [&](int t, int r, f32 v) { a.sy[t * H + r] = v; }); return; }
+            gemvt<Q8, T, 32, 4, 4, false>(a.sw, a.ss, a.sx, g - T * KX * G, H, [&](int t, int r, f32 v) { a.sy[t * H + r] = v; });
+            return;
+        }
+        const i32 slot = a.route[t].slots[k];
+        if (slot < 0) return;
+        const u8* p = a.arena + (u64)slot * SLOT_BYTES + mix_size(a.kind & 255);
+        with_iq(a.kind >> 8, [&](auto f) { iq_gemv<decltype(f)::FMT, 8, 4, 4, 4>(p, I / 32, a.ex + e * I, g % G * 16, tid() >> 5, [&](int r, f32 v) { a.ey[e * L + r] = v; }); });
+        return;
+    }
+#endif
     const int g = gid(), e = g / 6, t = e / KX, k = e % KX;
     if (t >= T) {                                          // the experts come first: their waves take longest
         gemvt<Q8, T, 32, 4, 4, false>(a.sw, a.ss, a.sx, g - T * KX * 6, H, [&](int t, int r, f32 v) { a.sy[t * H + r] = v; });
@@ -439,8 +641,34 @@ DEV void gdp(const GdpArgs& a) {
 KERNEL WG(256) void d_gdp(GdpArgs a) { gdp(a); }
 
 // 128 tokens x 128 rows per group; shape picked by measurement
+#ifdef IQ
+struct GemmAnyArgs { GemmArgs g; MixPart m[PARTS]; };
+// 256 tokens x 128 rows per group: to unpack these formats takes long, so more tokens share it. One tile for Q8 and for them: a group gets
+// memory for all that its kernel declares, and with two tiles only half as many groups ran side by side.
+#ifndef GEMM_TW
+#define GEMM_TW 4
+#define GEMM_KS 32
+#endif
+template <bool ACT> DEV void any_gemm(const GemmAnyArgs& b) {
+    const GemmArgs& a = b.g;
+    constexpr int TT = GEMM_TW * 64;
+    LDS Tile<TT, 128, GEMM_KS> m;
+    const int t0 = (a.rows ? gidy() : gid()) * TT, r0 = (a.rows ? gid() : gidy()) * 128;
+    auto x = [&](int t) { return a.x + (i64)(t0 + t) * a.K; };
+    Acc<4, 4> c;
+    if (b.m[0].fmt) {
+        int row = r0;
+        const MixPart p = part_of(b.m, row);
+        with_part(p.fmt, [&](auto f) { gemm<MIXED + decltype(f)::FMT, GEMM_TW, 2, 4, 4, GEMM_KS>(m, p.w, 0, a.K, row, p.rows, a.T - t0, x, c); });
+    } else gemm<Q8, GEMM_TW, 2, 4, 4, GEMM_KS>(m, a.w, a.s, a.K, r0, a.N, a.T - t0, x, c);
+    gemm_out<GEMM_TW>(c, [&](int t, int r, f32 v) { if (t0 + t < a.T && r0 + r < a.N) a.y[(i64)(t0 + t) * a.N + r0 + r] = (f16)(ACT ? act(v) : v); });
+}
+KERNEL WG(256) void p_gemm(GemmAnyArgs a) { any_gemm<false>(a); }
+KERNEL WG(256) void p_gemm_act(GemmAnyArgs a) { any_gemm<true>(a); }
+#else
 KERNEL WG(128) void p_gemm(GemmArgs a) { dense_gemm<Q8, false, 2, 2, 4, 4, 32>(a); }
 KERNEL WG(128) void p_gemm_act(GemmArgs a) { dense_gemm<Q8, true, 2, 2, 4, 4, 32>(a); }
+#endif
 
 struct GateArgs { const f16* gate; const f16* x; f32* y; i32 T; };
 // Eight waves with 4 x 2 blocks each: two sums of 4 x 4 would not fit into a wave's registers, and what the compiler then keeps in memory
@@ -471,22 +699,36 @@ KERNEL WG(32) void p_route(PRouteArgs a) {
 
 // Routed experts in prefill: up to 64 tokens of one expert per group. task = token * 10 + rank.
 struct Group { const u8* expert; u32 off; u32 cnt; };
-struct ExpertArgs { const Group* groups; const u32* tasks; const f16* lat; f16* inter; f32* part; };
+struct ExpertArgs { const Group* groups; const u32* tasks; const f16* lat; f16* inter; f32* part;
+#ifdef IQ
+    i32 kind;                                              // as in FfnArgs; prompts have no use for the draft head
+#endif
+};
 KERNEL WG(128) void p_expert1(ExpertArgs a) {
     LDS Tile<64, 256, 32> m;
     const Group g = a.groups[gidy()];
     const int r0 = gid() * 256;
     Acc<4, 4> c;
-    gemm<MX4, 1, 4, 4, 4, 32>(m, g.expert, g.expert + W_NIB, L, r0, I, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
+    auto x = [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; };
+#ifdef IQ
+    with_iq(a.kind & 255, [&](auto f) { gemm<MIXED + decltype(f)::FMT, 1, 4, 4, 4, 32>(m, g.expert, 0, L, r0, I, g.cnt, x, c); });
+#else
+    gemm<MX4, 1, 4, 4, 4, 32>(m, g.expert, g.expert + W_NIB, L, r0, I, g.cnt, x, c);
+#endif
     gemm_out<1>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * I + r0 + r] = (f16)act(v); });
 }
 KERNEL WG(128) void p_expert2(ExpertArgs a) {
     LDS Tile<64, 256, 64> m;
     const Group g = a.groups[gidy()];
     const int r0 = gid() * 256;
-    const u8* w = g.expert + W_NIB + W_SCL;
     Acc<4, 4> c;
-    gemm<MX4C, 1, 4, 4, 4, 64>(m, w, w + W_NIB, I, r0, L, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
+    auto x = [&](int t) { return a.inter + (i64)(g.off + t) * I; };
+#ifdef IQ
+    with_iq(a.kind >> 8, [&](auto f) { gemm<MIXED + decltype(f)::FMT, 1, 4, 4, 4, 64>(m, g.expert + mix_size(a.kind & 255), 0, I, r0, L, g.cnt, x, c); });
+#else
+    const u8* w = g.expert + W_NIB + W_SCL;
+    gemm<MX4C, 1, 4, 4, 4, 64>(m, w, w + W_NIB, I, r0, L, g.cnt, x, c);
+#endif
     gemm_out<1>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * L + r0 + r] = v; });
 }
 
@@ -496,16 +738,26 @@ KERNEL WG(256) void p_expert1_wide(ExpertArgs a) {
     const Group g = a.groups[gidy()];
     const int r0 = gid() * 256;
     Acc<4, 4> c;
-    gemm<MX4, 2, 4, 4, 4, 32>(m, g.expert, g.expert + W_NIB, L, r0, I, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
+    auto x = [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; };
+#ifdef IQ
+    with_iq(a.kind & 255, [&](auto f) { gemm<MIXED + decltype(f)::FMT, 2, 4, 4, 4, 32>(m, g.expert, 0, L, r0, I, g.cnt, x, c); });
+#else
+    gemm<MX4, 2, 4, 4, 4, 32>(m, g.expert, g.expert + W_NIB, L, r0, I, g.cnt, x, c);
+#endif
     gemm_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * I + r0 + r] = (f16)act(v); });
 }
 KERNEL WG(256) void p_expert2_wide(ExpertArgs a) {
     LDS Tile<128, 256, 64> m;
     const Group g = a.groups[gidy()];
     const int r0 = gid() * 256;
-    const u8* w = g.expert + W_NIB + W_SCL;
     Acc<4, 4> c;
-    gemm<MX4C, 2, 4, 4, 4, 64>(m, w, w + W_NIB, I, r0, L, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
+    auto x = [&](int t) { return a.inter + (i64)(g.off + t) * I; };
+#ifdef IQ
+    with_iq(a.kind >> 8, [&](auto f) { gemm<MIXED + decltype(f)::FMT, 2, 4, 4, 4, 64>(m, g.expert + mix_size(a.kind & 255), 0, I, r0, L, g.cnt, x, c); });
+#else
+    const u8* w = g.expert + W_NIB + W_SCL;
+    gemm<MX4C, 2, 4, 4, 4, 64>(m, w, w + W_NIB, I, r0, L, g.cnt, x, c);
+#endif
     gemm_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * L + r0 + r] = v; });
 }
 
@@ -947,8 +1199,12 @@ template <int T> DEV void beside(const FfnArgs& a, int first) {
     if (t >= T) return;
     const i32 slot = a.route[t].slots[k];
     if (slot < 0) return;
+#ifdef IQ
+    first_layer(a, a.arena + (u64)slot * SLOT_BYTES, a.ex + t * L, unit % 64, a.ey + e * I);
+#else
     const u8* p = a.arena + (u64)slot * SLOT_BYTES;
     gemv<MX4, 8, 3, 16, 1, true>(p, p + W_NIB, a.ex + t * L, unit % 64, I, [&](int r, f32 v) { a.ey[e * I + r] = v; });
+#endif
 }
 struct GdpBesideArgs { GdpArgs g; FfnArgs f; };
 struct PrepBesideArgs { AttnArgs a; FfnArgs f; };

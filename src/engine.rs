@@ -512,7 +512,7 @@ impl Engine {
             first.extend(mine.iter().copied().zip(at.iter().copied()));
             if held == m.all() { continue; }
             // never the draft head's
-            let hold = at.len() + m.places().count(class, places) - sizes.spare_of() - if class == 0 { m.all() - MOE * EXPERTS } else { 0 };
+            let hold = at.len() + m.places().count(class, places) - sizes.spare_of() - if m.all() > MOE * EXPERTS && class == m.class(MOE * EXPERTS) { m.all() - MOE * EXPERTS } else { 0 };
             for &e in mine.iter().skip(hold) { skip[e] = true; }
         }
         held = m.all() - skip.iter().filter(|&&s| s).count();

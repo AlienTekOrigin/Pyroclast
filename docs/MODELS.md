@@ -81,6 +81,35 @@ hf download AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF mmproj-NemoChonk-N
 It also runs from Unsloth's UD-Q4_K_XL file (`--model` with its folder; tested by [noctrex](https://github.com/noctrex)) and from the official MXFP4 file of ggml-org
 (by [kpolo528491](https://github.com/kpolo528491)).
 
+### NemoChonk in 3 bits (GSQ-RCO)
+
+[ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) made files in which every matrix has the format that hurts it least, from 1.75 to 4.5 bits.
+
+```powershell
+$to = "models\NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF"
+hf download ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf --local-dir $to
+hf download ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --local-dir $to
+hf download ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf --local-dir $to
+pyroclast serve --model $to\NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf
+```
+
+The draft head and the picture reader are found in the model's folder.
+
+| File | Works |
+| --- | --- |
+| IQ3_S (37.2 GiB) | yes, tested on one PC |
+| IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS | should, all their formats are supported, but nobody has tried them |
+
+Beside Unsloth's 4-bit file on a PC with an RX 7900 XTX, a Ryzen 7 5800X3D and 64 GB of RAM:
+
+- **8 GiB less RAM for the experts,** and with 24 GB of graphics memory about 6,100 experts on the card instead of 4,200.
+- **As fast at writing** (about 130 tokens per second), 4 to 6% slower at reading.
+- **As exact:** the distance from a full-precision calculation of the file (mean KL divergence) is 0.001 for code and 0.0025 for prose.
+- At temperature 0 it can get stuck in a loop while thinking. The file does that in full precision too; with 0.7 it did not.
+
+[Numbers and checks](bench-results/2026-12-26-nemochonk-iquants/README.md)
+
+
 ## Qwen4 35B-A3B
 
 Made by [Qwen](https://huggingface.co/Qwen/Qwen4-35B-A3B); the files are from [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF).

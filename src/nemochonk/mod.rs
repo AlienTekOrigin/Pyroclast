@@ -2,6 +2,7 @@
 mod avx2;
 mod avx512;
 pub mod experts;
+pub mod iq;
 pub use experts as maths;
 pub mod model;
 pub(crate) use crate::picture as eyes;

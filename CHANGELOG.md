@@ -2,6 +2,16 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.5.13 - 2026-12-26
+
+**New**
+- [NemoChonk in 3 bits](docs/MODELS.md#nemochonk-in-3-bits-gsq-rco): ISTA-DASLab's GSQ-RCO files load, in which every matrix has another format of 1.75 to 4.5 bits. IQ3_S takes about 8 GiB less RAM
+  than a 4-bit file, writes as fast and reads 4 to 6% slower (RX 7900 XTX, Ryzen 7 5800X3D). Nothing in few bits is rounded. Tested on one PC with one file.
+  The processor's part uses AVX2 even where AVX-512 is there. [Measurements](docs/bench-results/2026-12-26-nemochonk-iquants/README.md).
+- NemoChonk finds its draft head (`mtp-*.gguf`) and picture reader (`mmproj-*.gguf`) in the model's own folder too.
+
+The other files run the same code as before.
+
 ## 0.5.12 - 2026-12-25
 
 **Faster**

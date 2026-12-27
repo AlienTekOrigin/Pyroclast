@@ -11,7 +11,8 @@ pub const PATIENCE: std::time::Duration = std::time::Duration::from_millis(1200)
 
 /// Parts of experts to read: (expert, part).
 #[derive(Default)]
-pub struct Fetch { queue: Mutex<VecDeque<(u32, u8)>>, wake: Condvar, pub bad: AtomicBool, pub count: AtomicU64 }
+pub struct Fetch { queue: Mutex<VecDeque<(u32, u8)>>, wake: Condvar, pub bad: AtomicBool, pub count: AtomicU64, /// parts read without a fault, in all
+    pub done: AtomicU64 }
 impl Fetch {
     /// `first`: before everything else that waits.
     pub fn ask(&self, e: usize, parts: std::ops::Range<u8>, first: bool) {
@@ -33,12 +34,21 @@ impl Fetch {
                 let mut buf = Aligned::new();
                 loop {
                     let (e, p) = me.next();
+                    // A drive can refuse for a while (a scan of the file, a resting SSD): try again for seconds, and a read that
+                    // lands again clears the fault, so one bad moment does not poison every wait that follows.
                     let mut tries = 0;
-                    while let Err(x) = read(&g, e as usize, p as usize, &mut buf) {
-                        tries += 1;
-                        if tries == 4 { eprintln!("  expert {e} from the SSD: {x}"); me.bad.store(true, Release); break; }
-                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    let mut ok = false;
+                    while !ok {
+                        match read(&g, e as usize, p as usize, &mut buf) {
+                            Ok(()) => ok = true,
+                            Err(x) => {
+                                tries += 1;
+                                if tries == 40 { eprintln!("  expert {e} from the SSD: {x}"); me.bad.store(true, Release); break; }
+                                std::thread::sleep(std::time::Duration::from_millis((20 << tries.min(5)).min(640)));
+                            }
+                        }
                     }
+                    if ok { me.done.fetch_add(1, Relaxed); me.bad.store(false, Release); }
                 }
             }).map_err(|e| e.to_string())?;
         }

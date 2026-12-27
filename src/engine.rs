@@ -2466,17 +2466,29 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         let mut f = std::mem::take(&mut self.from_ssd);
         f.coldest.clear();
         f.spare.append(&mut f.begun);
-        let t = Instant::now();
+        let mut t = Instant::now();
+        let mut left = f.spare.len() + f.held.len();
+        let mut done = self.svc.fetch.done.load(Relaxed);
         while !(f.spare.is_empty() && f.held.is_empty()) {
             { let g = svc.cache.lock().unwrap(); f.pump(&g.0, &self.m.store, &svc.fetch, MOE * EXPERTS); }
-            self.drive(t);
+            // The drain after a prompt may take as long as the prompt took to read: only a minute without progress is a stall.
+            // Giving up here loses nothing: the places stay watched in `FromSsd` and `pump` frees them when the reads land.
+            let now = f.spare.len() + f.held.len();
+            let read = self.svc.fetch.done.load(Relaxed);
+            if !self.drive(&mut t, now < left || read > done) { eprintln!("  the drain after the prompt stops here: {} experts are still on their way and stay watched", f.spare.len()); break; }
+            left = now;
+            done = read;
         }
         self.from_ssd = f;
     }
-    /// While waiting for the SSD since `t`, with nothing on the GPU that waits too.
-    fn drive(&self, t: Instant) {
-        if self.svc.fetch.bad.load(Acquire) || t.elapsed().as_secs() > 60 { panic!("the drive with the model file does not deliver: is it still there?"); }
+    /// While waiting for the SSD, with nothing on the GPU that waits too. `t` counts from the last progress: an expert arriving,
+    /// or any part read elsewhere in the queue. A fault flagged by a fetch thread does not stop this wait on its own — what
+    /// matters is whether anything still arrives; a minute without progress is the stall.
+    fn drive(&self, t: &mut Instant, progressed: bool) -> bool {
+        if progressed { *t = Instant::now(); }
+        if t.elapsed().as_secs() > 60 { return false; }
         std::thread::yield_now();
+        true
     }
     /// The CPU's share of a layer's experts, largest first.
     fn cpu_share(&mut self, t: usize, lay: usize, cold: &[usize], start: &[u32; EXPERTS + 1], tasks: &[u32]) {
@@ -2637,8 +2649,20 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             if i >= near {
                 self.flush();
                 if !calculated { calculated = true; self.cpu_share(t, lay, &cold, &start, &tasks); }
-                let t = Instant::now();
-                while part.iter().any(|&e| !self.m.store.has(lay + e)) { ssd.pump(c, &self.m.store, &svc.fetch, lay); self.drive(t); }
+                let mut t = Instant::now();
+                let mut missing = part.iter().filter(|&&e| !self.m.store.has(lay + e)).count();
+                let mut done = svc.fetch.done.load(Relaxed);
+                while missing > 0 {
+                    ssd.pump(c, &self.m.store, &svc.fetch, lay);
+                    let now = part.iter().filter(|&&e| !self.m.store.has(lay + e)).count();
+                    let read = svc.fetch.done.load(Relaxed);
+                    // The GPU waits for these experts: a drive that delivers nothing for a minute stops the engine here rather
+                    // than hand out a wrong token. Reads landing elsewhere in the queue count as progress: this part may just
+                    // be behind a long queue, and waiting longer is slow, not wrong.
+                    if !self.drive(&mut t, now < missing || read > done) { panic!("the drive with the model file does not deliver: is it still there?"); }
+                    missing = now;
+                    done = read;
+                }
             }
             for (j, &e) in part.iter().enumerate() { c.staged[h][j] = (lay + e) as i32; }
             if i >= sent {

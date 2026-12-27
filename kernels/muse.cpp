@@ -177,14 +177,14 @@ KERNEL WG(512) void d_ffn1(MulArgs a) { ffn<K4T>(a); }
 // power for the products. For long prompts, as short ones make too few such groups.
 // Tried without gain: 256 tokens a group, smaller groups, 64 columns at a time, fetching the next step's operands while this one multiplies.
 struct Coded { u32x4 a, b; KScale k; f16 sc; u32 e0, e1; };
-template <int FMT> DEV Coded coded(const u8* w, const u8* s, const KParts& p, int K, int row, int col) {
+template <int FMT> DEV Coded coded(const u8* w, const u8* s, const KParts& p, int K, int row, int col, f16x2 sup) {
     const i64 b = (i64)(row >> 7) * (K >> 5) * 128 + (i64)(col >> 5) * 128 + (row & 127);
     Coded c;
     if constexpr (FMT == Q8T) { c.a = ((const u32x4*)w)[b * 2]; c.b = ((const u32x4*)w)[b * 2 + 1]; c.sc = ((const f16*)s)[b]; }
     else {
         constexpr int BITS = FMT == K4T ? 4 : 6;
         c.a = ((const u32x4*)p.low)[b];
-        c.k = kq_scale<BITS>(p.sc[b], ((const f16x2*)p.sup)[sup_at(K, row, col >> 8)]);
+        c.k = kq_scale<BITS>(p.sc[b], sup);
         c.e0 = c.e1 = 0;
         if constexpr (BITS == 6) { const u32x2 e = ((const u32x2*)p.ext)[b]; c.e0 = e.x; c.e1 = e.y; }
     }
@@ -218,10 +218,16 @@ template <int FMT> DEV void decoded(const Coded& c, f16x8 (&e)[4]) {
 }
 template <int FMT, int ROWS, class Out> DEV void pmul(const MulArgs& a, Out out) {
     LDS Tile<128, ROWS, 32> m;
+    constexpr int NV = 512 / ROWS, TSTEP = ROWS >> 2;
     const int l = tid(), wave = l >> 5, n = l & 15, K = a.K;
     const int t0 = (a.parts > 1 ? gidy() : gid()) * 128, r0 = (a.parts > 1 ? gid() : gidy()) * ROWS, cnt = a.T - t0; // see `launch_mul`
     const int tw = (wave & 1) * 64, rw = (wave >> 1) * 64; // the first token and row of this wave
     const KParts parts = kq_parts(a.w, (i64)a.N * K);
+    const bool full_t = cnt >= 128;
+    const int tl0 = l >> 2, loff = l & 3;
+    const f16* xp0 = a.x + (i64)(t0 + (tl0 < cnt ? tl0 : 0)) * K + loff * 8;
+    const f16x2* supp = FMT == Q8T ? nullptr : ((const f16x2*)parts.sup + sup_at(K, r0 + l, 0));
+    f16x2 sup = {0, 0};
     Acc<4, 4> acc;
 #pragma unroll
     for (int j = 0; j < 4; ++j)
@@ -229,36 +235,50 @@ template <int FMT, int ROWS, class Out> DEV void pmul(const MulArgs& a, Out out)
         for (int i = 0; i < 4; ++i) acc.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll 1
     for (int k0 = 0; k0 < K; k0 += 32) {
+        if constexpr (FMT != Q8T) if ((k0 & 224) == 0) sup = supp[(k0 >> 8) * 128];
+        f16x8 xv[NV];
+        if (full_t) {
 #pragma unroll
-        for (int i = 0; i < 512 / ROWS; ++i) {             // a lane fetches 8 columns of a few tokens and 32 of one row
-            const int q = l + i * ROWS, t = q >> 2, off = (q & 3) * 8;
-            f16x8 v = {0, 0, 0, 0, 0, 0, 0, 0};
-            if (t < cnt) v = *(const f16x8*)(a.x + (i64)(t0 + t) * K + k0 + off);
-            m.x[q & 3][t] = v;
+            for (int i = 0; i < NV; ++i) xv[i] = *(const f16x8*)(xp0 + (i64)(i * TSTEP) * K + k0);
+        } else {
+#pragma unroll
+            for (int i = 0; i < NV; ++i) {
+                const int t = tl0 + i * TSTEP;
+                xv[i] = t < cnt ? *(const f16x8*)(xp0 + (i64)(i * TSTEP) * K + k0) : (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
+            }
         }
+        const Coded cw = coded<FMT>(a.w, a.s, parts, K, r0 + l, k0, sup);
+#pragma unroll
+        for (int i = 0; i < NV; ++i) m.x[loff][tl0 + i * TSTEP] = xv[i];
         f16x8 e[4];
-        decoded<FMT>(coded<FMT>(a.w, a.s, parts, K, r0 + l, k0), e);
+        decoded<FMT>(cw, e);
 #pragma unroll
         for (int j = 0; j < 4; ++j) m.w[j][l] = e[j];
         barrier();
         if (tw < cnt)
 #pragma unroll
         for (int st = 0; st < 2; ++st) {
-            Operand fa[4], fb[4];
+            Operand fb[4];
 #if RDNA4
             const int half = (l >> 4) & 1;                 // a lane needs only its 8 of the 16 columns
 #pragma unroll
-            for (int j = 0; j < 4; ++j) { fa[j] = m.x[st * 2 + half][tw + j * 16 + n]; fb[j] = m.w[st * 2 + half][rw + j * 16 + n]; }
+            for (int i = 0; i < 4; ++i) fb[i] = m.w[st * 2 + half][rw + i * 16 + n];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const Operand fa = m.x[st * 2 + half][tw + j * 16 + n];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) acc.c[j][i] = mmul(fa, fb[i], acc.c[j][i]);
+            }
 #else
 #pragma unroll
-            for (int j = 0; j < 4; ++j) { fa[j].lo = m.x[st * 2][tw + j * 16 + n]; fa[j].hi = m.x[st * 2 + 1][tw + j * 16 + n]; }
+            for (int i = 0; i < 4; ++i) { fb[i].lo = m.w[st * 2][rw + i * 16 + n]; fb[i].hi = m.w[st * 2 + 1][rw + i * 16 + n]; }
 #pragma unroll
-            for (int j = 0; j < 4; ++j) { fb[j].lo = m.w[st * 2][rw + j * 16 + n]; fb[j].hi = m.w[st * 2 + 1][rw + j * 16 + n]; }
+            for (int j = 0; j < 4; ++j) {
+                Operand fa; fa.lo = m.x[st * 2][tw + j * 16 + n]; fa.hi = m.x[st * 2 + 1][tw + j * 16 + n];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) acc.c[j][i] = mmul(fa, fb[i], acc.c[j][i]);
+            }
 #endif
-#pragma unroll
-            for (int j = 0; j < 4; ++j)
-#pragma unroll
-                for (int i = 0; i < 4; ++i) acc.c[j][i] = mmul(fa[j], fb[i], acc.c[j][i]);
         }
         barrier();
     }
@@ -411,20 +431,19 @@ KERNEL WG(256) void m_turn(TurnArgs a) {
 
 // The same for prompts. A lane has pieces of 4 values 128 apart, so that a wave reads and writes whole lines: three times as fast.
 KERNEL WG(224) void p_turn(TurnArgs a) {
-    LDS f32 r[7];
+    LDS f32 r[2][7];
     const int t = gid(), l = tid(), w = l >> 5, at = w * 1024 + (l & 31) * 4, some = w < 6 ? 8 : 4;
     f32x4* hp = (f32x4*)(a.h + (i64)t * WIDE + at);
-    auto rms = [&](const f32x4 (&v)[8]) {
+    auto rms = [&](const f32x4 (&v)[8], int slot) {
         f32 s = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j) if (j < some) s += v[j].x * v[j].x + v[j].y * v[j].y + v[j].z * v[j].z + v[j].w * v[j].w;
         s = lane_sum<32>(s);
-        if ((l & 31) == 0) r[w] = s;
+        if ((l & 31) == 0) r[slot][w] = s;
         barrier();
         s = 0;
 #pragma unroll
-        for (int i = 0; i < 7; ++i) s += r[i];
-        barrier();
+        for (int i = 0; i < 7; ++i) s += r[slot][i];
         return s * (1.0f / WIDE);
     };
     f32x4 h[8];
@@ -435,7 +454,7 @@ KERNEL WG(224) void p_turn(TurnArgs a) {
         f32x4 y[8];
 #pragma unroll
         for (int j = 0; j < 8; ++j) if (j < some) y[j] = yp[j * 32];
-        const f32 k = rsqrt(rms(y) + 1e-8f);
+        const f32 k = rsqrt(rms(y, 0) + 1e-8f);
 #pragma unroll
         for (int j = 0; j < 8; ++j) if (j < some) { h[j] += y[j] * k * wy[j * 32]; hp[j * 32] = h[j]; }
     }
@@ -444,7 +463,7 @@ KERNEL WG(224) void p_turn(TurnArgs a) {
 #pragma unroll
         for (int j = 0; j < 8; ++j) if (j < some) ((f16x4*)(a.tap + (i64)t * TAPS * WIDE + at))[j * 32] = small(h[j]);
     if (!a.wx) return;
-    const f32 k = rsqrt(rms(h) + 1e-5f);
+    const f32 k = rsqrt(rms(h, 1) + 1e-5f);
     const f32x4* wx = (const f32x4*)(a.wx + at);
 #pragma unroll
     for (int j = 0; j < 8; ++j) if (j < some) ((f16x4*)(a.x + (i64)t * WIDE + at))[j * 32] = small(h[j] * k * wx[j * 32]);

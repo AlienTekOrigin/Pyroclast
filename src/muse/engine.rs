@@ -731,7 +731,16 @@ impl Engine {
         f.seen.1 = pos + n;
         f.top = f.top.max(pos + n);
         let (f, s, sc) = (self.flash.as_ref().unwrap(), &self.main, &self.sc);
-        let kv_q4 = f.d.layers[0].kv.ty == crate::gguf::Q4_K;
+        let kv_q4 = f.d.layers.iter().all(|l| l.kv.ty == crate::gguf::Q4_K);
+        if n > WIDEST && self.tree.on == 0 && f.d.fc.ty == crate::gguf::Q4_K && kv_q4 {
+            self.mul(&f.d.fc, f.taps + (first * TAPS.len() * H * 2) as Ptr, 0, sc.y, n, 1.0, true);
+            s.launch(self.k.p_turn, (n as u32, 1), 224, &Turn { y: 0, wy: 0, h: sc.y, wx: f.d.seen_norm, x: sc.x, sx: 0, tap: 0, parts: 1 });
+            for (i, l) in f.d.layers.iter().enumerate() {
+                self.mul(&l.kv, sc.x, 0, sc.y, n, 1.0, true);
+                s.launch(self.k.f_prep, ((DKEYS / HD) as u32, n as u32), 128, &Look { stride: 2 * DKEYS as i32, heads: 0, tree: 0, depth: [0; WIDEST], ..self.look_args(f, i, pos, 0) });
+            }
+            return;
+        }
         for at in (0..n).step_by(WIDEST) {
             let t = (n - at).min(WIDEST);
             self.draft_mul(&f.d.fc, f.taps + ((first + at) * TAPS.len() * H * 2) as Ptr, 0, sc.y, t, 1.0);

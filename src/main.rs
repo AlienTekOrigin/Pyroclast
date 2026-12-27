@@ -643,6 +643,7 @@ fn ep_smoke(a: &Args) -> Result<(), String> {
     let (dev0, dev1) = (gpus[0], gpus[1]);
     hip::init_inbox(&gpus, 15)?;
     if tk.family == tok::Family::Tekken { let (sizes, half) = nemochonk::engine::rows_sizes(chunk); hip::init_rows(&gpus, sizes, half)?; }
+    else { hip::init_big(&gpus, chunk * flash::sizes::H * 2)?; let (sizes, half) = flash::engine::rows_sizes(chunk); hip::init_rows(&gpus, sizes, half)?; }
     let ram_budget = match a.str("ram") {
         Some(_) => Some((a.num("ram", 0.0f64)? * (1u64 << 30) as f64) as usize),
         None => win::free_ram().map(|n| n.saturating_sub(ram_left(a))),
@@ -687,6 +688,8 @@ fn ep_smoke(a: &Args) -> Result<(), String> {
                 }
                 e.reset();
                 { let mut sink = |l: &[f32]| pre.push(l.to_vec()); e.prefill_logits(ids_all, from, &mut sink); }
+                let all: Vec<u8> = pre.iter().flatten().flat_map(|x: &f32| x.to_ne_bytes()).collect();
+                eprintln!("rank {r}: prefill logits {:016x} state {:016x}", crate::dist::print_of(&all), e.state_print());
                 gate.wait()?;
                 Ok((dec, pre))
             }));

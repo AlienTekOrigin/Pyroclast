@@ -54,6 +54,7 @@ const PACE: [(f32, f32); 2] = [(1.0, 8.5), (1.6, 10.5)];
 const SLOW: f32 = 40.0;
 const RING: usize = 9; // recurrent states: one before and one after every token of a pass; kernels know this number too
 const FEW_STATES: usize = RING; // the same on every card
+const FINE_CUTS: bool = false;
 const ONE_STATE: bool = false;
 const SHOWN: usize = H * 4; // bytes per token of what the draft head sees of the model
 const ROOMY: usize = 0;

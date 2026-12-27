@@ -123,12 +123,22 @@ const RING: usize = VT + 1; // recurrent states: one before and one after every 
 const FEW_STATES: usize = 5; // on cards under ROOMY: four tokens per pass, for 130 MB more of experts and context
 const ROOMY: usize = 22 << 30;
 const ONE_STATE: bool = false;
+const FINE_CUTS: bool = NEXT; // on two cards with 61 GiB of RAM chunks of 16384 tokens miss by 100 MB, and 8192 read 15% slower
 const SHOWN: usize = WIDE * 4; // bytes per token of what the draft head sees of the model
 const GDNS: usize = BLOCKS - ATTN;
 const PREP: usize = 4096 + 2 * HV; // floats per token from p_gdn_prep; kernels know this number too
 const BLOCK: usize = (98304 + HV * 3200) * 2; // bytes per 16 tokens from p_gdn_blocks; kernels know this number too
 const CONV: usize = GCONV * 3 * 4;
 const SSM: usize = HV * 128 * 128 * 4;
+/// What two ranks tell each other during a prompt split by rows, each in an area of `hip::Rows`: mixer inputs, what the router chose with the
+/// experts' inputs, halves of the linear attention's outputs; `Got` is only a flag. The partial sums and the final states go through `hip::Big`.
+#[derive(Clone, Copy)] enum Hand { Input, Route, Heads, Got = 5 }
+/// Bytes of the areas for chunks of `c` tokens and the rows they hold.
+pub fn rows_sizes(c: usize) -> ([usize; 5], usize) {
+    let half = c / 2 + 128;
+    ([half * H * 2, half * (H * 2 + KX * 8), half * HV * 128, 0, 0], half)
+}
+#[repr(C)] #[derive(Clone, Copy)] struct RowsA { from: Ptr, to: Ptr, count: u32 }
 const PAST: usize = GDNS * (CONV + SSM); // where the nine tokens the n-gram convolution looks back on begin
 const STATE: usize = PAST + 9 * WIDE * 4;
 
@@ -147,7 +157,7 @@ const STATE: usize = PAST + 9 * WIDE * 4;
 #[repr(C)] #[derive(Clone, Copy)] struct ChatsA { first: [i32; VT + 1], chats: i32, from: [Ptr; VT], to: [Ptr; VT] }
 #[repr(C)] #[derive(Clone, Copy)] struct GdnChats { g: GdnA, c: ChatsA }
 #[repr(C)] #[derive(Clone, Copy)] struct Squeeze { w: Ptr, s: Ptr, x: Ptr, part: Ptr, y: Ptr, t: i32, scale: f32 }
-#[repr(C)] #[derive(Clone, Copy)] struct PGdn { x: Ptr, c: Ptr, conv: Ptr, a: Ptr, dt: Ptr, norm: Ptr, conv_in: Ptr, conv_out: Ptr, ssm_in: Ptr, ssm_out: Ptr, o: Ptr, prep: Ptr, t: i32, eps: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PGdn { x: Ptr, c: Ptr, conv: Ptr, a: Ptr, dt: Ptr, norm: Ptr, conv_in: Ptr, conv_out: Ptr, ssm_in: Ptr, ssm_out: Ptr, o: Ptr, prep: Ptr, t: i32, eps: f32, shard: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct FfnAA { router: Ptr, sh: Ptr, gate: Ptr, x: Ptr, logits: Ptr, sy: Ptr, sg: Ptr, rscale: f32, sscale: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct RouteA { logits: Ptr, x: Ptr, table: Ptr, route: Ptr, mail: Ptr, seq: u32, batch: u32, rank: u32, np: u32 }
 /// Two ranks, see `d_ep_sum` in qwen4.cpp.
@@ -185,6 +195,7 @@ kernels! {
     d_attn_prep_q p_attn_prep_q a_dot_q a_val_q p_flash_q p_flash_list_q p_attn_exact_q p_idx_score4
     d_attn_prep_i p_attn_prep_i a_dot_i a_val_i p_int8 p_int8_list p_int8_sum p_attn_exact_i p_idx_score8
     p_mul_k d_gdn_half d_gdn_take p_gdn_send p_gdn_recv p_swap_send p_swap_take p_ep_sum16 p_enter_ep16
+    p_rows p_shared_wait p_heads_pack p_heads_take p_gdn_proj_half p_enter_rows16
     c_gdn c_attn_prep c_idx_score c_choose c_dot c_soft c_val c_attn_sum
 }
 /// The rows of the n-gram table for the next pass or chunk, if the table stays on the SSD. They are asked for as early as possible: a
@@ -1669,7 +1680,7 @@ pub fn gdn_test(t: usize) -> Result<(), String> {
     let up = |v: *const u8, n: usize| { let p = hip::malloc(n); s.copy_h2d(p, v, n); p };
     let (dc, dx, da, ddt, din) = (up(c.as_ptr() as _, c.len() * 2), up(x.as_ptr() as _, x.len() * 2), up(a_neg.as_ptr() as _, HV * 4), up(dt.as_ptr() as _, HV * 4), up(ssm.as_ptr() as _, ssm.len() * 4));
     let (dout, dprep, dco) = (hip::malloc(ssm.len() * 4), hip::malloc((t * PREP * 4).max(t.div_ceil(16) * BLOCK)), hip::malloc(t.next_multiple_of(16) * HV * D * 2));
-    let a = PGdn { x: dx, c: dc, conv: 0, a: da, dt: ddt, norm: 0, conv_in: 0, conv_out: 0, ssm_in: din, ssm_out: dout, o: dco, prep: dprep, t: t as i32, eps: 1e-6 };
+    let a = PGdn { x: dx, c: dc, conv: 0, a: da, dt: ddt, norm: 0, conv_in: 0, conv_out: 0, ssm_in: din, ssm_out: dout, o: dco, prep: dprep, t: t as i32, eps: 1e-6, shard: 0 };
     let mut errors = vec![];
     for (what, first, grid1, second, grid2) in [("token by token, FP32", "p_gdn_prep", (N_GDN, t as u32), "p_gdn", (NV, 32)), ("matrix units", "p_gdn_blocks", (NV, groups(t, 16)), "p_gdn_scan", (NV, 8))] {
         let (k1, k2) = (module.get(first), module.get(second));
@@ -2847,6 +2858,8 @@ impl Engine {
         let attn_layers: Vec<(usize, usize)> = m.blocks.iter().enumerate().filter_map(|(b, blk)| if let Mixer::Attn(a) = &blk.mixer { Some((b, a.layer)) } else { None }).collect();
         if let Some(&(_, l0)) = attn_layers.first() { self.prefetch_layer(l0, 0); }
         let mut attn_at = 0usize;
+        let split = self.rows_from(t);
+        if let Some(ep) = &self.ep { ep.halved.set(split.unwrap_or(0)); }
         for (b, blk) in m.blocks.iter().enumerate() {
             if b == 1 && self.near.on { table = self.near_ready(ids, next.take().unwrap()); }
             if attn_at < attn_layers.len() && attn_layers[attn_at].0 == b {
@@ -2857,6 +2870,11 @@ impl Engine {
                 }
                 if let Some(&(_, ln)) = attn_layers.get(attn_at + 1) { self.prefetch_layer(ln, alt); }
                 attn_at += 1;
+            }
+            if let Some(h) = split.filter(|_| b == 1) {
+                self.grams(table, pos, &subs, ring0);
+                self.chunk_rows(t, h, pos, &subs, ring0);
+                break;
             }
             let sc = &self.sc;
             { let last = t.min(super::sketch::WINDOW); self.tap(b, sc.st + ((t - last) * WIDE * 4) as Ptr, |r| r.many, last); }
@@ -2882,7 +2900,7 @@ impl Engine {
                         self.lin_many(g, n);
                         self.stamp("linear attention, projection");
                         let (c, z) = ((gi * CONV) as Ptr, (GDNS * CONV + gi * SSM) as Ptr);
-                        let a = PGdn { x: sc.proj, c: sc.conv, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, conv_in: from + c, conv_out: to + c, ssm_in: from + z, ssm_out: to + z, o: sc.o, prep: sc.inter, t: n as i32, eps };
+                        let a = PGdn { x: sc.proj, c: sc.conv, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, conv_in: from + c, conv_out: to + c, ssm_in: from + z, ssm_out: to + z, o: sc.o, prep: sc.inter, t: n as i32, eps, shard: 0 };
                         s.launch(k.p_conv, (N_CONV, groups(n, CONV_T)), 256, &a);
                         self.stamp("linear attention, convolution");
                         self.recurrence(n, &a);
@@ -2941,11 +2959,261 @@ impl Engine {
         (self.placed.0, self.placed.1) = (0, 0); // what follows is text
         let t1 = Instant::now();
         s.sync();
+        if split.is_some() { self.back.sync(); }
         self.times[4] += t1.elapsed().as_secs_f64();
         self.report_stamps(t, host0.elapsed().as_secs_f64());
         let svc = self.svc.clone();
         let g = svc.cache.lock().unwrap();
         self.push_table(&g.0);
+    }
+    /// The n-gram table's part of block 1 for all tokens of a chunk, whose streams both ranks still have: its convolution looks at the tokens before.
+    fn grams(&self, table: Ptr, pos: usize, subs: &[(usize, usize)], ring0: usize) {
+        let (m, sc, s, k) = (&self.m, &self.sc, self.main, self.k);
+        let (_, p_ple_rows) = self.ple_rows();
+        for (j, &(o, n)) in subs.iter().enumerate() {
+            let (from, to) = (self.state[(ring0 + j) % self.states], self.state[(ring0 + j + 1) % self.states]);
+            let table = if self.near.on { table + (o * 16 * m.rows.as_ref().unwrap().row()) as Ptr } else { table };
+            s.launch(p_ple_rows, (16, n as u32), G_ROW, &PleRow { table, past: sc.past, y: sc.emb, pos: (pos + o) as i32, scale: m.ple.scale });
+            self.gemm(&m.ple.kv, sc.emb, sc.proj, n, WIDE + H);
+            self.more_rows(m.ple.kv.n, &[m.ple.rest], sc.emb, n, WIDE + H);
+            let a = PleA { st: sc.st + (o * WIDE * 4) as Ptr, from: from + PAST as Ptr, to: to + PAST as Ptr, ..self.ple_args(n) };
+            s.launch(k.p_ple, (4, n as u32), GH, &a);
+            s.launch(k.p_ple_conv, (32, n as u32), GH, &a);
+        }
+        self.stamp("n-gram table");
+    }
+    /// Whether two ranks read this chunk of `t` tokens split by rows, and then the first row of rank 1. PYROCLAST_ROWS=0: never;
+    /// PYROCLAST_ROWS_MIN: the shortest chunk.
+    fn rows_from(&self, t: usize) -> Option<usize> {
+        static LEAST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let least = *LEAST.get_or_init(|| std::env::var("PYROCLAST_ROWS_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(448).max(256));
+        let (rows, big) = (hip::ROWS.get()?, hip::BIG.get()?);
+        let h = (t / 2).next_multiple_of(128);
+        let fits = |b: &super::model::Block| match &b.mixer { Mixer::Gdn(g) => g.ba.w == 0 && g.proj.q8() && g.proj.kq == 0 && g.proj.n == GDIM && g.rest.iter().all(|m| m.w == 0), _ => true };
+        // the draft head wants the streams of the last tokens; a DFlash 2 model keeps what it needs
+        let drafts = self.m.draft.is_none() || self.m.sketch.is_some();
+        (self.ep.is_some() && t >= least && h < t && h <= rows.half && big.slot >= GDNS * (CONV + SSM) / 2 && drafts && !old_gdn()
+            && matches!(self.m.blocks[0].mixer, Mixer::Gdn(_)) && self.m.blocks.iter().all(fits)).then_some(h)
+    }
+    fn copy_rows(&self, s: Stream, from: Ptr, to: Ptr, bytes: usize) { if bytes > 0 { s.launch(self.k.p_rows, (groups(bytes, 4096), 1), 256, &RowsA { from, to, count: bytes.div_ceil(16) as u32 }); } }
+    /// Something large to the peer, with the card's copy engine: a kernel that writes over PCIe keeps the shaders from the main queue's work.
+    fn ship(&self, s: Stream, from: Ptr, to: Ptr, bytes: usize) { if bytes > 0 { s.copy_d2d(to, from, bytes); } }
+    fn raise(&self, s: Stream, flag: Ptr, v: u32) { s.launch(self.k.d_flag, (1, 1), 1, &Flag { flag, v }); }
+    /// One group waits. Never launch a kernel of many groups that waits for the peer by itself while a message to the peer is on the second
+    /// queue: the waiting groups fill the card, the message finds no room to be sent, and if the peer does the same, both wait forever.
+    fn await_flag(&self, s: Stream, flag: Ptr, v: u32) { s.launch(self.k.p_shared_wait, (1, 1), 1, &Flag { flag, v }); }
+    /// Rows `lo..t` of a buffer, of which rank 0 has those before `h`: afterwards both have them all. Everything on the main queue, and nobody
+    /// sends the next piece before the peer has taken the one before.
+    fn trade(&self, base: Ptr, row: usize, lo: usize, t: usize, h: usize) {
+        let (rank, link, s) = (self.ep.as_ref().unwrap().rank, hip::ROWS.get().unwrap(), self.main);
+        let parts = [lo.min(h)..h, lo.max(h)..t];
+        let cap = link.half * H * 2 / row;
+        for i in 0..parts[0].len().max(parts[1].len()).div_ceil(cap) {
+            let piece = |r: usize| { let p = &parts[r]; (p.start + i * cap).min(p.end)..(p.start + (i + 1) * cap).min(p.end) };
+            let (own, other) = (piece(rank), piece(1 - rank));
+            let (to, flag, v) = link.send(rank, Hand::Input as usize);
+            self.copy_rows(s, base + (own.start * row) as Ptr, to, own.len() * row);
+            self.raise(s, flag, v);
+            let (from, flag, v) = link.take(rank, Hand::Input as usize);
+            self.await_flag(s, flag, v);
+            self.copy_rows(s, from, base + (other.start * row) as Ptr, other.len() * row);
+            let (_, flag, v) = link.send(rank, Hand::Got as usize);
+            self.raise(s, flag, v);
+            let (_, flag, v) = link.take(rank, Hand::Got as usize);
+            self.await_flag(s, flag, v);
+        }
+    }
+    /// `chunk` from block 1 on, after the n-gram table, on two ranks, each of which owns the residual streams of half the tokens, rows `0..h`
+    /// or `h..t`. Everything that treats tokens alone is done for the own rows only: mixers' inputs, router, look-ups, shared expert, updates.
+    /// What needs all tokens (the recurrence, by heads; the keys and values; the routed experts, by owner) gets the peer's rows through VRAM
+    /// inboxes, which are filled from the second queue while the main one calculates.
+    /// Each area of an inbox is written again only after the peer took what was there. Nothing checks that; it follows from the order: every block
+    /// has routed experts, whose sums the peer gives after it took this block's input, and whose lists it gives after the attention's halves.
+    fn chunk_rows(&mut self, t: usize, h: usize, pos: usize, subs: &[(usize, usize)], ring0: usize) {
+        use super::sketch::{TAPS, WINDOW};
+        type R = std::ops::Range<usize>;
+        let m = self.m.clone();
+        let (k, s, back, eps) = (self.k, self.main, self.back, m.eps);
+        let (link, big) = (hip::ROWS.get().unwrap(), hip::BIG.get().unwrap());
+        let rank = self.ep.as_ref().unwrap().rank;
+        let (own, other) = if rank == 0 { (0..h, h..t) } else { (h..t, 0..h) };
+        let n_own = own.len();
+        let cut = |a: &R, b: &R| { let x = a.start.max(b.start); x..a.end.min(b.end).max(x) };
+        let at = |b: Ptr, row: usize, bytes: usize| b + (row * bytes) as Ptr;
+        const F: usize = H * 2; // bytes of a row in f16
+        // partial sums of the routed experts: behind the mixers' f16 inputs, which leave half of their buffer free
+        let sums = at(self.sc.xa, t, F);
+        let mut gi = 1;
+        let attn_layers: Vec<(usize, usize)> = m.blocks.iter().enumerate().filter_map(|(b, blk)| if let Mixer::Attn(a) = &blk.mixer { Some((b, a.layer)) } else { None }).collect();
+        let mut attn_at = 0usize;
+        for (b, blk) in m.blocks.iter().enumerate().skip(1) {
+            if attn_at < attn_layers.len() && attn_layers[attn_at].0 == b {
+                let (cur, alt) = (attn_at & 1, (attn_at + 1) & 1);
+                if self.stage_bufs[0] != 0 && self.first > 0 && self.kv_stage > 0 {
+                    self.stage = self.stage_bufs[cur];
+                    self.main.wait_event(self.stage_ready[cur].last());
+                }
+                if let Some(&(_, ln)) = attn_layers.get(attn_at + 1) { self.prefetch_layer(ln, alt); }
+                attn_at += 1;
+            }
+            let (sc, ep) = (&self.sc, self.ep.as_ref().unwrap());
+            { // each rank's part of what the draft model wants to see
+                let first = t - t.min(WINDOW);
+                let r = cut(&own, &(first..t));
+                if !r.is_empty() { self.tap(b, at(sc.st, r.start, WIDE * 4), |x| at(x.many, r.start - first, TAPS.len() * F), r.len()); }
+            }
+            // the mixer's input, of the own rows, and at once to the peer
+            if b > 1 { s.wait_event(ep.rows[1].last()); } // the block before's has left sc.xa
+            for o in own.clone().step_by(SUB) {
+                let n = SUB.min(own.end - o);
+                self.enter(k.p_enter, o, n, Some(&blk.amix), EnterA::default());
+                self.stamp("enter");
+                self.mix_many(&blk.amix, at(sc.xa, o, F), n);
+                self.stamp("mix");
+            }
+            ep.rows[0].record(&s);
+            back.wait_event(ep.rows[0].last());
+            for &(o, n) in subs {
+                let p = cut(&(o..o + n), &own);
+                if p.is_empty() { continue; }
+                let (to, flag, v) = link.send(rank, Hand::Input as usize);
+                self.ship(back, at(sc.xa, p.start, F), at(to, p.start - own.start, F), p.len() * F);
+                self.raise(back, flag, v);
+            }
+            ep.rows[1].record(&back);
+            self.flush();
+            for (j, &(o, n)) in subs.iter().enumerate() {
+                let all = o..o + n;
+                let (mine, theirs) = (cut(&all, &own), cut(&all, &other));
+                if !theirs.is_empty() {
+                    let (from, flag, v) = link.take(rank, Hand::Input as usize);
+                    self.await_flag(s, flag, v);
+                    self.copy_rows(s, at(from, theirs.start - other.start, F), at(sc.xa, theirs.start, F), theirs.len() * F);
+                }
+                self.stamp("input, wait + take");
+                let (x, um) = (at(sc.xa, o, F), at(sc.um, o, F));
+                match &blk.mixer {
+                    Mixer::Gdn(g) => {
+                        #[repr(C)] #[derive(Clone, Copy)] struct Half { m: PMul, rank: i32 }
+                        let (grid, rows) = hip::tiles(n, GDIM.next_multiple_of(128) - GCONV / 2 - HV * 64);
+                        let p = &g.proj;
+                        s.launch(k.p_gdn_proj_half, grid, 128, &Half { m: PMul { w: p.w, s: p.s, x, y: sc.proj, t: n as i32, k: p.k as i32, n: p.n as i32, stride: GDIM as i32, scale: p.scale, rows: rows as i32 }, rank: rank as i32 });
+                        self.stamp("linear attention, projection");
+                        let (from, to) = (self.state[(ring0 + j) % self.states], self.state[(ring0 + j + 1) % self.states]);
+                        let (c, z) = ((gi * CONV) as Ptr, (GDNS * CONV + gi * SSM) as Ptr);
+                        let a = PGdn { x: sc.proj, c: sc.conv, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, conv_in: from + c, conv_out: to + c, ssm_in: from + z, ssm_out: to + z, o: sc.o, prep: sc.inter, t: n as i32, eps, shard: rank as i32 + 1 };
+                        if b > 1 || j > 0 { s.wait_event(ep.rows[4].last()); } // the outputs before these, packed there, have left sc.conv
+                        s.launch(k.p_conv, (N_CONV / 2, groups(n, CONV_T)), 256, &a);
+                        self.stamp("linear attention, convolution");
+                        s.launch(k.p_gdn_blocks, (NV / 2, groups(n, 16)), 32, &a);
+                        s.launch(k.p_gdn_scan, (NV / 2, 8), 32, &a);
+                        self.stamp("linear attention, recurrence");
+                        s.launch(k.p_gdn_norm, (NV / 2, n as u32), 32, &a);
+                        self.stamp("linear attention, norm");
+                        #[repr(C)] #[derive(Clone, Copy)] struct Heads { o: Ptr, mail: Ptr, count: u32, rank: u32 }
+                        const HALF: usize = HV * 128; // bytes per token: f16 of half the heads
+                        if !theirs.is_empty() { // the output projection of these tokens is the peer's
+                            let bytes = theirs.len() * HALF;
+                            s.launch(k.p_heads_pack, (groups(bytes, 4096), 1), 256, &Heads { o: at(sc.o, theirs.start - o, 2 * HALF), mail: sc.conv, count: (bytes / 16) as u32, rank: rank as u32 });
+                            let (to, flag, v) = link.send(rank, Hand::Heads as usize);
+                            ep.rows[3].record(&s);
+                            back.wait_event(ep.rows[3].last());
+                            self.ship(back, sc.conv, at(to, theirs.start - other.start, HALF), bytes);
+                            self.raise(back, flag, v);
+                        }
+                        ep.rows[4].record(&back);
+                        if !mine.is_empty() {
+                            let bytes = mine.len() * HALF;
+                            let (from, flag, v) = link.take(rank, Hand::Heads as usize);
+                            self.flush();
+                            self.await_flag(s, flag, v);
+                            self.stamp("linear attention, wait");
+                            s.launch(k.p_heads_take, (groups(bytes, 4096), 1), 256, &Heads { o: at(sc.o, mine.start - o, 2 * HALF), mail: at(from, mine.start - own.start, HALF), count: (bytes / 16) as u32, rank: 1 - rank as u32 });
+                            self.gemm(&g.out, at(sc.o, mine.start - o, 2 * HALF), at(sc.um, mine.start, F), mine.len(), H);
+                            self.stamp("linear attention, output");
+                        }
+                    }
+                    Mixer::Attn(a) => { self.attention_of(a, x, um, pos + o, n, Some(mine.start - o..mine.end - o)); self.stamp("attention, output"); }
+                }
+            }
+            if matches!(blk.mixer, Mixer::Gdn(_)) { gi += 1; }
+            for o in own.clone().step_by(SUB) {
+                let n = SUB.min(own.end - o);
+                self.enter(k.p_enter, o, n, Some(&blk.fmix), EnterA { u: at(sc.um, o, F), ..EnterA::default() });
+                self.stamp("enter");
+                self.mix_many(&blk.fmix, at(sc.lat, o, F), n);
+                self.stamp("mix");
+            }
+            let q = &blk.moe;
+            let lat = at(sc.lat, own.start, F);
+            // sc.um is free until the next mixer, which comes after the CPU has seen the lists
+            let (ids, wts) = (sc.um, at(sc.um, link.half, KX * 4));
+            s.launch(k.p_router, (groups(EXPERTS, 128), groups(n_own, 128)), 128, &PFirst { w: q.router.w, x: lat, y: sc.logits, t: n_own as i32, scale: q.router.scale });
+            s.launch(k.p_route, (n_own as u32, 1), 32, &PRoute { logits: sc.logits, ids, wts });
+            self.stamp("router, route");
+            ep.rows[2].record(&s);
+            back.wait_event(ep.rows[2].last());
+            const LISTS: usize = KX * 4;
+            let (h_route, h_wts) = (p(self.h_route), p(self.h_wts));
+            self.copy_rows(back, ids, at(h_route, own.start, LISTS), n_own * LISTS);
+            self.copy_rows(back, wts, at(h_wts, own.start, LISTS), n_own * LISTS);
+            let (to, flag, v) = link.send(rank, Hand::Route as usize);
+            self.ship(back, lat, to, n_own * F);
+            self.copy_rows(back, ids, at(to, link.half, F), n_own * LISTS);
+            self.copy_rows(back, wts, at(to, link.half, F + LISTS), n_own * LISTS);
+            self.raise(back, flag, v);
+            let (from, flag, v) = link.take(rank, Hand::Route as usize);
+            self.await_flag(back, flag, v);
+            self.copy_rows(back, from, at(sc.lat, other.start, F), other.len() * F);
+            self.copy_rows(back, at(from, link.half, F), at(h_route, other.start, LISTS), other.len() * LISTS);
+            self.copy_rows(back, at(from, link.half, F + LISTS), at(h_wts, other.start, LISTS), other.len() * LISTS);
+            self.flag_seq = self.flag_seq.wrapping_add(1);
+            let seq = self.flag_seq;
+            self.raise(back, p(self.flag), seq); // the GPU's experts may begin; the CPU's wait for `lat_copied`
+            back.copy_d2h(self.h_lat as *mut u8, sc.lat, t * F);
+            back.record(self.lat_copied);
+            self.flush();
+            let us = at(sc.us, own.start, F);
+            s.launch(k.p_shared1, (groups(2 * XM, 128), groups(n_own, 128)), 128, &PFirst { w: q.s1.w, x: lat, y: sc.inter, t: n_own as i32, scale: q.s1.scale });
+            self.gemm(&q.s2, sc.inter, us, n_own, H);
+            self.stamp("shared expert");
+            self.flush();
+            let cpu = self.experts(b, t, seq);
+            self.stamp("waiting for the CPU's experts");
+            let (sc, ep) = (&self.sc, self.ep.as_ref().unwrap());
+            s.launch(k.p_ep_sum16, (t as u32, 1), GH, &EpSumA { route: 0, part: sc.part, flag: 0, cpu: if cpu { p(self.h_cpu) } else { 0 }, mine: 0, peer: sums, wts: p(self.h_wts), on_gpu: p(self.h_on), seq: 0 });
+            let (send, recv, publish, flag, v) = big.visit(rank, other.len().max(n_own) * F);
+            ep.rows[3].record(&s);
+            back.wait_event(ep.rows[3].last());
+            self.ship(back, at(sums, other.start, F), send, other.len() * F);
+            self.raise(back, publish, v);
+            ep.rows[1].record(&back); // the next mixer's input lies below these sums, the one after them where they are now
+            self.stamp("partial sums");
+            self.flush();
+            self.await_flag(s, flag, v);
+            self.stamp("partial sums, wait");
+            let e = EnterA { st: at(sc.st, own.start, WIDE * 4), inj: at(sc.inj, own.start, 16), norm: 0, winj: 0, xn: sc.xn, inj2: at(sc.inj, own.start, 16), eps, u: us, x: lat, gate: q.gate, ..EnterA::default() };
+            s.launch(k.p_enter_rows16, (n_own as u32, 1), GH, &EnterEpA { e, mine: at(sums, own.start, F), theirs: recv, xflag: flag, xseq: v });
+            self.stamp("enter after experts");
+            if b % 8 == 7 { self.flush(); }
+        }
+        // each rank followed half of the heads; decode and checkpoints want the whole state
+        #[repr(C)] #[derive(Clone, Copy)] struct Mail { conv: Ptr, ssm: Ptr, mail: Ptr, flag: Ptr, seq: u32, rank: u32 }
+        let (half, now) = ((CONV + SSM) / 2, self.state[(ring0 + subs.len()) % self.states]);
+        let (send, recv, publish, flag, seq) = big.visit(rank, GDNS * half);
+        let mail = |g: usize, to: Ptr, rank: usize| Mail { conv: now + (g * CONV) as Ptr, ssm: now + (GDNS * CONV + g * SSM) as Ptr, mail: at(to, g, half), flag, seq, rank: rank as u32 };
+        // The last partial sums raised the same flag from the second queue: were that late, it would set the flag back, and the peer would wait forever.
+        s.wait_event(self.ep.as_ref().unwrap().rows[1].last());
+        // block 0 was not split: both have all of its state
+        for g in 1..GDNS { s.launch(k.p_gdn_send, (groups(half, 4096), 1), 256, &mail(g, send, rank)); }
+        self.raise(s, publish, seq);
+        self.await_flag(s, flag, seq);
+        for g in 1..GDNS { s.launch(k.p_gdn_recv, (groups(half, 4096), 1), 256, &mail(g, recv, 1 - rank)); }
+        if let Some(f) = &m.sketch {
+            let first = t - t.min(WINDOW);
+            self.trade(f.r.many, TAPS.len() * F, 0, t - first, h.max(first) - first);
+        }
+        self.stamp("states");
     }
     /// The linear attention's recurrence over the `n` tokens of a prompt.
     fn recurrence(&self, n: usize, a: &PGdn) {
@@ -2958,9 +3226,21 @@ impl Engine {
             s.launch(k.p_gdn_scan, (NV, 8), 32, a);
         }
     }
-    fn attention(&self, a: &Attn, x: Ptr, um: Ptr, pos: usize, n: usize) {
+    fn attention(&self, a: &Attn, x: Ptr, um: Ptr, pos: usize, n: usize) { self.attention_of(a, x, um, pos, n, None) }
+    /// `own`: only these tokens look anything up, and the output is theirs alone. Keys and values are always those of all `n`.
+    fn attention_of(&self, a: &Attn, x: Ptr, um: Ptr, pos: usize, n: usize, own: Option<std::ops::Range<usize>>) {
         let (k, lk, s, sc) = (self.k, self.look(), self.main, &self.sc);
-        self.heads_many(a, x, n);
+        match &own {
+            Some(o) if a.proj.q8() && a.proj.n == AH * 512 + 1024 => {
+                // the queries' rows of the peer's tokens stay as they are: p_prep turns them too, and nobody reads that
+                let (q, at) = (AH * 512, |b: Ptr, per: usize| b + (o.start * per) as Ptr);
+                if !o.is_empty() { self.gemm(&Mat { n: q, ..a.proj }, at(x, H * 2), at(sc.proj, ADIM * 2), o.len(), ADIM); }
+                self.gemm(&Mat { w: a.proj.w + (q * H) as Ptr, s: a.proj.s + (q * H / 16) as Ptr, n: 1024, ..a.proj }, x, sc.proj + (q * 2) as Ptr, n, ADIM);
+                if a.idx.w != 0 { self.gemm(&a.idx, x, sc.proj + (a.proj.n * 2) as Ptr, n, ADIM); }
+                self.more_rows(a.proj.n + a.idx.n, &a.rest, x, n, ADIM);
+            }
+            _ => self.heads_many(a, x, n),
+        }
         let base = self.attn_args(a, pos, n, 64);
         self.stamp("attention, projection");
         if let Some(sl) = self.sk.map(|sk| sk.look(self.opt.kv)) { s.launch(sl.p_prep, (N_PREP, n as u32), 256, &self.spill_args(base)); }
@@ -2968,8 +3248,9 @@ impl Engine {
         self.stamp("attention, prepare");
         let batch = sc.abatch.min(sc.score_len / base.stride as usize).max(1);
         // Two ranks look up half of the tokens each, whose keys both have, and tell each other what they found.
-        let half = self.ep.as_ref().zip(hip::BIG.get()).filter(|_| n >= 512 && !whole_look()).map(|(ep, big)| (ep.rank, big, (n / 2).next_multiple_of(128)));
-        let (from, to) = match half { Some((0, _, h)) => (0, h), Some((_, _, h)) => (h, n), None => (0, n) };
+        let half = self.ep.as_ref().zip(hip::BIG.get()).filter(|_| own.is_none() && n >= 512 && !whole_look()).map(|(ep, big)| (ep.rank, big, (n / 2).next_multiple_of(128)));
+        if own.as_ref().is_some_and(|o| o.is_empty()) { return; }
+        let (from, to) = if let Some(o) = own { (o.start, o.end) } else { match half { Some((0, _, h)) => (0, h), Some((_, _, h)) => (h, n), None => (0, n) } };
         for o in (from..to).step_by(batch) {
             let c = batch.min(to - o);
             let off = |b: Ptr, per: usize| b + (o * per) as Ptr;
@@ -3000,6 +3281,7 @@ impl Engine {
     fn states_from_here(&self) -> [Ptr; RING] { std::array::from_fn(|j| self.state[(self.ring + j) % self.states]) }
     /// After a chunk of the prompt: the final hidden states of all its tokens go to sc.xa.
     fn hidden(&self, t: usize) {
+        if let Some(h) = self.ep.as_ref().map(|ep| ep.halved.get()).filter(|&h| h > 0) { self.trade(self.sc.st, WIDE * 4, 0, t, h); }
         for o in (0..t).step_by(VT) {
             let n = VT.min(t - o);
             self.enter(self.k.d_enter, o, n, Some(&self.m.head_mix), EnterA::default());
@@ -3093,7 +3375,7 @@ impl Engine {
         t("mixer, gates", 160, mac(&b0.amix.up), &|| s.launch(if b0.amix.up.q8() { k.p_mix_q8 } else { k.p_mix }, (groups(n, 128), groups(WIDE, 128)), 128, &PMix { w: b0.amix.up.w, lo: sc.lo, xn: sc.xn, y: sc.xa, t: n as i32, scale: b0.amix.up.scale, s: b0.amix.up.s }));
         t("linear attention, projection", 60, mac(&g.proj), &|| self.lin_many(g, n));
         let z = (GDNS * CONV) as Ptr;
-        let x = PGdn { x: sc.proj, c: sc.conv, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, conv_in: self.state[1], conv_out: self.state[2], ssm_in: self.state[1] + z, ssm_out: self.state[2] + z, o: sc.o, prep: sc.inter, t: n as i32, eps };
+        let x = PGdn { x: sc.proj, c: sc.conv, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, conv_in: self.state[1], conv_out: self.state[2], ssm_in: self.state[1] + z, ssm_out: self.state[2] + z, o: sc.o, prep: sc.inter, t: n as i32, eps, shard: 0 };
         t("linear attention, convolution", 60, 0, &|| s.launch(k.p_conv, (N_CONV, groups(n, CONV_T)), 256, &x));
         if old_gdn() {
             t("linear attention, q k decay beta", 60, 0, &|| s.launch(k.p_gdn_prep, (N_GDN, n as u32), 32, &x));

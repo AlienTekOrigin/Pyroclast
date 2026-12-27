@@ -728,13 +728,13 @@ template <bool SMALL> DEV void p_sum(const EpSumArgs& a) {
         f32 x = v[i];
 #pragma unroll
         for (int k = 0; k < KX; ++k) if (a.on_gpu[t * KX + k] == 1) x += a.wts[t * KX + k] * a.part[(t * KX + k) * H + h];
-        if constexpr (SMALL) { const f16 y = (f16)x; a.mine[t * H + h] = (f32)y; ((f16*)a.peer)[t * H + h] = y; } // both ranks add the same two numbers
+        if constexpr (SMALL) { const f16 y = (f16)x; if (a.mine) a.mine[t * H + h] = (f32)y; ((f16*)a.peer)[t * H + h] = y; } // both ranks add the same two numbers
         else { a.mine[t * H + h] = x; a.peer[t * H + h] = x; }
     }
 }
 KERNEL WG(GH) void p_ep_sum(EpSumArgs a) { p_sum<false>(a); }
 KERNEL WG(GH) void p_ep_sum16(EpSumArgs a) { p_sum<true>(a); }
-template <class V> DEV void p_enter_two(const EnterEpArgs& a) {
+template <class V, class M = f32> DEV void p_enter_two(const EnterEpArgs& a) {
     LDS f32 sums[GW];
     const int l = tid();
     const i64 t = gid();
@@ -750,11 +750,12 @@ template <class V> DEV void p_enter_two(const EnterEpArgs& a) {
     g = sigmoid(g);
     enter<f16>(a, [&](f32* v) {
 #pragma unroll
-        for (int i = 0; i < 8; ++i) { const i64 r = t * H + i * GH + l; v[i] = a.mine[r] + (f32)((const V*)a.theirs)[r] + g * (f32)((const f16*)a.u)[r]; }
+        for (int i = 0; i < 8; ++i) { const i64 r = t * H + i * GH + l; v[i] = (f32)((const M*)a.mine)[r] + (f32)((const V*)a.theirs)[r] + g * (f32)((const f16*)a.u)[r]; }
     });
 }
 KERNEL WG(GH) void p_enter_ep(EnterEpArgs a) { p_enter_two<f32>(a); }
 KERNEL WG(GH) void p_enter_ep16(EnterEpArgs a) { p_enter_two<f16>(a); }
+KERNEL WG(GH) void p_enter_rows16(EnterEpArgs a) { p_enter_two<f16, f16>(a); }
 
 #if defined(K4) || defined(IQ)
 // Tables in 4-bit files are IQ4_NL: 18 bytes per 32 values, an f16 scale and 4 bits each, which pick one of 16 whole numbers.
@@ -1053,11 +1054,30 @@ struct SwapArgs { const u32x4* from; u32x4* to; const volatile u32* flag; u32 se
 KERNEL WG(256) void p_swap_send(SwapArgs a) { const u32 i = gid() * 256 + tid(); if (i < a.count) a.to[i] = a.from[i]; }
 KERNEL WG(256) void p_swap_take(SwapArgs a) { inbox_wait(a.flag, a.seq); const u32 i = gid() * 256 + tid(); if (i < a.count) a.to[i] = a.from[i]; }
 
+// Prompts split by rows, see `chunk_rows` in graph.rs. `count` pieces of 16 bytes, to the peer's inbox or out of the own one after its flag was seen.
+struct RowsArgs { const u32x4* from; u32x4* to; u32 count; };
+KERNEL WG(256) void p_rows(RowsArgs a) { const u32 i = gid() * 256 + tid(); if (i < a.count) a.to[i] = a.from[i]; }
+struct SharedWait { const volatile u32* flag; u32 seq; };
+KERNEL WG(1) void p_shared_wait(SharedWait a) { while ((i32)(host_load(a.flag) - a.seq) < 0) __builtin_amdgcn_s_sleep(1); }
+// The outputs of `rank`'s heads for `count` / (HV / 2 * 16) tokens, close together at `mail`, or from there into their places. Pieces of 16 bytes.
+struct HeadsArgs { u32x4* o; u32x4* mail; u32 count, rank; };
+template <bool READ> DEV void heads_mail(const HeadsArgs& a) {
+    const u32 i = gid() * 256 + tid();
+    if (i >= a.count) return;
+    const int t = i / (HV / 2 * 16), j = i % (HV / 2 * 16);
+    u32x4* p = a.o + (i64)t * HV * 16 + half_head(j >> 4, a.rank) * 16 + (j & 15);
+    if constexpr (READ) *p = a.mail[i]; else a.mail[i] = *p;
+}
+KERNEL WG(256) void p_heads_pack(HeadsArgs a) { heads_mail<false>(a); }
+KERNEL WG(256) void p_heads_take(HeadsArgs a) { heads_mail<true>(a); }
+
 // ================================================================ linear attention, prompts
 struct PGdnArgs {
     const f16* x; f16* c; const f32* conv; const f32* a_neg; const f32* dt_bias; const f32* norm;
     const f32* conv_in; f32* conv_out; const f32* ssm_in; f32* ssm_out; f16* o; f32* prep; i32 T; f32 eps;
+    i32 shard;                                             // 0: all heads, else 1 + the rank whose half of them this is
 };
+DEV int shard_head(const PGdnArgs& a, int g) { return a.shard ? half_head(g, a.shard - 1) : g; }
 // Per token, what every row of the state needs: normalized q and k of the 16 key heads, decay and beta of the 32 value heads.
 #define PREP (4096 + 2 * HV)                               // floats per token: q 2048 | k 2048 | decay | beta
 // One wave per key head and kind, the same arithmetic as the decode kernel; the groups from 32 on do decay and beta.
@@ -1081,7 +1101,7 @@ KERNEL WG(32) void p_gdn_prep(PGdnArgs a) {
 // fetched once and not four times. The last token's group writes the new conv state.
 #define CONV_T 8
 KERNEL WG(256) void p_conv(PGdnArgs a) {
-    const int ch = gid() * 256 + tid(), t0 = gidy() * CONV_T;
+    const int ch = (a.shard ? half_block(gid() * 2, a.shard - 1) * 128 : gid() * 256) + tid(), t0 = gidy() * CONV_T;   // blocks of 128 come in pairs
     f32 w[4], x[CONV_T + 3];                               // x[i]: token t0 - 3 + i
 #pragma unroll
     for (int i = 0; i < 4; ++i) w[i] = a.conv[ch * 4 + i];
@@ -1163,7 +1183,7 @@ KERNEL WG(32) void p_gdn(PGdnArgs a) {
 #define GB (GB_S + HV * 128)                               // f16 per block of 16 tokens; the engine knows this number too
 KERNEL WG(32) void p_gdn_blocks(PGdnArgs a) {
     LDS f32 A[16][16], P[16][16], nks[16], nqs[16], ga[16], be[16];
-    const int h = gid(), hk = h % HK, ch = gidy(), n = tid(), r = n & 15, t0 = ch * 16, t = t0 + r;
+    const int h = shard_head(a, gid()), hk = h % HK, ch = gidy(), n = tid(), r = n & 15, t0 = ch * 16, t = t0 + r;
     const bool ok = t < a.T;
     const f16* src = a.c + (i64)(ok ? t : t0) * GCONV;
     f16* out = (f16*)a.prep + (i64)ch * GB;
@@ -1251,7 +1271,7 @@ KERNEL WG(32) void p_gdn_blocks(PGdnArgs a) {
 // k and q are fetched AHEAD tiles before their turn, the rest once the first tiles are done with. Rows of a.o up to the next
 // multiple of 16 tokens are written.
 KERNEL WG(32) void p_gdn_scan(PGdnArgs a) {
-    const int h = gid(), hk = h % HK, n = tid(), r = n & 15, row = gidy() * 16 + r, blocks = (a.T + 15) / 16;
+    const int h = shard_head(a, gid()), hk = h % HK, n = tid(), r = n & 15, row = gidy() * 16 + r, blocks = (a.T + 15) / 16;
     const i64 base = ((i64)h * D + row) * D;
     constexpr int AHEAD = 3;
     f32x8 s[8];                                            // the state times GS
@@ -1328,7 +1348,7 @@ KERNEL WG(32) void p_gdn_scan(PGdnArgs a) {
 }
 // Norm per head and gate, in place on o.
 KERNEL WG(32) void p_gdn_norm(PGdnArgs a) {
-    const int h = gid(), t = gidy(), lane = tid(), d0 = h * D + lane * 4;
+    const int h = shard_head(a, gid()), t = gidy(), lane = tid(), d0 = h * D + lane * 4;
     const f16x4 z = *(const f16x4*)(a.x + (i64)t * GDIM + GZ + d0);
     f16x4* o = (f16x4*)(a.o + (i64)t * HV * D + d0);
     const f16x4 v = *o;
@@ -1740,6 +1760,18 @@ template <int FMT> DEV void pmul(const PMulArgs& a) {
     });
 }
 KERNEL WG(128) void p_mul_q8(PMulArgs a) { pmul<Q8>(a); }
+// A rank's half of a linear attention's projection, and beta and alpha of all heads: the rows that p_mul_q8 gives, in their places.
+struct PGdnProjHalf { PMulArgs m; i32 rank; };
+KERNEL WG(128) void p_gdn_proj_half(PGdnProjHalf b) {
+    const PMulArgs& a = b.m;
+    LDS Tile<128, 128, 32> m;
+    const int t0 = (a.rows ? gidy() : gid()) * 128, g = a.rows ? gid() : gidy(), r0 = (g < 16 + HV ? half_block(g, b.rank) : 32 + 2 * HV) * 128;
+    Acc<4, 4> c;
+    gemm<Q8, 2, 2, 4, 4, 32>(m, a.w, a.s, a.K, r0, a.N, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * a.K; }, c);
+    gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) {
+        if (t0 + t < a.T && r0 + r < a.N) a.y[(i64)(t0 + t) * a.stride + r0 + r] = (f16)(v * a.scale);
+    });
+}
 // The same for a matrix in a K format or IQ4_XS, see d_mulk.
 struct PMulKArgs { const u8* w; const f16* x; f16* y; i32 T, K, N, stride, fmt, rows; }; // rows: see GemmArgs
 KERNEL WG(128) void p_mul_k(PMulKArgs a) {

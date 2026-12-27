@@ -50,6 +50,7 @@ const RING: usize = VT + 1;
 const FEW_STATES: usize = RING;
 const ROOMY: usize = 0;
 /// What a layer has to know of the tokens before lies in rings by position (see below): one state is enough, and going back a few tokens is free.
+const FINE_CUTS: bool = false;
 const ONE_STATE: bool = true;
 const SHOWN: usize = 0;
 const WRING: usize = 256; // positions in the ring of a layer's window; it sees 128

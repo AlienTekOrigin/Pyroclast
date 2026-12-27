@@ -33,6 +33,8 @@ const TASKS: usize = 16384; // routed (token, expert) pairs per prefill batch
 const STAGE: usize = 12; // experts per part of the PCIe staging area, which is a ring of parts
 const PARTS: usize = 2; // parts while writing; a prompt borrows more, see `ring_of`
 const FEWEST: usize = 64; // expert slots that always stay, the staging area included
+/// The next shorter chunk of a prompt to try where memory is short: half of it, for some models three quarters first.
+fn shorter(c: usize) -> usize { if FINE_CUTS && c == 16384 { 12288 } else if FINE_CUTS && c == 12288 { 8192 } else { c / 2 } }
 const LOOSE: usize = 320; // the same besides those of `Cache::lone`, if there are any
 /// With little RAM: contexts that should stay possible, each with the smallest chunks a prompt may be cut into for it.
 const WISHES: [(usize, usize); 3] = [(65536, 2 * SUB), (32768, SUB), (8192, SUB)];
@@ -671,7 +673,7 @@ impl Engine {
                 let slots = |c: usize, ctx: usize| sizes.fit(arena_len.saturating_sub(buffers(c) + kv_vram(ctx.min(opt.ctx).div_ceil(KV_POS)))).saturating_sub(LOOSE).min(best.len() + fixed);
                 let fit = |c: usize| m.places().fit(ram.saturating_sub(rest(c, opt.checkpoints, opt.park)));
                 let alone_at = |c: usize| m.places().alone(local, ram.saturating_sub(rest(c, opt.checkpoints, opt.park))).max(fixed);
-                let cuts = |least: usize| std::iter::successors(Some(opt.chunk), |c| Some(c / 2)).take_while(move |&c| c >= least);
+                let cuts = |least: usize| std::iter::successors(Some(opt.chunk), |&c| Some(shorter(c))).take_while(move |&c| c >= least);
                 let fits = |wishes: &[(usize, usize)]| wishes[..if opt.ssd == Some(true) { 1 } else { wishes.len() }].iter().find_map(|&(ctx, least)| cuts(least).find(|&c| alone_at(c) <= slots(c, ctx)));
                 // otherwise the rarest experts stay on the SSD
                 let ssd = |wishes: &[(usize, usize)]| if opt.ssd == Some(false) { None } else { wishes.iter().find_map(|&(ctx, least)| cuts(least).filter(|&c| c <= SSD_CHUNK).find_map(|c| {
@@ -700,7 +702,7 @@ impl Engine {
             let kv = if opt.ctx_asked { opt.ctx.min(m.ctx).div_ceil(KV_POS).max(2) } else { 2 };
             let most_at = |c: usize| sizes.fit(arena_len.saturating_sub(buffers(c) + kv * kvb)).saturating_sub(LOOSE + LOOSE / 4);
             // rather shorter chunks of a prompt than fewer such experts
-            while lean > 0 && alone + lean > most_at(opt.chunk) && opt.chunk > SUB { opt.chunk = (opt.chunk / 2).max(SUB); }
+            while lean > 0 && alone + lean > most_at(opt.chunk) && opt.chunk > SUB { opt.chunk = shorter(opt.chunk).max(SUB); }
             let most = most_at(opt.chunk);
             if alone + lean > most && lean > 0 { eprintln!("  low RAM mode: {} instead of {lean} more experts of this rank can do without a copy in RAM, or a context of {} would not fit", most.saturating_sub(alone), opt.ctx); }
             alone = alone.max((alone + lean).min(most));

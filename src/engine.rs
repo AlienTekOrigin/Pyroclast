@@ -960,6 +960,7 @@ impl Engine {
             want.sort_by(|&a, &b| c.score(b).total_cmp(&c.score(a)));
             for e in want { let n = &mut twice[st.class(e) as usize]; if *n > 0 { *n -= 1; all.push(e); } }
             read_in(c, st, &self.svc.fetch, &all, false, &|_| false);
+            all.retain(|&e| st.coming(e) || st.has(e));
         }
         let t = Instant::now();
         while all.iter().any(|&e| !st.has(e)) {
@@ -3055,6 +3056,8 @@ fn coldest(c: &Cache, st: &crate::store::Store, n: usize, class: u8, busy: &dyn 
 }
 /// Starts to read the experts `want` from the SSD, each into the place of the one in RAM that was needed least lately, but none of `busy`.
 /// `c` is locked: the engine's thread chooses what moves to VRAM under the same lock, and pins it.
+/// `first`: they are needed now. Otherwise one for which there is no place is left out, and the spare places stay for the swaps: where a single
+/// layer has experts of some size (UD-Q4_K_XL of Flash-Next: layer 2), reading ahead for it finds nobody of that size who may go.
 fn read_in(c: &Cache, st: &crate::store::Store, fetch: &crate::fetch::Fetch, want: &[usize], first: bool, busy: &dyn Fn(usize) -> bool) {
     for class in 0..st.sizes.classes() as u8 {
         let mine: Vec<usize> = want.iter().copied().filter(|&e| st.class(e) == class && !st.coming(e) && !st.has(e)).collect();
@@ -3063,7 +3066,8 @@ fn read_in(c: &Cache, st: &crate::store::Store, fetch: &crate::fetch::Fetch, wan
         let mut room = st.room(class);
         for e in mine {
             let free = if room > 0 { room -= 1; st.take(class).map(|t| t.0) } else { None };
-            let place = free.or_else(|| out.next().map(|x| st.evict(x.1))).or_else(|| st.take(class).map(|t| t.0)).expect("no place in RAM for an expert from the SSD");
+            let place = free.or_else(|| out.next().map(|x| st.evict(x.1)));
+            let place = if first { place.or_else(|| st.take(class).map(|t| t.0)).expect("no place in RAM for an expert from the SSD") } else { let Some(p) = place else { break }; p };
             st.begin(e, place, st.pieces[0]);
             fetch.ask(e, 0..st.pieces[0], first);
         }

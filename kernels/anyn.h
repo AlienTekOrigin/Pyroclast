@@ -133,18 +133,23 @@ DEV void gemvt_any(const u8* w, const u8* s, const f32* x, int group, int rows, 
 
 // As `dense_gemm` in gemm.h. A tile may have rows of several parts.
 struct AnyTile { const AnyParts* all; int a, b; AnyPart one; };
+// The parts that rows r0 .. r0 + n are of.
+DEV AnyTile any_tile(const u8* w, const u8* s, int r0, int n) {
+    AnyTile at;
+    at.all = (const AnyParts*)s;
+    at.a = at.b = 0;
+    at.one = any_part(w, s);
+    if (!any_one(s)) {
+        at.a = any_which(*at.all, r0);
+        at.b = any_which(*at.all, r0 + n - 1);
+        at.one = at.all->p[at.a];
+    }
+    return at;
+}
 template <bool ACT, int TW, int NW, int P, int Q, int KS, class Args> DEV void dense_any(const Args& a) {
     LDS Tile<TW * P * 16, NW * Q * 16, KS> m;
     const int t0 = (a.rows ? gidy() : gid()) * TW * P * 16, r0 = (a.rows ? gid() : gidy()) * NW * Q * 16;
-    AnyTile at;
-    at.all = (const AnyParts*)a.s;
-    at.a = at.b = 0;
-    at.one = any_part(a.w, a.s);
-    if (!any_one(a.s)) {
-        at.a = any_which(*at.all, r0);
-        at.b = any_which(*at.all, r0 + NW * Q * 16 - 1);
-        at.one = at.all->p[at.a];
-    }
+    const AnyTile at = any_tile(a.w, a.s, r0, NW * Q * 16);
     Acc<P, Q> c;
     gemm<ANYP, TW, NW, P, Q, KS>(m, 0, 0, a.K, r0, a.N, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * a.K; }, c, 0, at);
     gemm_out<TW, P, Q>(c, [&](int t, int r, f32 v) {

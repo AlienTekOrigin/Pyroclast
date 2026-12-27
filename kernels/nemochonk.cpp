@@ -4,6 +4,9 @@
 // Prefill kernels (p_*) run many tokens with f16 activations on the WMMA matrix units, FP32 sums.
 // Attention (a_*) kernels are shared by both; top-k (t_*) and sampling (s_*) are in sample.h, for every model.
 #include "prelude.h"
+#ifdef ANY
+#define ANY_NV4                                            // any.h: matrices may be in NVFP4
+#endif
 
 enum {
     H = 3072, STREAMS = 3,
@@ -60,14 +63,18 @@ PER_T(GEMVS)
 // Dense TP with VRAM inboxes: the partial sum goes to this rank's own copy and, over PCIe, to the peer's inbox.
 struct DenseSend { GemvArgs proj; f32* peer; };
 #define DENSE_SEND(T) KERNEL WG(192) void d_dense_send_t##T(DenseSend a) {                                   \
-        gemvt<Q8, T, 32, 4, 6, false>(a.proj.w, a.proj.s, a.proj.x, gid(), a.proj.rows, [&](int t, int r, f32 v) { \
+        DENSE(T, 32, 4, 6, false, a.proj.w, a.proj.s, a.proj.x, gid(), a.proj.rows, [&](int t, int r, f32 v) { \
             const i64 at = (i64)t * a.proj.rows + r; a.proj.y[at] = v; a.peer[at] = v; });                    \
     }
 PER_T(DENSE_SEND)
 
 // One copy group per 32 projection groups. Publish the corresponding
 // contiguous 128 rows of the preceding tile while computing this tile.
-struct HeadTile { GemvArgs proj; const u32x4* prev; u32x4* mail; };
+struct HeadTile { GemvArgs proj; const u32x4* prev; u32x4* mail;
+#ifdef ANY
+    i32 first;                                             // the tile's first row: a part's address cannot be moved on
+#endif
+};
 template<int T> DEV void head_tile(HeadTile a) {
     const int block = gid() / 33, within = gid() % 33;
     const auto& p = a.proj;
@@ -78,8 +85,13 @@ template<int T> DEV void head_tile(HeadTile a) {
         }
         return;
     }
+#ifdef ANY
+    DENSE(T, 32, 4, 3, false, p.w, p.s, p.x, a.first / 4 + block * 32 + within - 1, a.first + p.rows,
+        [&](int t, int r, f32 v) { p.y[t * p.rows + r - a.first] = v; });
+#else
     gemvt<Q8, T, 32, 4, 3, false>(p.w, p.s, p.x, block * 32 + within - 1, p.rows,
         [&](int t, int r, f32 v) { p.y[t * p.rows + r] = v; });
+#endif
 }
 #define HEAD_TILE(T) KERNEL WG(96) void d_head_tile_t##T(HeadTile a) { head_tile<T>(a); }
 PER_T(HEAD_TILE)
@@ -585,7 +597,7 @@ DEV int gdp_channel(int local, int rank) {
 struct GdpProjHalf { GemvArgs p; int rank; };
 #define GDP_PROJ_HALF(T) KERNEL WG(96) void d_gdp_proj_half_t##T(GdpProjHalf a) {                                     \
         const int i = gid() * 4, r0 = i >= 9216 ? GALPHA + i - 9216 : gdp_channel(i, a.rank);                          \
-        gemvt<Q8, T, 32, 4, 3, false>(a.p.w, a.p.s, a.p.x, r0 / 4, GDIM, [&](int t, int r, f32 v) { a.p.y[(i64)t * GDIM + r] = v; }); \
+        DENSE(T, 32, 4, 3, false, a.p.w, a.p.s, a.p.x, r0 / 4, GDIM, [&](int t, int r, f32 v) { a.p.y[(i64)t * GDIM + r] = v; }); \
     }
 PER_T(GDP_PROJ_HALF)
 
@@ -637,8 +649,12 @@ template<int F> DEV void gdp_shard(GdpShard a) {
     const int t0 = (p.rows ? gidy() : gid()) * 128;
     LDS Tile<128,128,32> tile;
     Acc<4,4> acc;
-    gemm<F,2,2,4,4,32>(tile, p.w, p.s, H, r0, GDIM, p.T - t0,
-        [&](int t) { return p.x + (i64)(t0 + t) * H; }, acc);
+    const auto xrow = [&](int t) { return p.x + (i64)(t0 + t) * H; };
+#ifdef ANY
+    if constexpr (F == Q8) gemm<ANYP,2,2,4,4,32>(tile, 0, 0, H, r0, GDIM, p.T - t0, xrow, acc, 0, any_tile(p.w, p.s, r0, 128));
+    else
+#endif
+    gemm<F,2,2,4,4,32>(tile, p.w, p.s, H, r0, GDIM, p.T - t0, xrow, acc);
     gemm_out<2,4,4>(acc, [&](int t, int r, f32 v) {
         if (t0 + t < p.T && r0 + r < GDIM) p.y[(i64)(t0 + t)*GDIM + r0 + r] = (f16)v;
     });
@@ -672,6 +688,10 @@ template<bool READ> DEV void gdp_mail(GdpMail a) {
 KERNEL WG(256) void p_gdp_send(GdpMail a) { gdp_mail<false>(a); }
 KERNEL WG(256) void p_gdp_recv(GdpMail a) { gdp_mail<true>(a); }
 
+// Prompts split by rows: `count` pieces of 16 bytes to the peer's inbox, or out of the own one after its flag was seen.
+struct RowsArgs { const u32x4* from; u32x4* to; u32 count; };
+KERNEL WG(256) void p_rows(RowsArgs a) { const u32 i = gid() * 256 + tid(); if (i < a.count) a.to[i] = a.from[i]; }
+
 struct SharedWait { const volatile u32* flag; u32 seq; };
 KERNEL WG(1) void p_shared_wait(SharedWait a) {
     while ((i32)(host_load(a.flag) - a.seq) < 0) __builtin_amdgcn_s_sleep(1);
@@ -685,8 +705,12 @@ KERNEL WG(128) void p_dense_partial(DensePartial args) {
     LDS Tile<128, 128, 32> tile;
     const int t0 = (a.rows ? gidy() : gid()) * 128, r0 = (a.rows ? gid() : gidy()) * 128;
     Acc<4, 4> acc;
-    gemm<Q8, 2, 2, 4, 4, 32>(tile, a.w, a.s, a.K, r0, a.N, a.T - t0,
-        [&](int t) { return a.x + (i64)(t0 + t) * a.K; }, acc);
+    const auto xrow = [&](int t) { return a.x + (i64)(t0 + t) * a.K; };
+#ifdef ANY
+    gemm<ANYP, 2, 2, 4, 4, 32>(tile, 0, 0, a.K, r0, a.N, a.T - t0, xrow, acc, 0, any_tile(a.w, a.s, r0, 128));
+#else
+    gemm<Q8, 2, 2, 4, 4, 32>(tile, a.w, a.s, a.K, r0, a.N, a.T - t0, xrow, acc);
+#endif
     gemm_out<2, 4, 4>(acc, [&](int t, int r, f32 v) {
         if (t0 + t < a.T && r0 + r < a.N) {
             const i64 i = (i64)(t0 + t) * a.N + r0 + r;
@@ -873,7 +897,7 @@ KERNEL WG(256) void p_ep_sum(PEpArgs a) {
         f32 x = v[i];
 #pragma unroll
         for (int k = 0; k < KX; ++k) if (a.on_gpu[t * KX + k] == 1) x += a.wts[t * KX + k] * a.part[(t * KX + k) * L + r];
-        a.mine[t * L + r] = x;
+        if (a.mine) a.mine[t * L + r] = x; // a prompt split by rows sends the peer's rows itself
         // The mixer has consumed xa; reuse it for our local FP32 partial.
         // Only the peer needs to read across PCIe.
         a.peer[t * L + r] = x;
@@ -885,6 +909,7 @@ KERNEL WG(256) void p_ep_fin(PEpArgs a) {
     const i64 t = gid();
     if (l == 0) while ((i32)(host_load(a.xflag) - a.xseq) < 0) __builtin_amdgcn_s_sleep(1);
     barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, ""); // `peer` may be a reused inbox in VRAM
     f32 v[3], s = 0;
 #pragma unroll
     for (int i = 0; i < 3; ++i) {
@@ -1261,15 +1286,11 @@ KERNEL WG(32) void p_gdp_norm(PGdpArgs a) {
 }
 
 // ================================================================ DSA attention
-// KV lives at the top end of the expert arena in blocks of 4096 positions growing downwards; each block holds, for
-// each of the 8 attention layers, K (256 x f16), V (256 x f16) and the indexer key (128 x f16) per position.
-#define KV_POS 4096u
-#define KV_LAYER (KV_POS * (2u * 2u * AD + 2u * ID))
-#define KV_BLOCK (8ull * KV_LAYER)
-DEV f16* kv_block(u8* end, int layer, u32 pos) { return (f16*)(end - ((pos / KV_POS) + 1) * KV_BLOCK + (u64)layer * KV_LAYER); }
-DEV f16* kv_k(u8* end, int layer, u32 pos) { return kv_block(end, layer, pos) + (pos % KV_POS) * AD; }
-DEV f16* kv_v(u8* end, int layer, u32 pos) { return kv_block(end, layer, pos) + KV_POS * AD + (pos % KV_POS) * AD; }
-DEV f16* kv_i(u8* end, int layer, u32 pos) { return kv_block(end, layer, pos) + KV_POS * 2 * AD + (pos % KV_POS) * ID; }
+#include "kvnemo.h"
+DEV KvEl* kv_block(u8* end, int layer, u32 pos) { return (KvEl*)(end - ((pos / KV_POS) + 1) * KV_BLOCK + (u64)layer * KV_LAYER); }
+DEV KvEl* kv_k(u8* end, int layer, u32 pos) { return kv_block(end, layer, pos) + (pos % KV_POS) * KV_ROW; }
+DEV KvEl* kv_v(u8* end, int layer, u32 pos) { return kv_block(end, layer, pos) + KV_POS * KV_ROW + (pos % KV_POS) * KV_ROW; }
+DEV f16* kv_i(u8* end, int layer, u32 pos) { return (f16*)(kv_block(end, layer, pos) + KV_POS * 2 * KV_ROW) + (pos % KV_POS) * ID; }
 
 struct AttnArgs {
     const void* x;                                         // fused projection, or the block input for a_idxq
@@ -1295,8 +1316,13 @@ template <class F> DEV void attn_prep(const AttnArgs& a) {
     const F* x = (const F*)a.x + (i64)t * ADIM;
 #pragma unroll
     for (int i = 0; i < 16; ++i) a.q[(i64)t * AH * AD + l + i * 256] = (f32)x[AQ + l + i * 256] * (1.0f / 16.0f);
+#ifdef KV4
+    kv_put(kv_k(a.kv, a.layer, pos), l, (f32)x[AK + l]);
+    kv_put(kv_v(a.kv, a.layer, pos), l, (f32)x[AV + l]);
+#else
     kv_k(a.kv, a.layer, pos)[l] = (f16)x[AK + l];
     kv_v(a.kv, a.layer, pos)[l] = (f16)x[AV + l];
+#endif
     if (l < IH) a.iw[t * IH + l] = (f32)x[AIW + l] * 0.044194173824159216f; // 1/sqrt(4 * 128)
     const f32 v = l < ID ? (f32)x[AIK + l] : 0.0f;
     const f32 s = lane_sum<32>(v), q = lane_sum<32>(v * v);
@@ -1480,13 +1506,19 @@ KERNEL WG(32) void p_dot_tiles(AttnArgs a) {
 #pragma unroll 1
     for (int i = i0; i < i1; i += 16) {
         const int at = i + r < all ? i + r : i;
+#ifdef KV4
+        const KvEl* k = kv_k(a.kv, a.layer, a.list ? (u32)a.list[(i64)t * TOPN + at] : (u32)at);
+#define KEYS(j) kv_operand(k, j, fa_col(n, 0) >> 3)
+#else
         const f16* k = kv_k(a.kv, a.layer, a.list ? (u32)a.list[(i64)t * TOPN + at] : (u32)at) + fa_col(n, 0);
+#define KEYS(j) *(const Operand*)(k + (j) * 16)
+#endif
         const f32x8 zero = {0, 0, 0, 0, 0, 0, 0, 0};
         f32x8 d = zero, d2 = zero;
 #pragma unroll
         for (int j0 = 0; j0 < 16; j0 += 4) {
 #pragma unroll
-            for (int j = j0; j < j0 + 4; j += 2) { d += mmul(q[j], *(const Operand*)(k + j * 16), zero); d2 += mmul(q[j + 1], *(const Operand*)(k + j * 16 + 16), zero); }
+            for (int j = j0; j < j0 + 4; j += 2) { d += mmul(q[j], KEYS(j), zero); d2 += mmul(q[j + 1], KEYS(j + 1), zero); }
             __asm__ volatile("" ::: "memory");             // the queries fill half of the registers: a few keys at a time
         }
         // Keep all lanes active for the final matrix product, including on partial tiles.
@@ -1495,6 +1527,7 @@ KERNEL WG(32) void p_dot_tiles(AttnArgs a) {
         for (int e = 0; e < 8; ++e) out[fa_row(n, e) * TOPN + i + r] = (d[e] + d2[e]) * (1.0f / 16.0f);
     }
 }
+#undef KEYS
 #include "search.h"
 // Queries x keys, softmax, and the values' weighted sum: for the rows of one chat, and for those of several.
 #define ATTN_KERNEL(N, NAME) KERNEL WG(N) void a_##NAME(AttnArgs a) {
@@ -1522,9 +1555,9 @@ KERNEL WG(256) void p_attn_exact(AttnArgs a) {
     const f32* q = a.q + ((i64)t * AH + h) * AD;
     const i32* list = a.list ? a.list + (i64)t * TOPN : nullptr;
     for (int i = l; i < n; i += 256) {
-        const f16* k = kv_k(a.kv, a.layer, list ? (u32)list[i] : (u32)i);
+        const KvEl* k = kv_k(a.kv, a.layer, list ? (u32)list[i] : (u32)i);
         double d = 0;
-        for (int j = 0; j < AD; ++j) d += (double)q[j] * (double)(f32)k[j];
+        for (int j = 0; j < AD; ++j) d += (double)q[j] * (double)(f32)kv_el(k, j);
         w[i] = d;
     }
     double m = -1e300;
@@ -1541,7 +1574,7 @@ KERNEL WG(256) void p_attn_exact(AttnArgs a) {
     s = 0;
     for (int i = 0; i < 256; ++i) s += red[i];
     double o = 0;
-    for (int i = 0; i < n; ++i) o += w[i] * (double)(f32)kv_v(a.kv, a.layer, list ? (u32)list[i] : (u32)i)[l];
+    for (int i = 0; i < n; ++i) o += w[i] * (double)(f32)kv_el(kv_v(a.kv, a.layer, list ? (u32)list[i] : (u32)i), l);
     ((f16*)a.y)[((i64)t * AH + h) * AD + l] = (f16)(o / s);
 }
 
@@ -1550,7 +1583,7 @@ KERNEL WG(256) void p_attn_exact(AttnArgs a) {
 // K and V of each 4096-position block live in the resident window ring or the page-locked host spill.
 #define KV_IDX_LAYER (KV_POS * ID * 2u)
 #define KV_IDX_BLOCK (8ull * KV_IDX_LAYER)
-#define KV_KV_LAYER (KV_POS * 2u * AD * 2u)
+#define KV_KV_LAYER (KV_LAYER - KV_IDX_LAYER)
 #define KV_KV_BLOCK (8ull * KV_KV_LAYER)
 struct AttnArgsS {
     const void* x;
@@ -1565,8 +1598,8 @@ DEV u8* skv_spot(const AttnArgsS& a, int layer, u32 blk) {
     if (a.stage) return a.stage + (u64)blk * KV_KV_LAYER;
     return a.spill + (u64)blk * KV_KV_BLOCK + (u64)layer * KV_KV_LAYER;
 }
-DEV f16* skv_k(const AttnArgsS& a, int layer, u32 pos) { return (f16*)skv_spot(a, layer, pos / KV_POS) + (pos % KV_POS) * AD; }
-DEV f16* skv_v(const AttnArgsS& a, int layer, u32 pos) { return (f16*)skv_spot(a, layer, pos / KV_POS) + KV_POS * AD + (pos % KV_POS) * AD; }
+DEV KvEl* skv_k(const AttnArgsS& a, int layer, u32 pos) { return (KvEl*)skv_spot(a, layer, pos / KV_POS) + (pos % KV_POS) * KV_ROW; }
+DEV KvEl* skv_v(const AttnArgsS& a, int layer, u32 pos) { return (KvEl*)skv_spot(a, layer, pos / KV_POS) + KV_POS * KV_ROW + (pos % KV_POS) * KV_ROW; }
 DEV f16* skv_i(const AttnArgsS& a, int layer, u32 pos) {
     u8* base = a.win_base - (u64)(pos / KV_POS + 1) * KV_IDX_BLOCK + (u64)layer * KV_IDX_LAYER;
     return (f16*)base + (pos % KV_POS) * ID;
@@ -1580,8 +1613,13 @@ template <class F> DEV void attn_prep_s(const AttnArgsS& a) {
     const F* x = (const F*)a.x + (i64)t * ADIM;
 #pragma unroll
     for (int i = 0; i < 16; ++i) a.q[(i64)t * AH * AD + l + i * 256] = (f32)x[AQ + l + i * 256] * (1.0f / 16.0f);
+#ifdef KV4
+    kv_put(skv_k(a, a.layer, pos), l, (f32)x[AK + l]);
+    kv_put(skv_v(a, a.layer, pos), l, (f32)x[AV + l]);
+#else
     skv_k(a, a.layer, pos)[l] = (f16)x[AK + l];
     skv_v(a, a.layer, pos)[l] = (f16)x[AV + l];
+#endif
     if (l < IH) a.iw[t * IH + l] = (f32)x[AIW + l] * 0.044194173824159216f;
     const f32 v = l < ID ? (f32)x[AIK + l] : 0.0f;
     const f32 s = lane_sum<32>(v), q = lane_sum<32>(v * v);
@@ -1710,7 +1748,7 @@ KERNEL WG(32) void a_dot_s(AttnArgsS a) {
 #pragma unroll 2
     for (int i = i0; i < i1; ++i) {
         const u32 p = a.list ? a.list[(i64)t * TOPN + i] : i;
-        const f16x8 k = *(const f16x8*)(skv_k(a, a.layer, p) + lane * 8);
+        const f16x8 k = kv_eight(skv_k(a, a.layer, p), lane);
         f32 mine = 0;
 #pragma unroll
         for (int h = 0; h < AH; ++h) {
@@ -1736,19 +1774,26 @@ KERNEL WG(32) void p_dot_tiles_s(AttnArgsS a) {
 #pragma unroll 1
     for (int i = i0; i < i1; i += 16) {
         const int at = i + r < all ? i + r : i;
+#ifdef KV4
+        const KvEl* k = skv_k(a, a.layer, a.list ? (u32)a.list[(i64)t * TOPN + at] : (u32)at);
+#define KEYS(j) kv_operand(k, j, fa_col(n, 0) >> 3)
+#else
         const f16* k = skv_k(a, a.layer, a.list ? (u32)a.list[(i64)t * TOPN + at] : (u32)at) + fa_col(n, 0);
+#define KEYS(j) *(const Operand*)(k + (j) * 16)
+#endif
         const f32x8 zero = {0, 0, 0, 0, 0, 0, 0, 0};
         f32x8 d = zero, d2 = zero;
 #pragma unroll
         for (int j0 = 0; j0 < 16; j0 += 4) {
 #pragma unroll
-            for (int j = j0; j < j0 + 4; j += 2) { d += mmul(q[j], *(const Operand*)(k + j * 16), zero); d2 += mmul(q[j + 1], *(const Operand*)(k + j * 16 + 16), zero); }
+            for (int j = j0; j < j0 + 4; j += 2) { d += mmul(q[j], KEYS(j), zero); d2 += mmul(q[j + 1], KEYS(j + 1), zero); }
             __asm__ volatile("" ::: "memory");
         }
 #pragma unroll
         for (int e = 0; e < 8; ++e) out[fa_row(n, e) * TOPN + i + r] = (d[e] + d2[e]) * (1.0f / 16.0f);
     }
 }
+#undef KEYS
 KERNEL WG(32) void a_val_s(AttnArgsS a) {
     const int t = gidy(), lane = tid(), n = keys_of_s(a, t), g = gid(), i0 = g * a.chunk;
     const int chunks = (TOPN + a.chunk - 1) / a.chunk;
@@ -1760,7 +1805,7 @@ KERNEL WG(32) void a_val_s(AttnArgsS a) {
 #pragma unroll 2
     for (int i = i0; i < i1; ++i) {
         const u32 p = a.list ? a.list[(i64)t * TOPN + i] : i;
-        const f16x8 v = *(const f16x8*)(skv_v(a, a.layer, p) + lane * 8);
+        const f16x8 v = kv_eight(skv_v(a, a.layer, p), lane);
         const f32x4 v0 = {(f32)v[0], (f32)v[1], (f32)v[2], (f32)v[3]}, v1 = {(f32)v[4], (f32)v[5], (f32)v[6], (f32)v[7]};
 #pragma unroll
         for (int h = 0; h < AH; ++h) { const f32 w = dots[h * TOPN + i]; acc[h][0] += v0 * w; acc[h][1] += v1 * w; }
@@ -1776,9 +1821,9 @@ KERNEL WG(256) void p_attn_exact_s(AttnArgsS a) {
     const f32* q = a.q + ((i64)t * AH + h) * AD;
     const i32* list = a.list ? a.list + (i64)t * TOPN : nullptr;
     for (int i = l; i < n; i += 256) {
-        const f16* k = skv_k(a, a.layer, list ? (u32)list[i] : (u32)i);
+        const KvEl* k = skv_k(a, a.layer, list ? (u32)list[i] : (u32)i);
         double d = 0;
-        for (int j = 0; j < AD; ++j) d += (double)q[j] * (double)(f32)k[j];
+        for (int j = 0; j < AD; ++j) d += (double)q[j] * (double)(f32)kv_el(k, j);
         w[i] = d;
     }
     double m = -1e300;
@@ -1795,7 +1840,7 @@ KERNEL WG(256) void p_attn_exact_s(AttnArgsS a) {
     s = 0;
     for (int i = 0; i < 256; ++i) s += red[i];
     double o = 0;
-    for (int i = 0; i < n; ++i) o += w[i] * (double)(f32)skv_v(a, a.layer, list ? (u32)list[i] : (u32)i)[l];
+    for (int i = 0; i < n; ++i) o += w[i] * (double)(f32)kv_el(skv_v(a, a.layer, list ? (u32)list[i] : (u32)i), l);
     ((f16*)a.y)[((i64)t * AH + h) * AD + l] = (f16)(o / s);
 }
 

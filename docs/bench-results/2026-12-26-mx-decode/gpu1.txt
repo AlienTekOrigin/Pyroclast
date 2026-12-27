@@ -1,0 +1,28 @@
+GPU 1 AMD Radeon RX 7900 XTX gfx1100
+decode: 524288 finite outputs per layout; all bit identical
+t1a0 us/launch median 275.277 p10 274.939 p90 275.646
+t256a0 us/launch median 723.326 p10 708.307 p90 741.176
+rows4x32 us/launch median 254.566 p10 254.210 p90 255.125
+rows8x32 us/launch median 256.756 p10 256.614 p90 256.955
+rows0x256 us/launch median 271.351 p10 271.034 p90 271.782
+rows4x256 us/launch median 254.985 p10 254.584 p90 255.324
+rows8x256 us/launch median 256.464 p10 256.195 p90 256.650
+rows16x256 us/launch median 263.350 p10 262.980 p90 263.885
+decode: 40960 finite outputs per layout; all bit identical
+t1a0 us/launch median 14.270 p10 14.169 p90 14.419
+t256a0 us/launch median 25.939 p10 25.702 p90 26.144
+rows4x32 us/launch median 13.619 p10 12.642 p90 13.754
+rows8x32 us/launch median 13.334 p10 13.084 p90 14.222
+rows0x256 us/launch median 15.154 p10 14.214 p90 15.399
+rows4x256 us/launch median 11.788 p10 11.613 p90 12.782
+rows8x256 us/launch median 12.899 p10 12.729 p90 13.035
+rows16x256 us/launch median 13.064 p10 12.992 p90 13.205
+decode rotating: 40960 finite outputs per layout; all bit identical
+t1a0 us/launch median 25.176 p10 25.080 p90 25.294
+t256a0 us/launch median 63.743 p10 63.346 p90 64.536
+rows4x32 us/launch median 23.570 p10 23.250 p90 24.194
+rows8x32 us/launch median 24.192 p10 24.067 p90 24.287
+rows0x256 us/launch median 25.005 p10 24.915 p90 25.107
+rows4x256 us/launch median 23.647 p10 23.565 p90 23.724
+rows8x256 us/launch median 24.304 p10 24.187 p90 24.395
+rows16x256 us/launch median 25.055 p10 24.924 p90 25.165

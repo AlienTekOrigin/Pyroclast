@@ -3,6 +3,8 @@
 #
 #   ./nemo-tp.sh                         # two-rank EP server with replicated MTP
 #   PYROCLAST_DRAFT=off ./nemo-tp.sh     # target only
+#   PYROCLAST_MODEL=PATH ./nemo-tp.sh    # another NemoChonk GGUF, or its folder; two ranks need MXFP4 experts, matrices may have any format
+#   PYROCLAST_KV=nvfp4 ./nemo-tp.sh      # keys and values in 4 bits: 2.4 times the context per GiB, not exact
 #   PYROCLAST_HEAD_TP=0 ./nemo-tp.sh   # replicate the output projection
 #   PYROCLAST_GDP_TP=0 ./nemo-tp.sh    # replicate linear attention during prefill
 #   PYROCLAST_SHARED_TP=0 ./nemo-tp.sh # replicate shared experts during prefill
@@ -46,7 +48,8 @@ DRY_RUN="${PYROCLAST_DRY_RUN:-0}"
 LOG="${PYROCLAST_LOG:-$SCRIPT_DIR/nemo-tp.log}"
 MODEL_NAME="NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE"
 MODEL_DIR="$MODELS/$MODEL_NAME"
-MODEL="$MODEL_DIR"
+MODEL="${PYROCLAST_MODEL:-$MODEL_DIR}"
+KV="${PYROCLAST_KV:-f16}"
 MMPROJ="${PYROCLAST_EYES-$MODELS/NemoChonk-llama/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf}"
 
 cd "$REPO"
@@ -68,6 +71,10 @@ if [[ "$TP" != "0" && "$TP" != "1" ]]; then
 fi
 if [[ "$FALLBACK" != "0" && "$FALLBACK" != "1" ]]; then
   echo "ERROR: PYROCLAST_FALLBACK expects 0 or 1." >&2
+  hold_open 2
+fi
+if [[ "$KV" != "f16" && "$KV" != "nvfp4" ]]; then
+  echo "ERROR: PYROCLAST_KV expects f16 or nvfp4." >&2
   hold_open 2
 fi
 if [[ "$DRY_RUN" != "0" && "$DRY_RUN" != "1" ]]; then
@@ -94,7 +101,12 @@ if [[ ! -x target/release/pyroclast ]]; then
   echo "Build it first: cd $REPO && PYROCLAST_CHIPS=gfx1100 cargo build --release" >&2
   hold_open 1
 fi
-if [[ ! -f "$MODEL/$MODEL_NAME-00001-of-00002.gguf" || ! -f "$MODEL/$MODEL_NAME-00002-of-00002.gguf" ]]; then
+if [[ "$MODEL" != "$MODEL_DIR" ]]; then
+  if [[ ! -r "$MODEL" ]]; then
+    echo "ERROR: cannot read the model: $MODEL" >&2
+    hold_open 1
+  fi
+elif [[ ! -f "$MODEL/$MODEL_NAME-00001-of-00002.gguf" || ! -f "$MODEL/$MODEL_NAME-00002-of-00002.gguf" ]]; then
   echo "ERROR: both MXFP4 model shards are required under: $MODEL" >&2
   echo "Download them first with: ~/LLM/download-nemochonk-mxfp4.sh" >&2
   hold_open 1
@@ -126,6 +138,7 @@ if [[ "$TP_MODE" == "1" ]]; then
     --port "$PORT"
     --bind "$BIND"
     --ctx "$CTX"
+    --kv "$KV"
     --draft "$draft"
     "${eyes_args[@]}"
   )
@@ -138,6 +151,7 @@ else
     --port "$PORT"
     --bind "$BIND"
     --ctx "$CTX"
+    --kv "$KV"
     --draft off
     "${eyes_args[@]}"
   )
@@ -145,11 +159,11 @@ fi
 
 if [[ "$DRY_RUN" == "1" ]]; then
   if [[ "$TP_MODE" == "1" ]]; then
-    printf 'mode=distributed-tp tp=1 dense_tp=%s head_tp=%s gdp_tp=%s shared_tp=%s lean=%s gpus=%s port=%s bind=%s ctx=%s draft=%s eyes=%s\n' \
-      "$PYROCLAST_DENSE_TP" "$PYROCLAST_HEAD_TP" "$PYROCLAST_GDP_TP" "$PYROCLAST_SHARED_TP" "${PYROCLAST_LEAN:-0}" "$TP_GPUS" "$PORT" "$BIND" "$CTX" "$draft" "${eyes_args[1]}"
+    printf 'mode=distributed-tp tp=1 dense_tp=%s head_tp=%s gdp_tp=%s shared_tp=%s lean=%s gpus=%s port=%s bind=%s ctx=%s kv=%s draft=%s eyes=%s\n' \
+      "$PYROCLAST_DENSE_TP" "$PYROCLAST_HEAD_TP" "$PYROCLAST_GDP_TP" "$PYROCLAST_SHARED_TP" "${PYROCLAST_LEAN:-0}" "$TP_GPUS" "$PORT" "$BIND" "$CTX" "$KV" "$draft" "${eyes_args[1]}"
   else
-    printf 'mode=single-gpu-fallback tp=%s gpu=%s port=%s bind=%s ctx=%s draft=off mmproj=%s\n' \
-      "$TP" "$GPU" "$PORT" "$BIND" "$CTX" "${MMPROJ:-off}"
+    printf 'mode=single-gpu-fallback tp=%s gpu=%s port=%s bind=%s ctx=%s kv=%s draft=off mmproj=%s\n' \
+      "$TP" "$GPU" "$PORT" "$BIND" "$CTX" "$KV" "${MMPROJ:-off}"
   fi
   printf 'command:'
   printf ' %q' ./target/release/pyroclast "${args[@]}"
@@ -229,9 +243,9 @@ status=0
 {
   echo
   if [[ "$TP_MODE" == "1" ]]; then
-    echo "===== launch $(date '+%Y-%m-%d %H:%M:%S') NemoChonk-MXFP4_MOE mode=distributed-tp tp=1 dense_tp=$PYROCLAST_DENSE_TP head_tp=$PYROCLAST_HEAD_TP gdp_tp=$PYROCLAST_GDP_TP shared_tp=$PYROCLAST_SHARED_TP lean=${PYROCLAST_LEAN:-0} gpus=$TP_GPUS reserve=$RESERVE port=$PORT ctx=$CTX bind=$BIND eyes=${eyes_args[1]} draft=$draft ====="
+    echo "===== launch $(date '+%Y-%m-%d %H:%M:%S') $(basename "$MODEL" .gguf) kv=$KV mode=distributed-tp tp=1 dense_tp=$PYROCLAST_DENSE_TP head_tp=$PYROCLAST_HEAD_TP gdp_tp=$PYROCLAST_GDP_TP shared_tp=$PYROCLAST_SHARED_TP lean=${PYROCLAST_LEAN:-0} gpus=$TP_GPUS reserve=$RESERVE port=$PORT ctx=$CTX bind=$BIND eyes=${eyes_args[1]} draft=$draft ====="
   else
-    echo "===== launch $(date '+%Y-%m-%d %H:%M:%S') NemoChonk-MXFP4_MOE mode=single-gpu-fallback tp=$TP gpu=$GPU reserve=$RESERVE port=$PORT ctx=$CTX bind=$BIND mmproj=${MMPROJ:-off}(host-RAM) draft=off ====="
+    echo "===== launch $(date '+%Y-%m-%d %H:%M:%S') $(basename "$MODEL" .gguf) kv=$KV mode=single-gpu-fallback tp=$TP gpu=$GPU reserve=$RESERVE port=$PORT ctx=$CTX bind=$BIND mmproj=${MMPROJ:-off}(host-RAM) draft=off ====="
   fi
 } >> "$LOG"
 if [[ "${PYROCLAST_PAGE_START:-0}" == 1 ]]; then

@@ -1,0 +1,19 @@
+GPU 0 AMD Radeon RX 7900 XTX gfx1100
+prefill: 33554432 finite outputs per layout; all bit identical
+t1a0 us/launch median 822.877 p10 812.384 p90 841.344
+t1a1 us/launch median 838.061 p10 823.837 p90 856.831
+t4a0 us/launch median 763.360 p10 736.723 p90 771.543
+t8a0 us/launch median 785.107 p10 760.997 p90 794.110
+t16a0 us/launch median 789.367 p10 769.523 p90 805.377
+t32a0 us/launch median 723.456 p10 708.403 p90 735.856
+t256a0 us/launch median 686.869 p10 671.055 p90 702.729
+t256a1 us/launch median 705.039 p10 686.062 p90 712.823
+decode: 524288 finite outputs per layout; all bit identical
+t1a0 us/launch median 273.179 p10 272.802 p90 273.788
+t1a1 us/launch median 276.311 p10 275.986 p90 276.644
+t4a0 us/launch median 281.787 p10 281.342 p90 282.166
+t8a0 us/launch median 342.214 p10 341.368 p90 342.927
+t16a0 us/launch median 321.942 p10 321.308 p90 322.444
+t32a0 us/launch median 404.650 p10 402.513 p90 407.161
+t256a0 us/launch median 723.862 p10 700.719 p90 738.722
+t256a1 us/launch median 883.910 p10 877.848 p90 889.516

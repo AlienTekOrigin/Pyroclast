@@ -29,11 +29,13 @@ const SEEN: usize = 2048; // pairs the draft head attends to
 use super::model::{FEW, SHORT}; // the draft head proposes the most common tokens: the first rows of the output head
 const EXTRA: usize = 4096; // rare words, from behind those rows, that it may propose besides because the chats have shown them; whole groups of `s_max`
 const KV_BLOCK: usize = 8 * KV_POS * 1280;
-/// Bytes of a block of 4096 positions of context. Keys and values at 4 bits are Qwen4's alone.
-fn kv_block(kv: Kv) -> Result<usize, String> { if kv == Kv::F16 { Ok(KV_BLOCK) } else { Err(format!("--kv {}: NemoChonk keeps its keys and values as f16 only", kv.name())) } }
-fn kv_kv_block(kv: Kv) -> usize { if kv == Kv::F16 { KV_KV_BLOCK } else { 0 } }
-fn kv_kv_layer(kv: Kv) -> usize { if kv == Kv::F16 { KV_KV_LAYER } else { 0 } }
-fn kv_stage_layer(kv: Kv) -> usize { if kv == Kv::F16 { KV_KV_LAYER } else { 0 } }
+/// Bytes of a key, and of a value: 256 f16, or in NVFP4 as `kvq::put_key` writes them (kernels/kvnemo.h).
+const fn kv_row(kv: Kv) -> usize { match kv { Kv::F16 => 512, _ => crate::qwen4::kvq::head(kv) } }
+/// Bytes of a block of 4096 positions of context. The kernels know f16 and NVFP4 (`Model::code`).
+fn kv_block(kv: Kv) -> Result<usize, String> { if matches!(kv, Kv::F16 | Kv::Nvfp4) { Ok(kv_kv_block(kv) + KV_IDX_BLOCK) } else { Err(format!("--kv {}: NemoChonk keeps its keys and values as f16 or nvfp4", kv.name())) } }
+const fn kv_kv_layer(kv: Kv) -> usize { KV_POS * 2 * kv_row(kv) }
+const fn kv_kv_block(kv: Kv) -> usize { KV_LAYERS * kv_kv_layer(kv) }
+const fn kv_stage_layer(kv: Kv) -> usize { kv_kv_layer(kv) }
 /// Streamed KV layout: the indexer keys stay in VRAM; K and V of each block live in the window ring or host spill.
 const KV_LAYERS: usize = 8;
 const KV_IDX_LAYER: usize = KV_POS * 128 * 2;
@@ -75,6 +77,16 @@ const STOPS: [Ptr; 2] = [128, 192];
 const CONV: usize = 16896 * 3 * 4;
 const SSM: usize = 24 * 64 * 128 * 4;
 const STATE: usize = 32 * (CONV + SSM);
+
+/// What two ranks tell each other during a prompt split by rows, each in an area of `hip::Rows`: mixer inputs (also a dense block's), what the
+/// router chose with the experts' inputs, partial sums, halves of the linear attention's outputs, its final states; `Got` is only a flag.
+#[derive(Clone, Copy)] enum Hand { Input, Route, Part, Heads, State, Got }
+/// Bytes of the areas for chunks of `c` tokens and the rows they hold.
+pub fn rows_sizes(c: usize) -> ([usize; 5], usize) {
+    let half = c / 2 + 128;
+    ([half * H * 2, half * (L * 2 + KX * 8), half * L * 4, half * 24 * 64, STATE / 2], half)
+}
+#[repr(C)] #[derive(Clone, Copy)] struct RowsA { from: Ptr, to: Ptr, count: u32 }
 
 #[repr(C)] #[derive(Clone, Copy)] struct Gemv { w: Ptr, s: Ptr, x: Ptr, y: Ptr, rows: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Wide { st: Ptr, u1: Ptr, u2: Ptr, n1: Ptr, o1: Ptr, n2: Ptr, o2: Ptr, wr: [f32; 3], rt: [f32; 3], r1: [f32; 3], r2: [f32; 3], eps: f32 }
@@ -176,7 +188,7 @@ kernels! {
     d_few d_few_own d_short_own d_learn d_wide p_wide d_embed d_route d_table
     d_merge d_merge_ahead d_ep_sum d_ep_sum_ahead d_ep_fin d_ep_fin_ahead p_ep_sum p_ep_fin d_flag d_dense_sum p_dense_partial d_gather_head p_gdp_pack p_gdp_tiled
     p_gdp_half p_gdp_half_tiled p_gdp_send p_gdp_recv
-    p_shared_wait d_gdp_half d_gdp_take
+    p_shared_wait p_rows d_gdp_half d_gdp_take
     p_up256 p_up256_lds
     d_gdp p_gemm p_gemm_act p_gate p_route p_expert1 p_expert2 p_expert1_wide p_expert2_wide p_merge p_conv p_gdp p_gdp_blocks p_gdp_scan p_gdp_exact p_attn_exact p_gdp_norm d_attn_prep p_attn_prep d_idx_norm
     p_idx_norm p_idx_score p_idx_tiles p_sift_few p_sift_floor p_sift p_sift_best p_dot_tiles t_row a_dot a_soft a_val d_attn_sum p_attn_sum t_hist t_pick t_count t_emit v_put s_adjust s_max s_gum s_sum s_pick d_token
@@ -206,7 +218,7 @@ const BLOCK: usize = 24 * 4768 * 2;
 /// compared with f64: every format in every width, and matrices whose parts have formats of their own, as in real files.
 pub fn any_test() -> Result<(), String> {
     use super::model::{Part, Parts};
-    use crate::gguf::{bf16_to_f32, f16_to_f32, f32_to_f16, BF16, F16, IQ3_S, IQ4_XS, Q2_K, Q3_K, Q4_0, Q4_K, Q5_0, Q5_K, Q6_K, Q8_0};
+    use crate::gguf::{bf16_to_f32, f16_to_f32, f32_to_f16, BF16, F16, NVFP4, IQ3_S, IQ4_XS, Q2_K, Q3_K, Q4_0, Q4_K, Q5_0, Q5_K, Q6_K, Q8_0};
     use crate::qwen4::{any, kq};
     let module = Module::load(hip::gpu().nemochonka())?;
     let s = Stream::new();
@@ -236,6 +248,12 @@ pub fn any_test() -> Result<(), String> {
         let mut v = Vec::with_capacity(n);
         let to = kq::parts(out.as_mut_ptr(), n);
         for i in 0..n / 256 {
+            if ty == NVFP4 { // any scale byte a file may have, but those of the largest exponents
+                let b: Vec<u8> = (0..144).map(|i| if i % 36 < 4 { let x = next() as u8; if x & 0x7F < 0x60 { x } else { x & 0x3F } } else { next() as u8 }).collect();
+                v.extend(super::model::numbers(ty, &b, 0.0123));
+                unsafe { kq::store(ty, &super::model::block(ty, &b, 0.0123), to, i, |c| i * 8 + c) };
+                continue;
+            }
             let mut b: Vec<u8> = (0..kq::bytes(ty)).map(|_| next() as u8).collect();
             for at in kq::halves_at(ty) { b[at..at + 2].copy_from_slice(&f32_to_f16(if ty == Q6_K { 1e-5 } else { 1e-4 } + (next() % 100) as f32 * 1e-6).to_le_bytes()); }
             v.extend(kq::values(ty, &b));
@@ -304,7 +322,7 @@ pub fn any_test() -> Result<(), String> {
     };
     let limit = (2e-6, 1.2e-3);
     let none = u32::MAX;
-    for ty in any::LIST.into_iter().chain([F16, BF16]) {
+    for ty in any::LIST.into_iter().chain([F16, BF16, NVFP4]) {
         println!("type {ty}");
         for k in [768, 1536, 3072, 4096, 6144, WIDEST] { test(&format!("type {ty}, {k} columns"), k, &[(144, ty)], limit); }
     }
@@ -314,6 +332,7 @@ pub fn any_test() -> Result<(), String> {
         vec![(128, Q6_K), (256, Q8_0), (128, Q6_K), (128, Q8_0), (24, BF16), (72, Q8_0)], vec![(128, Q4_K), (128, Q5_K), (128, Q4_K), (128, Q6_K), (24, Q8_0), (72, F16)],
         vec![(128, IQ4_XS), (128, Q4_K), (128, IQ3_S), (128, Q3_K), (24, F16), (72, BF16)], vec![(512, Q5_K), (96, BF16)], vec![(128, Q8_0), (128, Q2_K), (128, Q5_0), (128, Q4_0), (24, Q3_K), (72, Q6_K)],
         vec![(256, Q4_K), (128, Q6_K), (128, BF16), (4, F16)], vec![(256, Q8_0), (256, BF16), (4, none)],
+        vec![(128, Q6_K), (128, NVFP4), (128, Q6_K), (128, BF16), (24, NVFP4), (72, NVFP4)],
     ].iter().enumerate() { test(&format!("mix {}", i + 1), 3072, p, limit); }
     println!("words");
     let ids: [u32; 8] = [0, 1, 77, 4095, 4096, 131071, 200001, VOCAB as u32 - 1];
@@ -997,19 +1016,93 @@ pub fn tiles_test() -> Result<(), String> {
     Ok(())
 }
 
+/// `pyroclast kv-test` for NemoChonk: with `--kv nvfp4` the kernels must write what `kvq.rs` writes, and read it so that every result has the
+/// same bits as that of the f16 kernels on the same (rounded) numbers.
+pub fn kv_test() -> Result<(), String> {
+    use crate::gguf::{f16_to_f32, f32_to_f16};
+    use crate::qwen4::kvq;
+    const T: usize = 3; // tokens
+    const N: usize = 3000; // positions before them
+    const LAYER: usize = 5;
+    let (old, new) = (Module::load(hip::gpu().nemochonk())?, Module::load(hip::gpu().nemochonkv())?);
+    let s = Stream::new();
+    let up = |v: *const u8, n: usize| { let p = hip::malloc(n); s.copy_h2d(p, v, n); s.sync(); p };
+    let read = |p: Ptr, n: usize| { let mut v = vec![0u8; n]; s.copy_d2h(v.as_mut_ptr(), p, n); s.sync(); v };
+    let (b0, b1, row) = (KV_BLOCK, kv_block(Kv::Nvfp4)?, kv_row(Kv::Nvfp4));
+    let (l0, l1) = (LAYER * b0 / KV_LAYERS, LAYER * b1 / KV_LAYERS);
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; ((seed >> 40) as f32 / 8388608.0) - 1.0 };
+    let mut bad = vec![];
+    let mut told = |what: &str, good: bool| { println!("  {what:52} {}", if good { "the same bits" } else { "DIFFERENT  <-- FAIL" }); if !good { bad.push(what.to_string()); } };
+    println!("NemoChonk, --kv nvfp4");
+    // keys and values of many sizes, some rows of zeros, a few outliers
+    let mut row_of = |i: usize| -> Vec<f32> { let by = [1.0f32, 0.01, 30.0, 0.0, 1e-4, 2.0][i % 6]; (0..256).map(|c| f16_to_f32(f32_to_f16(rnd() * by * if c % 53 == 7 { 12.0 } else { 1.0 }))).collect() };
+    let (mut kv0, mut kv1) = (vec![0u8; b0], vec![0u8; b1]);
+    for p in 0..N + T { for which in 0..2 {
+        let x = row_of(p * 2 + which + p / 7);
+        let at = &mut kv1[l1 + which * KV_POS * row + p * row..][..row];
+        kvq::put_key(Kv::Nvfp4, &x, at);
+        for c in 0..256 { let h = f32_to_f16(kvq::key(Kv::Nvfp4, at, c)); kv0[l0 + which * KV_POS * 512 + p * 512 + c * 2..][..2].copy_from_slice(&h.to_le_bytes()); }
+    } }
+    for (i, x) in (0..KV_POS * 128).map(|i| (i, f32_to_f16(((i * 37) % 1001) as f32 * 2e-3 - 1.0).to_le_bytes())) {
+        kv0[l0 + kv_kv_layer(Kv::F16) + i * 2..][..2].copy_from_slice(&x);
+        kv1[l1 + kv_kv_layer(Kv::Nvfp4) + i * 2..][..2].copy_from_slice(&x);
+    }
+    let (d0, d1) = (up(kv0.as_ptr(), b0), up(kv1.as_ptr(), b1));
+    let q: Vec<f32> = (0..T * 4096).map(|i| f16_to_f32(f32_to_f16((((i * 7919) % 2003) as f32 / 1001.0 - 1.0) * 0.2))).collect();
+    let list: Vec<i32> = (0..T * TOPN).map(|i| (i % TOPN) as i32 + if i % TOPN > 900 { (N - TOPN) as i32 } else { 0 }).collect();
+    let soft: Vec<f32> = (0..T * 16 * TOPN).map(|i| ((i * 31) % 997) as f32 * 1e-6).collect();
+    let (dq, dl, dw) = (up(q.as_ptr() as _, q.len() * 4), up(list.as_ptr() as _, list.len() * 4), up(soft.as_ptr() as _, soft.len() * 4));
+    let (nd, np, ny) = (T * 16 * TOPN * 4, T * TOPN / 64 * 4096 * 4, T * 4096 * 2);
+    let (dots, part, y) = (hip::malloc(nd), hip::malloc(np), hip::malloc(ny));
+    for chosen in [false, true] {
+        let a = AttnA { x: 0, kv: 0, q: dq, iw: 0, nw: 0, nb: 0, y, score: 0, list: if chosen { dl } else { 0 }, dots, part, layer: LAYER as i32, pos: if chosen { N as i32 } else { 1500 }, t: T as i32, chunk: 64, stride: 0, eps: 1e-6 };
+        for (name, grid, th, out, n) in [("a_dot", (groups(TOPN, 64), T as u32), 32, dots, nd), ("p_dot_tiles", (groups(TOPN, 64), T as u32), 32, dots, nd), ("a_val", (groups(TOPN, 64), T as u32), 32, part, np), ("p_attn_exact", (16, T as u32), 256, y, ny)] {
+            let a = if name == "a_val" { AttnA { dots: dw, ..a } } else { a };
+            let r = [(&old, d0 + b0 as Ptr), (&new, d1 + b1 as Ptr)].map(|(m, kv)| { s.zero(out, n); s.launch(m.get(name), grid, th, &AttnA { kv, ..a }); read(out, n) });
+            told(&format!("{name}, {}", if chosen { "chosen positions" } else { "first positions" }), r[0] == r[1] && r[0].iter().any(|&b| b != 0));
+        }
+    }
+    // writing: what the f16 kernels wrote, rounded by kvq.rs, against what the others write
+    let xs: Vec<f32> = (0..VT * 4740).map(|i| f16_to_f32(f32_to_f16((((i * 7717) % 4001) as f32 / 2000.0 - 1.0) * [1.0, 0.003, 20.0][i / 16 % 3]))).collect();
+    let xh: Vec<u16> = xs.iter().map(|&v| f32_to_f16(v)).collect();
+    let ones = vec![0.5f32; 256];
+    let (xf, xh, dn, iw) = (up(xs.as_ptr() as _, xs.len() * 4), up(xh.as_ptr() as _, xh.len() * 2), up(ones.as_ptr() as _, 1024), hip::malloc(VT * 16));
+    let q = hip::malloc(VT * 4096 * 4);
+    for (name, x) in [("d_attn_prep", xf), ("p_attn_prep", xh)] {
+        let a = AttnA { x, kv: 0, q, iw, nw: dn, nb: dn, y: 0, score: 0, list: 0, dots: 0, part: 0, layer: LAYER as i32, pos: 77, t: VT as i32, chunk: 32, stride: 0, eps: 1e-6 };
+        s.zero(d0, b0); s.zero(d1, b1);
+        s.launch(old.get(name), (VT as u32, 1), 256, &AttnA { kv: d0 + b0 as Ptr, ..a });
+        s.launch(new.get(name), (VT as u32, 1), 256, &AttnA { kv: d1 + b1 as Ptr, ..a });
+        let (r0, r1) = (read(d0, b0), read(d1, b1));
+        let mut want = vec![0u8; b1];
+        for p in 77..77 + VT { for which in 0..2 {
+            let x: Vec<f32> = r0[l0 + which * KV_POS * 512 + p * 512..][..512].chunks_exact(2).map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect();
+            kvq::put_key(Kv::Nvfp4, &x, &mut want[l1 + which * KV_POS * row + p * row..][..row]);
+        } }
+        let (i0, i1, n) = (l0 + kv_kv_layer(Kv::F16), l1 + kv_kv_layer(Kv::Nvfp4), KV_IDX_LAYER);
+        want[i1..i1 + n].copy_from_slice(&r0[i0..i0 + n]);
+        told(&format!("{name} against kvq.rs"), want == r1 && r1.iter().any(|&b| b != 0));
+    }
+    for p in [d0, d1, dq, dl, dw, dots, part, y, xf, xh, dn, iw, q] { hip::free(p); }
+    if bad.is_empty() { println!("kv-test (NemoChonk): PASS"); Ok(()) } else { Err(format!("kv-test (NemoChonk): FAIL ({})", bad.join(", "))) }
+}
+
 /// `pyroclast spill-test`: streamed kernels against the normal kernels on made-up data in a window ring and host spill.
-pub fn spill_test() -> Result<(), String> {
+pub fn spill_test() -> Result<(), String> { for kv in [Kv::F16, Kv::Nvfp4] { spill_test_of(kv).map_err(|e| format!("--kv {}: {e}", kv.name()))?; } Ok(()) }
+fn spill_test_of(kv: Kv) -> Result<(), String> {
+    let (kvb, kvkvb, kvkvl, row) = (kv_block(kv)?, kv_kv_block(kv), kv_kv_layer(kv), kv_row(kv));
     use crate::gguf::f32_to_f16;
     const AD: usize = 256;
     const AH: usize = 16;
     const ID: usize = 128;
     const IH: usize = 4;
     const ADIM: usize = 4740;
-    let module = Module::load(hip::gpu().nemochonk())?;
+    let module = Module::load(if kv == Kv::F16 { hip::gpu().nemochonk() } else { hip::gpu().nemochonkv() })?;
     let k = |n: &str| module.get(n);
     let s = Stream::new();
     let (total_blocks, win, first, mask) = (3usize, 2usize, 1usize, 1u32);
-    let layer_bytes = KV_BLOCK / KV_LAYERS;
+    let layer_bytes = kvb / KV_LAYERS;
     let mut seed = 0x2545_F491_4F6C_DD1Du64;
     let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; ((seed >> 40) as f32 / 8388608.0) - 1.0 };
     let up = |v: *const u8, n: usize| { let p = hip::malloc(n); s.copy_h2d(p, v, n); s.sync(); p };
@@ -1022,23 +1115,23 @@ pub fn spill_test() -> Result<(), String> {
     };
 
     // Normal full-block layout and the same bytes split into the streamed indexer stack, window ring and spill.
-    let nbytes = total_blocks * KV_BLOCK;
+    let nbytes = total_blocks * kvb;
     let mut host = vec![0u16; nbytes / 2];
     for (i, v) in host.iter_mut().enumerate() {
         let z = (i as u32).wrapping_mul(0x9E37_79B9) ^ ((i as u32) >> 7);
-        *v = 0x3000 | ((z >> 15) & 0x07FF) as u16;
+        *v = if kv == Kv::F16 { 0x3000 | ((z >> 15) & 0x07FF) as u16 } else { (z >> 15) as u16 & 0x3F3F }; // as codes, scales or indexer keys: all are numbers
     }
     let raw = unsafe { std::slice::from_raw_parts(host.as_ptr() as *const u8, nbytes) };
     let mut idx_host = vec![0u8; total_blocks * KV_IDX_BLOCK];
-    let mut win_host = vec![0u8; win * KV_KV_BLOCK];
-    let mut spill_host = vec![0u8; (total_blocks - first) * KV_KV_BLOCK];
+    let mut win_host = vec![0u8; win * kvkvb];
+    let mut spill_host = vec![0u8; (total_blocks - first) * kvkvb];
     for b in 0..total_blocks {
         for l in 0..KV_LAYERS {
-            let src = (total_blocks - 1 - b) * KV_BLOCK + l * layer_bytes;
-            let kv = if b >= first { &mut win_host[(b & mask as usize) * KV_KV_BLOCK + l * KV_KV_LAYER..][..KV_KV_LAYER] } else { &mut spill_host[b * KV_KV_BLOCK + l * KV_KV_LAYER..][..KV_KV_LAYER] };
-            kv.copy_from_slice(&raw[src..src + KV_KV_LAYER]);
+            let src = (total_blocks - 1 - b) * kvb + l * layer_bytes;
+            let kv = if b >= first { &mut win_host[(b & mask as usize) * kvkvb + l * kvkvl..][..kvkvl] } else { &mut spill_host[b * kvkvb + l * kvkvl..][..kvkvl] };
+            kv.copy_from_slice(&raw[src..src + kvkvl]);
             let idst = (total_blocks - 1 - b) * KV_IDX_BLOCK + l * KV_IDX_LAYER;
-            idx_host[idst..idst + KV_IDX_LAYER].copy_from_slice(&raw[src + KV_KV_LAYER..src + KV_KV_LAYER + KV_IDX_LAYER]);
+            idx_host[idst..idst + KV_IDX_LAYER].copy_from_slice(&raw[src + kvkvl..src + kvkvl + KV_IDX_LAYER]);
         }
     }
     let mut stream_host = Vec::with_capacity(idx_host.len() + win_host.len());
@@ -1047,24 +1140,24 @@ pub fn spill_test() -> Result<(), String> {
     let norm = up(host.as_ptr() as _, nbytes);
     let stream = up(stream_host.as_ptr(), stream_host.len());
     let spill = up(spill_host.as_ptr(), spill_host.len());
-    let stage_dev = hip::malloc(KV_KV_LAYER);
-    s.copy_h2d(stage_dev, unsafe { spill_host.as_ptr().add(KV_KV_LAYER) }, KV_KV_LAYER);
+    let stage_dev = hip::malloc(kvkvl);
+    s.copy_h2d(stage_dev, unsafe { spill_host.as_ptr().add(kvkvl) }, kvkvl);
     s.sync();
     let norm_end = norm + nbytes as Ptr;
     let win_base = stream + idx_host.len() as Ptr;
     let norm_at = |l: usize, pos: usize, kind: usize| -> Ptr {
         let b = pos / KV_POS;
-        let base = norm + ((total_blocks - 1 - b) * KV_BLOCK + l * layer_bytes) as Ptr;
-        match kind { 0 => base + ((pos % KV_POS) * AD * 2) as Ptr, 1 => base + (KV_POS * AD * 2 + (pos % KV_POS) * AD * 2) as Ptr, _ => base + (KV_POS * 2 * AD * 2 + (pos % KV_POS) * ID * 2) as Ptr }
+        let base = norm + ((total_blocks - 1 - b) * kvb + l * layer_bytes) as Ptr;
+        match kind { 0 => base + ((pos % KV_POS) * row) as Ptr, 1 => base + (KV_POS * row + (pos % KV_POS) * row) as Ptr, _ => base + (KV_POS * 2 * row + (pos % KV_POS) * ID * 2) as Ptr }
     };
     let stream_at = |l: usize, pos: usize, kind: usize| -> Ptr {
         let b = pos / KV_POS;
         if kind == 2 { return win_base - ((b + 1) * KV_IDX_BLOCK) as Ptr + (l * KV_IDX_LAYER + (pos % KV_POS) * ID * 2) as Ptr; }
-        let base = if b >= first { win_base + ((b & mask as usize) * KV_KV_BLOCK + l * KV_KV_LAYER) as Ptr } else { spill + (b * KV_KV_BLOCK + l * KV_KV_LAYER) as Ptr };
-        match kind { 0 => base + ((pos % KV_POS) * AD * 2) as Ptr, _ => base + (KV_POS * AD * 2 + (pos % KV_POS) * AD * 2) as Ptr }
+        let base = if b >= first { win_base + ((b & mask as usize) * kvkvb + l * kvkvl) as Ptr } else { spill + (b * kvkvb + l * kvkvl) as Ptr };
+        match kind { 0 => base + ((pos % KV_POS) * row) as Ptr, _ => base + (KV_POS * row + (pos % KV_POS) * row) as Ptr }
     };
     let same_pos = |l: usize, pos: usize| -> Result<(), String> {
-        for (kind, n) in [(0, AD * 2), (1, AD * 2), (2, ID * 2)] {
+        for (kind, n) in [(0, row), (1, row), (2, ID * 2)] {
             check(&format!("prep layer {l} pos {pos} kind {kind}"), norm_at(l, pos, kind), stream_at(l, pos, kind), n)?;
         }
         Ok(())
@@ -1366,7 +1459,8 @@ impl Engine {
         let head = &self.m.head;
         if head.n == VOCAB { return self.gemv(head, x, y, n); }
         #[repr(C)] #[derive(Clone, Copy)] struct Cp { dst: Ptr, src: Ptr }
-        #[repr(C)] #[derive(Clone, Copy)] struct Tile { proj: Gemv, prev: Ptr, mail: Ptr }
+        #[repr(C)] #[derive(Clone, Copy)] struct Tile { proj: Gemv, prev: Ptr, mail: Ptr, /// only for `Model::any`, whose `w` and `s` are the whole matrix
+            first: i32 }
         #[repr(C)] #[derive(Clone, Copy)] struct Gather { local: Ptr, peer: Ptr, flag: Ptr, dst: Ptr, seq: u32, rank: u32, vectors: u32, tokens: u32 }
         let ep = self.ep.as_ref().unwrap();
         let bytes = n * head.n * 4;
@@ -1386,12 +1480,12 @@ impl Engine {
         let stride = (rows * n * 4) as Ptr;
         self.gemv(&Mat { n: rows, ..*head }, x, local, n);
         for i in 1..4 {
-            let first = i * rows * H;
+            let (row, first) = if self.m.any { (i * rows, 0) } else { (0, i * rows * H) };
             let previous = (i - 1) as Ptr * stride;
             let proj = Gemv { w: head.w + first as Ptr, s: head.s + (first / 16) as Ptr,
                 x, y: local + previous + stride, rows: rows as i32 };
             self.main.launch(self.kt.d_head_tile[n-1], ((rows / 128 * 33) as u32, 1), 96,
-                &Tile { proj, prev: local + previous, mail: mail + previous });
+                &Tile { proj, prev: local + previous, mail: mail + previous, first: row as i32 });
         }
         let grid = ((bytes / 4096) as u32, 1);
         self.main.launch(self.k.d_copy, (grid.0 / 4, 1), 256,
@@ -1755,7 +1849,7 @@ impl Engine {
     }
     fn draft_attn(&self, d: &Draft, at: usize, n: usize) -> AttnA {
         let sc = &self.sc;
-        AttnA { x: sc.proj, kv: sc.dkv + KV_BLOCK as Ptr, q: sc.aq, iw: sc.aiw, nw: d.attn.kw, nb: d.attn.kb, y: sc.o, score: 0, list: 0, dots: sc.dots, part: sc.apart, layer: 0, pos: (at % SEEN) as i32, t: n as i32, chunk: 32, stride: 0, eps: 1e-6 }
+        AttnA { x: sc.proj, kv: sc.dkv + self.kvb as Ptr, q: sc.aq, iw: sc.aiw, nw: d.attn.kw, nb: d.attn.kb, y: sc.o, score: 0, list: 0, dots: sc.dots, part: sc.apart, layer: 0, pos: (at % SEEN) as i32, t: n as i32, chunk: 32, stride: 0, eps: 1e-6 }
     }
     /// Before the first draft step of a pass, whose predecessors are over: the rare words that came since the last time.
     fn hear(&mut self) {
@@ -2019,7 +2113,7 @@ impl Engine {
             let at = if self.win > 0 {
                 self.win_base - ((j / KV_POS + 1) * self.kv_idxb) as Ptr + (a.layer * KV_IDX_LAYER + j % KV_POS * 256) as Ptr
             } else {
-                self.kv_end - ((j / KV_POS + 1) * KV_BLOCK) as Ptr + (a.layer * KV_POS * 1280 + KV_POS * 1024 + j % KV_POS * 256) as Ptr
+                self.kv_end - ((j / KV_POS + 1) * self.kvb) as Ptr + (a.layer * (self.kvb / KV_LAYERS) + kv_kv_layer(self.opt.kv) + j % KV_POS * 256) as Ptr
             };
             let k: Vec<f32> = get(at, 256).iter().flat_map(|&x| [x as u16, (x >> 16) as u16]).map(crate::gguf::f16_to_f32).collect();
             let s: f32 = (0..4).map(|h| w[h] * (0..128).map(|i| q[h * 128 + i] * k[i]).sum::<f32>().max(0.0)).sum();
@@ -2094,9 +2188,322 @@ impl Engine {
         back.copy_h2d(self.sc.us + (1 - ep.rank) as Ptr * stride, (peer + offset) as *const u8, bytes);
         ep.shared_done.record(&back);
     }
+    /// Whether two ranks read this chunk of `t` tokens split by rows, and then the first row of rank 1.
+    fn rows_from(&self, t: usize) -> Option<usize> {
+        static LEAST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let least = *LEAST.get_or_init(|| std::env::var("PYROCLAST_ROWS_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(448).max(448)); // below, the exchanges cost more than they save
+        let rows = hip::ROWS.get()?;
+        let h = (t / 2).next_multiple_of(128);
+        (self.ep.is_some() && t >= least && h <= rows.half && prompt_kind() == Prompt::Tiles).then_some(h)
+    }
+    /// `wide` for some rows; `size`: bytes of a number in what it reads and writes besides the streams.
+    fn wide_rows(&self, k: Kernel, rows: std::ops::Range<usize>, size: usize, up: Option<(Ptr, Ptr, &WriteOp)>, o1: Option<(Ptr, &ReadOp)>, o2: Option<(Ptr, &ReadOp)>) {
+        if rows.is_empty() { return; }
+        let at = |x: Ptr| if x == 0 { 0 } else { x + (rows.start * H * size) as Ptr };
+        let w = up.map_or(WriteOp::default(), |u| *u.2);
+        let (a, b) = (o1.map_or(ReadOp::default(), |x| *x.1), o2.map_or(ReadOp::default(), |x| *x.1));
+        self.main.launch(k, (rows.len() as u32, 1), 256, &Wide {
+            st: self.sc.st + (rows.start * 3 * H * 4) as Ptr, u1: up.map_or(0, |u| at(u.0)), u2: up.map_or(0, |u| at(u.1)), n1: a.norm, o1: o1.map_or(0, |x| at(x.0)), n2: b.norm, o2: o2.map_or(0, |x| at(x.0)),
+            wr: w.wr, rt: w.rt, r1: a.r, r2: b.r, eps: self.m.eps,
+        });
+    }
+    fn copy_rows(&self, s: Stream, from: Ptr, to: Ptr, bytes: usize) { s.launch(self.k.p_rows, (groups(bytes, 4096), 1), 256, &RowsA { from, to, count: bytes.div_ceil(16) as u32 }); }
+    /// Something large to the peer, with the card's copy engine: a kernel that writes over PCIe keeps the shaders from the main queue's work.
+    /// PYROCLAST_ROWS_COPY=shader does it with one all the same, for measuring.
+    fn ship(&self, s: Stream, from: Ptr, to: Ptr, bytes: usize) {
+        static SHADER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SHADER.get_or_init(|| std::env::var("PYROCLAST_ROWS_COPY").as_deref() == Ok("shader")) { self.copy_rows(s, from, to, bytes); }
+        else if bytes > 0 { s.copy_d2d(to, from, bytes); }
+    }
+    fn raise(&self, s: Stream, flag: Ptr, v: u32) { s.launch(self.k.d_flag, (1, 1), 1, &Flag { flag, v }); }
+    /// One group waits. Never launch a kernel of many groups that waits for the peer by itself while a message to the peer is on the second
+    /// queue: 384 waiting groups fill the card, the message finds no room to be sent, and if the peer does the same, both wait forever.
+    fn await_flag(&self, s: Stream, flag: Ptr, v: u32) { s.launch(self.k.p_shared_wait, (1, 1), 1, &Flag { flag, v }); }
+    /// Rows `lo..t` of a buffer, of which rank 0 has those before `h`: afterwards both have them all. Everything on the main queue, and nobody
+    /// sends the next piece before the peer has taken the one before.
+    fn trade(&self, base: Ptr, row: usize, lo: usize, t: usize, h: usize) {
+        let (rank, link, s) = (self.ep.as_ref().unwrap().rank, hip::ROWS.get().unwrap(), self.main);
+        let parts = [lo.min(h)..h, lo.max(h)..t];
+        let cap = link.half * H * 2 / row;
+        for i in 0..parts[0].len().max(parts[1].len()).div_ceil(cap) {
+            let piece = |r: usize| { let p = &parts[r]; (p.start + i * cap).min(p.end)..(p.start + (i + 1) * cap).min(p.end) };
+            let (own, other) = (piece(rank), piece(1 - rank));
+            let (to, flag, v) = link.send(rank, Hand::Input as usize);
+            self.copy_rows(s, base + (own.start * row) as Ptr, to, own.len() * row);
+            self.raise(s, flag, v);
+            let (from, flag, v) = link.take(rank, Hand::Input as usize);
+            self.await_flag(s, flag, v);
+            self.copy_rows(s, from, base + (other.start * row) as Ptr, other.len() * row);
+            let (_, flag, v) = link.send(rank, Hand::Got as usize);
+            self.raise(s, flag, v);
+            let (_, flag, v) = link.take(rank, Hand::Got as usize);
+            self.await_flag(s, flag, v);
+        }
+    }
+    /// This rank's rows of a mixer input or the like go to the peer beside the main queue, piece by piece, so that it can begin with the first.
+    fn send_rows(&self, base: Ptr, own: &std::ops::Range<usize>, pieces: impl Iterator<Item = std::ops::Range<usize>>) {
+        let (ep, link, back) = (self.ep.as_ref().unwrap(), hip::ROWS.get().unwrap(), self.back);
+        ep.rows[0].record(&self.main);
+        back.wait_event(ep.rows[0].last());
+        for p in pieces.filter(|p| !p.is_empty()) {
+            let (to, flag, v) = link.send(ep.rank, Hand::Input as usize);
+            self.ship(back, base + (p.start * H * 2) as Ptr, to + ((p.start - own.start) * H * 2) as Ptr, p.len() * H * 2);
+            self.raise(back, flag, v);
+        }
+        ep.rows[1].record(&back);
+    }
+    fn take_rows(&self, base: Ptr, other: &std::ops::Range<usize>, p: std::ops::Range<usize>) {
+        if p.is_empty() { return; }
+        let (from, flag, v) = hip::ROWS.get().unwrap().take(self.ep.as_ref().unwrap().rank, Hand::Input as usize);
+        self.await_flag(self.main, flag, v);
+        self.copy_rows(self.main, from + ((p.start - other.start) * H * 2) as Ptr, base + (p.start * H * 2) as Ptr, p.len() * H * 2);
+    }
+    /// `chunk` on two ranks, each of which owns the residual streams of half the tokens, rows `0..h` or `h..t`. Everything that treats tokens
+    /// alone is done for the own rows only: router, projections, look-ups, dense and shared experts, updates. What needs all tokens (the
+    /// recurrence, by heads; the keys and values; the routed experts, by owner) gets the peer's rows through VRAM inboxes, which are filled
+    /// from the second queue while the main one calculates.
+    /// Each area of the inbox is written again only after the peer took what was there. Nothing checks that; it follows from the order: every block
+    /// has linear attention or routed experts, and either needs an answer that the peer gives after it took this block's input. PYROCLAST_ROWS=0
+    /// turns all of this off, PYROCLAST_ROWS_MIN sets the shortest chunk.
+    fn chunk_rows(&mut self, ids: &[u32], h: usize) {
+        let m = self.m.clone();
+        let (t, pos, k, s, back, eps) = (ids.len(), self.tokens.len(), self.k, self.main, self.back, m.eps);
+        let link = hip::ROWS.get().unwrap();
+        let rank = self.ep.as_ref().unwrap().rank;
+        let (own, other) = if rank == 0 { (0..h, h..t) } else { (h..t, 0..h) };
+        let n_own = own.len();
+        let cut = |a: &std::ops::Range<usize>, b: &std::ops::Range<usize>| { let x = a.start.max(b.start); x..a.end.min(b.end).max(x) };
+        let at = |b: Ptr, row: usize, bytes: usize| b + (row * bytes) as Ptr;
+        for (i, &id) in ids.iter().enumerate() { unsafe { *self.h_ids.add(i) = word(id) }; }
+        s.launch(k.d_embed, (t as u32, 1), 96, &Embed { table: m.embed_dev, ids: p(self.h_ids), st: self.sc.st });
+        self.place_pictures(pos, t);
+        let (r1, r2) = self.next_reads(&m, 0);
+        self.wide(k.p_wide, t, None, r1, r2); // both know all of the first input
+        let ring0 = self.ring;
+        let subs = t.div_ceil(SUB);
+        let sub = |j: usize| j * SUB..((j + 1) * SUB).min(t);
+        let pack = !m.any && t >= 8192;
+        // partial sums of the routed experts: behind the f16 mixer input, which leaves half of its buffer free
+        let sums = self.sc.xa + (t * H * 2) as Ptr;
+        let mut gi = 0;
+        let host0 = Instant::now();
+        self.stamp("");
+        let attn_layers: Vec<(usize, usize)> = m.blocks.iter().enumerate().filter_map(|(b, blk)| if let Mixer::Attn(a) = &blk.mixer { Some((b, a.layer)) } else { None }).collect();
+        if let Some(&(_, l0)) = attn_layers.first() { self.prefetch_layer(l0, 0); }
+        let mut attn_at = 0usize;
+        for (b, blk) in m.blocks.iter().enumerate() {
+            let mut seq = 0;
+            if let Ffn::Moe(q) = &blk.ffn {
+                let sc = &self.sc;
+                let xr = at(sc.xr, own.start, H * 2);
+                s.launch(k.p_gate, (4, groups(n_own, 128)), 256, &Gate { gate: q.gate, x: xr, y: sc.logits, t: n_own as i32 });
+                self.stamp("gate");
+                self.gemm(&q.down, xr, at(sc.lat, own.start, L * 2), n_own, false);
+                self.stamp("squeeze for the experts");
+                // sc.us is free until the shared expert, which comes after the CPU has seen the lists
+                let (ids, wts) = (sc.us, sc.us + (link.half * KX * 4) as Ptr);
+                s.launch(k.p_route, (n_own as u32, 1), 32, &PRoute { logits: sc.logits, bias: q.bias, ids, wts });
+                self.stamp("route");
+                let ep = self.ep.as_ref().unwrap();
+                ep.rows[2].record(&s);
+                back.wait_event(ep.rows[2].last());
+                let (lists, latents) = (KX * 4, L * 2);
+                let (h_route, h_wts) = (p(self.h_route), p(self.h_wts));
+                self.copy_rows(back, ids, at(h_route, own.start, lists), n_own * lists);
+                self.copy_rows(back, wts, at(h_wts, own.start, lists), n_own * lists);
+                let (to, flag, v) = link.send(rank, Hand::Route as usize);
+                self.ship(back, at(sc.lat, own.start, latents), to, n_own * latents);
+                self.copy_rows(back, ids, at(to, link.half, latents), n_own * lists);
+                self.copy_rows(back, wts, at(to, link.half, latents + lists), n_own * lists);
+                self.raise(back, flag, v);
+                let (from, flag, v) = link.take(rank, Hand::Route as usize);
+                self.await_flag(back, flag, v);
+                self.copy_rows(back, from, at(sc.lat, other.start, latents), other.len() * latents);
+                self.copy_rows(back, at(from, link.half, latents), at(h_route, other.start, lists), other.len() * lists);
+                self.copy_rows(back, at(from, link.half, latents + lists), at(h_wts, other.start, lists), other.len() * lists);
+                back.copy_d2h(self.h_lat as *mut u8, sc.lat, t * latents);
+                back.record(self.lat_copied);
+                self.flag_seq = self.flag_seq.wrapping_add(1);
+                seq = self.flag_seq;
+                self.raise(back, p(self.flag), seq);
+                self.flush();
+            }
+            if attn_at < attn_layers.len() && attn_layers[attn_at].0 == b {
+                let (cur, alt) = (attn_at & 1, (attn_at + 1) & 1);
+                if self.stage_bufs[0] != 0 && self.first > 0 && self.kv_stage > 0 {
+                    self.stage = self.stage_bufs[cur];
+                    self.main.wait_event(self.stage_ready[cur].last());
+                }
+                if let Some(&(_, ln)) = attn_layers.get(attn_at + 1) { self.prefetch_layer(ln, alt); }
+                attn_at += 1;
+            }
+            let (sc, ep) = (&self.sc, self.ep.as_ref().unwrap());
+            for j in 0..subs {
+                let all = sub(j);
+                let (o, n) = (all.start, all.len());
+                let (mine, theirs) = (cut(&all, &own), cut(&all, &other));
+                if b > 0 { self.take_rows(sc.xa, &other, theirs.clone()); }
+                self.stamp("input, wait + take");
+                let x = at(sc.xa, o, H * 2);
+                let um = at(sc.um, o, H * 2);
+                match &blk.mixer {
+                    Mixer::Gdp(g) => {
+                        let mut proj = Gemm { w: g.proj.w, s: g.proj.s, x, y: sc.proj, t: n as i32, k: H as i32, n: GDIM as i32, rows: 0 };
+                        if pack { // see `chunk`
+                            #[repr(C)] #[derive(Clone, Copy)] struct Pack { w: Ptr, s: Ptr, out: Ptr, scales: Ptr }
+                            let scales = sc.part + (GDIM.next_multiple_of(128) * H) as Ptr;
+                            if j == 0 { s.launch(k.p_gdp_pack, (groups(GDIM * H / 32, 256), 1), 256, &Pack { w: g.proj.w, s: g.proj.s, out: sc.part, scales }); }
+                            (proj.w, proj.s) = (sc.part, scales);
+                        }
+                        #[repr(C)] #[derive(Clone, Copy)] struct Shard { proj: Gemm, rank: i32 }
+                        let (grid, rows) = hip::tiles(n, 9216 + 96);
+                        proj.rows = rows as i32;
+                        s.launch(if pack { k.p_gdp_half_tiled } else { k.p_gdp_half }, grid, 128, &Shard { proj, rank: rank as i32 });
+                        self.stamp("linear attention, projection");
+                        let (from, to) = (self.state[(ring0 + j) % RING], self.state[(ring0 + j + 1) % RING]);
+                        let (c, z) = ((gi * CONV) as Ptr, (32 * CONV + gi * SSM) as Ptr);
+                        let a = PGdp { x: sc.proj, c: sc.conv, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, conv_in: from + c, conv_out: to + c, ssm_in: from + z, ssm_out: to + z, o: sc.o, t: n as i32, eps, prep: sc.inter, shard: rank as i32 + 1 };
+                        s.launch(k.p_conv, (33, groups(n, CONV_T)), 256, &a);
+                        s.launch(k.p_gdp_blocks, (12, groups(n, 16)), 64, &a);
+                        s.wait_event(ep.rows[4].last()); // the outputs before these have left sc.o
+                        s.launch(k.p_gdp_scan, (12, 4), 128, &a);
+                        s.launch(k.p_gdp_norm, (12, n as u32), 32, &a);
+                        self.stamp("linear attention, recurrence");
+                        #[repr(C)] #[derive(Clone, Copy)] struct Mail { o: Ptr, conv: Ptr, ssm: Ptr, mail: Ptr, flag: Ptr, seq: u32, rank: u32, outputs: u32, count: u32 }
+                        let half = 12 * 64 * 2;
+                        let mail = |rows: &std::ops::Range<usize>, first: usize, (at_, flag, seq): (Ptr, Ptr, u32), rank: usize| Mail { o: at(sc.o, rows.start - o, 2 * half), conv: 0, ssm: 0,
+                            mail: at(at_, rows.start - first, half), flag, seq, rank: rank as u32, outputs: (rows.len() * half / 16) as u32, count: (rows.len() * half / 16) as u32 };
+                        if !theirs.is_empty() { // the output projection of these tokens is the peer's
+                            let to = link.send(rank, Hand::Heads as usize);
+                            ep.rows[3].record(&s);
+                            back.wait_event(ep.rows[3].last());
+                            back.launch(k.p_gdp_send, (groups(theirs.len() * half, 4096), 1), 256, &mail(&theirs, other.start, to, rank));
+                            self.raise(back, to.1, to.2);
+                            ep.rows[4].record(&back);
+                        }
+                        if !mine.is_empty() {
+                            let from = link.take(rank, Hand::Heads as usize);
+                            self.await_flag(s, from.1, from.2);
+                            s.launch(k.p_gdp_recv, (groups(mine.len() * half, 4096), 1), 256, &mail(&mine, own.start, from, 1 - rank));
+                            self.stamp("linear attention, wait + gather");
+                            self.gemm(&g.out, at(sc.o, mine.start - o, 2 * half), at(sc.um, mine.start, H * 2), mine.len(), false);
+                            self.stamp("linear attention, output");
+                        }
+                    }
+                    Mixer::Attn(a) => { self.attention_of(a, x, um, pos + o, n, mine.start - o..mine.end - o); self.stamp("attention, output"); }
+                }
+            }
+            if matches!(blk.mixer, Mixer::Gdp(_)) { gi += 1; }
+            let (r1, r2) = if b + 1 < m.blocks.len() { self.next_reads(&m, b + 1) } else { (None, None) };
+            let (xr, um, us, uu) = (sc.xr, sc.um, sc.us, sc.uu);
+            s.wait_event(ep.rows[1].last()); // this block's input has left sc.xa
+            match &blk.ffn {
+                Ffn::None => self.wide_rows(k.p_wide, own.clone(), 2, Some((um, 0, &blk.awrite)), r1, r2),
+                Ffn::Dense(up, down) => {
+                    self.wide_rows(k.p_wide, own.clone(), 2, Some((um, 0, &blk.awrite)), Some((xr, &blk.fread)), None);
+                    self.stamp("wide");
+                    if down.k != 6144 {
+                        for o in own.clone().step_by(SUB) {
+                            let n = SUB.min(own.end - o);
+                            self.gemm(up, at(xr, o, H * 2), sc.inter, n, true);
+                            self.gemm(down, sc.inter, at(us, o, H * 2), n, false);
+                        }
+                    } else {
+                        // each rank has half of the inner width: both calculate all rows and send the peer its rows' partial sums, in two slots by turns
+                        let step = (link.half * L * 4 / 2 / (H * 4)) / 128 * 128;
+                        let steps = own.len().max(other.len()).div_ceil(step);
+                        let piece = |r: &std::ops::Range<usize>, i: usize| (r.start + i * step).min(r.end)..(r.start + (i + 1) * step).min(r.end);
+                        self.send_rows(xr, &own, (0..steps).map(|i| piece(&own, i)));
+                        #[repr(C)] #[derive(Clone, Copy)] struct Partial { proj: Gemm, local: Ptr }
+                        #[repr(C)] #[derive(Clone, Copy)] struct Sum { local: Ptr, peer: Ptr, flag: Ptr, out: Ptr, seq: u32, prompt: u32 }
+                        let partial = |r: &std::ops::Range<usize>| {
+                            if r.is_empty() { return; }
+                            self.gemm(up, at(xr, r.start, H * 2), sc.inter, r.len(), true);
+                            let (grid, rows) = hip::tiles(r.len(), H);
+                            let local = at(sc.xa, r.start, H * 4);
+                            s.launch(k.p_dense_partial, grid, 128, &Partial { proj: Gemm { w: down.w, s: down.s, x: sc.inter, y: local, t: r.len() as i32, k: down.k as i32, n: H as i32, rows: rows as i32 }, local });
+                        };
+                        for i in 0..steps {
+                            let (mine, theirs) = (piece(&own, i), piece(&other, i));
+                            let slot = (i % 2 * step * H * 4) as Ptr;
+                            self.take_rows(xr, &other, theirs.clone());
+                            partial(&theirs);
+                            let (to, flag, v) = link.send(rank, Hand::Part as usize);
+                            ep.rows[3].record(&s);
+                            back.wait_event(ep.rows[3].last());
+                            self.ship(back, at(sc.xa, theirs.start, H * 4), to + slot, theirs.len() * H * 4);
+                            self.raise(back, flag, v);
+                            ep.rows[5].record(&back);
+                            partial(&mine);
+                            let (peer, flag, seq) = link.take(rank, Hand::Part as usize);
+                            self.await_flag(s, flag, seq);
+                            s.launch(k.d_dense_sum, ((mine.len() * H / 256) as u32, 1), 256, &Sum { local: at(sc.xa, mine.start, H * 4), peer: peer + slot, flag, out: at(us, mine.start, H * 2), seq, prompt: 1 });
+                        }
+                        s.wait_event(ep.rows[1].last()); // sc.xr and
+                        s.wait_event(ep.rows[5].last()); // the partial sums in sc.xa are sent
+                    }
+                    self.stamp("dense");
+                    self.wide_rows(k.p_wide, own.clone(), 2, Some((us, 0, &blk.fwrite)), r1, r2);
+                }
+                Ffn::Moe(q) => {
+                    self.wide_rows(k.p_wide, own.clone(), 2, Some((um, 0, &blk.awrite)), Some((xr, &blk.fread)), None);
+                    self.stamp("wide");
+                    self.flush();
+                    let cpu = self.experts(q.mi, t, seq);
+                    self.stamp("waiting for the CPU's experts");
+                    let (sc, ep) = (&self.sc, self.ep.as_ref().unwrap());
+                    s.launch(k.p_ep_sum, (t as u32, 1), 256, &PEpA { wts: p(self.h_wts), on_gpu: p(self.h_on), part: sc.part, cpu: if cpu { p(self.h_cpu) } else { 0 }, mine: 0, peer: sums, xflag: 0, xseq: 0, norm: 0, out: 0, eps: 0.0 });
+                    let (to, flag, v) = link.send(rank, Hand::Part as usize);
+                    ep.rows[3].record(&s);
+                    back.wait_event(ep.rows[3].last());
+                    self.ship(back, at(sums, other.start, L * 4), to, other.len() * L * 4);
+                    self.raise(back, flag, v);
+                    ep.rows[5].record(&back);
+                    self.stamp("partial sums");
+                    self.shared_rows(q, own.start, own.end); // while they cross
+                    let (peer, xflag, xseq) = link.take(rank, Hand::Part as usize);
+                    let lat = at(sc.lat, own.start, L * 2);
+                    self.await_flag(s, xflag, xseq);
+                    s.launch(k.p_ep_fin, (n_own as u32, 1), 256, &PEpA { wts: 0, on_gpu: 0, part: 0, cpu: 0, mine: at(sums, own.start, L * 4), peer, xflag, xseq, norm: q.norm, out: lat, eps });
+                    self.stamp("wait + merge");
+                    self.gemm(&q.up, lat, at(uu, own.start, H * 2), n_own, false);
+                    self.stamp("up from the experts");
+                    self.wide_rows(k.p_wide, own.clone(), 2, Some((us, uu, &blk.fwrite)), r1, r2);
+                }
+            }
+            if b + 1 < m.blocks.len() { self.send_rows(self.sc.xa, &own, (0..subs).map(|j| cut(&sub(j), &own))); }
+            self.stamp("wide");
+            if b % 8 == 7 { self.flush(); }
+        }
+        self.ring = (ring0 + subs) % RING;
+        // each rank followed half of the heads; decode and checkpoints want the whole state
+        {
+            #[repr(C)] #[derive(Clone, Copy)] struct Mail { o: Ptr, conv: Ptr, ssm: Ptr, mail: Ptr, flag: Ptr, seq: u32, rank: u32, outputs: u32, count: u32 }
+            let (half, now) = ((CONV + SSM) / 2, self.state[self.ring]);
+            let mail = |g: usize, (to, flag, seq): (Ptr, Ptr, u32), rank: usize| Mail { o: 0, conv: now + (g * CONV) as Ptr, ssm: now + (32 * CONV + g * SSM) as Ptr, mail: at(to, g, half), flag, seq, rank: rank as u32, outputs: 0, count: (half / 16) as u32 };
+            let to = link.send(rank, Hand::State as usize);
+            for g in 0..gi { s.launch(k.p_gdp_send, (groups(half, 4096), 1), 256, &mail(g, to, rank)); }
+            self.raise(s, to.1, to.2);
+            let from = link.take(rank, Hand::State as usize);
+            self.await_flag(s, from.1, from.2);
+            for g in 0..gi { s.launch(k.p_gdp_recv, (groups(half, 4096), 1), 256, &mail(g, from, 1 - rank)); }
+        }
+        self.stamp("states");
+        let t1 = Instant::now();
+        s.sync();
+        back.sync();
+        self.times[4] += t1.elapsed().as_secs_f64();
+        self.ep.as_ref().unwrap().halved.set(h);
+        self.report_stamps(t, host0.elapsed().as_secs_f64());
+        let svc = self.svc.clone();
+        let g = svc.cache.lock().unwrap();
+        self.push_table(&g.0);
+    }
     fn chunk(&mut self, ids: &[u32]) {
         let m = self.m.clone();
         let t = ids.len();
+        if let Some(ep) = &self.ep { ep.halved.set(0); }
+        if let Some(h) = self.rows_from(t) { return self.chunk_rows(ids, h); }
         let pos = self.tokens.len();
         let k = self.k;
         let s = self.main;
@@ -2109,7 +2516,7 @@ impl Engine {
         let ring0 = self.ring;
         let subs = t.div_ceil(SUB);
         let check_pack = std::env::var_os("PYROCLAST_CHECK_GDP_PACK").is_some();
-        let pack = self.ep.is_some() && (t >= 8192 || check_pack);
+        let pack = self.ep.is_some() && !m.any && (t >= 8192 || check_pack); // packs Q8_0 alone
         let check_shared = std::env::var("PYROCLAST_CHECK_SHARED_TP").as_deref() == Ok("1");
         let shared = self.ep.is_some() && t >= 2 && (check_shared ||
             (t >= 4096 && std::env::var("PYROCLAST_SHARED_TP").as_deref() == Ok("1")));
@@ -2318,25 +2725,30 @@ impl Engine {
         self.push_table(&g.0);
     }
 
-    fn attention(&self, a: &Attn, x: Ptr, um: Ptr, pos: usize, n: usize) {
+    fn attention(&self, a: &Attn, x: Ptr, um: Ptr, pos: usize, n: usize) { self.attention_of(a, x, um, pos, n, 0..n); }
+    /// All `n` tokens' keys and values go to the cache, but only those in `own` look something up.
+    fn attention_of(&self, a: &Attn, x: Ptr, um: Ptr, pos: usize, n: usize, own: std::ops::Range<usize>) {
         let (k, s, sc) = (self.k, self.main, &self.sc);
         self.gemm(&a.proj, x, sc.proj, n, false);
         let end = pos + n;
         let base = AttnA { x: sc.proj, kv: self.kv_end, q: sc.aq, iw: sc.aiw, nw: a.kw, nb: a.kb, y: sc.o, score: sc.score, list: 0, dots: sc.dots, part: sc.apart, layer: a.layer as i32, pos: pos as i32, t: n as i32, chunk: 64, stride: end as i32, eps: 1e-6 };
         if let Some(sk) = self.sk { s.launch(sk.p_prep_s, (n as u32, 1), 256, &self.spill_args(base)); }
         else { s.launch(k.p_attn_prep, (n as u32, 1), 256, &base); }
+        if own.is_empty() { return self.stamp("attention, projections"); }
+        let (um, m) = (um + (own.start * H * 2) as Ptr, own.len());
         if end > TOPN {
-            s.launch(k.p_idx_norm, (n as u32, 1), 256, &AttnA { x, nw: a.qw, nb: a.qb_b, y: um, ..base }); // um is free until the output
-            self.gemm(&a.qb, um, sc.iq, n, false);
+            s.launch(k.p_idx_norm, (m as u32, 1), 256, &AttnA { x: x + (own.start * H * 2) as Ptr, nw: a.qw, nb: a.qb_b, y: um, ..base }); // um is free until the output
+            self.gemm(&a.qb, um, sc.iq + (own.start * 1024) as Ptr, m, false);
         }
         self.stamp("attention, projections");
         let deep = pos >= SIFT_FROM && end <= Sift::SEG * Sift::SEGS && prompt_kind() == Prompt::Tiles && self.sk.is_none() && sifting();
         let batch = if deep { sc.abatch } else { sc.abatch.min(sc.score_len / end).max(1) };
         // deep in a chat: the search for `many` tokens at once, whose lists serve several batches. sc.dots and the rest of its buffer are free until then
         let many = if deep { Sift::tokens(sc.score_len * 4, sc.abatch * (16 * TOPN + 64 * 4096) * 4, end) } else { 0 };
-        let mut lists = 0..0;
+        let n = own.end;
+        let mut lists = own.start..own.start;
         let tiles = prompt_kind() == Prompt::Tiles;
-        let mut next = 0;
+        let mut next = own.start;
         while next < n {
             let o = next;
             if deep && o == lists.end {
@@ -2388,11 +2800,23 @@ impl Engine {
                 self.stamp("attention, softmax and values");
             }
         }
-        self.gemm(&a.out, sc.o, um, n, false);
+        self.gemm(&a.out, sc.o + (own.start * 4096 * 2) as Ptr, um, m, false);
     }
 
     /// After a chunk of the prompt (`ids[at..at + t]`): the final hidden states of all its tokens go to sc.xa.
-    fn hidden(&self, t: usize) { self.wide(self.k.d_wide, t, None, Some((self.sc.xa, &self.m.head_read)), None); }
+    fn hidden(&self, t: usize) { self.hidden_from(0, t); }
+    /// The same for the tokens from `lo` on. After a chunk split by rows the ranks tell each other theirs, and the last token's streams.
+    fn hidden_from(&self, lo: usize, t: usize) {
+        let Some((ep, h)) = self.ep.as_ref().map(|ep| (ep, ep.halved.get())).filter(|x| x.1 > 0) else {
+            return self.wide(self.k.d_wide, t, None, Some((self.sc.xa, &self.m.head_read)), None);
+        };
+        if lo < t {
+            let own = if ep.rank == 0 { lo.min(h)..h } else { lo.max(h)..t };
+            self.wide_rows(self.k.d_wide, own, 4, None, Some((self.sc.xa, &self.m.head_read)), None);
+            self.trade(self.sc.xa, H * 4, lo, t, h);
+        }
+        self.trade(self.sc.st, 3 * H * 4, t - 1, t, h);
+    }
     /// Shows the draft head the pairs `from..to` of a chunk whose hidden states are in sc.xa, on the matrix units. Only their keys and
     /// values count. The buffers of the routed experts are free by then; rows of sc.st before `to` are overwritten.
     fn many_pairs(&mut self, d: &Draft, from: usize, to: usize) {
@@ -2419,8 +2843,8 @@ impl Engine {
     fn prompt_pairs(&mut self, ids: &[u32], at: usize, t: usize) {
         if let Some(d) = &self.m.clone().draft {
             // the draft head sees the last SEEN pairs of the prompt
-            self.wide(self.k.d_wide, t, None, Some((self.sc.xa, &self.m.head_read)), None);
             let st = ids.len().saturating_sub(SEEN).max(at) - at;
+            self.hidden_from(st, t);
             self.many_pairs(d, st, t - 1);
             if at + t == ids.len() {
                 let r = &self.m.head_read;
@@ -2440,6 +2864,9 @@ mod layout_tests {
         assert_eq!((KV_KV_BLOCK, KV_IDX_BLOCK), (32 << 20, 8 << 20));
         assert_eq!((KV_IDX_LAYER, KV_IDX_BLOCK), (1 << 20, 8 << 20));
         assert_eq!((KV_KV_LAYER, KV_KV_BLOCK), (4 << 20, 32 << 20));
+        assert_eq!((kv_block(Kv::F16), kv_kv_layer(Kv::F16), kv_kv_block(Kv::F16)), (Ok(KV_BLOCK), KV_KV_LAYER, KV_KV_BLOCK));
+        assert_eq!((kv_block(Kv::Nvfp4), kv_kv_layer(Kv::Nvfp4)), (Ok(8 * KV_POS * 544), KV_POS * 288));
+        assert!(kv_block(Kv::Int8).is_err() && kv_block(Kv::Q4).is_err());
     }
     fn near(base: usize, ids: &mut Vec<u32>, at: &mut Vec<u32>) -> Near { Near::over(true, base, ids.as_mut_ptr(), at.as_mut_ptr()) }
     #[test] fn rare_words_are_learned_and_make_room() {

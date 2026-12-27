@@ -148,7 +148,8 @@ pub fn engine(g: &crate::gguf::Gguf, draft: Option<&crate::gguf::Gguf>, mut opt:
         share(m.host);
         return Ok(Box::new(crate::flash::engine::Engine::new_rank(m, opt, &|m, n, d, k| m.load_experts_rank(g, draft, 16, rank, device, n, d, k), rank, device)?));
     }
-    let m = crate::nemochonk::model::Model::load_rank(g, draft, 16, rank, device)?;
+    let mut m = crate::nemochonk::model::Model::load_rank(g, draft, 16, rank, device)?;
+    if let Some(r) = crate::hip::ROWS.get() { m.vram += r.bytes; }
     share(m.host);
     Ok(Box::new(crate::nemochonk::engine::Engine::new_rank(m, opt, &|m, n, d, k| m.load_experts_rank(g, draft, 16, rank, device, n, d, k), rank, device)?))
 }
@@ -495,6 +496,7 @@ pub fn load(a: &crate::Args) -> Result<(RankedEngine, crate::tok::Tokenizer), St
     };
     crate::hip::init_inbox(&gpus, if next { 7 } else { 15 })?; // Qwen 3.8: splitting the linear attention gained nothing (21.4 ms per pass both ways)
     if next { crate::hip::init_big(&gpus, cfg.chunk * crate::flash::sizes::H * 2)?; }
+    else { let (sizes, half) = crate::nemochonk::engine::rows_sizes(cfg.chunk); crate::hip::init_rows(&gpus, sizes, half)?; }
     let mut e = RankedEngine::new(cfg, dir, [gpus[0], gpus[1]], tk.usual())?;
     eprintln!("  ready after {:.1} s: two ranks on devices {} and {}, {} of {} target experts in VRAM, context up to {}, prompts in chunks of {}",
         t0.elapsed().as_secs_f32(), gpus[0], gpus[1], e.vram_experts(), e.all_experts(), e.max_ctx(), e.opt().chunk);

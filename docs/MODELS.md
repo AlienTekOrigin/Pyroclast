@@ -89,7 +89,8 @@ matrices of an expert may differ too:
 | Part | Formats |
 | --- | --- |
 | Experts | MXFP4, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, Q5_0, IQ3_S, IQ4_XS |
-| Other matrices, words and output layer | the same, F16 and BF16 |
+| Other matrices and output layer | the same, NVFP4, F16 and BF16 |
+| Words | the same without NVFP4 |
 
 Name the file, `--model path/to/model.gguf`. A file that does not fit says which tensor is the reason. A file without a draft head uses the one in `models\NemoChonk-MTP`.
 
@@ -272,11 +273,12 @@ A picture reader (`mmproj-*.gguf`) beside the file is found by itself. Without o
 
 ## Streamed KV for contexts larger than VRAM
 
-`--kv-spill GIB` moves old KV blocks out of VRAM into page-locked RAM and `--kv-window N` sets how many 4,096-position blocks stay resident. Both default off and are rejected by Muse Glimmer, which keeps its whole context on the card. NemoChonk streams `f16` blocks only; Qwen4 streams every `--kv` format.
+`--kv-spill GIB` moves old KV blocks out of VRAM into page-locked RAM and `--kv-window N` sets how many 4,096-position blocks stay resident. Both default off and are rejected by Muse Glimmer, which keeps its whole context on the card. NemoChonk streams `f16` and `nvfp4` blocks; Qwen4 streams every `--kv` format.
 
 | Model and KV | Full block | Finished indexer stack, stays in VRAM | K/V block, window or spill |
 | --- | ---: | ---: | ---: |
 | NemoChonk f16 | 40 MiB | 8 MiB | 32 MiB |
+| NemoChonk nvfp4 | 17 MiB | 8 MiB | 9 MiB |
 | Qwen4 f16 | 92.5 MiB | 2.5 MiB | 90 MiB |
 | Qwen4 int8 | 53.75 MiB | 2.5 MiB | 51.25 MiB |
 | Qwen4 nvfp4 or q4_0 | 35 MiB | 2.5 MiB | 32.5 MiB |

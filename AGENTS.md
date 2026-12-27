@@ -65,6 +65,10 @@ Rules of the road:
 - NemoChonk has the same pair: `nemochonk.cpp` for MXFP4 experts with Q8_0 matrices, and with `-DANY` (`anyx.h`, `src/nemochonk/any.rs`) for everything else. `PYROCLAST_ANY=1` sends every file there,
   `PYROCLAST_ANY=mix` also turns the MXFP4 experts into other formats without changing a number. Never index an array of registers with a number known only at run time: it goes to scratch memory, six
   times as slow.
+- NemoChonk with `--kv nvfp4` has kernels of its own (`-DKV4`, `nemochonkv` and with `-DANY` `nemochonkav`), so that the f16 ones stay as they are. `kernels/kvnemo.h` says where keys and values lie,
+  `kernels/nv4.h` rounds them (shared with Qwen4). `kv-test` compares writing with `kvq.rs` and reading with the f16 kernels, bit for bit; `spill-test` does the streamed ones. The indexer's keys stay f16.
+- NVFP4 matrices (NemoChonk alone, `ANY_NV4` in `any.h`): the f32 factor of the whole tensor (`.scale` in the file) lies where other formats have two f16 per 256 weights. Two ranks take any matrix formats
+  (`any_shard`, `first` in `HeadTile`), but only MXFP4 experts. `p_gdp_pack`, reading ahead and rare words from the draft head are for Q8_0 files alone.
 - `Model::fits` (NemoChonk) and `Model::formats` (Qwen4) answer from the header alone whether a file can run. The page in the browser asks them; keep them free of reads and of the card.
 - `COST` in the `experts.rs` files (how long the processor takes for an expert of a prompt) holds for the Ryzen 9 9950X3D. `time_cpu` in `engine.rs` times
   the processor at the start and scales it, by `TIMED`, what the same function finds on that PC. After a change to the CPU kernels measure `TIMED` again:

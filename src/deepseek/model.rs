@@ -425,7 +425,7 @@ impl Model {
     }
     pub fn all(&self) -> usize { MOE * EXPERTS }
     pub fn moe_blocks(&self) -> Vec<usize> { (0..BLOCKS).collect() }
-    pub fn code(&self) -> &'static [u8] { hip::gpu().deepseek() }
+    pub fn code(&self, _: crate::run::Kv) -> &'static [u8] { hip::gpu().deepseek() }
     pub fn slot(&self) -> usize { SLOT }
     /// The layers differ by a third: places come in classes.
     pub fn places(&self) -> crate::store::Sizes { self.classes.1.clone() }

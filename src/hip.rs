@@ -121,8 +121,9 @@ fn hip_library_in(dir: &Path) -> Option<PathBuf> {
 }
 
 /// (chip, NemoChonk's kernels, Qwen4's, probe kernels, Qwen4's for 4-bit files, Muse's, Qwen4's for files with NVFP4 experts, Qwen4's for
-/// 3-bit files, Qwen4's for files with experts in i-quants, Qwen4's for files with mixed experts, DeepSeek's), one entry per chip build.rs compiled for.
-type Code = (&'static str, &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8]);
+/// 3-bit files, Qwen4's for files with experts in i-quants, Qwen4's for files with mixed experts, DeepSeek's, Flash-Next's, Qwen4's and
+/// NemoChonk's for files in any other formats, and NemoChonk's two once more for keys and values in NVFP4), one entry per chip build.rs compiled for.
+type Code = (&'static str, &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8]);
 static CODES: &[Code] = include!(concat!(env!("OUT_DIR"), "/codes.rs"));
 
 /// `siblings`: how many graphics units HIP sees, with this one.
@@ -171,6 +172,9 @@ impl Gpu {
     pub fn qwen4f(&self) -> &'static [u8] { self.codes().unwrap().11 }
     pub fn qwen4a(&self) -> &'static [u8] { self.codes().unwrap().12 }
     pub fn nemochonka(&self) -> &'static [u8] { self.codes().unwrap().13 }
+    /// The same two with keys and values in NVFP4 (--kv nvfp4).
+    pub fn nemochonkv(&self) -> &'static [u8] { self.codes().unwrap().14 }
+    pub fn nemochonkav(&self) -> &'static [u8] { self.codes().unwrap().15 }
     pub fn probe(&self) -> &'static [u8] { self.codes().unwrap().3 }
 }
 
@@ -353,6 +357,38 @@ pub fn init_big(dev: &[i32], slot: usize) -> Result<(), String> {
     bind_device(old)?;
     eprintln!("  two-rank prompt exchange: VRAM inboxes, 2 x {:.0} MiB on each card", slot as f64 / 1048576.0);
     BIG.set(Big { base, slot, seq: Default::default() }).map_err(|_| "duplicate inbox".into())
+}
+/// VRAM inboxes of prompts split by rows (`chunk_rows` in nemochonk/graph.rs): one area per kind of message, each with a flag of its own
+/// that only counts up. A sender's count of an area is the receiver's count of what it took from it, so both sides know every value.
+pub struct Rows { base: [Ptr; 2], at: [usize; 5], pub half: usize, pub bytes: usize, sent: [[std::sync::atomic::AtomicU32; 6]; 2], taken: [[std::sync::atomic::AtomicU32; 6]; 2] }
+pub static ROWS: OnceLock<Rows> = OnceLock::new();
+impl Rows {
+    fn place(&self, card: usize, area: usize, n: &std::sync::atomic::AtomicU32) -> (Ptr, Ptr, u32) {
+        let v = n.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
+        (self.base[card] + self.at.get(area).copied().unwrap_or(0) as Ptr, self.base[card] + (area * 256) as Ptr, v)
+    }
+    /// The next message from `rank`: where it goes in the peer's VRAM, the flag to raise there and its value.
+    pub fn send(&self, rank: usize, area: usize) -> (Ptr, Ptr, u32) { self.place(1 - rank, area, &self.sent[rank][area]) }
+    /// The next message to `rank`: where it will be, the flag to wait for and its value.
+    pub fn take(&self, rank: usize, area: usize) -> (Ptr, Ptr, u32) { self.place(rank, area, &self.taken[rank][area]) }
+}
+/// After `init_inbox`, whose peer access it uses. `sizes`: bytes of each area, `half`: rows they are made for. PYROCLAST_ROWS=0: not at all.
+pub fn init_rows(dev: &[i32], sizes: [usize; 5], half: usize) -> Result<(), String> {
+    if INBOX.get().is_none() || std::env::var("PYROCLAST_ROWS").as_deref() == Ok("0") { return Ok(()); }
+    let (mut base, mut at, mut bytes, mut old) = ([0; 2], [0; 5], 4096, 0);
+    for (a, n) in at.iter_mut().zip(sizes) { *a = bytes; bytes += n.next_multiple_of(4096); }
+    try_ck(unsafe { (api().hipGetDevice)(&mut old) }, "current device")?;
+    for i in 0..2 {
+        bind_device(dev[i])?;
+        let mut ptr = null_mut();
+        try_ck(unsafe { (api().hipExtMallocWithFlags)(&mut ptr, bytes, 3) }, "uncached VRAM for prompts")?;
+        base[i] = ptr as Ptr;
+        try_ck(unsafe { (api().hipMemsetAsync)(ptr, 0, bytes, null_mut()) }, "zero inbox")?;
+        try_ck(unsafe { (api().hipDeviceSynchronize)() }, "inbox ready")?;
+    }
+    bind_device(old)?;
+    eprintln!("  prompts split by rows: {:.0} MiB of VRAM inboxes on each card", bytes as f64 / 1048576.0);
+    ROWS.set(Rows { base, at, half, bytes, sent: Default::default(), taken: Default::default() }).map_err(|_| "duplicate inbox".into())
 }
 /// Every legacy single-device thread that calls HIP binds the selected device once.
 pub fn bind_thread() { ck(unsafe { (api().hipSetDevice)(gpu().index) }, "hipSetDevice"); }

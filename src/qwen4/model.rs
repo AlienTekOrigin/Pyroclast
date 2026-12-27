@@ -103,7 +103,7 @@ pub struct Draft { pub ne: Ptr, pub nh: Ptr, pub join: Mat, pub amix: Mix, pub a
 unsafe impl Send for Model {}
 unsafe impl Sync for Model {}
 impl Model {
-    pub fn code(&self) -> &'static [u8] { code(self.four, self.sort, self.nv, self.iq) }
+    pub fn code(&self, _: crate::run::Kv) -> &'static [u8] { code(self.four, self.sort, self.nv, self.iq) }
     pub fn mixed(&self) -> bool { self.four && self.sort == Sort::Mixed }
     /// See `Lists`: with mixed experts the kernels must know which expert a slot has.
     pub fn mark(&self) -> u32 { (self.mixed() as u32) << 16 }

@@ -2,6 +2,13 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## Unreleased
+
+**New: NemoChonk in NVFP4**
+- NemoChonk files with [NVFP4 matrices](docs/MODELS.md#nemochonk-finetunes-and-other-files) run, without rounding a number. Their experts are MXFP4; experts in NVFP4 are still missing.
+- `--kv nvfp4` works with NemoChonk too: 17 instead of 40 MiB per 4,096 tokens of context. Not exact, so only when asked for. `kv-test` checks the kernels.
+- Two graphics cards take files with any matrix formats, as long as all experts are MXFP4. `nemo-tp.sh` takes `PYROCLAST_MODEL` and `PYROCLAST_KV`.
+
 ## 0.6.1 - 2026-12-26
 
 <img src="docs/img/page.png" width="600" alt="The new page in the browser with 4-bit Qwen4 at work">

@@ -19,8 +19,17 @@ gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
 
 W, H = 1340, 840
-BG, LINE, INK, SUB, DIM = "090b0d", "22272a", "edf0f1", "adb5ba", "879197"
-ORANGE, PEACH = "ff8648", "ffb284"
+BG, LINE, INK, SUB, DIM = "0a0a0d", "26262c", "f5f5f7", "b6b6be", "888891"
+RED = "ff2d2d"
+# Cold to hot: charcoal, grey, white, then dark red up to RED. No pink between, so no red is brighter than RED.
+RAMP = ((0, (22, 22, 27)), (.25, (68, 68, 77)), (.5, (205, 205, 210)), (.5, (112, 22, 26)), (1, (255, 45, 45)))
+
+
+def ramp(t):
+    t = min(1, max(0, t))
+    for (lo, a), (hi, b) in zip(RAMP, RAMP[1:]):
+        if t <= hi:
+            return "%02x%02x%02x" % tuple(round(p + (q - p) * (t - lo) / (hi - lo)) for p, q in zip(a, b))
 
 
 LOW_SWITCH = (712, 14, 216, 30)
@@ -66,11 +75,11 @@ def tip_card(title, why, rows, footer):
     card.add(label(why, SUB))
     grid = Gtk.Grid(column_spacing=22, row_spacing=4)
     for i, (name, effect, current) in enumerate(rows):
-        grid.attach(label(("● " if current else "○ ") + name, PEACH if current else INK, current, False), 0, i, 1, 1)
-        grid.attach(label(effect + ("  (now)" if current else ""), PEACH if current else SUB, wrap=False), 1, i, 1, 1)
+        grid.attach(label(("● " if current else "○ ") + name, RED if current else INK, current, False), 0, i, 1, 1)
+        grid.attach(label(effect + ("  (now)" if current else ""), RED if current else SUB, wrap=False), 1, i, 1, 1)
     card.add(grid)
     card.add(Gtk.Separator())
-    card.add(label(footer, PEACH))
+    card.add(label(footer, RED))
     card.show_all()
     return card
 
@@ -275,45 +284,56 @@ class Dashboard:
         c.move_to(x, 436)
         for i, v in enumerate(values):
             c.line_to(x + width - step * (len(values)-1-i), 436 - v * 163 / top)
-        self.color("c5d0d4")
+        self.color(RED)
         c.set_line_width(1.6)
         c.stroke_preserve()
         c.line_to(x + width, 438)
         c.line_to(x, 438)
         c.close_path()
-        self.color("56636a", .16)
+        self.color(RED, .14)
         c.fill()
 
-    def honeycomb(self):
+    def heatmap(self):
         self.text(864, 97, "EXPERTS", 13, SUB, bold=True)
         for i, label in enumerate(("VRAM", "CPU · RAM")):
             x = 864 + i * 224
-            self.hexagon(x + 5, 122, 5.4, INK if not i else DIM)
+            self.rect(x, 117, 10, 10, DIM if i else RED)
             self.text(x + 18, 127, label, 13, SUB)
             ratio = (self.split if i else 1 - self.split) if self.split is not None else None
             self.text(x, 155, f"{ratio:.1%}" if ratio is not None else "—", 19, bold=True)
         group = self.snapshot.get("group", 32)
         count = math.ceil(self.s.experts / group) or 448
-        hovered = None
+        # 440 by 212 is the room of the panel: 448 cells are square, Flash-Next's 768 are flatter.
+        columns = 32
+        cw = 440 / columns
+        ch = min(cw, 212 / math.ceil(count / columns))
+        px, py = self.pointer
+        hovered, cells = None, []
         for i in range(count):
-            row, col = divmod(i, 32)
-            x, y = 871 + (col + .5 * (row % 2)) * 13.45, 214 + row * 11.65
+            row, col = divmod(i, columns)
+            x, y = 864 + col * cw, 200 + row * ch
             h = self.heat[i] if i < len(self.heat) else 0
             if h > .025:
-                color = "%02x%02x%02x" % (int(41 + 214 * h**.6), int(46 + 112*h), int(49 + 42*h))
-                if h > .84:
-                    self.hexagon(x, y, 8.3, "8b4e2e")
                 self.heat[i] *= .86
             else:
-                color = "292e31"
-            if math.hypot(x-self.pointer[0], y-self.pointer[1]) < 6.6:
-                hovered, color = i, INK
-            self.hexagon(x, y, 7.05, color)
-        message = f"{group} experts per cell  ·  brighter = more routes"
+                h = 0
+            if x <= px < x + cw and y <= py < y + ch:
+                hovered = i
+            cells.append((x, y, h**.7))
+        # The glow lies under all cells and shows in the gaps between them.
+        for x, y, t in cells:
+            if t > .6:
+                for spread, opacity in ((3, .08), (1.5, .14)):
+                    self.color(RED, opacity * (t - .6) / .4)
+                    self.c.rectangle(x - spread, y - spread, cw + 2 * spread, ch + 2 * spread)
+                    self.c.fill()
+        for i, (x, y, t) in enumerate(cells):
+            self.rect(x + .7, y + .7, cw - 1.4, ch - 1.4, INK if i == hovered else ramp(t))
+        message = f"{group} experts per cell  ·  red = most routes"
         if hovered is not None:
             first = hovered * group
             message = f"Experts {first:,}–{first+group-1:,}"
-            if self.previous:
+            if self.previous and hovered < len(self.previous["cells"]):
                 message += f"  ·  {self.previous['cells'][hovered]:,} routes"
         self.text(864, 435, message, 13, DIM)
 
@@ -335,15 +355,15 @@ class Dashboard:
             a, y = row["timings"], 645 + 27 * i
             self.rect(36, y-19, 475, 1, LINE)
             f(36, y, time.strftime("%H:%M:%S", time.localtime(row["time"])), 13)
-            f(131, y, f"r_{row['id']}", 13, PEACH)
-            f(204, y, row["finish"], 13, PEACH)
+            f(131, y, f"r_{row['id']}", 13, RED)
+            f(204, y, row["finish"], 13, RED)
             f(334, y, f"{a['predicted_n']:,}", 13, right=True)
             f(425, y, f"{a['predicted_per_second']:.1f}", 13, right=True)
             f(510, y, f"{(a['prompt_ms']+a['predicted_ms'])/1000:.1f} s", 13, right=True)
         if not t:
             f(36, 650, "Waiting for the first request", 13, DIM)
         f(556, 533, "TOKENS PER REQUEST", 13, SUB, bold=True)
-        for x, label, color in [(556, "Prompt read", "565e63"), (680,"Generated",ORANGE)]:
+        for x, label, color in [(556, "Prompt read", "5c5c66"), (680,"Generated",RED)]:
             self.rect(x, 548, 8, 8, color)
             f(x+15, 556, label, 12, SUB, mono=False)
         recent = [r["timings"] for r in self.history[-12:]]
@@ -354,8 +374,8 @@ class Dashboard:
             x = 556 + 17 * i
             h = 168 * a["prompt_n"] / top
             g = max(1, 168 * a["predicted_n"] / top)
-            self.rect(x, 759-h, 11, h, "565e63")
-            self.rect(x, 759-h-g, 11, g, ORANGE)
+            self.rect(x, 759-h, 11, h, "5c5c66")
+            self.rect(x, 759-h-g, 11, g, RED)
         f(556, 779, "Oldest", 12, DIM)
         f(760, 779, "Latest", 12, DIM, True)
         f(800, 533, "LAST REQUEST", 13, SUB, bold=True)
@@ -404,12 +424,12 @@ class Dashboard:
         if on:
             self.buttons.append((change, low.ask))
             hot = usable and self.over(change)
-            self.rect(*change, "3a4246" if hot else LINE)
+            self.rect(*change, "3a3a43" if hot else LINE)
             self.text(945, 34, "Change", 14, INK if usable else DIM, mono=False)
         self.buttons.append((WEB, lambda: threading.Thread(target=web_page, args=(self.m,), daemon=True).start()))
-        self.rect(*WEB, "3a4246" if self.over(WEB) else LINE)
+        self.rect(*WEB, "3a3a43" if self.over(WEB) else LINE)
         self.text(1098-24, 34, "Web UI", 14, INK, mono=False)
-        self.pill(884, 19, 38, 20, (ORANGE if usable else "8b4e2e") if on else "3a4246" if lit else LINE)
+        self.pill(884, 19, 38, 20, (RED if usable else "7a1f22") if on else "3a3a43" if lit else LINE)
         self.pill(904 if on else 886, 21, 16, 16, INK if usable else DIM)
 
     def low_ram_dialog(self):
@@ -421,8 +441,8 @@ class Dashboard:
         self.c.fill()
         w, h = 560, 300 + 32*len(choices) if choices else 236
         x, y = 390, (H-h)//2
-        self.rect(x-1, y-1, w+2, h+2, "56636a")
-        self.rect(x, y, w, h, "14181b")
+        self.rect(x-1, y-1, w+2, h+2, "5a5a64")
+        self.rect(x, y, w, h, "15151a")
         self.text(x+28, y+44, title, 19, bold=True, mono=False)
         line = y + 78
         for row in textwrap.wrap(why, 68):
@@ -432,10 +452,10 @@ class Dashboard:
         for n in choices:
             box, chosen = (x+22, line-8, w-44, 30), n == low.asked
             if chosen or self.over(box):
-                self.rect(*box, "2a2320" if chosen else "1c2124")
-            self.pill(x+34, line, 14, 14, ORANGE if chosen else "56636a")
+                self.rect(*box, "2c1618" if chosen else "1e1e25")
+            self.pill(x+34, line, 14, 14, RED if chosen else "5a5a64")
             if not chosen:
-                self.pill(x+36, line+2, 10, 10, "14181b")
+                self.pill(x+36, line+2, 10, 10, "15151a")
             self.text(x+60, line+12, low.label(n), 14, INK if chosen else SUB, bold=chosen, mono=False)
             self.text(x+w-36, line+12, low.effect(n), 13, SUB if chosen else DIM, True, mono=False)
             self.buttons.append((box, lambda n=n: low.pick(n)))
@@ -443,12 +463,12 @@ class Dashboard:
         line += 22 if choices else 7
         for i, part in enumerate(text):
             for row in textwrap.wrap(part, 68):
-                self.text(x+28, line, row, 14, PEACH if i == 1 else SUB, mono=False)
+                self.text(x+28, line, row, 14, RED if i == 1 else SUB, mono=False)
                 line += 21
             line += 7
         cancel, restart = (x+w-362, y+h-56, 110, 34), (x+w-238, y+h-56, 210, 34)
-        for box, label, color, ink in ((cancel, "Cancel", "3a4246" if self.over(cancel) else LINE, INK),
-                                       (restart, "Apply and Restart Now", (LINE if low.asked == low.on() else PEACH if self.over(restart) else ORANGE), DIM if low.asked == low.on() else BG)):
+        for box, label, color, ink in ((cancel, "Cancel", "3a3a43" if self.over(cancel) else LINE, INK),
+                                       (restart, "Apply and Restart Now", (LINE if low.asked == low.on() else "c92226" if self.over(restart) else RED), DIM if low.asked == low.on() else BG)):
             self.rect(*box, color)
             wide = 48 if label == "Cancel" else 178
             self.text(box[0]+(box[2]-wide)/2, box[1]+22, label, 14, ink, bold=label != "Cancel", mono=False)
@@ -468,14 +488,14 @@ class Dashboard:
         last, f, state = self.sample(), self.text, self.s.state
         for i in range(6):
             a = i * math.pi / 3
-            self.hexagon(39 + 10*math.cos(a),28 + 10*math.sin(a),5,"33393c")
-        self.hexagon(39,28,5,ORANGE)
+            self.hexagon(39 + 10*math.cos(a),28 + 10*math.sin(a),5,"34343c")
+        self.hexagon(39,28,5,RED)
         f(66,36,"Pyroclast",22,bold=True,mono=False)
         self.rect(207,18,1,20,LINE)
         model = "NemoChonk Nano 95B · MXFP4" if "nemochonk" in self.s.model.lower() else self.s.model
         f(231,34,model or "Loading model",15,mono=False)
         status = {"idle":"Ready","loading":"Loading","reading":"Prefill","writing":"Decoding","stopped":"Offline"}[state]
-        f(508,34,"●  "+status,14,PEACH,mono=False)
+        f(508,34,"●  "+status,14,RED,mono=False)
         f(1304,34,f"localhost:{self.m.PORT}",14,SUB,True)
         self.low_ram_switch()
         self.rect(0,56,W,1,LINE)
@@ -491,7 +511,7 @@ class Dashboard:
         f(718,155,"tok/s",14,SUB)
         pp = self.s.prefill
         if pp:
-            f(484,187,f"{pp['equivalent_tokens']/max(1,pp['total']):.0%} of {pp['total']:,} new tokens · {pp['seconds']:.1f} s",13,PEACH)
+            f(484,187,f"{pp['equivalent_tokens']/max(1,pp['total']):.0%} of {pp['total']:,} new tokens · {pp['seconds']:.1f} s",13,RED)
         elif self.reading:
             f(484,187,f"{self.reading['total']:,} new tokens · finalizing timing",13,DIM)
         elif last:
@@ -499,7 +519,7 @@ class Dashboard:
             f(484,187,f"{last['prompt_n']:,} in {last['prompt_ms']/1000:.2f} s · {cached:.1%} cached",13,DIM)
         self.chart(36,385,self.series[0])
         self.chart(484,307,self.series[1])
-        self.honeycomb()
+        self.heatmap()
         self.rect(36,502,1268,1,LINE)
         self.targets = []
         for i,(x,label) in enumerate([(36,f"Requests  {self.served}"),(191,"Slots"),(278,f"Hardware  {len(self.cards)} GPUs"),(480,"Logs")]):
@@ -507,7 +527,7 @@ class Dashboard:
             width = c.text_extents(label).x_advance
             self.targets.append((x-5,x+width+5))
             if self.tab==i:
-                self.rect(x,501,width,2,ORANGE)
+                self.rect(x,501,width,2,RED)
         if self.tab==0:
             self.requests(last)
         elif self.tab==1:
@@ -515,7 +535,7 @@ class Dashboard:
         elif self.tab==2:
             for i,(pci,used,size,sensors) in enumerate(self.cards[:3]):
                 x = 36 + i*330
-                f(x,544,f"GPU {i}   {pci}",15,PEACH)
+                f(x,544,f"GPU {i}   {pci}",15,RED)
                 busy = sensors.get("memory_busy")
                 self.rows(x,580,270,[
                     ("VRAM used",f"{used:.1f} / {size:.1f} GiB"),
@@ -523,7 +543,7 @@ class Dashboard:
                     ("Memory controller",f"{busy}%" if busy is not None else "N/A")])
                 self.rect(x,640,270,5,LINE)
                 if busy is not None:
-                    self.rect(x,640,270*busy/100,5,ORANGE)
+                    self.rect(x,640,270*busy/100,5,RED)
                 self.rows(x,675,270,[
                     ("Junction",f"{sensors.get('hot','—')} °C"),
                     ("Power",f"{sensors.get('power','—')} W"),
@@ -537,12 +557,12 @@ class Dashboard:
             for i,line in enumerate(self.logs[-11:]):
                 f(36,538+i*24,line[:158],13,SUB)
         self.rect(0,803,W,1,LINE)
-        f(36,827,"Pyroclast",13,PEACH)
+        f(36,827,"Pyroclast",13,RED)
         low = self.m.LOW
         if low.working:
-            f(140,827,f"Restarting with low RAM mode {low.name(low.target)} · {time.time()-low.began:.0f} s",13,PEACH)
+            f(140,827,f"Restarting with low RAM mode {low.name(low.target)} · {time.time()-low.began:.0f} s",13,RED)
         elif time.time() < low.until:
-            f(140,827,low.said[1][:146],13,PEACH)
+            f(140,827,low.said[1][:146],13,RED)
         else:
             f(140,827,(self.logs[-1] if self.logs else status)[:146],13,DIM)
         if low.asked is not None:
@@ -584,7 +604,7 @@ def run(m):
         tip.set_custom(shown[1])
         return True
     css = Gtk.CssProvider()  # the card's light text needs a dark ground under any desktop theme
-    css.load_from_data(b"tooltip, tooltip.background { background-color: #14181b; border: 1px solid #56636a; }")
+    css.load_from_data(b"tooltip, tooltip.background { background-color: #15151a; border: 1px solid #5a5a64; }")
     Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     layout.set_has_tooltip(True)
     layout.connect("query-tooltip", tooltip)
@@ -625,3 +645,12 @@ def run(m):
     win.show_all()
     GLib.timeout_add(125,refresh)
     Gtk.main()
+
+
+if __name__ == "__main__":
+    import monitor
+    if not available():
+        raise SystemExit("Pyroclast dashboard needs GTK and a graphical display.")
+    lock = monitor.only_one()
+    if lock:
+        run(monitor)

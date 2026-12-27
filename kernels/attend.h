@@ -17,7 +17,7 @@ ATTN_KERNEL(32, dot)
 #pragma unroll 2
     for (int i = i0; i < i1; ++i) {
         const u32 p = a.list ? a.list[(i64)t * TOPN + i] : i;
-        const f16x8 k = *(const f16x8*)(kv_k(a.kv, a.layer, p) + lane * 8);
+        const f16x8 k = kv_eight(kv_k(a.kv, a.layer, p), lane);
         f32 mine = 0;
 #pragma unroll
         for (int h = 0; h < AH; ++h) {
@@ -70,7 +70,7 @@ ATTN_KERNEL(32, val)
 #pragma unroll 2
     for (int i = i0; i < i1; ++i) {
         const u32 p = a.list ? a.list[(i64)t * TOPN + i] : i;
-        const f16x8 v = *(const f16x8*)(kv_v(a.kv, a.layer, p) + lane * 8);
+        const f16x8 v = kv_eight(kv_v(a.kv, a.layer, p), lane);
         const f32x4 v0 = {(f32)v[0], (f32)v[1], (f32)v[2], (f32)v[3]}, v1 = {(f32)v[4], (f32)v[5], (f32)v[6], (f32)v[7]};
 #pragma unroll
         for (int h = 0; h < AH; ++h) { const f32 w = dots[h * TOPN + i]; acc[h][0] += v0 * w; acc[h][1] += v1 * w; }

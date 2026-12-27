@@ -1,0 +1,5 @@
+GPU 1 AMD Radeon RX 7900 XTX gfx1100
+baseline relative_L2_vs_baseline=0.00000000 max_abs_vs_scalar=2.9951334e-06
+packed relative_L2_vs_baseline=0.00534730 max_abs_vs_scalar=9.57785232e-07
+baseline us/launch median 812.315 min 792.928 max 832.481
+packed us/launch median 998.280 min 964.830 max 1323.527

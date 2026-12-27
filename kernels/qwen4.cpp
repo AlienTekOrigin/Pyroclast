@@ -9,6 +9,7 @@
 #include "sample.h"
 #include "tiles.h"
 #include "mulv.h"
+#include "nv4.h"
 
 // The sizes of the two models: Qwen3.8-Flash-Next (NEXT, build.rs compiles this file for it once more) and Qwen4 35B-A3B.
 #ifdef NEXT
@@ -2083,37 +2084,12 @@ template <int KV> DEV void vals8(const u8* head, int u, f16x4* v) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) { v[j] = four<KV>(w[j], false) * s; v[4 + j] = four<KV>(w[j], true) * s; }
 }
-// Writing. The largest over each 16 or 32 lanes: of whole numbers, which sizes of floats are.
-template <int N> DEV u32 lane_max(u32 v) {
-    const auto mx = [&](u32 o) { v = o > v ? o : v; };
-    mx(xmask<1>(v)); mx(xmask<2>(v)); mx(xmask<4>(v)); mx(xmask<8>(v));
-    if constexpr (N == 32) mx(swap16(v));
-    return v;
-}
-// The code of the scale nearest to s; `ue4m3` reads it as half of that.
-DEV u32 to_ue4m3(f32 s) {
-    if (!(s > 0.0f)) return 0;
-    if (s >= 448.0f) return 0x7E;
-    if (s < 0.015625f) { const int m = (int)__builtin_rintf(s * 512.0f); return m < 1 ? 1 : m > 8 ? 8 : m; }
-    const u32 b = as_u32(s);
-    int e = (int)(b >> 23) - 120, m = (int)__builtin_rintf((f32)(b & 0x7FFFFFu) * (1.0f / 1048576.0f));
-    if (m == 8) { m = 0; ++e; }
-    const u32 c = (u32)e << 3 | (u32)m;
-    return c >= 0x7F ? 0x7E : c;
-}
+// Writing: see nv4.h.
 // x is one of a head's 256 elements, one per thread. byte: this thread's element and the one four further on (for the
 // threads of the first four of eight); scale: that of its 16 or 32 elements, as it is stored.
-struct Code4 { u32 byte, scale; };
 template <int KV> DEV Code4 code4(f32 x) {
     if constexpr (KV == KNV4) {
-        // llama.cpp's and Ember's rule: the largest element becomes 6 times the scale (12 times its half)
-        const f32 ax = __builtin_fabsf(x);
-        const u32 c = to_ue4m3(as_f32(lane_max<16>(as_u32(ax))) / 6.0f);
-        const f32 d = ue4m3(c);
-        const f32 r = d > 0.0f ? ax / d : 0.0f;
-        u32 m = r < 0.5f ? 0 : r < 1.5f ? 1 : r < 2.5f ? 2 : r < 3.5f ? 3 : r < 5.0f ? 4 : r < 7.0f ? 5 : r < 10.0f ? 6 : 7;
-        if (x < 0.0f && m) m |= 8;
-        return {m | xmask<4>(m) << 4, c};
+        return nv4_code(x);
     } else {
         // llama.cpp's rule: the element of the largest size becomes -8 d (of two as large, the negative one)
         const u32 b = as_u32(x), top = lane_max<32>(b << 1 | b >> 31);

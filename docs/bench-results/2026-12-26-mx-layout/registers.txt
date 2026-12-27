@@ -1,0 +1,16 @@
+t1a0     .vgpr_count:     240
+t1a0     .vgpr_count:     165
+t1a1     .vgpr_count:     242
+t1a1     .vgpr_count:     162
+t4a0     .vgpr_count:     240
+t4a0     .vgpr_count:     163
+t8a0     .vgpr_count:     240
+t8a0     .vgpr_count:     163
+t16a0     .vgpr_count:     240
+t16a0     .vgpr_count:     163
+t32a0     .vgpr_count:     240
+t32a0     .vgpr_count:     163
+t256a0     .vgpr_count:     240
+t256a0     .vgpr_count:     143
+t256a1     .vgpr_count:     240
+t256a1     .vgpr_count:     161

@@ -7,7 +7,9 @@
 #pragma once
 
 // The formats by their numbers in GGUF files. The last ones are only for words and tables.
-enum { A_Q40 = 2, A_Q50 = 6, A_Q80 = 8, A_Q2K = 10, A_Q3K = 11, A_Q4K = 12, A_Q5K = 13, A_Q6K = 14, A_IQ3S = 21, A_IQ4XS = 23, A_F16 = 1, A_Q41 = 3, A_Q51 = 7, A_IQ4NL = 20, A_BF16 = 30 };
+enum { A_Q40 = 2, A_Q50 = 6, A_Q80 = 8, A_Q2K = 10, A_Q3K = 11, A_Q4K = 12, A_Q5K = 13, A_Q6K = 14, A_IQ3S = 21, A_IQ4XS = 23, A_F16 = 1, A_Q41 = 3, A_Q51 = 7, A_IQ4NL = 20, A_BF16 = 30, A_NV4 = 40 };
+// A_NV4 (NVFP4) is for NemoChonk's matrices alone (ANY_NV4): 4 bits pick one of 16 numbers, the two bytes per 32 weights are a scale of 4 + 3
+// bits for each 16 (`ue4m3`), and the four bytes per 256 are not two f16 but the f32 that the whole tensor is multiplied by.
 DEV int any_more(int f) { return f == A_Q5K || f == A_Q50 ? 4 : f == A_Q6K ? 8 : f == A_Q80 ? 16 : 0; } // bytes of upper bits per 32 weights
 DEV i64 any_size(int f, i64 n) { return f == A_F16 || f == A_BF16 ? n * 2 : n / 2 + n / 16 + n / 64 + n / 32 * any_more(f); }
 // A block of 32 weights: where its parts are, and the format.
@@ -93,6 +95,9 @@ template <bool WIDE = false, class Run> DEV void any_pick(int f, Run run) {
     if constexpr (WIDE) {
         if (f == A_F16) { run(AnyF<A_F16>{}); return; }
         if (f == A_BF16) { run(AnyF<A_BF16>{}); return; }
+#ifdef ANY_NV4
+        if (f == A_NV4) { run(AnyF<A_NV4>{}); return; }
+#endif
     }
     switch (f) {
         ANY_ONE(A_Q40) ANY_ONE(A_Q50) ANY_ONE(A_Q80) ANY_ONE(A_Q2K) ANY_ONE(A_Q3K) ANY_ONE(A_Q5K) ANY_ONE(A_Q6K) ANY_ONE(A_IQ3S) ANY_ONE(A_IQ4XS)
@@ -102,8 +107,14 @@ template <bool WIDE = false, class Run> DEV void any_pick(int f, Run run) {
 // Which BITS of `kq_codes` give q.
 DEV constexpr int any_bits(int f) { return f == A_Q5K || f == A_Q50 ? 5 : f == A_Q6K ? 6 : f == A_Q80 ? 8 : f == A_IQ4XS ? 14 : 4; }
 DEV constexpr int any_extra(int f) { return f == A_Q5K || f == A_Q50 ? 4 : f == A_Q6K ? 8 : f == A_Q80 ? 16 : 0; } // any_more as a constant
-// Word i of the 32 weights' q, weights 4i .. 4i + 3. With Q8_0 a byte is the weight itself, signed.
-template <int F> DEV u32 any_q(const u32x4& low, const u32x4& up, int i) { return kq_codes<any_bits(F)>(low[i & 3], F == A_Q80 ? up[i & 3] : up.x, up.y, i & 3, i > 3); }
+DEV constexpr bool any_signed(int f) { return f == A_Q80 || f == A_NV4; }
+// NVFP4's numbers, signed bytes: 0, 1, 2, 3, 4, 6, 8, 12 and the same below 0.
+DEV u32 nv4_bytes(u32 q) {
+    const u32 c = q & 0x07070707u, top = q >> 3 & 0x01010101u, m = (top << 8) - top;
+    return (__builtin_amdgcn_perm(0xF4F8FAFCu, 0xFDFEFF00u, c) & m) | (__builtin_amdgcn_perm(0x0C080604u, 0x03020100u, c) & ~m);
+}
+// Word i of the 32 weights' q, weights 4i .. 4i + 3. With Q8_0 and NVFP4 a byte is the weight itself, signed.
+template <int F> DEV u32 any_q(const u32x4& low, const u32x4& up, int i) { if constexpr (F == A_NV4) return nv4_bytes(i > 3 ? low[i & 3] >> 4 : low[i & 3]); else return kq_codes<any_bits(F)>(low[i & 3], F == A_Q80 ? up[i & 3] : up.x, up.y, i & 3, i > 3); }
 DEV constexpr bool any_wide(int f) { return f == A_F16 || f == A_BF16; }
 template <int F> DEV u32x4 any_ext(const u8* p) {
     if constexpr (any_extra(F) == 4) return {*(const u32*)p, 0, 0, 0};
@@ -115,6 +126,7 @@ template <int F> DEV KScale any_ks(u32 sc, f16x2 d) {
     KScale k;
     if constexpr (F == A_Q3K) { k.a0 = (f32)d.x * (f32)(i32)(i8)sc; k.a1 = (f32)d.x * (f32)(i32)(i8)(sc >> 8); k.c0 = 4.0f * k.a0; k.c1 = 4.0f * k.a1; }
     else if constexpr (F == A_Q2K) { const f32 x = (f32)d.x, y = (f32)d.y; k.a0 = x * (f32)(sc & 15); k.c0 = y * (f32)(sc >> 4 & 15); k.a1 = x * (f32)(sc >> 8 & 15); k.c1 = y * (f32)(sc >> 12 & 15); }
+    else if constexpr (F == A_NV4) { const f32 x = __builtin_bit_cast(f32, d); k.a0 = ue4m3(sc & 255) * x; k.a1 = ue4m3(sc >> 8 & 255) * x; k.c0 = 128.0f * k.a0; k.c1 = 128.0f * k.a1; }
     else if constexpr (F == A_Q50) { k.a0 = k.a1 = (f32)__builtin_bit_cast(f16, (u16)sc); k.c0 = k.c1 = 16.0f * k.a0; }
     else return kq_scale<F == A_Q40 ? 40 : F == A_IQ3S ? 3 : any_bits(F)>(sc, d);
     return k;
@@ -123,11 +135,12 @@ template <int F> DEV KScale any_ks(u32 sc, f16x2 d) {
 // rounded on its own depends on how many tokens a kernel has, and a guessed token must get the bits it would get alone.
 template <int F> DEV f32 any_sum(const f32 (&d)[2], const f32 (&xs)[2], const KScale& k) {
     if constexpr (F == A_Q80) return (d[0] + d[1]) * k.a0;
+    else if constexpr (F == A_NV4) return __builtin_fmaf(d[0], k.a0, d[1] * k.a1);
     else if constexpr (F == A_Q6K || F == A_Q3K) { constexpr f32 less = F == A_Q6K ? 32.0f : 4.0f; return __builtin_fmaf(__builtin_fmaf(-less, xs[0], d[0]), k.a0, __builtin_fmaf(-less, xs[1], d[1]) * k.a1); }
     else if constexpr (F == A_Q2K) return __builtin_fmaf(d[0], k.a0, d[1] * k.a1) - __builtin_fmaf(xs[0], k.c0, xs[1] * k.c1);
     else return __builtin_fmaf(d[0] + d[1], k.a0, -((xs[0] + xs[1]) * k.c0));
 }
-template <int F> DEV f32 any_num(u32 q, int byte) { return F == A_Q80 ? (f32)(i32)(i8)(q >> byte * 8) : (f32)(q >> byte * 8 & 255); }
+template <int F> DEV f32 any_num(u32 q, int byte) { return any_signed(F) ? (f32)(i32)(i8)(q >> byte * 8) : (f32)(q >> byte * 8 & 255); }
 
 // ================================================================ the matrix units' operands
 // 32 weights as f16, each rounded once.
@@ -138,7 +151,7 @@ template <int F> DEV void any_fill(const u32x4& low, const u32x4& up, u32 sc, f1
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         u32 c = any_q<F>(low, up, j);
-        if constexpr (F == A_Q80) c ^= 0x80808080u;        // weight + 128
+        if constexpr (any_signed(F)) c ^= 0x80808080u;        // weight + 128
         const f16x2 x = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c, 0x04010400u)), y = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c, 0x04030402u));
         const f32 a = j < 4 ? k.a0 : k.a1, o = j < 4 ? c0 : c1;
         f16x8& d = e[j >> 1];

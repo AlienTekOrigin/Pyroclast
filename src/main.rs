@@ -65,7 +65,7 @@ Common: --model nemochonk|qwen4|muse|DIR  --ple FILE (Qwen4: n-gram table from a
         --table auto|ram|disk (Qwen4: whether its word table for the layers lies in RAM or stays on the SSD)
         --threads N (default: the processor's cores, at most 16)  --simd avx2|avx512 (default: the best the processor has)
 Prefill: --prefill-cpu-cost 1  [--prefill-cpu-cost-1k N]            CPU cost relative to the model estimate
-        --kv f16|int8|nvfp4|q4_0 (Qwen4: keys and values of the context in 16 bits, or in 8 or 4: not exact, 1.7 or 2.6 times as many tokens fit)
+        --kv f16|int8|nvfp4|q4_0 (keys and values of the context in 16 bits, or in 8 or 4: not exact, 1.7 or 2.6 times as many tokens fit; NemoChonk: f16 or nvfp4, 2.4 times)
         --kv-spill GIB (stream old KV blocks to page-locked RAM, default 0 = off)  --kv-window N (blocks of 4096 positions kept in VRAM, default auto)
 Sampling: --n 2048  --temp 0.7  --top-p 0.95  --min-p 0.005  --top-k 0  --seed N  --repeat 1.0 --window 64  --frequency 0  --presence 0";
 
@@ -642,6 +642,7 @@ fn ep_smoke(a: &Args) -> Result<(), String> {
     let ids_rest = &ids_all[from..];
     let (dev0, dev1) = (gpus[0], gpus[1]);
     hip::init_inbox(&gpus, 15)?;
+    if tk.family == tok::Family::Tekken { let (sizes, half) = nemochonk::engine::rows_sizes(chunk); hip::init_rows(&gpus, sizes, half)?; }
     let ram_budget = match a.str("ram") {
         Some(_) => Some((a.num("ram", 0.0f64)? * (1u64 << 30) as f64) as usize),
         None => win::free_ram().map(|n| n.saturating_sub(ram_left(a))),
@@ -1026,7 +1027,7 @@ fn main() {
         Some("profile") => load(&a).map(|(mut e, _)| e.profile()),
         Some("replay") => { hip::init(gpu_wanted(&a)?)?; muse::replay::run(a.pos.get(1).ok_or("replay needs a file")?, a.str("out")) }
         Some("attn-test") => { hip::init(gpu_wanted(&a)?)?; let n = |i: usize, d: usize| a.pos.get(i).and_then(|v| v.parse().ok()).unwrap_or(d); here!(attn_test(n(1, 2600), n(2, 64), n(3, 1) == 1, a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?)) }
-        Some("kv-test") => { hip::init(gpu_wanted(&a)?)?; here!(kv_test(a.pos.get(1).and_then(|n| n.parse().ok()).unwrap_or(37))) }
+        Some("kv-test") => { hip::init(gpu_wanted(&a)?)?; nemochonk::engine::kv_test()?; here!(kv_test(a.pos.get(1).and_then(|n| n.parse().ok()).unwrap_or(37))) }
         Some("ple-test") => { hip::init(gpu_wanted(&a)?)?; here!(ple_test()) }
         Some("tiles-test") => { hip::init(gpu_wanted(&a)?)?; nemochonk::engine::tiles_test() }
         Some("low-test") => { hip::init(gpu_wanted(&a)?)?; here!(low_test(a.pos.get(1).and_then(|n| n.parse().ok()).unwrap_or(200))) }

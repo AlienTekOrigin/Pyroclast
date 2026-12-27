@@ -282,6 +282,8 @@ pub struct Ep {
     pub flag: Ptr,   // one u32 in coherent host memory, posted by d_flag after every visit
     shared_ready: Relay,
     shared_done: Relay,
+    rows: [Relay; 6],    // prompts split by rows: see `Hand` in nemochonk/graph.rs
+    halved: std::cell::Cell<usize>, // the chunk just read: rank 0 has the residual streams of the rows before this one, rank 1 the others; 0: both all
     seq: AtomicU32,
     peer: Mutex<Option<(Ptr, Ptr)>>, // (the peer's mine, the peer's flag)
 }
@@ -605,7 +607,7 @@ impl Engine {
     fn new_ranked(mut m: Model, mut opt: Options, load: &dyn Fn(&mut Model, usize, Vec<Ptr>, &[bool]) -> Result<(), String>, ranked: Option<(usize, i32)>) -> Result<Engine, String> {
         let dev = ranked.map(|(_, d)| d);
         if hip::gpu().rdna4() || hip::gpu().rdna2() { crate::probe::matrix_units()?; } // rather no answer than a wrong one
-        let module = Module::load_on(m.code(), dev)?;
+        let module = Module::load_on(m.code(opt.kv), dev)?;
         let (k, kt) = (Kernels::new(&module), Batched::new(&module));
         let stream = || match dev { Some(d) => Stream::new_on(d), None => Stream::new() };
         let (main, copy) = (stream(), stream());
@@ -775,7 +777,7 @@ impl Engine {
             let (mine, flag) = (co(2 * slot), co(64));
             crate::dist::ep_register(r, mine, flag);
             Ep { rank: r, np: 2, mine: mine as Ptr, slot, flag: flag as Ptr, seq: AtomicU32::new(0), peer: Mutex::new(None),
-                shared_ready: Relay::new_on(dev), shared_done: Relay::new_on(dev) }
+                shared_ready: Relay::new_on(dev), shared_done: Relay::new_on(dev), rows: std::array::from_fn(|_| Relay::new_on(dev)), halved: std::cell::Cell::new(0) }
         });
         let mut e = Engine {
             own, sizes, lent: 0, k, kt, sk, states, small: sc, look: Lookup::default(), pace: PACE, rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, sketched: Sketched::default(), main, copy, dev, ferry: Ferry::new_on(dev), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, kvkvb, kv_layer, kv_stage, kv_idxb, stage: 0, win_base: if plan.win > 0 { arena + arena_len as Ptr - (plan.win * kvkvb) as Ptr } else { 0 }, win: plan.win, win_mask: plan.win_mask, first: 0, spill_host, spill_dev, spill_blocks: plan.spill_blocks, spill_src: Relay::new_on(dev), spill_dst: Relay::new_on(dev), spill_copy: stream(), stage_bufs: [0; 2], stage_ready: [Relay::new_on(dev), Relay::new_on(dev)], stage_free: [Relay::new_on(dev), Relay::new_on(dev)], table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], passing: 0, chats: std::iter::once((0, Own::default())).chain(more).zip(shown).map(|((s, o), h)| Chat::new(s, o, kv_top, h)).collect(), cur: 0, ids_at: 0, pays: std::array::from_fn(Pays::new), pause: None, lead: None, splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)),

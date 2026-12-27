@@ -1,0 +1,2 @@
+layer 12, 128 experts, W1+W2 reads and copies: 231.718171ms
+GGUF differing bytes after repacking W1=0, W2=0

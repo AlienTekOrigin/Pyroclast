@@ -968,6 +968,7 @@ KERNEL WG(32) void p_route(PRouteArgs a) {
         for (int k = 0; k < KX; ++k) { a.ids[t * KX + k] = ids[k]; a.wts[t * KX + k] = wts[k]; }
 }
 
+#define FEW_ROWS (!RDNA2)                   // most groups are not full: see gemm.h
 // Routed experts in prefill: up to 64 tokens of one expert per group. task = token * 10 + rank.
 struct Group { const u8* expert; u32 off; u32 cnt; };
 struct ExpertArgs {
@@ -984,7 +985,7 @@ KERNEL WG(128) void p_expert1(ExpertArgs a) {
 #ifdef ANY
     x_expert1<1>(m, g.expert, a.kind, r0, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
 #else
-    gemm<MX4, 1, 4, 4, 4, 32>(m, g.expert, g.expert + W_NIB, L, r0, I, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
+    gemm<MX4, 1, 4, 4, 4, 32, false, FEW_ROWS>(m, g.expert, g.expert + W_NIB, L, r0, I, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
 #endif
     gemm_out<1>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * I + r0 + r] = (f16)act(v); });
 }
@@ -997,7 +998,7 @@ KERNEL WG(128) void p_expert2(ExpertArgs a) {
     x_expert2<1>(m, g.expert, a.kind, r0, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
 #else
     const u8* w = g.expert + W_NIB + W_SCL;
-    gemm<MX4C, 1, 4, 4, 4, 64>(m, w, w + W_NIB, I, r0, L, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
+    gemm<MX4C, 1, 4, 4, 4, 64, false, FEW_ROWS>(m, w, w + W_NIB, I, r0, L, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
 #endif
     gemm_out<1>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * L + r0 + r] = v; });
 }
@@ -1011,7 +1012,7 @@ KERNEL WG(256) void p_expert1_wide(ExpertArgs a) {
 #ifdef ANY
     x_expert1<2>(m, g.expert, a.kind, r0, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
 #else
-    gemm<MX4, 2, 4, 4, 4, 32>(m, g.expert, g.expert + W_NIB, L, r0, I, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
+    gemm<MX4, 2, 4, 4, 4, 32, false, FEW_ROWS>(m, g.expert, g.expert + W_NIB, L, r0, I, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
 #endif
     gemm_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * I + r0 + r] = (f16)act(v); });
 }
@@ -1022,7 +1023,7 @@ template<bool SWIZZLE> DEV void expert_up256(ExpertArgs a) {
     const Group g = a.groups[gidy()];
     const int r0 = gid() * 128;
     Acc<4, 2> c;
-    gemm<MX4, 2, 4, 4, 2, 32, SWIZZLE>(m, g.expert, g.expert + W_NIB, L, r0, I, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
+    gemm<MX4, 2, 4, 4, 2, 32, SWIZZLE, FEW_ROWS>(m, g.expert, g.expert + W_NIB, L, r0, I, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
     gemm_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * I + r0 + r] = (f16)act(v); });
 }
 KERNEL WG(256) void p_up256(ExpertArgs a) { expert_up256<false>(a); }
@@ -1036,7 +1037,7 @@ KERNEL WG(256) void p_expert2_wide(ExpertArgs a) {
     x_expert2<2>(m, g.expert, a.kind, r0, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
 #else
     const u8* w = g.expert + W_NIB + W_SCL;
-    gemm<MX4C, 2, 4, 4, 4, 64>(m, w, w + W_NIB, I, r0, L, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
+    gemm<MX4C, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, w, w + W_NIB, I, r0, L, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
 #endif
     gemm_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * L + r0 + r] = v; });
 }
@@ -1047,7 +1048,7 @@ KERNEL WG(256) void p_expert2_wide_ahead(ExpertArgs a) {
     const int r0 = gid() * 256;
     Acc<4, 4> c;
     const u8* w = g.expert + W_NIB + W_SCL;
-    gemm_ahead<MX4C, 2, 4, 4, 4, 32, true>(m, w, w + W_NIB, I, r0, L, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
+    gemm_ahead<MX4C, 2, 4, 4, 4, 32, true, FEW_ROWS>(m, w, w + W_NIB, I, r0, L, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
     gemm_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * L + r0 + r] = v; });
 }
 #endif

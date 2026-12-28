@@ -9,7 +9,7 @@ struct JointArgs { AttnArgs a; i32 pos[16], first[16], at[16]; u8 row[16], parts
 
 // a_prep for the layers with a window.
 KERNEL WG(128) void j_prep(JointArgs j) {
-    LDS f32 r[4], v[HD];
+    LDS f32 r[4];
     const AttnArgs& a = j.a;
     const int g = gid(), t = gidy(), d = tid(), key = g - HEADS, pos = j.pos[t] + a.tree.depth[t], slot = j.first[t] + (j.pos[t] + j.row[t]) % a.ring;
     const f32* y = a.y + (i64)t * QKGV;
@@ -20,12 +20,11 @@ KERNEL WG(128) void j_prep(JointArgs j) {
     const f32 k = rsqrt((r[0] + r[1] + r[2] + r[3]) * (1.0f / HD) + 1e-5f);
     f32 o = x * k * (key < 0 ? a.wq : a.wk)[d];
     if (a.turns) {
-        v[d] = o;
-        barrier();
+        const f32 mate = as_f32(xmask<1>(as_u32(o)));
         const double turn = (double)pos * a.turns[d >> 1];
         const f32 angle = (f32)(turn - __builtin_floor(turn)) * 6.283185307179586f;
         const f32 sn = __ocml_sin_f32(angle), cs = __ocml_cos_f32(angle);
-        o = d & 1 ? v[d - 1] * sn + o * cs : o * cs - v[d + 1] * sn;
+        o = d & 1 ? mate * sn + o * cs : o * cs - mate * sn;
     }
     if (key < 0) { a.q[((i64)t * HEADS + g) * HD + d] = o; return; }
     a.k[((i64)slot * KEYH + key) * HD + d] = (f16)o;
@@ -35,10 +34,8 @@ KERNEL WG(128) void j_prep(JointArgs j) {
 KERNEL WG(64) void j_flash(JointArgs j) {
     LDS f32 ex[2][2][32][8];
     const int t = gidy();
-    AttnArgs a = j.a;
     const i64 from = (i64)j.first[t] * KEYH * HD;          // `first` is a multiple of 4: the values lie as far on as the keys
-    a.pos = j.pos[t]; a.k += from; a.v += from;
-    one_token<2, false, KV_F16, 1>(a, gid(), t, ex);
+    one_token<2, false, KV_F16, 1>(j.a, gid(), t, ex, j.pos[t], from);
 }
 // a_sum and a_long_sum: the same as `join`, but a row's shares lie where it says.
 template <bool BACK> DEV __attribute__((always_inline)) void join_row(const JointArgs& j) {

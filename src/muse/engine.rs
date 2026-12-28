@@ -81,7 +81,7 @@ fn full_index(layer: usize) -> usize { layer / 4 }
 #[repr(C, align(64))] struct Out { seq: AtomicU32, token: u32, overflow: u32, max_logit: f32 }
 
 macro_rules! kernels { ($($n:ident)*) => { struct Kernels { $($n: Kernel,)* } impl Kernels { fn new(m: &Module) -> Kernels { Kernels { $($n: m.get(stringify!($n)),)* } } } } }
-kernels! { d_mul_q8 d_mul_k4 d_mul_k6 d_head d_head_k4 d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_ffn1 p_mul_q8_tall p_mul_k4_tall p_mul_k6_tall p_ffn1_tall d_mix d_mix_ffn d_mix8 d_mix8_ffn p_mix p_mix_ffn m_embed_bf16 m_embed_mix p_turn p_attn p_attn_s p_sum m_embed m_embed_k4 m_sums m_turn a_prep a_flash a_flash_s a_sum a_long a_long_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_mul_k4 f_mul_wide_k4 f_ffn_k4 f_head f_head_k4 f_mul_bf16 f_conv f_turn f_prep f_attn f_join f_top f_pick f_score f_score_bf16 d_flag v_put }
+kernels! { d_mul_q8 d_mul_k4 d_mul_k4_p d_mul_k6 d_head d_head_k4 d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_ffn1 p_mul_q8_tall p_mul_k4_tall p_mul_k6_tall p_ffn1_tall d_mix d_mix_ffn d_mix8 d_mix8_ffn p_mix p_mix_ffn m_embed_bf16 m_embed_mix p_turn p_attn p_attn_s p_sum m_embed m_embed_k4 m_sums m_turn a_prep a_flash a_flash_s a_sum a_long a_long_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_mul_k4 f_mul_wide_k4 f_ffn_k4 f_head f_head_k4 f_mul_bf16 f_conv f_turn f_prep f_attn f_join f_top f_pick f_score f_score_bf16 d_flag v_put }
 
 /// The kernels for keys and values with fewer bits, in the blocks that see everything.
 struct Less { prep: Kernel, long: Kernel, long_sum: Kernel, prompt: Kernel, prompt_sum: Kernel, flash_s: Kernel, sum: Kernel, prompt_s: Kernel, moves: Kernel }
@@ -230,8 +230,20 @@ fn uniform(seed: u64, pos: usize) -> f32 {
 /// The token itself, or <|patch|> for a stand-in that only marks a part of a picture.
 fn word(t: u32) -> u32 { if (t as usize) < VOCAB { t } else { IMG } }
 fn groups(n: usize, per: usize) -> u32 { n.div_ceil(per) as u32 }
-/// Waits for the GPU's answer without giving the core away; a pass takes about 20 ms, so it rests while there is time.
-fn wait(o: &Out, seq: u32) { let t = Instant::now(); while o.seq.load(Acquire) != seq { if t.elapsed().as_millis() > 2000 { std::thread::yield_now(); } else { std::hint::spin_loop(); } } }
+/// Waits for the GPU's answer without giving the core away; checks elapsed time every 65536 spins to avoid clock_gettime in the hot loop.
+fn wait(o: &Out, seq: u32) {
+    let t = Instant::now();
+    let (mut n, mut slow) = (0u32, false);
+    while o.seq.load(Acquire) != seq {
+        if slow {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+            n = n.wrapping_add(1);
+            if n & 0xFFFF == 0 && t.elapsed().as_millis() > 2000 { slow = true; }
+        }
+    }
+}
 
 impl Engine {
     pub fn new(m: Model, draft: Option<Draft>, opt: Options) -> Result<Engine, String> {
@@ -384,7 +396,7 @@ impl Engine {
     fn mul(&self, m: &Mat, x: Ptr, sx: Ptr, y: Ptr, n: usize, scale: f32, prompt: bool) {
         use crate::gguf::{Q4_K, Q8_0};
         let k = &self.k;
-        let [q8, k4, k6] = if !prompt { [k.d_mul_q8, k.d_mul_k4, k.d_mul_k6] } else if self.tall(n) { [k.p_mul_q8_tall, k.p_mul_k4_tall, k.p_mul_k6_tall] } else { [k.p_mul_q8, k.p_mul_k4, k.p_mul_k6] };
+        let [q8, k4, k6] = if !prompt { [k.d_mul_q8, if m.rows == QKGV { k.d_mul_k4_p } else { k.d_mul_k4 }, k.d_mul_k6] } else if self.tall(n) { [k.p_mul_q8_tall, k.p_mul_k4_tall, k.p_mul_k6_tall] } else { [k.p_mul_q8, k.p_mul_k4, k.p_mul_k6] };
         let k = match m.ty { Q8_0 => q8, Q4_K => k4, _ => k6 };
         let sx = if !prompt && m.ty == Q4_K && sx == 0 { self.sums(x, m.k, n); self.sc.sx } else { sx };
         self.launch_mul(k, m, Mul { w: m.w, s: m.s, x, sx, y, sy: 0, t: n as i32, k: m.k as i32, n: m.n as i32, stride: m.rows as i32, scale, parts: if m.k == MIDDLE && !prompt { DOWN_PARTS as i32 } else { 1 } }, prompt);
@@ -440,7 +452,7 @@ impl Engine {
             return self.main.launch(k, g, if high { 256 } else { 128 }, &Mul { parts: 1 + rows as i32, ..a });
         }
         // rows per group, waves that share the columns, lanes: the shapes in kernels/muse.cpp
-        let (rows, shares, lanes) = if m.k == MIDDLE { (32, 16, 512) } else if m.ty != crate::gguf::Q8_0 && m.rows == 2 * MIDDLE { (64, 16, 512) } else if m.ty != crate::gguf::Q8_0 { (32, 16, 512) } else if m.rows == VOCAB { (128, 4, 256) } else { (32, 4, 128) };
+        let (rows, shares, lanes) = if m.k == MIDDLE { (32, 16, 512) } else if m.ty != crate::gguf::Q8_0 && (m.rows == 2 * MIDDLE || m.rows == QKGV) { (64, 16, 512) } else if m.ty != crate::gguf::Q8_0 { (32, 16, 512) } else if m.rows == VOCAB { (128, 4, 256) } else { (32, 4, 128) };
         assert_eq!(m.k / 32 % (shares * a.parts as usize), 0, "columns would be left out");
         self.main.launch(k, (groups(m.n, rows), a.parts as u32), lanes, &a);
     }
@@ -914,11 +926,11 @@ impl Engine {
                 told.push(if size > 0 { format!("{name} {ms:.2} ms ({:.0} GB/s)", size as f64 / ms / 1e6) } else { format!("{name} {ms:.2} ms") });
             };
             let sum = |i: usize| m.blocks.iter().map(|b| sizes(b)[i]).sum::<usize>();
-            time("QKGV", sum(0), &|| for b in &m.blocks { self.mul_qkgv(b, false, n, false); });
-            time("attention out", sum(1), &|| for b in &m.blocks { self.mul_out(b, false, n, false); });
+            time("QKGV", sum(0), &|| for b in &m.blocks { self.mul_qkgv(b, true, n, false); });
+            time("attention out", sum(1), &|| for b in &m.blocks { self.mul_out(b, true, n, false); });
             time("gate and up", sum(2), &|| for b in &m.blocks { self.mul_pair(b, n, false); });
             time("down", sum(3), &|| for b in &m.blocks { self.mul_down(b, n, false); });
-            time("head", bytes(&m.head), &|| self.head(sc.x, n));
+            time("head", bytes(&m.head), &|| self.head_ready(sc.x, n));
             let pos = self.tokens.len().max(1);
             time("attention", 0, &|| for i in 0..LAYERS {
                 let b = &m.blocks[i];
@@ -1029,10 +1041,11 @@ impl Engine {
             match mode {
                 0 => {
                     s.launch(k.s_sum, g(4096), 256, &a);
-                    let mut b = Top { v: logits, hist: at(sc.hist, 8192), meta: at(sc.meta, 16), cnt: at(sc.cnt, 1024), out: a.list, stride: LOGITS as i32, n0: LOGITS as i32, inc: 0, level: 0 };
-                    for level in 0..3 { b.level = level; s.launch(k.t_hist, g(8192), 256, &b); s.launch(k.t_pick, (1, rows as u32), 32, &b); }
-                    s.launch(k.t_count, g(8192), 256, &b);
-                    s.launch(k.t_emit, g(8192), 256, &b);
+                    let gv = (groups(VOCAB, 8192), rows as u32);
+                    let mut b = Top { v: logits, hist: at(sc.hist, 8192), meta: at(sc.meta, 16), cnt: at(sc.cnt, 1024), out: a.list, stride: LOGITS as i32, n0: VOCAB as i32, inc: 0, level: 0 };
+                    for level in 0..3 { b.level = level; s.launch(k.t_hist, gv, 256, &b); s.launch(k.t_pick, (1, rows as u32), 32, &b); }
+                    s.launch(k.t_count, gv, 256, &b);
+                    s.launch(k.t_emit, gv, 256, &b);
                 }
                 2 => s.launch(k.s_gum, g(4096), 256, &a),
                 _ => {}

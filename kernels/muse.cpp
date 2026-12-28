@@ -51,9 +51,9 @@ DEV i64 sup_at(int K, int row, int c) { return ((i64)(row >> 7) * (K >> 8) + c) 
 // What a lane reads for one step of 32 columns: its token's inputs and its row of each of Q groups of 16 rows.
 template <int FMT, int Q> struct Step { Operand x[2]; u32x4 v[Q][FMT == Q8T ? 2 : 1]; u32 sc[Q]; f16x2 sup[Q]; u32x2 e[Q]; f32x8 sx; };
 
-// NC waves share the columns, NR waves the 128 rows of a group. Leaves the shares of the sums in `part`: [share][row][token].
+// NC waves share the columns, NR waves the 128 rows of a group. Leaves the shares of the sums in `part`: [share][token][row].
 // AHEAD: steps on their way while one is worked on. Few rows need many shares and much ahead, or too little is read at a time.
-template <int C, int R, int Q, int AHEAD> struct Shape { static constexpr int MC = C, MR = R, MQ = Q, ROWS = R * Q * 16, DEEP = AHEAD; typedef f32 Parts[C][ROWS][16]; };
+template <int C, int R, int Q, int AHEAD> struct Shape { static constexpr int MC = C, MR = R, MQ = Q, ROWS = R * Q * 16, DEEP = AHEAD; typedef f32 Parts[C][16][ROWS]; };
 // The columns can also be cut into `parts` for as many groups (second dimension of the launch): a matrix of few rows makes too few
 // groups for all compute units. Each part leaves its own result, 16 tokens apart; m_turn adds them.
 template <int FMT, class S> DEV void mul16(const MulArgs& a, typename S::Parts& part) {
@@ -119,13 +119,13 @@ template <int FMT, class S> DEV void mul16(const MulArgs& a, typename S::Parts& 
 #pragma unroll
     for (int q = 0; q < MQ; ++q)
 #pragma unroll
-        for (int i = 0; i < 8; ++i) part[c][(h * MQ + q) * 16 + r][mm_token(0, n, i)] = acc[q][i];
+        for (int i = 0; i < 8; ++i) part[c][mm_token(0, n, i)][(h * MQ + q) * 16 + r] = acc[q][i];
     barrier();
 }
 template <class S> DEV f32 whole_sum(const typename S::Parts& part, int row, int t) {
-    f32 v = part[0][row][t];
+    f32 v = part[0][t][row];
 #pragma unroll
-    for (int c = 1; c < S::MC; ++c) v += part[c][row][t];
+    for (int c = 1; c < S::MC; ++c) v += part[c][t][row];
     return v;
 }
 template <int FMT, class S, class Out> DEV void mul_all(const MulArgs& a, Out out) {
@@ -134,9 +134,8 @@ template <int FMT, class S, class Out> DEV void mul_all(const MulArgs& a, Out ou
     const int row0 = gid() * S::ROWS;
 #pragma unroll
     for (int j = tid(); j < S::ROWS * 16; j += S::MC * S::MR * 32) {
-        const int t = j & 15, r = j >> 4;
-        const f32 v = whole_sum<S>(part, r, t);
-        if (t < a.T && row0 + r < a.stride) out(t, row0 + r, v);
+        const int r = j % S::ROWS, t = j / S::ROWS;
+        if (t < a.T && row0 + r < a.stride) out(t, row0 + r, whole_sum<S>(part, r, t));
     }
 }
 // Measured on an RX 7900 XTX with the model's weights, for each kind of matrix. The steps (K / 32) must divide by shares times parts.
@@ -147,6 +146,7 @@ typedef Shape<4, 2, 4, 1> InHead;                          // 256 lanes, 128 row
 // y: [part][16 tokens][stride], `stride` being also the number of real rows.
 KERNEL WG(128) void d_mul_q8(MulArgs a) { mul_all<Q8T, InQ8>(a, [&](int t, int r, f32 v) { a.y[(i64)(gidy() * 16 + t) * a.stride + r] = v * a.scale; }); }
 KERNEL WG(512) void d_mul_k4(MulArgs a) { mul_all<K4T, InDown>(a, [&](int t, int r, f32 v) { a.y[(i64)(gidy() * 16 + t) * a.stride + r] = v * a.scale; }); }
+KERNEL WG(512) void d_mul_k4_p(MulArgs a) { mul_all<K4T, InPair>(a, [&](int t, int r, f32 v) { a.y[(i64)(gidy() * 16 + t) * a.stride + r] = v * a.scale; }); }
 KERNEL WG(512) void d_mul_k6(MulArgs a) { mul_all<K6T, InDown>(a, [&](int t, int r, f32 v) { a.y[(i64)(gidy() * 16 + t) * a.stride + r] = v * a.scale; }); }
 // The output head; its scores are bent into -20 .. 20.
 DEV f32 bend(f32 v) { return 20.0f * __ocml_tanh_f32(v * (1.0f / 20.0f)); }
@@ -159,13 +159,12 @@ template <int FMT> DEV void ffn(const MulArgs& a) {
     const int l = tid(), n = l & 31, at = gid() * 32;
 #pragma unroll
     for (int t = l >> 5; t < 16; t += 16) {
+        if (t >= a.T) continue;
         const f32 g = whole_sum<InPair>(part, n, t), u = whole_sum<InPair>(part, 32 + n, t);
         const f16 v = (f16)(silu(g) * u * MID);
         const f32 sum = lane_sum<32>((f32)v);
-        if (t < a.T) {
-            ((f16*)a.y)[(i64)t * a.stride + at + n] = v;
-            if (n == 0 && a.sy) a.sy[(at >> 5) * 16 + slot_of(t)] = sum;
-        }
+        ((f16*)a.y)[(i64)t * a.stride + at + n] = v;
+        if (n == 0 && a.sy) a.sy[(at >> 5) * 16 + slot_of(t)] = sum;
     }
 }
 KERNEL WG(512) void d_ffn1(MulArgs a) { ffn<K4T>(a); }
@@ -360,53 +359,74 @@ KERNEL WG(256) void m_embed_k4(EmbedArgs a) {
         for (int i = 0; i < 32; ++i) a.h[(i64)t * WIDE + l * 32 + i] = v[i] * k;
 }
 // Block sums of up to 16 f16 rows: what the K4T decode kernels need for the low part of Q4_K weights.
+// 8 lanes per 32-element block (f16x4 each) for 100% coalesced loads.
 struct SumsArgs { const f16* x; f32* sx; i32 K; };
 KERNEL WG(256) void m_sums(SumsArgs a) {
-    const int t = gid(), l = tid(), blocks = a.K >> 5;
-    for (int b = l; b < blocks; b += 256) {
-        const f16* x = a.x + (i64)t * a.K + b * 32;
-        f32 s = 0;
-#pragma unroll
-        for (int i = 0; i < 32; ++i) s += (f32)x[i];
-        a.sx[b * 16 + slot_of(t)] = s;
+    const int t = gid(), l = tid(), sub = l & 7, blocks = a.K >> 5;
+    for (int b = l >> 3; b < blocks; b += 32) {
+        const f16x4 v = *(const f16x4*)(a.x + (i64)t * a.K + b * 32 + sub * 4);
+        const f32 s = lane_sum<8>((f32)v.x + (f32)v.y + (f32)v.z + (f32)v.w);
+        if (sub == 0) a.sx[b * 16 + slot_of(t)] = s;
     }
 }
 // Ends one half of a block and begins the next: h += norm(y) * wy; x = norm(h) * wx, with the sums of x for `mul16` (sx may be 0).
 // y may be 0. `tap`: a copy of h for the draft model, whose input is TAPS of them side by side, or 0.
+// Coalesced layout: 8 lanes per 32-element block (f32x4 each), 32 blocks per step across 256 threads (208 = 6 * 32 + 16).
 #define TAPS 5
 struct TurnArgs { const f32* y; const f32* wy; f32* h; const f32* wx; f16* x; f32* sx; f16* tap; i32 parts; };
 KERNEL WG(256) void m_turn(TurnArgs a) {
-    LDS f32 r[8];
-    const int t = gid(), l = tid(), at = l * 32;
-    f32* hp = a.h + (i64)t * WIDE + at;
-    f32 h[32];
+    LDS f32 r[2][8];
+    const int t = gid(), l = tid(), w = l >> 5, b0 = l >> 3, sub = l & 7, some = b0 < 16 ? 7 : 6;
+    const int off0 = b0 * 32 + sub * 4;
+    auto rms = [&](const f32x4 (&v)[7], int slot) {
+        f32 s = 0;
 #pragma unroll
-    for (int i = 0; i < 32; ++i) h[i] = l < LANES ? hp[i] : 0.0f;
+        for (int j = 0; j < 7; ++j) if (j < some) s += v[j].x * v[j].x + v[j].y * v[j].y + v[j].z * v[j].z + v[j].w * v[j].w;
+        s = lane_sum<32>(s);
+        if ((l & 31) == 0) r[slot][w] = s;
+        barrier();
+        s = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) s += r[slot][i];
+        return s * (1.0f / WIDE);
+    };
+    f32x4* hp = (f32x4*)(a.h + (i64)t * WIDE + off0);
+    f32x4 h[7];
+#pragma unroll
+    for (int j = 0; j < 7; ++j) if (j < some) h[j] = hp[j * 256];
     if (a.y) {
-        const f32* yp = a.y + (i64)t * WIDE + at;
-        f32 y[32];
+        const f32x4 *yp = (const f32x4*)(a.y + (i64)t * WIDE + off0), *wy = (const f32x4*)(a.wy + off0);
+        f32x4 y[7];
 #pragma unroll
-        for (int i = 0; i < 32; ++i) y[i] = l < LANES ? yp[i] : 0.0f;
-        if (l < LANES)
+        for (int j = 0; j < 7; ++j) if (j < some) y[j] = yp[j * 256];
 #pragma unroll 1
-            for (int p = 1; p < a.parts; ++p)
+        for (int p = 1; p < a.parts; ++p)
 #pragma unroll
-                for (int i = 0; i < 32; ++i) y[i] += yp[(i64)p * 16 * WIDE + i];
-        const f32 k = rsqrt(mean_square(r, [&](int i) { return y[i]; }) + 1e-8f);
-        if (l < LANES)
+            for (int j = 0; j < 7; ++j) if (j < some) y[j] += yp[(i64)p * 4 * WIDE + j * 256];
+        const f32 k = rsqrt(rms(y, 0) + 1e-8f);
 #pragma unroll
-            for (int i = 0; i < 32; ++i) { h[i] += y[i] * k * a.wy[at + i]; hp[i] = h[i]; }
+        for (int j = 0; j < 7; ++j) if (j < some) { h[j] += y[j] * k * wy[j * 256]; hp[j * 256] = h[j]; }
     }
-    if (a.tap && l < LANES)
+    auto small = [](f32x4 v) { return (f16x4){(f16)v.x, (f16)v.y, (f16)v.z, (f16)v.w}; };
+    if (a.tap) {
+        f16x4* tp = (f16x4*)(a.tap + (i64)t * TAPS * WIDE + off0);
 #pragma unroll
-        for (int i = 0; i < 32; ++i) a.tap[(i64)t * TAPS * WIDE + at + i] = (f16)h[i];
+        for (int j = 0; j < 7; ++j) if (j < some) tp[j * 256] = small(h[j]);
+    }
     if (!a.wx) return;
-    const f32 k = rsqrt(mean_square(r, [&](int i) { return h[i]; }) + 1e-5f);
-    if (l >= LANES) return;
-    f32 s = 0;
+    const f32 k = rsqrt(rms(h, 1) + 1e-5f);
+    const f32x4* wx = (const f32x4*)(a.wx + off0);
+    f16x4* xp = (f16x4*)(a.x + (i64)t * WIDE + off0);
+    f16x4 ov[7];
 #pragma unroll
-    for (int i = 0; i < 32; ++i) { const f16 v = (f16)(h[i] * k * a.wx[at + i]); a.x[(i64)t * WIDE + at + i] = v; s += (f32)v; }
-    if (a.sx) a.sx[l * 16 + slot_of(t)] = s;
+    for (int j = 0; j < 7; ++j) if (j < some) { ov[j] = small(h[j] * k * wx[j * 256]); xp[j * 256] = ov[j]; }
+    if (a.sx) {
+#pragma unroll
+        for (int j = 0; j < 7; ++j) if (j < some) {
+            const f32 s = lane_sum<8>((f32)ov[j].x + (f32)ov[j].y + (f32)ov[j].z + (f32)ov[j].w);
+            if (sub == 0) a.sx[(j * 32 + b0) * 16 + slot_of(t)] = s;
+        }
+    }
 }
 
 // The same for prompts. A lane has pieces of 4 values 128 apart, so that a wave reads and writes whole lines: three times as fast.
@@ -462,7 +482,7 @@ struct AttnArgs { const f32* y; const f32* wq; const f32* wk; const double* turn
 extern "C" __attribute__((device)) float __ocml_sin_f32(float);
 extern "C" __attribute__((device)) float __ocml_cos_f32(float);
 KERNEL WG(128) void a_prep(AttnArgs a) {
-    LDS f32 r[4], v[HD];
+    LDS f32 r[4];
     const int g = gid(), t = gidy(), d = tid(), key = g - HEADS, pos = a.pos + (a.tree.on ? a.tree.depth[t] : t), slot = (a.pos + t) % a.ring;
     const f32* y = a.y + (i64)t * QKGV;
     const f32 x = y[key < 0 ? g * HD + d : 2 * HEADS * HD + key * HD + d];
@@ -471,13 +491,12 @@ KERNEL WG(128) void a_prep(AttnArgs a) {
     barrier();
     const f32 k = rsqrt((r[0] + r[1] + r[2] + r[3]) * (1.0f / HD) + 1e-5f);
     f32 o = x * k * (key < 0 ? a.wq : a.wk)[d];
-    if (a.turns) {                                         // turns the pairs (2i, 2i + 1)
-        v[d] = o;
-        barrier();
+    if (a.turns) {                                         // turns the pairs (2i, 2i + 1) via DPP (0 LDS, 0 barrier)
+        const f32 pair = as_f32(xmask<1>(as_u32(o)));
         const double turn = (double)pos * a.turns[d >> 1];
         const f32 angle = (f32)(turn - __builtin_floor(turn)) * 6.283185307179586f;
         const f32 sn = __ocml_sin_f32(angle), cs = __ocml_cos_f32(angle);
-        o = d & 1 ? v[d - 1] * sn + o * cs : o * cs - v[d + 1] * sn;
+        o = d & 1 ? pair * sn + o * cs : o * cs - pair * sn;
     }
     if (key < 0) { a.q[((i64)t * HEADS + g) * HD + d] = o; return; }
     a.k[((i64)slot * KEYH + key) * HD + d] = (f16)o;
@@ -528,12 +547,15 @@ template <int KV, int N> DEV void keys_of(const u8* rec, int d0, int half, Opera
 DEV int far_units(const AttnArgs& a) { return a.pos / a.window; }
 DEV int all_units(const AttnArgs& a) { return (a.pos + a.T - 1) / a.window + 1; }
 // WHO: a kernel that calls it with a number of its own gets a copy of its own, so that the others keep their instructions.
-template <int FA_W, bool NEAR, int KV = KV_F16, int WHO = 0> DEV void one_token(const AttnArgs& a, int group, int t, f32 (&ex)[2][FA_W][32][8]) {
+template <int FA_W, bool NEAR, int KV = KV_F16, int WHO = 0> DEV void one_token(const AttnArgs& a, int group, int t, f32 (&ex)[2][FA_W][32][8], i32 pos0 = -1, i64 kv_off = 0) {
     constexpr int FA_S = HD / FA_W / 16;
     const int g = group & 3, sp = group >> 2, l = tid(), w = l >> 5, n = l & 31, r = n & 15, half = n >> 4;
     const bool tree = a.tree.on;
     const u64 way = tree ? a.tree.way[t] : 0;
-    const int pos = a.pos + (tree ? a.tree.depth[t] : t), lo = NEAR || pos + 1 <= a.window ? 0 : pos + 1 - a.window, base = lo & ~15, all = pos + 1 - base;
+    const int apos = pos0 >= 0 ? pos0 : a.pos;
+    const f16* const ak = a.k + kv_off;
+    const f16* const av = a.v + kv_off;
+    const int pos = apos + (tree ? a.tree.depth[t] : t), lo = NEAR || pos + 1 <= a.window ? 0 : pos + 1 - a.window, base = lo & ~15, all = pos + 1 - base;
     const int span = NEAR ? a.window : ((all + FA_SPLIT - 1) / FA_SPLIT + 15) & ~15, k0 = NEAR ? (far_units(a) + sp) * span : base + sp * span, nk = pos + 1 < k0 + span ? pos + 1 : k0 + span;
     const int d0 = w * (HD / FA_W);
     const i64 at = (NEAR ? (i64)t * all_units(a) + far_units(a) + sp : (i64)t * FA_SPLIT + sp) * HEADS + g * 8;
@@ -572,7 +594,7 @@ template <int FA_W, bool NEAR, int KV = KV_F16, int WHO = 0> DEV void one_token(
     auto where = [&](int i0, u32& kp, u32 (&gp)[FA_OP / 4]) {
         const u32 s0 = (u32)i0 % (u32)a.ring;              // `ring` is a multiple of 16: a step never runs over its end
         kp = i0 + r < nk ? s0 + r : s0;
-        if (tree && i0 + r > a.pos && i0 + r < nk) kp = (u32)(a.pos + (int)(way >> ((i0 + r - a.pos) * 4) & 15)) % (u32)a.ring;
+        if (tree && i0 + r > apos && i0 + r < nk) kp = (u32)(apos + (int)(way >> ((i0 + r - apos) * 4) & 15)) % (u32)a.ring;
 #pragma unroll
         for (int q4 = 0; q4 < FA_OP / 4; ++q4) gp[q4] = i0 + fa_col(n, q4 * 4) < nk ? s0 + fa_col(n, q4 * 4) : s0;
     };
@@ -583,13 +605,13 @@ template <int FA_W, bool NEAR, int KV = KV_F16, int WHO = 0> DEV void one_token(
     for (int i0 = k0, st = 0; i0 < nk; i0 += 16, ++st) {
         Operand ko[FA_S];
         if constexpr (KV == KV_F16) {
-            const f16* kr = a.k + ((i64)kp * KEYH + (g >> 1)) * HD + d0 + fa_col(n, 0);
+            const f16* kr = ak + ((i64)kp * KEYH + (g >> 1)) * HD + d0 + fa_col(n, 0);
 #pragma unroll
             for (int s = 0; s < FA_S; ++s) ko[s] = *(const Operand*)(kr + s * 16);
-        } else keys_of<KV, FA_S>(qk_rec<KV>(a.k, kp, g >> 1), d0, half, ko);
+        } else keys_of<KV, FA_S>(qk_rec<KV>(ak, kp, g >> 1), d0, half, ko);
         const f16* vg[FA_OP / 4];
 #pragma unroll
-        for (int q4 = 0; q4 < FA_OP / 4; ++q4) vg[q4] = KV == KV_F16 ? a.v + (((i64)(gp[q4] >> 2) * KEYH + (g >> 1)) * HD + d0 + r) * 4 : (const f16*)qv_rec<KV>(a.v, gp[q4], g >> 1);
+        for (int q4 = 0; q4 < FA_OP / 4; ++q4) vg[q4] = KV == KV_F16 ? av + (((i64)(gp[q4] >> 2) * KEYH + (g >> 1)) * HD + d0 + r) * 4 : (const f16*)qv_rec<KV>(av, gp[q4], g >> 1);
         where(i0 + 16 < nk ? i0 + 16 : i0, kp, gp);
         f32x8 sc = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
@@ -599,17 +621,17 @@ template <int FA_W, bool NEAR, int KV = KV_F16, int WHO = 0> DEV void one_token(
         for (int q4 = 0; q4 < FA_OP / 4; ++q4)
 #pragma unroll
             for (int s2 = 0; s2 < FA_S; ++s2) if constexpr (KV == KV_F16) v4[s2][q4] = *(const f16x4*)(vg[q4] + s2 * 16 * 4); else v4[s2][q4] = kq_values<KV>((const u8*)vg[q4], d0 + r + s2 * 16);
-        if (tree && i0 + 16 > a.pos + 1)                   // values of this pass, one by one
+        if (tree && i0 + 16 > apos + 1)                   // values of this pass, one by one
 #pragma unroll
             for (int q4 = 0; q4 < FA_OP / 4; ++q4)
 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
                     const int i = i0 + fa_col(n, q4 * 4) + k;
-                    if (i <= a.pos || i >= nk) continue;
-                    const u32 z = (u32)(a.pos + (int)(way >> ((i - a.pos) * 4) & 15)) % (u32)a.ring;
-                    const f16* one = a.v + (((i64)(z >> 2) * KEYH + (g >> 1)) * HD + d0 + r) * 4 + (z & 3);
+                    if (i <= apos || i >= nk) continue;
+                    const u32 z = (u32)(apos + (int)(way >> ((i - apos) * 4) & 15)) % (u32)a.ring;
+                    const f16* one = av + (((i64)(z >> 2) * KEYH + (g >> 1)) * HD + d0 + r) * 4 + (z & 3);
 #pragma unroll
-                    for (int s2 = 0; s2 < FA_S; ++s2) if constexpr (KV == KV_F16) v4[s2][q4][k] = one[s2 * 16 * 4]; else v4[s2][q4][k] = kq_values<KV>(qv_rec<KV>(a.v, z, g >> 1), d0 + r + s2 * 16)[z & 3];
+                    for (int s2 = 0; s2 < FA_S; ++s2) if constexpr (KV == KV_F16) v4[s2][q4][k] = one[s2 * 16 * 4]; else v4[s2][q4][k] = kq_values<KV>(qv_rec<KV>(av, z, g >> 1), d0 + r + s2 * 16)[z & 3];
                 }
         f32* mine = ex[st & 1][w][n];
 #pragma unroll
@@ -1002,10 +1024,15 @@ template <bool FAR, int KV = KV_F16> DEV void four_tokens(const AttnArgs& a, int
 #endif
         }
 }
-KERNEL WG(32 * PA) void p_attn(AttnArgs a) { LDS f32x8 ex[PA][PA][32]; four_tokens<false>(a, gid(), gidy(), ex); }
+#if (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1151__)) && !RDNA4 && !RDNA2
+#define ATTN_W6 __attribute__((amdgpu_waves_per_eu(6, 6)))
+#else
+#define ATTN_W6
+#endif
+KERNEL WG(32 * PA) ATTN_W6 void p_attn(AttnArgs a) { LDS f32x8 ex[PA][PA][32]; four_tokens<false>(a, gid(), gidy(), ex); }
 // Both kinds of groups in one launch, so that none waits for the last of the others.
 #define KIND KV_F16
-#define KERNEL_OF(N, NAME, ARGS) KERNEL WG(N) void NAME(ARGS a)
+#define KERNEL_OF(N, NAME, ARGS) KERNEL WG(N) ATTN_W6 void NAME(ARGS a)
 #include "musefar.h"
 #undef KERNEL_OF
 #undef KIND

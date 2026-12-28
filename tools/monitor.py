@@ -77,7 +77,7 @@ class State:
         s.card = 24; s.gpu = {}; s.cpu = s.own_cpu = 0.0; s.ram = None; s.vram_used = 0
 
     def reset(s):
-        s.prefill = None
+        s.prefill = s.context = None
         s.ready = False; s.stage = "Starting"; s.model = ""; s.ctx = s.fit = s.experts = 0; s.pictures = False
         s.state = "loading"; s.active = 0; s.began = 0.0; s.first = 0; s.marks = deque(maxlen=40); s.total = 0; s.m = {}
         s.at = {}; s.requests = 0; s.read = s.write = s.hit = s.step = None; s.read_speed = s.peak = s.wh = 0.0; s.weights = 0.0
@@ -133,6 +133,7 @@ def watch_engine():
                 s = json.loads(get("/stats")); S.active, S.total = s["active"], s["tokens_total"]
                 new = "writing" if s["decoding"] else "reading" if s["active"] else "idle"
                 S.prefill = s.get("prefill") if new == "reading" else None
+                if s.get("context") is not None or s.get("slots", 1) > 1: S.context = s.get("context")  # unknown for a moment before reading: keep the last
                 if new != S.state:
                     if new != "idle" and not (new == "reading" and S.state == "writing" and S.active > 1): S.began = time.time()
                     S.state = new; S.first = S.total; S.marks.clear()

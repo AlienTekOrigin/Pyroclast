@@ -16,11 +16,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // The server runs one prompt at a time. Rank zero reports equivalent tokens
 // at layer boundaries, so large chunks need no extra device synchronizations.
-struct Prefill { started: Instant, total: usize, done: f64 }
+struct Prefill { started: Instant, base: usize, total: usize, done: f64 } // base: tokens in the context before this part
 static PREFILL: Mutex<Option<Prefill>> = Mutex::new(None);
 
-pub(crate) fn prefill_start(total: usize) {
-    *PREFILL.lock().unwrap() = Some(Prefill { started: Instant::now(), total, done: 0.0 });
+pub(crate) fn prefill_start(base: usize, total: usize) {
+    *PREFILL.lock().unwrap() = Some(Prefill { started: Instant::now(), base, total, done: 0.0 });
 }
 pub(crate) fn prefill_advance(tokens: f64) {
     if let Some(p) = PREFILL.lock().unwrap().as_mut() { p.done += tokens; }
@@ -29,6 +29,13 @@ fn prefill_stats() -> String {
     let current = PREFILL.lock().unwrap();
     let Some(p) = current.as_ref() else { return "null".into() };
     format!("{{\"total\":{},\"equivalent_tokens\":{:.3},\"seconds\":{:.6}}}", p.total, p.done.min(p.total as f64), p.started.elapsed().as_secs_f64())
+}
+
+/// Tokens in the context of the only slot, live. None while that is not known: before the first request, and between its arrival and
+/// the start of reading. `part`: tokens before the part of the prompt that is being read, and those read of it.
+fn context_tokens(active: bool, decoding: bool, (prompt, read, written): (usize, usize, usize), part: Option<(usize, f64)>) -> Option<usize> {
+    if decoding || (!active && read > 0) { return Some(prompt + written); }
+    part.filter(|_| active).map(|(base, done)| base + done as usize)
 }
 
 /// Name and kind of the model; programs that look for the engine know them.
@@ -115,6 +122,13 @@ impl Shared {
         let n = self.slots.load(SeqCst);
         (0..if n > 1 { n } else { 0 }).map(|i| { let l = &self.lanes[i]; format!("{{\"slot\":{i},\"state\":\"{}\",\"prompt\":{},\"read\":{},\"written\":{}}}", DOING[l.doing.load(SeqCst)], l.prompt.load(SeqCst), l.read.load(SeqCst), l.written.load(SeqCst)) }).collect::<Vec<_>>().join(",")
     }
+    /// Tokens in the context as JSON; null with several slots, whose numbers are in `agents`.
+    fn context(&self) -> String {
+        if self.slots.load(SeqCst) > 1 { return "null".into(); }
+        let part = PREFILL.lock().unwrap().as_ref().map(|p| (p.base, p.done.min(p.total as f64)));
+        let l = &self.lanes[0];
+        context_tokens(self.active.load(SeqCst) > 0, self.decoding.load(SeqCst) > 0, (l.prompt.load(SeqCst), l.read.load(SeqCst), l.written.load(SeqCst)), part).map_or("null".into(), |n| n.to_string())
+    }
     fn did_read(&self, tokens: usize, ms: f64) { let mut r = self.read.lock().unwrap(); (r.0, r.1) = (r.0 + tokens as u64, r.1 + ms); }
     /// Requests that wait for a slot.
     fn queued(&self) -> usize {
@@ -182,6 +196,9 @@ impl Server {
             if job.cancel.load(SeqCst) { continue; }
             e.set_cancel(job.cancel.clone());
             let t = Instant::now();
+            *PREFILL.lock().unwrap() = None; // the last answer may have begun with a part of its prompt
+            let lane = &self.shared.lanes[0];
+            for (x, n) in [(&lane.prompt, job.ids.len()), (&lane.read, 0), (&lane.written, 0)] { x.store(n, SeqCst); }
             if !job.pictures.is_empty() { if let Err(x) = e.open_eyes(eyes.as_deref(), &job.pictures) { println!("{} {x}", clock()); let _ = job.to.send(Event::Failed(x)); continue; } }
             e.set_pictures(std::mem::take(&mut job.pictures));
             e.split_at(job.base);
@@ -194,6 +211,7 @@ impl Server {
             let read_ms = t.elapsed().as_secs_f64() * 1000.0;
             if job.cancel.load(SeqCst) { println!("{} request cancelled while reading ({} tokens)", clock(), job.ids.len()); continue; }
             self.shared.did_read(job.ids.len().saturating_sub(cached), read_ms);
+            lane.read.store(job.ids.len(), SeqCst);
             let before = e.stats();
             let (first, max, sp) = (*job.ids.last().unwrap(), job.max, job.sp);
             let mut rules = job.rules.take();
@@ -351,7 +369,7 @@ impl Talk {
     fn token(&mut self, id: u32, tk: &Tokenizer, sh: &Shared) -> bool {
         if self.n == 0 { self.first = Instant::now(); }
         self.n += 1;
-        if let Some(s) = self.slot { sh.lanes[s].written.store(self.n, Relaxed); }
+        sh.lanes[self.slot.unwrap_or(0)].written.store(self.n, Relaxed);
         if self.muse {} else if id == tk.c.think { self.thinking = true; } else if id == tk.c.think_end { self.thinking = false; } else if self.thinking { self.thought += 1; }
         sh.tokens.fetch_add(1, Relaxed);
         self.over = !self.a.token(id, tk.bytes(id), tk.is_special(id), &mut self.out);
@@ -480,6 +498,13 @@ pub fn gone(s: &TcpStream) -> bool {
     back.is_err() || match r { Ok(n) => n == 0, Err(e) => e.kind() != std::io::ErrorKind::WouldBlock }
 }
 
+/// Where tools/dashboard.py shows itself to browsers, the port after this one, if it answers there now.
+fn dashboard(s: &TcpStream) -> Option<std::net::SocketAddr> {
+    let mut at = s.local_addr().ok()?;
+    at.set_port(at.port().checked_add(1)?);
+    TcpStream::connect_timeout(&at, Duration::from_millis(300)).ok().map(|_| at)
+}
+
 fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<()> {
     s.set_nodelay(true)?;
     s.set_read_timeout(Some(Duration::from_secs(120)))?;
@@ -501,12 +526,19 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
                 let b = format!("{{\"status\":{status},\"engine\":\"pyroclast\",\"version\":\"{}\",\"model\":\"{name}\",\"arch\":\"{arch}\",\"shim\":\"{arch}-tools\",\"tools\":true,\"vision\":{},\"max_ctx\":{ctx},\"vram_experts\":{},\"total_experts\":{}}}", crate::VERSION, sh.sees.load(SeqCst), sh.vram_experts.load(SeqCst), sh.all_experts.load(SeqCst));
                 reply(&mut s, Some(&rq), code, &b)?
             }
+            ("GET", _) if rq.path == "/" => {
+                // Someone opened the server's address in a browser: show the dashboard.
+                let Some(at) = dashboard(&s) else { return reply(&mut s, None, 404, &fail("not_found", "the dashboard is not running")) };
+                let to = format!("http://{}:{}/", bare(&rq.host), at.port());
+                s.write_all(format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes())?;
+                return Ok(());
+            }
             ("GET", "/monitor") if s.peer_addr()?.ip().is_loopback() => {
                 reply(&mut s, Some(&rq), 200, &monitor_stats(sh.all_experts.load(SeqCst)))?
             }
             ("GET", "/stats") => {
                 let r = *sh.read.lock().unwrap();
-                let b = format!("{{\"active\":{},\"decoding\":{},\"slots\":{},\"queued\":{},\"agents\":[{}],\"tokens_total\":{},\"read\":[{},{:.1}],\"last\":{},\"now\":{:.3},\"prefill\":{}}}", sh.active.load(SeqCst), sh.decoding.load(SeqCst), sh.slots.load(SeqCst), sh.queued(), sh.agents(), sh.tokens.load(SeqCst), r.0, r.1, sh.last.lock().unwrap(), now(), prefill_stats());
+                let b = format!("{{\"active\":{},\"decoding\":{},\"slots\":{},\"queued\":{},\"agents\":[{}],\"tokens_total\":{},\"read\":[{},{:.1}],\"last\":{},\"now\":{:.3},\"prefill\":{},\"context\":{}}}", sh.active.load(SeqCst), sh.decoding.load(SeqCst), sh.slots.load(SeqCst), sh.queued(), sh.agents(), sh.tokens.load(SeqCst), r.0, r.1, sh.last.lock().unwrap(), now(), prefill_stats(), sh.context());
                 reply(&mut s, Some(&rq), 200, &b)?
             }
             ("GET", "/status") => {
@@ -741,7 +773,16 @@ fn whole(s: &mut TcpStream, rq: &Request, ev: &Receiver<Event>, id: &str, made: 
 
 #[cfg(test)]
 mod tests {
-    use super::{welcome, Report};
+    use super::{context_tokens, welcome, Report};
+
+    #[test]
+    fn context_grows_with_reading_and_writing() {
+        assert_eq!(context_tokens(false, false, (0, 0, 0), None), None); // no request yet
+        assert_eq!(context_tokens(true, false, (900, 0, 0), None), None); // not reading yet
+        assert_eq!(context_tokens(true, false, (900, 0, 0), Some((400, 100.7))), Some(500));
+        assert_eq!(context_tokens(true, true, (900, 900, 30), Some((800, 100.0))), Some(930)); // a part read by the answer does not count twice
+        assert_eq!(context_tokens(false, false, (900, 900, 50), Some((800, 100.0))), Some(950));
+    }
 
     #[test]
     fn timings_carries_draft_tokens() {
@@ -750,6 +791,33 @@ mod tests {
         assert!(t.contains("\"draft_n\":12"), "{t}");
         assert!(t.contains("\"draft_n_accepted\":7"), "{t}");
         assert!(t.contains("\"predicted_per_second\""), "{t}");
+    }
+
+    #[test]
+    fn a_browser_is_sent_to_the_dashboard() {
+        use super::{Family, Server, TcpStream};
+        use std::io::{Read, Write};
+        // two neighbouring free ports
+        let (port, page) = (0..50).find_map(|_| {
+            let a = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+            let port = a.local_addr().ok()?.port();
+            Some((port, std::net::TcpListener::bind(("127.0.0.1", port.checked_add(1)?)).ok()?))
+        }).unwrap();
+        let _server = Server::open(&[port], Family::Tekken, "test".into(), vec![], None, "127.0.0.1").unwrap();
+        let get = |path: &str, host: &str| {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+            let mut b = String::new();
+            s.read_to_string(&mut b).unwrap();
+            b
+        };
+        let there = get("/", &format!("192.168.1.5:{port}"));
+        assert!(there.starts_with("HTTP/1.1 302 ") && there.contains(&format!("\r\nLocation: http://192.168.1.5:{}/\r\n", port + 1)), "{there}");
+        assert!(get("/", "evil.example").starts_with("HTTP/1.1 403 "));
+        assert!(get("/v1/", "localhost").starts_with("HTTP/1.1 404 ")); // only the plain address
+        assert!(get("/v1/models", "localhost").starts_with("HTTP/1.1 200 "));
+        drop(page);
+        assert!(get("/", "localhost").starts_with("HTTP/1.1 404 ")); // no dashboard, no redirect
     }
 
     #[test]

@@ -2525,7 +2525,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
     /// Reads tokens in chunks; `logits` also gets the logits of every position from the given one on (for checks; slow).
     pub fn prefill(&mut self, ids: &[u32], mut logits: Option<(usize, &mut dyn FnMut(&[f32]))>) {
         let report = self.ranked.is_none_or(|(rank, _)| rank == 0);
-        if report { crate::server::prefill_start(ids.len()); }
+        if report { crate::server::prefill_start(self.tokens.len(), ids.len()); }
         self.wait_service();
         if self.m.store.on_ssd {
             // a prompt needs all spare places; copies of the draft head's experts may have taken some

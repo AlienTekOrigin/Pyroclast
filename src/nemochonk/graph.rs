@@ -185,9 +185,16 @@ impl Sift {
     fn row(stride: usize) -> usize { stride.next_multiple_of(Self::SEG) * 6 + Self::SEGS * 2 }
     /// The most tokens per search. More at once is faster: every launch has its fixed cost.
     const MOST: usize = 512;
-    /// How many tokens to search for at once, before position `end`: their lists and rows fit in `rows` bytes, the sample in `few`.
-    fn tokens(rows: usize, few: usize, end: usize) -> usize {
-        ((rows - Self::MOST * TOPN * 4) / Self::row(end)).min(few / (Self::few(end, SIFT_STEP) * 4 + 4)).min(Self::MOST).max(64) / 64 * 64
+    /// How many tokens to search for at once, before position `end`, with `score` and `dots` bytes of scratch; and whether their rows are
+    /// split. The lists always lie at the start of `score`. Behind them the rows, and the sample in `dots`; or, if fewer than 64 fit
+    /// like that (the scratch of a short prompt, deep in a chat), the kept scores in `dots` and all the rest behind the lists.
+    fn tokens(score: usize, dots: usize, end: usize) -> (usize, bool) {
+        let (rest, stride) = (score - Self::MOST * TOPN * 4, end.next_multiple_of(Self::SEG));
+        let whole = (rest / Self::row(end)).min(dots / (Self::few(end, SIFT_STEP) * 4 + 4));
+        let split = (dots / (stride * 4)).min(rest / (stride * 2 + Self::SEGS * 2 + 4));
+        let (t, is_split) = if whole >= 64 || whole >= split { (whole, false) } else { (split, true) };
+        let t = t.min(Self::MOST);
+        (if t < 64 { t } else { t / 64 * 64 }, is_split) // never more than fit
     }
     /// For the sample of `t` tokens from x.pos on, at `at`.
     fn sample(x: &AttnA, t: usize, step: usize, at: Ptr) -> Sift {
@@ -196,7 +203,11 @@ impl Sift {
     /// For the search of the batch `x`, with limits that lie at `th`; `at`: room for x.t rows.
     fn batch(x: &AttnA, th: Ptr, at: Ptr) -> Sift {
         let (t, stride) = (x.t as usize, (x.stride as usize).next_multiple_of(Self::SEG));
-        let cnt = at + (t * stride * 4) as Ptr;
+        Self::rows(x, th, at, at + (t * stride * 4) as Ptr)
+    }
+    /// The same with the kept scores at `at` and the rest of the rows at `cnt`. The sample may lie there too: it is done with by then.
+    fn rows(x: &AttnA, th: Ptr, at: Ptr, cnt: Ptr) -> Sift {
+        let (t, stride) = (x.t as usize, (x.stride as usize).next_multiple_of(Self::SEG));
         Sift { x: x.x, kv: x.kv, iw: x.iw, v: at, at: cnt + (t * Self::SEGS * 2) as Ptr, cnt, th, few: 0, out: x.list, layer: x.layer, pos: x.pos, t: x.t, stride: stride as i32, step: 0, nf: 0 }
     }
     fn limits(&self, s: &Stream, few: Kernel, floor: Kernel) {
@@ -1009,14 +1020,17 @@ pub fn tiles_test() -> Result<(), String> {
         }
         let iw: Vec<f32> = iw.iter().enumerate().map(|(i, w)| if i / 4 % 4 == 3 { -w.abs() } else { *w }).collect();
         let diw = up(iw.as_ptr() as _, iw.len() * 4);
-        for (n, t, step) in [(all, t, 16usize), (all, t, 8), (all - 1000, 37, 16), (131072, t, 16), (131072, t, 8), (70001, t, 8), (70001, 1, 4)] {
+        for (n, t, step, split) in [(all, t, 16usize, false), (all, t, 8, false), (all, 64, 16, false), (all, 64, 16, true), (all, 32, 16, true), (all - 1000, 37, 16, false), (all - 1000, 29, 16, true), (all, 9, 16, true),
+            (131072, t, 16, false), (131072, t, 8, false), (70001, t, 8, false), (70001, 1, 4, false)] {
             let x = AttnA { x: diq, kv: kv + (BLOCKS * KV_BLOCK) as Ptr, iw: diw, score, pos: (n - t) as i32, t: t as i32, stride: n as i32, list: l1, ..base };
             let top = Top { v: score, hist: 0, meta: 0, cnt: 0, out: l0, stride: n as i32, n0: (n - t + 1) as i32, inc: 1, level: 0 };
             let (ka, kb) = (k("p_idx_tiles"), k("t_row"));
             let m0 = best(&|| s.launch(ka, (groups(n, 16), 1), 32, &x));
             let m1 = best(&|| s.launch(kb, (t as u32, 1), 256, &top));
             let few = Sift::sample(&x, t, step, room);
-            let sift = Sift::batch(&x, room, room + (t * (few.nf as usize * 4 + 4)) as Ptr);
+            // split as in `attention`: the scores somewhere else, the rest over the sample
+            let sift = if split { Sift::rows(&x, room, room + (t * (n.next_multiple_of(Sift::SEG) * 2 + Sift::SEGS * 2 + 4)) as Ptr, room + (t * 4) as Ptr) }
+                else { Sift::batch(&x, room, room + (t * (few.nf as usize * 4 + 4)) as Ptr) };
             let ks = ["p_sift_few", "p_sift_floor", "p_sift", "p_sift_best"].map(k);
             s.copy_h2d(l1, vec![0u8; t * TOPN * 4].as_ptr(), t * TOPN * 4);
             let m = best(&|| { few.limits(&s, ks[0], ks[1]); sift.search(&s, ks[2], ks[3]); });
@@ -1025,7 +1039,7 @@ pub fn tiles_test() -> Result<(), String> {
                 best(&|| s.launch(ks[2], (groups(tt, 64), groups(nn, Sift::SEG)), 256, &sift)), best(&|| s.launch(ks[3], (tt as u32, 1), 256, &sift))];
             let (v0, v1) = (fetch(l0, t * TOPN), fetch(l1, t * TOPN));
             let wrong = (0..t).filter(|r| (0..TOPN).any(|i| v0[r * TOPN + i].to_bits() != v1[r * TOPN + i].to_bits())).count();
-            println!("search in {n}, {t} tokens, every {step}th: scores {m0:.3} + best 2048 {m1:.3} ms | sifted {m:.3} ms ({:.3} few, {:.3} floor, {:.3} sift, {:.3} best), {}", each[0], each[1], each[2], each[3], if wrong == 0 { "the same lists".into() } else { format!("{wrong} DIFFERENT LISTS") });
+            println!("search in {n}, {t} tokens, every {step}th{}: scores {m0:.3} + best 2048 {m1:.3} ms | sifted {m:.3} ms ({:.3} few, {:.3} floor, {:.3} sift, {:.3} best), {}", if split { ", split" } else { "" }, each[0], each[1], each[2], each[3], if wrong == 0 { "the same lists".into() } else { format!("{wrong} DIFFERENT LISTS") });
             if wrong > 0 { bad.push("search"); }
         }
         for p in [kv, score, l0, l1, room, diw] { hip::free(p); }
@@ -2851,7 +2865,7 @@ impl Engine {
         let deep = pos >= SIFT_FROM && end <= Sift::SEG * Sift::SEGS && prompt_kind() == Prompt::Tiles && self.sk.is_none() && sifting();
         let batch = if deep { sc.abatch } else { sc.abatch.min(sc.score_len / end).max(1) };
         // deep in a chat: the search for `many` tokens at once, whose lists serve several batches. sc.dots and the rest of its buffer are free until then
-        let many = if deep { Sift::tokens(sc.score_len * 4, sc.abatch * (16 * TOPN + 64 * 4096) * 4, end) } else { 0 };
+        let (many, split) = if deep { Sift::tokens(sc.score_len * 4, sc.abatch * (16 * TOPN + 64 * 4096) * 4, end) } else { (0, false) };
         let n = own.end;
         let mut lists = own.start..own.start;
         let tiles = prompt_kind() == Prompt::Tiles;
@@ -2861,8 +2875,11 @@ impl Engine {
             if deep && o == lists.end {
                 lists = o..(o + many).min(n);
                 let x = AttnA { x: sc.iq + (o * 1024) as Ptr, iw: sc.aiw + (o * 16) as Ptr, pos: (pos + o) as i32, t: lists.len() as i32, list: sc.score, ..base };
-                Sift::sample(&x, lists.len(), SIFT_STEP, sc.dots).limits(&s, k.p_sift_few, k.p_sift_floor);
-                Sift::batch(&x, sc.dots, sc.score + (Sift::MOST * TOPN * 4) as Ptr).search(&s, k.p_sift, k.p_sift_best);
+                let rest = sc.score + (Sift::MOST * TOPN * 4) as Ptr; // behind the lists
+                let limits = if split { rest } else { sc.dots };
+                Sift::sample(&x, lists.len(), SIFT_STEP, limits).limits(&s, k.p_sift_few, k.p_sift_floor);
+                let rows = if split { Sift::rows(&x, limits, sc.dots, limits + (lists.len() * 4) as Ptr) } else { Sift::batch(&x, limits, rest) };
+                rows.search(&s, k.p_sift, k.p_sift_best);
             }
             let c = batch.min(if deep { lists.end } else { n } - o);
             next += c;
@@ -2965,6 +2982,35 @@ impl Engine {
 
 #[cfg(test)]
 mod layout_tests {
+    /// Scratch as `prompt_room` takes it for chunks of all sizes, with every length of chat for which it is searched like that.
+    #[test] fn the_rows_of_a_search_fit_in_the_scratch() {
+        for c in [100, 512, 1024, 2048, 4096, 8192, 16384, 32768] {
+            let sc = unsafe { std::mem::zeroed::<Scratch>() }.sized(&mut |_| 0, c, 0);
+            let (score, dots) = (sc.score_len * 4, sc.abatch * (16 * TOPN + 64 * 4096) * 4);
+            for end in (SIFT_FROM + 1..=Sift::SEG * Sift::SEGS).step_by(97).chain([162_816, 162_817, 325_120, Sift::SEG * Sift::SEGS]) {
+                let (t, split) = Sift::tokens(score, dots, end);
+                assert!((1..=Sift::MOST).contains(&t), "{t} tokens, chunk {c}, end {end}");
+                let mut x = unsafe { std::mem::zeroed::<AttnA>() };
+                (x.pos, x.t, x.stride) = ((end - t) as i32, t as i32, end as i32);
+                let lists = Sift::MOST * TOPN * 4;
+                // positions in a made-up memory: `score` from 0 on, `dots` from FAR on
+                const FAR: usize = 1 << 40;
+                let (rest, far) = (lists as Ptr, FAR as Ptr);
+                let few = Sift::sample(&x, t, SIFT_STEP, if split { rest } else { far });
+                let r = if split { Sift::rows(&x, rest, far, rest + (t * 4) as Ptr) } else { Sift::batch(&x, far, rest) };
+                let n = t * r.stride as usize;
+                assert!(r.stride as usize >= end);
+                let fits = |p: Ptr, n: usize| if p as usize >= FAR { p as usize - FAR + n <= dots } else { p as usize >= lists && p as usize + n <= score };
+                for (what, p, n) in [("limits", r.th, t * 4), ("sample", few.few, t * few.nf as usize * 4), ("scores", r.v, n * 4), ("places", r.at, n * 2), ("counts", r.cnt, t * Sift::SEGS * 2)] {
+                    assert!(fits(p, n), "{what}: {n} bytes for {t} tokens, chunk {c}, end {end}, split {split}");
+                }
+                // the limits outlast the sample; scores, places and counts are used together
+                let mut all = [(r.th as usize, t * 4), (r.v as usize, n * 4), (r.at as usize, n * 2), (r.cnt as usize, t * Sift::SEGS * 2)];
+                all.sort();
+                assert!(all.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0), "overlap, chunk {c}, end {end}, split {split}");
+            }
+        }
+    }
     use super::*;
     #[test] fn streamed_layout_sums_to_full_block() {
         assert_eq!(KV_KV_BLOCK + KV_IDX_BLOCK, KV_BLOCK);

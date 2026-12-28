@@ -34,10 +34,10 @@
 
 use crate::grammar::Rules;
 use crate::picture::Picture;
-use crate::run::{Engine as EngineTrait, Kv, Options, Sampling, Stats};
+use crate::run::{Engine as EngineTrait, Kv, Options, Pen, Sampling, Stats, Told};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -70,6 +70,7 @@ pub struct Config {
     pub checkpoints: usize,
     pub park: usize,
     pub ctx_asked: bool,
+    pub slots: usize,
 }
 
 /// What the main thread keeps of a rank after its build. Rank 0's numbers answer for the pair.
@@ -80,6 +81,8 @@ struct Built {
     pcie: f64,
     vram_bytes: usize,
     width: usize,
+    slots: usize,
+    room: usize,
     /// Rank 0's real options; `opt()` hands these out.
     opt: Options,
 }
@@ -103,8 +106,22 @@ enum Command {
     SwitchTo { ids: Vec<u32>, reply: Sender<bool> },
     OpenEyes { file: Option<PathBuf>, pictures: Vec<(usize, Arc<Picture>)>, reply: Sender<Result<(), String>> },
     Stats(Sender<Stats>),
+    // several chats at once
+    AgreeOn(usize),
+    /// The replies also say how many tokens of its chat the present slot has.
+    Seat { ids: Vec<u32>, pictures: Vec<(usize, Arc<Picture>)>, busy: Vec<usize>, reply: Sender<(Option<(usize, bool)>, usize)> },
+    Settle { busy: Vec<usize>, reply: Sender<Vec<usize>> },
+    Select { slot: usize, reply: Sender<usize> },
+    Read { ids: Vec<u32>, most: usize, reply: Sender<((usize, usize, bool), usize)> },
+    Begin { first: u32, max: usize, sp: Sampling },
+    /// `pause`: as the server had it when the answers went on. Later changes come with the replies, so that both ranks see them at the same token.
+    Write { pens: Vec<(usize, Option<Rules>)>, pause: bool, events: Sender<Put>, keep: Receiver<(bool, bool)> },
+    Finish { slot: usize, reply: Sender<Told> },
     Generate { first: u32, max: usize, sp: Sampling, rules: Option<Rules>, events: Sender<Event>, keep: Receiver<bool> },
 }
+
+/// The same for `write`, where several answers go on: which of them the token is for. At the end, of each answer: whether it is over, and its rules.
+enum Put { Token(usize, u32), Done(Vec<(bool, Option<Rules>)>) }
 
 /// One rank's half of the `generate` handshake.
 enum Event {
@@ -166,14 +183,14 @@ fn build(rank: usize, device: i32, cfg: &Config, dir: &Path, usual: Range<u32>) 
         ssd: cfg.ssd, ram: cfg.ram, cpu_pace: cfg.cpu_pace, prefill_cpu_cost: cfg.prefill_cpu_cost, prefill_cpu_cost_1k: cfg.prefill_cpu_cost_1k,
         chunk: cfg.chunk, reserve: cfg.reserve, card: cfg.card, threads: cfg.threads, ctx: cfg.ctx, swaps: cfg.swaps,
         belt: cfg.belt, guess: cfg.guess, copy: cfg.copy, bar: cfg.bar, memory: cfg.memory,
-        profile: None, kv: cfg.kv, kv_spill: 0, kv_window: 0, slots: 1, // the ranks follow one conversation
+        profile: None, kv: cfg.kv, kv_spill: 0, kv_window: 0, slots: cfg.slots,
         checkpoints: cfg.checkpoints, park: cfg.park, ctx_asked: cfg.ctx_asked,
     };
     let mut e = engine(&g, dg.as_ref(), opt, rank, device)?;
     let facade = e.opt().clone();
     e.set_usual(usual);
     // The numbers and the options clone are read before the engine moves into the pair.
-    let info = Built { vram_experts: e.vram_experts(), all_experts: e.all_experts(), max_ctx: e.max_ctx(), pcie: e.pcie(), vram_bytes: e.vram_bytes(), width: e.width(), opt: facade };
+    let info = Built { vram_experts: e.vram_experts(), all_experts: e.all_experts(), max_ctx: e.max_ctx(), pcie: e.pcie(), vram_bytes: e.vram_bytes(), width: e.width(), slots: e.slots(), room: e.room_for_all(), opt: facade };
     Ok((e, info))
 }
 
@@ -186,8 +203,37 @@ fn worker(rank: usize, device: i32, cfg: Config, dir: PathBuf, usual: Range<u32>
     // The peer's mailbox exists only once both builds reported, and generate self-synchronises the
     // passes from there; nothing else is needed before the first command.
     if built.send((rank, Ok(info))).is_err() { return; } // the main thread is gone
+    let pause = Arc::new(AtomicBool::new(false)); // this rank's own, see Command::Write
+    if engine.slots() > 1 { engine.set_pause(pause.clone()); }
     for cmd in cmds {
         match cmd {
+            Command::AgreeOn(room) => engine.agree_on(room),
+            Command::Seat { ids, pictures, busy, reply } => { let r = engine.seat(&ids, &pictures, &busy); let _ = reply.send((r, engine.tokens().len())); }
+            Command::Settle { busy, reply } => { let _ = reply.send(engine.settle(&busy)); }
+            Command::Select { slot, reply } => { engine.select(slot); let _ = reply.send(engine.tokens().len()); }
+            Command::Read { ids, most, reply } => { let r = engine.read(&ids, most); let _ = reply.send((r, engine.tokens().len())); }
+            Command::Begin { first, max, sp } => engine.begin(first, max, &sp),
+            Command::Finish { slot, reply } => { let _ = reply.send(engine.finish(slot)); }
+            Command::Write { pens: mut all, pause: now, events, keep } => {
+                pause.store(now, SeqCst);
+                let slots: Vec<usize> = all.iter().map(|x| x.0).collect();
+                let mut takers: Vec<_> = (0..all.len()).map(|i| {
+                    let (events, keep, pause) = (&events, &keep, &pause);
+                    move |tok: u32| -> bool {
+                        if events.send(Put::Token(i, tok)).is_err() { return false; }
+                        let (go, wait) = keep.recv().unwrap_or((false, true));
+                        pause.store(wait, SeqCst);
+                        go
+                    }
+                }).collect();
+                let mut pens: Vec<Pen> = all.iter_mut().zip(&mut takers).map(|((slot, rules), f)| Pen { slot: *slot, rules: rules.as_mut(), f, over: false }).collect();
+                engine.write(&mut pens);
+                // `write` may have put them into another order
+                let over: Vec<bool> = slots.iter().map(|s| pens.iter().any(|p| p.slot == *s && p.over)).collect();
+                drop(pens);
+                drop(takers);
+                let _ = events.send(Put::Done(over.into_iter().zip(all).map(|(o, x)| (o, x.1)).collect()));
+            }
             Command::SetCancel(c) => engine.set_cancel(c),
             Command::SetPictures(p, unread) => { engine.set_pictures(p); engine.set_unread(unread); }
             Command::SetUsual(u) => engine.set_usual(u),
@@ -227,6 +273,9 @@ pub struct RankedEngine {
     /// The engines' timing lives in the workers; the server never reads times(), and chat/bench are
     /// single-engine paths the guard keeps away from here.
     times: [f64; 6],
+    /// As many entries as the present slot's chat has tokens: the server asks for their number only.
+    present: Vec<u32>,
+    pause: Arc<AtomicBool>,
 }
 
 impl RankedEngine {
@@ -267,8 +316,28 @@ impl RankedEngine {
         if built.max_ctx != peer.max_ctx || built.opt.chunk != peer.opt.chunk || built.opt.park != peer.opt.park {
             return Err("EP ranks disagree on context, chunk size or conversation cache budget".into());
         }
+        if built.slots != peer.slots { return Err("EP ranks disagree on the number of slots".into()); }
         built.vram_experts += peer.vram_experts;
-        Ok(RankedEngine { workers: [workers[0].take().unwrap(), workers[1].take().unwrap()], built, times: [0.0; 6] })
+        built.room = built.room.min(peer.room);
+        if built.slots > 1 {
+            eprintln!("  up to {} chats at once, with {} tokens of context together", built.slots, built.room);
+            for w in workers.iter().flatten() { let _ = w.cmd.send(Command::AgreeOn(built.room)); }
+        }
+        Ok(RankedEngine { workers: [workers[0].take().unwrap(), workers[1].take().unwrap()], built, times: [0.0; 6], present: vec![], pause: Arc::default() })
+    }
+
+    /// A command to both ranks, whose answers have to be the same.
+    fn both<T: PartialEq + std::fmt::Debug>(&self, what: &str, c: impl Fn(Sender<T>) -> Command) -> T {
+        let (a, b) = self.each(what, c);
+        if a != b { panic!("the two ranks are out of step while {what}: {a:?} and {b:?}"); }
+        a
+    }
+    fn each<T>(&self, what: &str, c: impl Fn(Sender<T>) -> Command) -> (T, T) {
+        let (tx0, rx0) = channel();
+        let (tx1, rx1) = channel();
+        self.send(0, c(tx0));
+        self.send(1, c(tx1));
+        (recv(0, what, &rx0), recv(1, what, &rx1))
     }
 
     /// A command to one rank. If that worker is gone its peer's fin kernel would spin forever, so
@@ -395,7 +464,56 @@ impl EngineTrait for RankedEngine {
 
     /// The conversation history lives in the engines. The server never reads tokens(); chat does —
     /// a single-engine path the guard keeps away from here.
-    fn tokens(&self) -> &[u32] { &[] }
+    fn tokens(&self) -> &[u32] { &self.present }
+
+    fn slots(&self) -> usize { self.built.slots }
+    fn set_pause(&mut self, p: Arc<AtomicBool>) { self.pause = p; }
+    fn seat(&mut self, ids: &[u32], pictures: &[(usize, Arc<Picture>)], busy: &[usize]) -> Option<(usize, bool)> {
+        let (r, n) = self.both("finding a slot", |reply| Command::Seat { ids: ids.to_vec(), pictures: pictures.to_vec(), busy: busy.to_vec(), reply });
+        self.present.resize(n, 0);
+        r
+    }
+    fn settle(&mut self, busy: &[usize]) -> Vec<usize> { self.both("sharing out the context", |reply| Command::Settle { busy: busy.to_vec(), reply }) }
+    fn select(&mut self, slot: usize) {
+        let n = self.both("changing the slot", |reply| Command::Select { slot, reply });
+        self.present.resize(n, 0);
+    }
+    fn read(&mut self, ids: &[u32], most: usize) -> (usize, usize, bool) {
+        let (r, n) = self.both("reading a prompt", |reply| Command::Read { ids: ids.to_vec(), most, reply });
+        self.present.resize(n, 0);
+        r
+    }
+    fn begin(&mut self, first: u32, max: usize, sp: &Sampling) { for r in 0..2 { self.send(r, Command::Begin { first, max, sp: *sp }); } }
+    fn finish(&mut self, slot: usize) -> Told { self.each("ending an answer", |reply| Command::Finish { slot, reply }).0 }
+    fn write(&mut self, pens: &mut [Pen]) {
+        let mut ends = vec![];
+        for r in 0..2 {
+            let ((events, put), (keep_tx, keep)) = (channel(), channel());
+            let all = pens.iter().map(|p| (p.slot, p.rules.as_deref().cloned())).collect();
+            ends.push((put, keep_tx, Command::Write { pens: all, pause: false, events, keep }, r));
+        }
+        let now = self.pause.load(SeqCst); // once for both
+        let ends: Vec<_> = ends.into_iter().map(|(put, keep, mut c, r)| { if let Command::Write { pause, .. } = &mut c { *pause = now; } self.send(r, c); (put, keep) }).collect();
+        loop {
+            match (recv(0, "writing", &ends[0].0), recv(1, "writing", &ends[1].0)) {
+                (Put::Token(i, t), Put::Token(j, u)) => {
+                    if (i, t) != (j, u) { panic!("the two ranks sampled different tokens ({t} for answer {i}, {u} for answer {j}): the EP exchange is no longer deterministic"); }
+                    let go = (pens[i].f)(t);
+                    let said = (go, self.pause.load(SeqCst));
+                    for e in &ends { let _ = e.1.send(said); }
+                }
+                (Put::Done(a), Put::Done(b)) => {
+                    if a.iter().map(|x| x.0).ne(b.iter().map(|x| x.0)) { panic!("the two ranks disagree on which answers are over"); }
+                    for (p, (over, rules)) in pens.iter_mut().zip(a) {
+                        p.over = over;
+                        if let (Some(r), Some(new)) = (p.rules.as_deref_mut(), rules) { *r = new; }
+                    }
+                    return;
+                }
+                _ => panic!("the two ranks ended the pass out of step"),
+            }
+        }
+    }
 
     fn opt(&mut self) -> &mut Options { &mut self.built.opt }
     fn times(&mut self) -> &mut [f64; 6] { &mut self.times }
@@ -494,7 +612,9 @@ pub fn load(a: &crate::Args) -> Result<(RankedEngine, crate::tok::Tokenizer), St
         checkpoints: a.num("checkpoints", 16usize)?,
         park: (a.num("park", 8.0f64)? * (1u64 << 30) as f64) as usize,
         ctx_asked: a.str("ctx").is_some(),
+        slots: if next { 1 } else { a.num("slots", 1usize)?.clamp(1, crate::server::MOST_SLOTS) },
     };
+    if next && a.num("slots", 1usize)? > 1 { eprintln!("  --slots: two ranks have several chats at once with NemoChonk only; one chat at a time"); }
     crate::hip::init_inbox(&gpus, if next { 7 } else { 15 })?; // Qwen 3.8: splitting the linear attention gained nothing (21.4 ms per pass both ways)
     if next {
         crate::hip::init_big(&gpus, cfg.chunk * crate::flash::sizes::H * 2)?;

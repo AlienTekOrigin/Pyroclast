@@ -202,6 +202,25 @@ KERNEL WG(96) void d_embed(EmbedArgs a) {
     }
 }
 
+// ================================================================ two steps in one launch
+// A launch of its own costs about 3 us however small it is, and a pass has hundreds. So a small step can share the launch of the step it
+// follows: its groups come later in the launch and wait until the `of` groups before them have counted themselves. Those need nothing from
+// the groups that wait, and groups start in order. at[0]: how many are done; at[1]: `seq` of the last launch whose first step is complete.
+struct Chain { u32* at; u32 of, seq; };
+DEV void chain_done(const Chain& c) {                      // every thread of the group
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __builtin_amdgcn_s_barrier();
+    if (tid() == 0 && __atomic_fetch_add(c.at, 1u, __ATOMIC_ACQ_REL) + 1 == c.of) {
+        __atomic_store_n(c.at, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(c.at + 1, c.seq, __ATOMIC_RELEASE);
+    }
+}
+DEV void chain_wait(const Chain& c) {
+    if (tid() == 0) while (__atomic_load_n(c.at + 1, __ATOMIC_ACQUIRE) != c.seq) __builtin_amdgcn_s_sleep(1);
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");     // every wave: its first-level cache may have older lines
+}
+
 // ================================================================ router
 // Gate (FP32 split into f16 hi + f16 lo * 2^12, exact to ~23 bits) and latent down-projection in one launch.
 struct RouterArgs { const f16* gate; const u8* dw; const u8* ds; const f32* x; f32* logits; f32* lat; };
@@ -259,8 +278,8 @@ struct Route { u32 n_cold; u32 ids[KX]; f32 wts[KX]; i32 slots[KX]; };
 // One group per token; the mails of one layer lie 4096 bytes apart. In the two-rank layout `rank`/`np` mark the
 // experts of the other rank NOT_OWNED: no slot, no mail, no CPU work — the peer computes them.
 struct RouteArgs { const f32* logits; const f32* bias; const f32* lat; const i32* table; Route* route; u8* mail; u32 seq, batch; u32 rank, np; };
-KERNEL WG(32) void d_route(RouteArgs a) {
-    const int lane = tid(), t = gid();
+DEV void route_one(const RouteArgs& a, int t) {            // one wave
+    const int lane = tid();
     const f32* lat = a.lat + t * L;
     Mail* mail = (Mail*)(a.mail + t * 4096);
     Route* route = a.route + t;
@@ -290,6 +309,15 @@ KERNEL WG(32) void d_route(RouteArgs a) {
     barrier();
     if (lane == 0) host_store(&mail->seq, a.seq);
 }
+KERNEL WG(32) void d_route(RouteArgs a) { route_one(a, gid()); }
+// d_router and d_route in one launch
+struct PickArgs { RouterArgs r; RouteArgs e; Chain c; };
+#define PICK(T) KERNEL WG(96) void d_pick_t##T(PickArgs a) {                                                           \
+        const int g = gid();                                                                                           \
+        if (g < 320) { router<T>(a.r); chain_done(a.c); return; }                                                      \
+        chain_wait(a.c);                                                                                               \
+        if (tid() < 32) route_one(a.e, g - 320); }
+PER_T(PICK)
 
 // ================================================================ MoE FFN, decode
 // First layers of the shared expert and of every resident routed expert, side by side in one launch.
@@ -509,6 +537,74 @@ DEV void ep_fin(const EpArgs& a, u32* stop) {
 }
 KERNEL WG(256) void d_ep_fin(EpArgs a) { ep_fin(a, 0); }
 
+// The shared expert of a two-rank pass: each card has half of its hidden units. First layer: this rank's half of the rows, as in ffn1.
+struct ShareUp { GemvArgs p; u32 rank; };
+#define SHARE_UP(T) KERNEL WG(96) void d_share_up_t##T(ShareUp a) {                                                    \
+        DENSE(T, 32, 4, 3, true, a.p.w, a.p.s, a.p.x, gid() + a.rank * (I / 8), I, [&](int t, int r, f32 v) { a.p.y[(i64)t * I + r] = v; }); }
+PER_T(SHARE_UP)
+// Second layer, Q8_0 only: the columns of this rank's half, for all rows. Two waves share four rows, a group has eight. The sums go to
+// `y` and into the peer's inbox, whose flag follows with the routed experts' (d_ep_sum).
+template <int T> DEV void share_down(const u8* w, const u8* s, const f32* x, f32* y, f32* peer, int rank, int group) {
+    LDS f32 part[2][8][T];
+    const int l = tid(), lane = l & 31, wave = l >> 5, half = wave & 1, pair = wave >> 1, blk = rank * (I / 64) + half * 32 + lane;
+    constexpr int B = T <= 6 ? T : 4;                      // as in gemvt
+#pragma unroll 1
+    for (int t0 = 0; t0 < T; t0 += B) {
+        f32 xr[B][32];
+#pragma unroll
+        for (int t = 0; t < B; ++t)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const f32x4 v = ((const f32x4*)(x + (t0 + t < T ? t0 + t : T - 1) * I + blk * 32))[i];
+                xr[t][i * 4] = v.x; xr[t][i * 4 + 1] = v.y; xr[t][i * 4 + 2] = v.z; xr[t][i * 4 + 3] = v.w;
+            }
+#pragma unroll 1
+        for (int r = 0; r < 4; ++r) {
+            const i64 at = (i64)(group * 8 + pair * 4 + r) * (I / 32) + blk;
+            const u32x4* wp = (const u32x4*)(w + at * 32);
+            const u32x4 w0 = wp[0], w1 = wp[1];
+            const f32 sc = (f32)((const f16*)s)[at];
+            f32 acc[B];
+#pragma unroll
+            for (int t = 0; t < B; ++t) acc[t] = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const u32 q = i < 4 ? w0[i & 3] : w1[i & 3];
+                const f32 q0 = (f32)(i32)(i8)q, q1 = (f32)(i32)(i8)(q >> 8), q2 = (f32)(i32)(i8)(q >> 16), q3 = (f32)((i32)q >> 24);
+#pragma unroll
+                for (int t = 0; t < B; ++t) {
+                    const f32* xb = xr[t] + i * 4;
+                    acc[t] += q0 * xb[0]; acc[t] += q1 * xb[1]; acc[t] += q2 * xb[2]; acc[t] += q3 * xb[3];
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < B; ++t) { const f32 v = lane_sum<32>(acc[t] * sc); if (lane == 0 && t0 + t < T) part[half][pair * 4 + r][t0 + t] = v; }
+        }
+    }
+    barrier();
+#pragma unroll
+    for (int j = l; j < 8 * T; j += 128) {
+        const int t = j % T, q = j / T;
+        const f32 v = part[0][q][t] + part[1][q][t];
+        const i64 to = (i64)t * H + group * 8 + q;
+        y[to] = v; peer[to] = v;
+    }
+}
+struct ShareDown { FfnArgs f; f32* peer; u32 rank; };
+#ifdef ANY
+#define SHARE_EXPERT(a, e, slot) x_columns(x_slot(a.arena, slot) + x_size(x_kind(a.arena) & 63), x_kind(a.arena) >> 6, a.ex + e * I, gid() % 6, a.ey + e * L)
+#else
+#define SHARE_EXPERT(a, e, slot) columns(a.arena + (u64)slot * SLOT_BYTES + W_NIB + W_SCL, a.ex + e * I, gid() % 6, a.ey + e * L)
+#endif
+template <int T> DEV void share_ffn2(const ShareDown& a) {
+    const int g = gid(), e = g / 6, t = e / KX;
+    if (t >= T) { share_down<T>(a.f.sw, a.f.ss, a.f.sx, a.f.sy, a.peer, a.rank, g - T * KX * 6); return; }
+    const i32 slot = a.f.route[t].slots[e % KX];
+    if (slot >= 0) SHARE_EXPERT(a.f, e, slot);
+}
+#define SHARE_DOWN(T) KERNEL WG(128) void d_share_down_t##T(ShareDown a) { share_ffn2<T>(a); }
+PER_T(SHARE_DOWN)
+
 // ================================================================ GDP (gated delta product), decode
 // One workgroup per head does the whole block: conv + SiLU, three Householder-style delta updates of the 64 x 128
 // state, the read-out and the gated norm. T tokens run one after another with the state in registers. The state after
@@ -612,7 +708,7 @@ PER_T(GDP_PROJ_HALF)
 // VRAM. Nothing uses what they read. They end with the matrix, or one round after `stop` says that the wait is over.
 // `rows` counts what this card will read: with rank >= 0 its half as d_gdp_proj_half takes it, else the whole matrix.
 struct Ahead { const u8* w; const u8* s; u32* stop; i32 rows; u32 batch, groups; i32 rank; };
-DEV void read_ahead(const Ahead& a, u32 seq, int g) {
+template <int N = 256> DEV void read_ahead(const Ahead& a, u32 seq, int g) {
     constexpr int ROWS = 16, LINE = 64, W = ROWS * H, S = ROWS * H / 32 * 2;   // a round: bytes of weights, bytes of scales
     static_assert(W == 3 * 256 * LINE && S <= 256 * LINE);
     static_assert(768 % ROWS == 0 && GALPHA % ROWS == 0);                      // a round never crosses from one shard to the next
@@ -624,7 +720,7 @@ DEV void read_ahead(const Ahead& a, u32 seq, int g) {
         const u8* w = a.w + (i64)r * H + l * LINE;
         u32 x = 0;
 #pragma unroll
-        for (int j = 0; j < 3; ++j) x ^= *(const u32*)(w + j * 256 * LINE);
+        for (int j = 0; j < 768 / N; ++j) x ^= *(const u32*)(w + j * N * LINE);
         if (l < S / LINE) x ^= *(const u32*)(a.s + (i64)r * (H / 32 * 2) + l * LINE);
         const u32 now = __atomic_load_n(a.stop, __ATOMIC_RELAXED);
         __asm__ volatile("" :: "v"(x));                    // else the compiler drops loads that nobody uses
@@ -647,6 +743,94 @@ KERNEL WG(256) void d_ep_sum_ahead(EpAheadArgs a) {
 KERNEL WG(256) void d_ep_fin_ahead(EpAheadArgs a) {
     if (gid() < a.a.batch) ep_fin(a.e, a.a.stop); else read_ahead(a.a, a.e.xseq, gid() - a.a.batch);
 }
+// d_ep_fin_ahead, and `H / 256` groups per token that add the peer's half of the shared expert to this card's.
+struct EpShareArgs { EpArgs e; Ahead a; const f32* theirs; f32* sum; };
+KERNEL WG(256) void d_ep_fin_share(EpShareArgs a) {
+    const u32 g = gid(), add = a.a.batch * (H / 256);
+    if (g < a.a.batch) { ep_fin(a.e, a.a.stop); return; }
+    if (g >= a.a.batch + add) { read_ahead(a.a, a.e.xseq, g - a.a.batch - add); return; }
+    if (!tid()) while ((i32)(host_load(a.e.xflag) - a.e.xseq) < 0) __builtin_amdgcn_s_sleep(1);
+    barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+    const u32 i = (g - a.a.batch) * 256 + tid();
+    a.sum[i] += a.theirs[i];
+}
+// d_ep_sum_ahead that also tells the peer: the last token's group sets its flag.
+struct EpSumFlag { EpArgs e; Ahead a; u32* count; volatile u32* flag; u32 v; };
+KERNEL WG(256) void d_ep_sum_flag(EpSumFlag a) {
+    if (gid() >= a.a.batch) { if (any_cold(a.e.route, a.a.batch)) read_ahead(a.a, a.e.seq, gid() - a.a.batch); return; }
+    ep_sum(a.e, a.a.stop);
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+    __builtin_amdgcn_s_barrier();
+    if (tid() == 0 && __atomic_fetch_add(a.count, 1u, __ATOMIC_ACQ_REL) + 1 == a.a.batch) {
+        __atomic_store_n(a.count, 0u, __ATOMIC_RELEASE);
+        host_store(a.flag, a.v);
+    }
+}
+// d_ep_fin_share and the projection back to the model's width in one launch, in groups of 96: per token one for the experts' sum and its
+// norm and four for the shared expert, then the projection's, then those that read ahead.
+struct FinUp { EpShareArgs s; GemvArgs up; Chain c; };
+DEV void peer_wait(const EpArgs& e, u32* stop) {
+    if (tid() == 0) {
+        while ((i32)(host_load(e.xflag) - e.xseq) < 0) __builtin_amdgcn_s_sleep(1);
+        if (stop) __atomic_store_n(stop, e.xseq, __ATOMIC_RELAXED);
+    }
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+}
+template <int T> DEV void fin_up(const FinUp& a) {
+    LDS f32 sums[3];
+    const EpArgs& e = a.s.e;
+    const int l = tid(), g = gid(), ups = T * 5, reads = ups + H / 16;
+    if (g < T) {
+        peer_wait(e, a.s.a.stop);
+        f32 v[8], s = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { const int r = l + i * 96; v[i] = e.mine[g * L + r] + e.peer[g * L + r]; s += v[i] * v[i]; }
+        s = lane_sum<32>(s);
+        if ((l & 31) == 0) sums[l >> 5] = s;
+        barrier();
+        s = rsqrt((sums[0] + sums[1] + sums[2]) / L + e.eps);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { const int r = l + i * 96; e.out[g * L + r] = v[i] * s * e.norm[r]; }
+        chain_done(a.c);
+    } else if (g < ups) {
+        peer_wait(e, 0);
+        const int from = (g - T) * 768 + l;
+        f32 v[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = a.s.sum[from + i * 96] + a.s.theirs[from + i * 96];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) a.s.sum[from + i * 96] = v[i];
+    } else if (g < reads) {
+        chain_wait(a.c);
+        DENSE(T, 8, 4, 3, false, a.up.w, a.up.s, a.up.x, g - ups, a.up.rows, [&](int t, int r, f32 v) { a.up.y[(i64)t * a.up.rows + r] = v; });
+    } else read_ahead<96>(a.s.a, e.xseq, g - reads);
+}
+#define FIN_UP(T) KERNEL WG(96) void d_fin_up_t##T(FinUp a) { fin_up<T>(a); }
+PER_T(FIN_UP)
+// d_gdp_take and the linear attention's output projection in one launch.
+struct TakeOut { GdpTake t; GemvArgs out; Chain c; };
+template <int T> DEV void take_out(const TakeOut& a) {
+    const int g = gid();
+    if (g >= T) {
+        chain_wait(a.c);
+        DENSE(T, 16, 4, 3, false, a.out.w, a.out.s, a.out.x, g - T, a.out.rows, [&](int t, int r, f32 v) { a.out.y[(i64)t * a.out.rows + r] = v; });
+        return;
+    }
+    if (!tid()) while ((i32)(host_load(a.t.flag) - a.t.seq) < 0) __builtin_amdgcn_s_sleep(1);
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+    const i64 from = (i64)g * HEADS * DV + (1 - a.t.rank) * (HEADS / 2 * DV) + tid();
+    f32 v[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) v[j] = a.t.inbox[from + j * 96];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) a.t.out[from + j * 96] = v[j];
+    chain_done(a.c);
+}
+#define TAKE_OUT(T) KERNEL WG(96) void d_take_out_t##T(TakeOut a) { take_out<T>(a); }
+PER_T(TAKE_OUT)
 struct GdpShard { GemmArgs proj; int rank; };
 template<int F, bool AHEAD = false> DEV void gdp_shard(GdpShard a) {
     const auto& p = a.proj;

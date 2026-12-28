@@ -9,13 +9,14 @@
 #   PYROCLAST_GDP_TP=0 ./nemo-tp.sh    # replicate linear attention during prefill
 #   PYROCLAST_SHARED_TP=0 ./nemo-tp.sh # replicate shared experts during prefill
 #   PYROCLAST_EXPERT_TAILS=0 ./nemo-tp.sh  # use one expert tile size per chunk
+#   PYROCLAST_SLOTS=4 ./nemo-tp.sh      # up to four chats at once on both GPUs (subagents); each one writes slower
 #   PYROCLAST_TP=0 ./nemo-tp.sh          # single-GPU fallback
 #   PYROCLAST_MONITOR=0 ./nemo-tp.sh     # skip the live display
 #   PYROCLAST_LEAN=0 ./nemo-tp.sh        # ignore the display's low RAM switch once (or: experts per GPU without a RAM copy)
 #   PYROCLAST_PAGE_START=1               # set by the page in the browser (pyroclast ui) when it starts this script
 #   PYROCLAST_DRY_RUN=1 ./nemo-tp.sh     # print the arguments, start nothing
 #
-# Both modes use 131072 context and a LAN listener on 7878. Distributed
+# Two GPUs use 262144 context, one GPU 131072; both have a LAN listener on 7878. Distributed
 # mode uses NemoChonk-MTP by default and refuses to start on a card that is already
 # occupied — both cards of the pair, unless PYROCLAST_FORCE=1.  Pictures work in both
 # modes: the mmproj file goes into host RAM with the first picture, and Pyroclast borrows
@@ -32,11 +33,11 @@ REPO="${PYROCLAST_REPO:-$SCRIPT_DIR}"
 MODELS="${PYROCLAST_MODELS:-$HOME/LLM/models}"
 PORT="${PYROCLAST_PORT:-7878}"
 BIND="${PYROCLAST_BIND:-0.0.0.0}"
-CTX="${PYROCLAST_CTX:-131072}"
 GPU="${PYROCLAST_GPU:-0}"
 TP_GPUS="${PYROCLAST_TP_GPUS:-0,1}"
 RESERVE="${PYROCLAST_RESERVE:-2}"
 TP="${PYROCLAST_TP:-1}"
+if [[ "$TP" == "1" ]]; then CTX="${PYROCLAST_CTX:-262144}"; else CTX="${PYROCLAST_CTX:-131072}"; fi
 # Enable dense-layer tensor parallelism by default; PYROCLAST_DENSE_TP=0 disables it.
 export PYROCLAST_DENSE_TP="${PYROCLAST_DENSE_TP:-1}"
 export PYROCLAST_HEAD_TP="${PYROCLAST_HEAD_TP:-1}"
@@ -140,6 +141,7 @@ if [[ "$TP_MODE" == "1" ]]; then
     --ctx "$CTX"
     --kv "$KV"
     --draft "$draft"
+    --slots "${PYROCLAST_SLOTS:-1}"
     "${eyes_args[@]}"
   )
 else

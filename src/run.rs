@@ -115,6 +115,9 @@ pub trait Engine: Send {
     fn share_test(&mut self) -> Result<String, String> { Err("this model keeps no experts in RAM".into()) }
     // ---- several chats at once: only for engines whose `slots` is more than 1. `busy`: the slots that read or write, the oldest first.
     fn slots(&self) -> usize { 1 }
+    /// Positions that all chats together have room for. Two ranks have to use the smaller of their numbers: `agree_on`.
+    fn room_for_all(&self) -> usize { usize::MAX }
+    fn agree_on(&mut self, _room: usize) {}
     /// While this is set, `write` returns after the next pass.
     fn set_pause(&mut self, _: Arc<AtomicBool>) {}
     /// Finds a slot for a prompt and makes it the present one; with whatever is known of the prompt already. None: there is no room now.

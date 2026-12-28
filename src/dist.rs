@@ -35,6 +35,18 @@ pub fn ep_cancelled(rank: usize, cancel: &std::sync::atomic::AtomicBool) -> bool
     stop
 }
 
+/// Rank zero's number on both ranks, for a choice that depends on a clock. Both workers call it at the same point.
+pub fn ep_agree(rank: usize, x: f32) -> f32 {
+    use std::sync::{Barrier, LazyLock, atomic::{AtomicU32, Ordering::Relaxed}};
+    static SYNC: LazyLock<Barrier> = LazyLock::new(|| Barrier::new(EP_RANKS));
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if rank == 0 { SAID.store(x.to_bits(), Relaxed); }
+    SYNC.wait();
+    let y = f32::from_bits(SAID.load(Relaxed));
+    SYNC.wait();
+    y
+}
+
 /// FNV-1a over 8-byte words.
 pub fn print_of(b: &[u8]) -> u64 {
     b.chunks(8).fold(0xcbf29ce484222325, |h, c| { let mut w = [0u8; 8]; w[..c.len()].copy_from_slice(c); (h ^ u64::from_le_bytes(w)).wrapping_mul(0x100000001b3) })

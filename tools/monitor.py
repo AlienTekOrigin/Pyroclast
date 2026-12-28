@@ -82,10 +82,18 @@ class State:
         s.state = "loading"; s.active = 0; s.began = 0.0; s.first = 0; s.marks = deque(maxlen=40); s.total = 0; s.m = {}
         s.at = {}; s.requests = 0; s.read = s.write = s.hit = s.step = None; s.read_speed = s.peak = s.wh = 0.0; s.weights = 0.0
         s.dedicated = s.shared = s.shared_low = None; s.dedicated_top = 0
+        s.slots = 1; s.queued = 0; s.agents = []; s.pace = {}
 
     def speed(s):
         """Tokens per second over the last 1.5 seconds."""
         k = list(s.marks)
+        if len(k) < 2: return 0.0
+        a = next((x for x in k[:-1] if k[-1][0] - x[0] <= 1.6), k[-2]); dt = k[-1][0] - a[0]
+        return max(0.0, (k[-1][1] - a[1]) / dt) if dt > 0 else 0.0
+
+    def agent_speed(s, i):
+        """Tokens per second of one slot over the last 1.5 seconds."""
+        k = list(s.pace.get(i) or [])
         if len(k) < 2: return 0.0
         a = next((x for x in k[:-1] if k[-1][0] - x[0] <= 1.6), k[-2]); dt = k[-1][0] - a[0]
         return max(0.0, (k[-1][1] - a[1]) / dt) if dt > 0 else 0.0
@@ -131,6 +139,12 @@ def watch_engine():
                 S.ready = h.get("status") == "ok"
             if S.ready:
                 s = json.loads(get("/stats")); S.active, S.total = s["active"], s["tokens_total"]
+                S.slots, S.queued = s.get("slots", 1), s.get("queued", 0)
+                for a in s.get("agents", []):
+                    k = S.pace.setdefault(a["slot"], deque(maxlen=40))
+                    if a["state"] != "writing" or k and k[-1][1] > a["written"]: k.clear()
+                    if a["state"] == "writing": k.append((s["now"], a["written"]))
+                S.agents = s.get("agents", [])
                 new = "writing" if s["decoding"] else "reading" if s["active"] else "idle"
                 S.prefill = s.get("prefill") if new == "reading" else None
                 if s.get("context") is not None or s.get("slots", 1) > 1: S.context = s.get("context")  # unknown for a moment before reading: keep the last

@@ -295,6 +295,9 @@ def hardware(m):
     return cards
 
 
+SLOT_COLORS = {"writing": ORANGE, "reading": AMBER, "waiting": DIM}  # a free one has the colour of a line
+
+
 class Dashboard:
     def __init__(self, m):
         if not hasattr(m, "LOW"):
@@ -572,6 +575,46 @@ class Dashboard:
     def waiting(self):
         return getattr(self.s, "queued", max(0, self.s.active - 1))
 
+    def busy(self):
+        """How many chats are being answered now."""
+        if max(1, getattr(self.s, "slots", 1)) == 1:
+            return int(self.s.active > 0)
+        return sum(a["state"] != "idle" for a in getattr(self.s, "agents", []))
+
+    def slot_page(self, x, y, w, status):
+        """What each slot is doing: a line with its state, how far it is or how fast it writes, and its numbers."""
+        f, s = self.text, self.s
+        agents = getattr(s, "agents", [])
+        f(x, y+22, "CHATS AT ONCE", 13, SUB, bold=True)
+        waiting = self.waiting()
+        f(x+w, y+22, f"{self.busy()} of {len(agents)} busy" + (f" · {waiting} waiting" if waiting else ""), 13, INK, True)
+        speeds = {a["slot"]: s.agent_speed(a["slot"]) if hasattr(s, "agent_speed") else 0 for a in agents}
+        top = max([40, *speeds.values()])
+        y += 46
+        step = 24 if len(agents) <= 8 else 20
+        for a in agents:
+            state, speed, prompt = a["state"], speeds[a["slot"]], max(1, a["prompt"])
+            color = SLOT_COLORS.get(state, LINE)
+            self.pill(x, y-9, 9, 9, color)
+            f(x+18, y, f"Slot {a['slot']}", 13, SUB if state == "idle" else INK, mono=False)
+            f(x+72, y, {"idle": "free", "waiting": "paused"}.get(state, state), 13, DIM if state == "idle" else color, mono=False)
+            if state == "writing":
+                said, share = f"{speed:,.0f} tok/s · {a['written']:,} written", speed / top
+            elif state == "reading":
+                share = min(1, a["read"] / prompt)
+                said = f"{share:.0%} of {a['prompt']:,}"
+            elif state == "waiting":
+                said, share = "waits for room on the card", 0
+            else:
+                said, share = f"last answer {a['written']:,} tokens" if a["written"] else "not used yet", 0
+            room = w - self.wide(said, 13)
+            f(x+w, y, said, 13, DIM if state == "idle" else INK, True)
+            if state in ("writing", "reading") and room - 142 >= 30:  # the bar stands between the state and the numbers
+                self.pill(x+130, y-7, room-142, 5, LINE)
+                if share > 0:
+                    self.pill(x+130, y-7, max(5, (room-142)*share), 5, color)
+            y += step
+
     def requests(self, x, y, w, h, t):
         f, right = self.text, x + w
         half, second = w * .469, x + w * .516
@@ -842,7 +885,13 @@ class Dashboard:
         line, color = "", DIM
         if main:
             slots = max(1, getattr(self.s, "slots", 1))
-            line = f"{slots} slot{'s' if slots > 1 else ''} · {status.lower()}"
+            line = f"{slots} chats at once · {self.busy()} busy" if slots > 1 else f"1 chat at a time · {status.lower()}"
+            if slots > 1:  # a mark for each slot, in the colour of what it does
+                agents, each = getattr(self.s, "agents", [])[:16], 14 if slots <= 8 else 8
+                left = x + w - len(agents) * (each + 4) + 4
+                if left > at + (self.wide("· "+note, 13) + 9 if at + self.wide("· "+note, 13) <= x + w else 0):
+                    for i, a in enumerate(agents):
+                        self.pill(left + i * (each + 4), y + 20, each, 7, SLOT_COLORS.get(a["state"], LINE))
             if self.waiting():
                 line += f" · {self.waiting()} waiting"
         elif pp:
@@ -873,7 +922,7 @@ class Dashboard:
     def tabs(self, x, y, w, h, last, status):
         f, c = self.text, self.c
         self.rect(x,y+34,w,1,LINE)
-        names = [f"Requests  {self.served}","Slots",f"Hardware  {len(self.cards)} GPUs","Logs","Totals"]
+        names = [f"Requests  {self.served}",f"Slots  {self.busy()}/{max(1, getattr(self.s, 'slots', 1))}",f"Hardware  {len(self.cards)} GPUs","Logs","Totals"]
         gap = 30
         if sum(self.wide(n, 14, True, False) for n in names) + 4*gap > w:
             names, gap = [n.split("  ")[0] for n in names], 22
@@ -892,9 +941,11 @@ class Dashboard:
         if self.tab==0:
             self.requests(x, y, w, h, last)
         elif self.tab==1:
-            slots = max(1, getattr(self.s, "slots", 1))
-            self.rows(x,y+26,w,[*(((f"Slot {a['slot']}", f"{a['state']} · {a['written']:,} written") for a in getattr(self.s, "agents", [])[:8])
-                                  if slots > 1 else [("Slot 0",status)]),("Maximum context",f"{self.s.ctx:,} tokens"),("Waiting",self.waiting()),("Tokens generated",self.s.total)])
+            many = getattr(self.s, "agents", []) if max(1, getattr(self.s, "slots", 1)) > 1 else []
+            if many:
+                self.slot_page(x, y, w, status)
+            down = 46 + len(many) * (24 if len(many) <= 8 else 20) if many else 0
+            self.rows(x,y+26+down,w,[*([] if many else [("Chats at once","1"),("Slot 0",status)]),("Maximum context",f"{self.s.ctx:,} tokens"),("Waiting",self.waiting()),("Tokens generated",self.s.total)])
         elif self.tab==2:
             self.hardware_page(x, y, w, h)
         elif self.tab==3:

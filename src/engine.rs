@@ -175,7 +175,7 @@ struct Moves { at: Swap, ev: Event, bounce: *mut u8, moving: Vec<(usize, usize)>
 /// what follows `held` is kept here for all of them.
 struct Chat {
     tokens: Vec<u32>, marks: Vec<Checkpoint>, state: Ptr, own: Own,
-    look: Lookup, last_h: Ptr, last_n: usize, pairs: usize, lead: Option<u32>, passing: usize, splits: Vec<usize>, pictures: Vec<(usize, Arc<Picture>)>, placed: (Ptr, i32, i32), cancel: Arc<AtomicBool>,
+    look: Lookup, last_h: Ptr, last_n: usize, pairs: usize, lead: Option<u32>, passing: usize, splits: Vec<usize>, pictures: Vec<(usize, Arc<Picture>)>, unread: Vec<bool>, placed: (Ptr, i32, i32), cancel: Arc<AtomicBool>,
     held: usize, // blocks of 4096 positions it has at the end of the arena; the chats lie there one below the other
     kv_end: Ptr,
     shown: Ptr,  // room for what the draft head has yet to see, while other chats have their passes
@@ -186,7 +186,7 @@ struct Chat {
     away: Option<Vec<u8>>, // its context, if it had to give way in the middle of its answer
 }
 impl Chat {
-    fn new(state: Ptr, own: Own, kv_end: Ptr, shown: Ptr) -> Chat { Chat { tokens: vec![], marks: vec![], state, own, look: Lookup::default(), last_h: 0, last_n: 0, pairs: 0, lead: None, passing: 0, splits: vec![], pictures: vec![], placed: (0, 0, 0), cancel: Arc::default(), held: 0, kv_end, shown, goal: 0, used: Instant::now(), wrote: 0, answer: None, away: None } }
+    fn new(state: Ptr, own: Own, kv_end: Ptr, shown: Ptr) -> Chat { Chat { tokens: vec![], marks: vec![], state, own, look: Lookup::default(), last_h: 0, last_n: 0, pairs: 0, lead: None, passing: 0, splits: vec![], pictures: vec![], unread: vec![], placed: (0, 0, 0), cancel: Arc::default(), held: 0, kv_end, shown, goal: 0, used: Instant::now(), wrote: 0, answer: None, away: None } }
 }
 /// Positions that an answer has at least before its context has to grow.
 const AMPLE: usize = 64;
@@ -422,6 +422,7 @@ pub struct Engine {
     pictures: Vec<(usize, Arc<Picture>)>, // of the next prompt, with the positions they start at
     /// Two ranks: which of `pictures` nobody had read when the server handed them over.
     pub unread: Vec<bool>,
+    agreed: usize, // positions of all chats together that both ranks have room for, see `agree_on`
     eyes: Option<Eyes>,
     /// Pictures move the positions after them: a table for the tokens of a prompt, up to where it holds, and what is taken off behind it.
     #[allow(dead_code)] placed: (Ptr, i32, i32),
@@ -560,9 +561,11 @@ impl Engine {
         let all: f64 = sum.iter().map(|x| x.1).sum();
         if all <= 0.0 { return; }
         let rank = self.ep.as_ref().map(|ep| format!(" rank {}", ep.rank)).unwrap_or_default();
-        println!("{kind} of {t} tokens{rank}: GPU {:.1} ms from first to last stamp, host {:.1} ms", all / 1000.0, host * 1000.0);
+        // one print: two ranks report at the same time
+        let mut told = format!("{kind} of {t} tokens{rank}: GPU {:.2} ms from first to last stamp, host {:.2} ms\n", all / 1000.0, host * 1000.0);
         sum.sort_by(|a, b| b.1.total_cmp(&a.1));
-        for (n, us) in sum { println!("  {n:44} {:8.1} ms {:5.1} %", us / 1000.0, us / all * 100.0); }
+        for (n, us) in sum { told += &format!("  {n:44} {:8.3} ms {:5.1} %\n", us / 1000.0, us / all * 100.0); }
+        print!("{told}");
     }
     /// After a chunk, with the queue empty: how long the GPU spent in each kind of step.
     fn report_stamps(&self, t: usize, host: f64) {
@@ -619,6 +622,7 @@ impl Engine {
         let zero = Scratch::fixed(&mut v);
         let sc = zero.sized(&mut |n| v.get(n), VT, opt.ctx.min(m.ctx));
         main.zero(sc.hist, ABATCH * 2048 * 4);
+        main.zero(sc.token, WORDS);
         if VOCAB < LOGITS { // rows past the vocabulary stay impossible
             let none = vec![f32::NEG_INFINITY; LOGITS];
             for t in 0..VT { main.copy_h2d(sc.vocab + (t * LOGITS * 4) as Ptr, none.as_ptr() as _, LOGITS * 4); main.sync(); }
@@ -627,7 +631,6 @@ impl Engine {
         let one = if ONE_STATE { v.get(STATE) } else { 0 };
         let state: [Ptr; RING] = std::array::from_fn(|i| if ONE_STATE { one } else if i < states { v.get(STATE) } else { 0 });
         for &s in &state[..states] { main.zero(s, STATE); }
-        if ranked.is_some() { opt.slots = 1; } // the ranks follow one conversation
         if opt.kv_spill > 0 && opt.slots > 1 { eprintln!("  --slots {}: not together with --kv-spill; one chat at a time", opt.slots); opt.slots = 1; }
         let more: Vec<(Ptr, Own)> = (1..opt.slots).map(|_| { let s = v.get(STATE); main.zero(s, STATE); (s, Own::new(&mut v)) }).collect();
         let shown: Vec<Ptr> = (0..opt.slots).map(|_| if opt.slots > 1 { v.get((VT * SHOWN).next_multiple_of(4096)) } else { 0 }).collect();
@@ -670,8 +673,11 @@ impl Engine {
         let (mut alone, mut held, mut places) = (0, local, 0); // experts in VRAM only; those that have a place in VRAM or RAM
         if let Some(ram) = opt.ram {
             let rest = |c: usize, marks: usize, park: usize| besides(c, marks) + park + kv_ram;
-            if ram < rest(opt.chunk, opt.checkpoints, 0) + m.places().at(local) {
-                (opt.checkpoints, opt.park) = (opt.checkpoints.min(8), opt.park.min(1 << 30));
+            // PYROCLAST_PARK_MIN: GiB for chats set aside that this engine (each of two ranks) keeps even if RAM is short; more experts
+            // then live in VRAM alone. Without it such chats get what is left, or 1 GiB, and a long chat may not fit.
+            let floor = std::env::var("PYROCLAST_PARK_MIN").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| (0.0..=64.0).contains(v)).map(|v| ((v * g) as usize).min(opt.park));
+            if ram < rest(opt.chunk, opt.checkpoints, floor.unwrap_or(0)) + m.places().at(local) {
+                (opt.checkpoints, opt.park) = (opt.checkpoints.min(8), opt.park.min(floor.unwrap_or(1 << 30)));
                 let slots = |c: usize, ctx: usize| sizes.fit(arena_len.saturating_sub(buffers(c) + kv_vram(ctx.min(opt.ctx).div_ceil(KV_POS)))).saturating_sub(LOOSE).min(best.len() + fixed);
                 let fit = |c: usize| m.places().fit(ram.saturating_sub(rest(c, opt.checkpoints, opt.park)));
                 let alone_at = |c: usize| m.places().alone(local, ram.saturating_sub(rest(c, opt.checkpoints, opt.park))).max(fixed);
@@ -694,6 +700,7 @@ impl Engine {
                 (opt.chunk, alone, held, places) = (c, n, h, sizes.whole(fit(c).min(local)));
             } else { opt.park = opt.park.min(ram - rest(opt.chunk, opt.checkpoints, 0) - m.places().at(local)); } // chats set aside take only what is left
         }
+        eprintln!("  up to {:.1} GiB of RAM for chats set aside", opt.park as f64 / g);
         alone = alone.max(fixed);
         // Two ranks, low RAM mode: this many of the busiest experts of each rank live in VRAM only, even if RAM has room for a copy.
         // Unlike a smaller --ram it leaves checkpoints and parked chats as they are.
@@ -789,7 +796,7 @@ impl Engine {
             beside: false, beside_done: Relay::new_on(dev), step: 0, ev: (0..8).map(|_| Event::new_on(dev)).collect(), part_done: (0..MAX_PARTS).map(|_| Relay::new_on(dev)).collect(), belt: vec![], lanes: vec![], leaving: VecDeque::new(), refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS).map(|_| Relay::new_on(dev)).collect(), early: vec![], turn: 0, from_ssd: FromSsd { read: vec![0; ALL], ..Default::default() }, coming: vec![], ahead_ready: Relay::new_on(dev), ahead_done: Relay::new_on(dev), back: stream(), lat_ready: Event::new_on(dev), lat_copied: Event::new_on(dev),
             h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
             h_groups: co(1 << 20) as _, h_tasks: co(c * KX * 4 + 4096) as _, h_table: co(ALL * 4) as _, flag: co(4096) as _, flag_seq: 0,
-            h_adjust: std::ptr::null_mut(), adjust: [0; VT], usual: 0..VOCAB as u32, pictures: vec![], unread: vec![], eyes: None, placed: (0, 0, 0),
+            h_adjust: std::ptr::null_mut(), adjust: [0; VT], usual: 0..VOCAB as u32, pictures: vec![], unread: vec![], agreed: usize::MAX, eyes: None, placed: (0, 0, 0),
             cpu_part: vec![0.0; CPU_TASKS * XO], cpu_lat: vec![0.0; c * XI], opt, pcie: 0.0, times: [0.0; 6], near: Near::new(&m, c), m: Arc::new(m), ranked, ep,
         };
         if e.m.store.on_ssd {
@@ -1178,7 +1185,9 @@ impl Engine {
     /// Positions the present chat can have beside the others.
     fn limit(&self) -> usize { let n = self.others() * KV_POS; if n == 0 { self.max_ctx() } else { self.max_ctx().min(self.fits().saturating_sub(n)) } }
     /// Positions of all chats together that there can be room for.
-    fn fits(&self) -> usize { ((self.arena_len - self.sizes.at(self.fewest()) - self.small.size(self.opt.chunk) - lent(&self.sizes, self.opt.chunk)) / self.kvb) * KV_POS }
+    fn fits(&self) -> usize { ((self.arena_len - self.sizes.at(self.fewest()) - self.small.size(self.opt.chunk) - lent(&self.sizes, self.opt.chunk)) / self.kvb * KV_POS).min(self.agreed) }
+    /// A number that depends on this rank's clock, as both ranks have to use it: rank zero's.
+    fn same(&self, x: f32) -> f32 { self.ep.as_ref().map_or(x, |ep| crate::dist::ep_agree(ep.rank, x)) }
     /// Room for experts if the context grew to `pos`; used to refuse contexts that cannot fit.
     pub fn max_ctx(&self) -> usize {
         let (fit, cap) = if self.win > 0 {
@@ -1968,7 +1977,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         swap(&mut self.look, &mut c.look);
         (swap(&mut self.last_h, &mut c.last_h), swap(&mut self.last_n, &mut c.last_n), swap(&mut self.pairs, &mut c.pairs));
         (swap(&mut self.lead, &mut c.lead), swap(&mut self.passing, &mut c.passing), swap(&mut self.splits, &mut c.splits));
-        (swap(&mut self.pictures, &mut c.pictures), swap(&mut self.placed, &mut c.placed), swap(&mut self.cancel, &mut c.cancel));
+        (swap(&mut self.pictures, &mut c.pictures), swap(&mut self.unread, &mut c.unread), swap(&mut self.placed, &mut c.placed), swap(&mut self.cancel, &mut c.cancel));
         self.kv_end = c.kv_end;
         let mut own = std::mem::take(&mut c.own);
         self.swap_own(&mut own);
@@ -2061,7 +2070,8 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         idle.sort_by_key(|&i| self.chats[i].used);
         for i in idle.clone() {
             let all: usize = idle.iter().map(|&i| self.chats[i].held).sum();
-            let long = self.chats[i].used.elapsed().as_secs() >= IDLE && self.chats[i].held > 1 && self.chats[i].held * self.kvb + 4 * STATE <= self.opt.park;
+            let idle_for = self.same(self.chats[i].used.elapsed().as_secs_f32());
+            let long = idle_for >= IDLE as f32 && self.chats[i].held > 1 && self.chats[i].held * self.kvb + 4 * STATE <= self.opt.park;
             if sum + all > cap || long && !busy.is_empty() { self.empty(i); }
         }
         for &i in &stay { if self.chats[i].away.is_some() { self.unshelve(i); } }
@@ -2150,7 +2160,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         let mut work: Vec<Writing> = who.iter().map(|&i| self.chats[i].answer.take().unwrap()).collect();
         if work.iter().any(|w| w.repeats.is_some()) && self.h_adjust.is_null() { self.h_adjust = hip::host_alloc(VT * PENALIZED * 8, true) as _; }
         let free: Vec<usize> = (0..self.states).filter(|&i| i != self.ring).collect();
-        let (m, n_chats) = (self.m.clone(), who.len());
+        let n_chats = who.len();
         self.service(true);
         let (mut sent, mut seen) = (0u64, 0u64);
         let mut over = false;
@@ -2198,7 +2208,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             self.graph(p(self.h_ids) + 32, 0, rows.n, Some(&rows));
             self.eager = false;
             let lg = self.logits_at(step, rows.n, 0);
-            self.gemv(&m.head, self.sc.xa, lg, rows.n);
+            self.output_logits(self.sc.xa, lg, rows.n);
             let mut j = 0;
             while j < n_chats {
                 // chats with the same settings share the launches
@@ -2255,7 +2265,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             self.near_over();
             if self.step_by_step() { for (j, w) in work.iter().enumerate() { self.cur = who[j]; self.exchange(); self.soon(&[w.input]); self.exchange(); } }
             seen = sent;
-            if turn > 0 { self.pays[n_chats].learn(way, news, (began.elapsed().as_secs_f32() * 1000.0).min(SLOW * 4.0)); }
+            if turn > 0 { let ms = self.same(began.elapsed().as_secs_f32() * 1000.0); self.pays[n_chats].learn(way, news, ms.min(SLOW * 4.0)); }
             if self.opt.belt != Some(1) { self.swap_in(sent, seen, false); }
             let s = self.stats();
             for w in &mut work { (w.told.lookups, w.told.cold) = (w.told.lookups + s.lookups - before.lookups, w.told.cold + s.cold - before.cold); }
@@ -3037,6 +3047,8 @@ impl crate::run::Engine for Engine {
     fn timeline(&mut self) { Engine::timeline(self) }
     fn share_test(&mut self) -> Result<String, String> { Engine::share_test(self) }
     fn slots(&self) -> usize { self.chats.len() }
+    fn room_for_all(&self) -> usize { self.fits() }
+    fn agree_on(&mut self, room: usize) { self.agreed = room; }
     fn set_pause(&mut self, p: Arc<AtomicBool>) { self.pause = Some(p); }
     fn seat(&mut self, ids: &[u32], pictures: &[(usize, Arc<Picture>)], busy: &[usize]) -> Option<(usize, bool)> { Engine::seat(self, ids, pictures, busy) }
     fn settle(&mut self, busy: &[usize]) -> Vec<usize> { Engine::settle(self, busy) }

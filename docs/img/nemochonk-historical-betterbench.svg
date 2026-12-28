@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 1080" font-family="'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" role="img" aria-label="Historical NemoChonk BetterBench decode and prefill results">
+<rect width="1400" height="1080" rx="16" fill="#f5f7fb"/>
+<rect x="56" y="120" width="400" height="92" rx="12" fill="#fff" stroke="#dfe3ea"/>
+<text x="76" y="148" font-size="12" font-weight="600" fill="#666666">DECODE · WEIGHTED AVERAGE</text>
+<text x="76" y="181" font-size="28" font-weight="600" fill="#191919">+9.5%</text>
+<text x="76" y="202" font-size="13" font-weight="400" fill="#666666">187.3 → 205.0 tokens/s</text>
+<rect x="476" y="120" width="400" height="92" rx="12" fill="#fff" stroke="#dfe3ea"/>
+<text x="496" y="148" font-size="12" font-weight="600" fill="#666666">PREFILL · 16K PROMPTS</text>
+<text x="496" y="181" font-size="28" font-weight="600" fill="#191919">+40.6%</text>
+<text x="496" y="202" font-size="13" font-weight="400" fill="#666666">3,838 → 5,397 tokens/s</text>
+<rect x="896" y="120" width="400" height="92" rx="12" fill="#fff" stroke="#dfe3ea"/>
+<text x="916" y="148" font-size="12" font-weight="600" fill="#666666">FIRST TOKEN · WEIGHTED MEDIAN</text>
+<text x="916" y="181" font-size="28" font-weight="600" fill="#191919">-7.0%</text>
+<text x="916" y="202" font-size="13" font-weight="400" fill="#666666">176 → 163 ms</text>
+<text x="56" y="58" font-size="32" font-weight="600" fill="#191919">NemoChonk development through BetterBench</text>
+<text x="56" y="91" font-size="16" font-weight="400" fill="#666666">Pyroclast 0.1.0 → 0.5.12 · MXFP4 · one RX 7900 XTX · 262K context</text>
+<rect x="56" y="240" width="1288" height="300" rx="12" fill="#fff" stroke="#dfe3ea"/>
+<text x="80" y="272" font-size="21" font-weight="600" fill="#191919">Decode</text>
+<text x="80" y="296" font-size="13" font-weight="400" fill="#666666">Weighted average of per-task medians · 5 passes × 8 tasks · temperature 0.7 · higher is better</text>
+<path d="M110 475.0H1280" stroke="#dfe3ea" stroke-width="1"/>
+<text x="98" y="479.0" font-size="12" font-weight="400" fill="#666666" text-anchor="end">180</text>
+<path d="M110 426.7H1280" stroke="#dfe3ea" stroke-width="1"/>
+<text x="98" y="430.6666666666667" font-size="12" font-weight="400" fill="#666666" text-anchor="end">190</text>
+<path d="M110 378.3H1280" stroke="#dfe3ea" stroke-width="1"/>
+<text x="98" y="382.33333333333337" font-size="12" font-weight="400" fill="#666666" text-anchor="end">200</text>
+<path d="M110 330.0H1280" stroke="#dfe3ea" stroke-width="1"/>
+<text x="98" y="334.0" font-size="12" font-weight="400" fill="#666666" text-anchor="end">210</text>
+<path d="M110 330V475H1280" fill="none" stroke="#aab2bf"/>
+<path d="M110.0 439.8 L277.1 417.3 L444.3 422.4 L611.4 415.9 L778.6 408.1 L945.7 430.5 L1112.9 397.2 L1280.0 354.2" fill="none" stroke="#d95f02" stroke-width="4" stroke-linejoin="round"/>
+<circle cx="110.0" cy="439.8" r="6" fill="#d95f02" stroke="#fff" stroke-width="2"/>
+<text x="110.0" y="426.81799816073146" font-size="12" font-weight="600" fill="#a34700" text-anchor="middle">187.3</text>
+<circle cx="277.1" cy="417.3" r="6" fill="#d95f02" stroke="#fff" stroke-width="2"/>
+<text x="277.1428571428571" y="404.2566245197428" font-size="12" font-weight="600" fill="#a34700" text-anchor="middle">191.9</text>
+<circle cx="444.3" cy="422.4" r="6" fill="#d95f02" stroke="#fff" stroke-width="2"/>
+<text x="444.2857142857143" y="409.40789976875413" font-size="12" font-weight="600" fill="#a34700" text-anchor="middle">190.9</text>
+<circle cx="611.4" cy="415.9" r="6" fill="#d95f02" stroke="#fff" stroke-width="2"/>
+<text x="611.4285714285714" y="402.87581330778545" font-size="12" font-weight="600" fill="#a34700" text-anchor="middle">192.2</text>
+<circle cx="778.6" cy="408.1" r="6" fill="#d95f02" stroke="#fff" stroke-width="2"/>
+<text x="778.5714285714286" y="395.12508370912957" font-size="12" font-weight="600" fill="#a34700" text-anchor="middle">193.8</text>
+<circle cx="945.7" cy="430.5" r="6" fill="#d95f02" stroke="#fff" stroke-width="2"/>
+<text x="945.7142857142857" y="417.48757154886573" font-size="12" font-weight="600" fill="#a34700" text-anchor="middle">189.2</text>
+<circle cx="1112.9" cy="397.2" r="6" fill="#d95f02" stroke="#fff" stroke-width="2"/>
+<text x="1112.857142857143" y="384.2061460459858" font-size="12" font-weight="600" fill="#a34700" text-anchor="middle">196.1</text>
+<circle cx="1280.0" cy="354.2" r="6" fill="#d95f02" stroke="#fff" stroke-width="2"/>
+<text x="1280.0" y="341.2381693649487" font-size="12" font-weight="600" fill="#a34700" text-anchor="middle">205.0</text>
+<text x="110.0" y="510" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">0.1.0</text>
+<text x="277.1428571428571" y="510" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">0.2.0</text>
+<text x="444.2857142857143" y="510" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">0.2.2</text>
+<text x="611.4285714285714" y="510" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">0.3.0</text>
+<text x="778.5714285714286" y="510" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">0.5.2</text>
+<text x="945.7142857142857" y="510" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">0.5.4</text>
+<text x="1112.857142857143" y="510" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">0.5.5</text>
+<text x="1280.0" y="510" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">0.5.12</text>
+<rect x="56" y="565" width="1288" height="350" rx="12" fill="#fff" stroke="#dfe3ea"/>
+<text x="80" y="597" font-size="21" font-weight="600" fill="#191919">Prefill by prompt depth</text>
+<text x="80" y="621" font-size="13" font-weight="400" fill="#666666">Prompt tokens per second · median of 8 prompts · no cache reuse · higher is better</text>
+<path d="M110 648H138" stroke="#e76f51" stroke-width="4"/>
+<text x="148" y="653" font-size="13" font-weight="400" fill="#666666">2K · latest 4,094</text>
+<path d="M400 648H428" stroke="#2a9d8f" stroke-width="4"/>
+<text x="438" y="653" font-size="13" font-weight="400" fill="#666666">8K · latest 5,205</text>
+<path d="M690 648H718" stroke="#457b9d" stroke-width="4"/>
+<text x="728" y="653" font-size="13" font-weight="400" fill="#666666">16K · latest 5,397</text>
+<path d="M980 648H1008" stroke="#7b61a8" stroke-width="4"/>
+<text x="1018" y="653" font-size="13" font-weight="400" fill="#666666">32K · latest 5,306</text>
+<path d="M110 850.0H1280" stroke="#dfe3ea" stroke-width="1"/>
+<text x="98" y="854.0" font-size="12" font-weight="400" fill="#666666" text-anchor="end">3,000</text>
+<path d="M110 791.7H1280" stroke="#dfe3ea" stroke-width="1"/>
+<text x="98" y="795.6666666666666" font-size="12" font-weight="400" fill="#666666" text-anchor="end">4,000</text>
+<path d="M110 733.3H1280" stroke="#dfe3ea" stroke-width="1"/>
+<text x="98" y="737.3333333333334" font-size="12" font-weight="400" fill="#666666" text-anchor="end">5,000</text>
+<path d="M110 675.0H1280" stroke="#dfe3ea" stroke-width="1"/>
+<text x="98" y="679.0" font-size="12" font-weight="400" fill="#666666" text-anchor="end">6,000</text>
+<path d="M110 675V850H1280" fill="none" stroke="#aab2bf"/>
+<path d="M110.0 823.6 L277.1 791.1 L444.3 788.5 L611.4 770.9 L778.6 768.5 L945.7 780.6 L1112.9 770.4 L1280.0 786.2" fill="none" stroke="#e76f51" stroke-width="3" stroke-linejoin="round"/>
+<circle cx="110.0" cy="823.6" r="4.5" fill="#e76f51" stroke="#fff" stroke-width="1.5"/>
+<circle cx="277.1" cy="791.1" r="4.5" fill="#e76f51" stroke="#fff" stroke-width="1.5"/>
+<circle cx="444.3" cy="788.5" r="4.5" fill="#e76f51" stroke="#fff" stroke-width="1.5"/>
+<circle cx="611.4" cy="770.9" r="4.5" fill="#e76f51" stroke="#fff" stroke-width="1.5"/>
+<circle cx="778.6" cy="768.5" r="4.5" fill="#e76f51" stroke="#fff" stroke-width="1.5"/>
+<circle cx="945.7" cy="780.6" r="4.5" fill="#e76f51" stroke="#fff" stroke-width="1.5"/>
+<circle cx="1112.9" cy="770.4" r="4.5" fill="#e76f51" stroke="#fff" stroke-width="1.5"/>
+<circle cx="1280.0" cy="786.2" r="4.5" fill="#e76f51" stroke="#fff" stroke-width="1.5"/>
+<path d="M110.0 800.1 L277.1 746.9 L444.3 745.6 L611.4 722.5 L778.6 724.6 L945.7 727.9 L1112.9 725.1 L1280.0 721.3" fill="none" stroke="#2a9d8f" stroke-width="3" stroke-linejoin="round"/>
+<circle cx="110.0" cy="800.1" r="4.5" fill="#2a9d8f" stroke="#fff" stroke-width="1.5"/>
+<circle cx="277.1" cy="746.9" r="4.5" fill="#2a9d8f" stroke="#fff" stroke-width="1.5"/>
+<circle cx="444.3" cy="745.6" r="4.5" fill="#2a9d8f" stroke="#fff" stroke-width="1.5"/>
+<circle cx="611.4" cy="722.5" r="4.5" fill="#2a9d8f" stroke="#fff" stroke-width="1.5"/>
+<circle cx="778.6" cy="724.6" r="4.5" fill="#2a9d8f" stroke="#fff" stroke-width="1.5"/>
+<circle cx="945.7" cy="727.9" r="4.5" fill="#2a9d8f" stroke="#fff" stroke-width="1.5"/>
+<circle cx="1112.9" cy="725.1" r="4.5" fill="#2a9d8f" stroke="#fff" stroke-width="1.5"/>
+<circle cx="1280.0" cy="721.3" r="4.5" fill="#2a9d8f" stroke="#fff" stroke-width="1.5"/>
+<path d="M110.0 801.1 L277.1 745.5 L444.3 742.7 L611.4 712.9 L778.6 715.2 L945.7 718.3 L1112.9 716.1 L1280.0 710.2" fill="none" stroke="#457b9d" stroke-width="3" stroke-linejoin="round"/>
+<circle cx="110.0" cy="801.1" r="4.5" fill="#457b9d" stroke="#fff" stroke-width="1.5"/>
+<circle cx="277.1" cy="745.5" r="4.5" fill="#457b9d" stroke="#fff" stroke-width="1.5"/>
+<circle cx="444.3" cy="742.7" r="4.5" fill="#457b9d" stroke="#fff" stroke-width="1.5"/>
+<circle cx="611.4" cy="712.9" r="4.5" fill="#457b9d" stroke="#fff" stroke-width="1.5"/>
+<circle cx="778.6" cy="715.2" r="4.5" fill="#457b9d" stroke="#fff" stroke-width="1.5"/>
+<circle cx="945.7" cy="718.3" r="4.5" fill="#457b9d" stroke="#fff" stroke-width="1.5"/>
+<circle cx="1112.9" cy="716.1" r="4.5" fill="#457b9d" stroke="#fff" stroke-width="1.5"/>
+<circle cx="1280.0" cy="710.2" r="4.5" fill="#457b9d" stroke="#fff" stroke-width="1.5"/>
+<path d="M110.0 806.5 L277.1 751.9 L444.3 748.7 L611.4 717.0 L778.6 718.9 L945.7 719.8 L1112.9 718.6 L1280.0 715.5" fill="none" stroke="#7b61a8" stroke-width="3" stroke-linejoin="round"/>
+<circle cx="110.0" cy="806.5" r="4.5" fill="#7b61a8" stroke="#fff" stroke-width="1.5"/>
+<circle cx="277.1" cy="751.9" r="4.5" fill="#7b61a8" stroke="#fff" stroke-width="1.5"/>
+<circle cx="444.3" cy="748.7" r="4.5" fill="#7b61a8" stroke="#fff" stroke-width="1.5"/>
+<circle cx="611.4" cy="717.0" r="4.5" fill="#7b61a8" stroke="#fff" stroke-width="1.5"/>
+<circle cx="778.6" cy="718.9" r="4.5" fill="#7b61a8" stroke="#fff" stroke-width="1.5"/>
+<circle cx="945.7" cy="719.8" r="4.5" fill="#7b61a8" stroke="#fff" stroke-width="1.5"/>
+<circle cx="1112.9" cy="718.6" r="4.5" fill="#7b61a8" stroke="#fff" stroke-width="1.5"/>
+<circle cx="1280.0" cy="715.5" r="4.5" fill="#7b61a8" stroke="#fff" stroke-width="1.5"/>
+<text x="110.0" y="885" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">0.1.0</text>
+<text x="277.1428571428571" y="885" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">0.2.0</text>
+<text x="444.2857142857143" y="885" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">0.2.2</text>
+<text x="611.4285714285714" y="885" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">0.3.0</text>
+<text x="778.5714285714286" y="885" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">0.5.2</text>
+<text x="945.7142857142857" y="885" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">0.5.4</text>
+<text x="1112.857142857143" y="885" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">0.5.5</text>
+<text x="1280.0" y="885" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">0.5.12</text>
+<text x="56" y="950" font-size="13" font-weight="400" fill="#666666">Source: docs/bench-results/v*/nemochonk-{writing,reading}.json · BetterBench 26.12.2.2 quick runs.</text>
+<text x="56" y="975" font-size="13" font-weight="400" fill="#666666">Same model, GPU and context for these eight runs. One run per version; changes of a few percent are noise.</text>
+<text x="56" y="1000" font-size="13" font-weight="400" fill="#666666">0.2.2 was numbered 0.3.0 in its metadata; 0.1.0/0.2.0 had different GPU power-limit conditions.</text>
+<text x="56" y="1025" font-size="13" font-weight="400" fill="#666666">The current 0.6.1 TP=2 run is not plotted: two GPUs, 131K context and different decode settings.</text>
+<text x="56" y="1055" font-size="12" font-weight="400" fill="#666666">Decode uses the project weights: code 30%, reasoning 20%, prose/JSON 15% each, file edit/summary 10% each.</text>
+</svg>

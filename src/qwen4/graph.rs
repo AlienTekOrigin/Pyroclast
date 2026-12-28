@@ -119,6 +119,7 @@ const SHORT: usize = 32768; // the draft head only proposes the most common toke
 /// Tokens and milliseconds per pass, without and with guesses, until some have been timed; and the longest that one counts.
 const PACE: [(f32, f32); 2] = [(1.0, 8.5), (1.6, 10.5)];
 const SLOW: f32 = 40.0;
+const WORDS: usize = 256; // bytes of `Scratch::token`
 const RING: usize = VT + 1; // recurrent states: one before and one after every token of a pass; kernels know this number too
 const FEW_STATES: usize = 5; // on cards under ROOMY: four tokens per pass, for 130 MB more of experts and context
 const ROOMY: usize = 22 << 30;
@@ -1989,7 +1990,7 @@ impl Scratch {
     fn fixed(v: &mut Vram) -> Scratch {
         Scratch {
             route: v.get(2048), sy: v.get(VT * XM * 4), ey: v.get(VT * KX * XM * 4), sg: v.get(256), hist: v.get(ABATCH * 2048 * 4), meta: v.get(ABATCH * 16), cnt: v.get(ABATCH * 1024),
-            red: v.get(VT * 2048), vocab: v.get(VT * LOGITS * 4), token: v.get(256), past: v.get((1 << 20) * 4 + 4096), place: v.get((16384 + 8) * 8),
+            red: v.get(VT * 2048), vocab: v.get(VT * LOGITS * 4), token: v.get(WORDS), past: v.get((1 << 20) * 4 + 4096), place: v.get((16384 + 8) * 8),
             join: v.get(VT * 2 * WIDE * 4), dst: v.get(VT * WIDE * 4), dkv: v.get((KV_POS + SEEN) * 1024), ..Scratch::default()
         }
     }

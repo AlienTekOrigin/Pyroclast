@@ -41,6 +41,7 @@ const OFFER: usize = 2048 * 8; // keys in the blocks that layer 20 offers to lat
 const SHARES: bool = false;
 const DRAFT_WORTH: f32 = 0.5; // a draft expert in VRAM only makes a guess better, a main one saves the CPU its work
 const DRAFT_LEAVES: bool = false;
+const WORDS: usize = 256; // bytes of `Scratch::token`
 const VT: usize = 6; // most tokens in one decode pass: one real token and the guesses
 const DRAFTS: usize = GT;
 /// Tokens and milliseconds per pass, without and with guesses, until some have been timed; and the longest that one counts.
@@ -112,7 +113,7 @@ impl Engine {
 impl Scratch {
     /// The buffers whose size is always the same.
     fn fixed(v: &mut Vram) -> Scratch {
-        Scratch { route: v.get(VT * ROUTE), hist: v.get(ABATCH * 2048 * 4), meta: v.get(ABATCH * 16), cnt: v.get(ABATCH * 1024), red: v.get(VT * 2048), vocab: v.get(VT * LOGITS * 4), token: v.get(256), list: v.get(VT * TOPN * 4), tap: v.get(WINDOW_KEYS * GUESS_LAYERS * H * 4), ..Scratch::default() }
+        Scratch { route: v.get(VT * ROUTE), hist: v.get(ABATCH * 2048 * 4), meta: v.get(ABATCH * 16), cnt: v.get(ABATCH * 1024), red: v.get(VT * 2048), vocab: v.get(VT * LOGITS * 4), token: v.get(WORDS), list: v.get(VT * TOPN * 4), tap: v.get(WINDOW_KEYS * GUESS_LAYERS * H * 4), ..Scratch::default() }
     }
     /// The same scratch with the buffers whose size depends on the number of tokens `c` in a chunk taken from `get`.
     fn sized(self, get: &mut dyn FnMut(usize) -> Ptr, c: usize, ctx: usize) -> Scratch {

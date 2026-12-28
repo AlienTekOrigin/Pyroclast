@@ -87,6 +87,17 @@ fn reads_ahead() -> u32 {
 }
 /// Words in `Scratch::token` that say a wait is over, for the CPU's experts and for the other card's: they count differently. Nobody else uses these.
 const STOPS: [Ptr; 2] = [128, 192];
+/// Bytes of `Scratch::token`. Behind the words above are those of the launches with two steps, see `Chain`.
+const WORDS: usize = 1024;
+const CHAINS: [Ptr; 4] = [256, 384, 512, 640];
+#[repr(C)] #[derive(Clone, Copy)] struct Chain { at: Ptr, of: u32, seq: u32 }
+/// Which small steps of a pass on two cards share a launch: 1 = router and choice of experts, 2 = the experts' sum and the word to the peer
+/// that it is there, 4 = the ranks' sums and the projection behind them, 8 = the peer's heads and the output projection. PYROCLAST_CHAINS says
+/// otherwise, for measuring.
+fn chains() -> u32 {
+    static S: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("PYROCLAST_CHAINS").ok().and_then(|v| v.parse().ok()).unwrap_or(15))
+}
 const CONV: usize = 16896 * 3 * 4;
 const SSM: usize = 24 * 64 * 128 * 4;
 const STATE: usize = 32 * (CONV + SSM);
@@ -114,6 +125,21 @@ pub fn rows_sizes(c: usize) -> ([usize; 5], usize) {
 #[repr(C)] #[derive(Clone, Copy)] struct Ahead { w: Ptr, s: Ptr, stop: Ptr, rows: i32, batch: u32, groups: u32, rank: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct MergeAhead { m: Merge, a: Ahead }
 #[repr(C)] #[derive(Clone, Copy)] struct EpAhead { e: EpA, a: Ahead }
+#[repr(C)] #[derive(Clone, Copy)] struct EpShare { e: EpA, a: Ahead, theirs: Ptr, sum: Ptr }
+#[repr(C)] #[derive(Clone, Copy)] struct Pick { r: Router, e: RouteA, c: Chain }
+#[repr(C)] #[derive(Clone, Copy)] struct EpSumFlag { e: EpA, a: Ahead, count: Ptr, flag: Ptr, v: u32 }
+#[repr(C)] #[derive(Clone, Copy)] struct FinUp { s: EpShare, up: Gemv, c: Chain }
+#[repr(C)] #[derive(Clone, Copy)] struct Take { inbox: Ptr, out: Ptr, flag: Ptr, seq: u32, rank: u32 }
+#[repr(C)] #[derive(Clone, Copy)] struct TakeOut { t: Take, out: Gemv, c: Chain }
+#[repr(C)] #[derive(Clone, Copy)] struct ShareUp { p: Gemv, rank: u32 }
+#[repr(C)] #[derive(Clone, Copy)] struct ShareDown { f: FfnA, peer: Ptr, rank: u32 }
+/// Decode on two ranks: each card computes half of the shared expert (PYROCLAST_SHARE_HALVES=0: both all of it). Its half of the sum goes
+/// into the peer's inbox behind the routed experts' partial, under the same flag: no wait more than without.
+const SHARE_AT: usize = VT * L * 4;
+fn share_halves() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PYROCLAST_SHARE_HALVES").as_deref() != Ok("0"))
+}
 #[repr(C)] #[derive(Clone, Copy)] struct Learn { w: [Ptr; 2], s: [Ptr; 2], ids: Ptr, at: Ptr, tw: Ptr, ts: Ptr, half: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct OwnRows { w: Ptr, s: Ptr, x: Ptr, y: Ptr, tw: Ptr, ts: Ptr, rows: i32, own: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PickOwn { g: Guess, ids: Ptr, few: i32 }
@@ -199,7 +225,7 @@ impl SpillKernels {
 
 kernels! {
     d_few d_few_own d_short_own d_learn d_wide p_wide d_embed d_route d_table
-    d_merge d_merge_ahead d_ep_sum d_ep_sum_ahead d_ep_fin d_ep_fin_ahead p_ep_sum p_ep_fin d_flag d_dense_sum p_dense_partial d_gather_head p_gdp_pack p_gdp_tiled
+    d_merge d_merge_ahead d_ep_sum d_ep_sum_ahead d_ep_fin d_ep_fin_ahead d_ep_fin_share d_ep_sum_flag p_ep_sum p_ep_fin d_flag d_dense_sum p_dense_partial d_gather_head p_gdp_pack p_gdp_tiled
     p_gdp_half p_gdp_half_tiled p_gdp_send p_gdp_recv
     p_shared_wait p_rows d_gdp_half d_gdp_take
     p_up256 p_up256_lds
@@ -210,7 +236,7 @@ kernels! {
 }
 
 // Decode kernels that exist once per number of tokens in the pass; index with T - 1.
-batch_kernels! { d_head_tile d_dense_send d_gdp_proj_half d_gdp_half_beside d_gemv_768 d_gemv_1536 d_gemv_3072 d_gemv_3072_act d_gemv_4096 d_gemv_6144 d_gemv_12288 d_router d_ffn1 d_ffn2 d_idx_score d_gdp_beside d_prep_beside c_gdp_beside c_prep_beside }
+batch_kernels! { d_head_tile d_dense_send d_gdp_proj_half d_gdp_half_beside d_gemv_768 d_gemv_1536 d_gemv_3072 d_gemv_3072_act d_gemv_4096 d_gemv_6144 d_gemv_12288 d_router d_ffn1 d_ffn2 d_share_up d_share_down d_pick d_fin_up d_take_out d_idx_score d_gdp_beside d_prep_beside c_gdp_beside c_prep_beside }
 
 /// How prompts are read: PYROCLAST_PROMPT = fp32 (token by token, without the matrix units) or exact (the recurrence and the
 /// attention in f64, slow), both for measuring; otherwise the matrix units.
@@ -1332,7 +1358,7 @@ impl Scratch {
     /// The buffers whose size is always the same.
     fn fixed(v: &mut Vram) -> Scratch {
         Scratch { st: 0, xa: 0, xr: 0, um: 0, us: 0, uu: 0, logits: 0, lat: 0, inter: 0, part: 0, proj: 0, conv: 0, o: 0, iq: 0, aq: 0, aiw: 0, list: 0, groups: 0, tasks: 0, score: 0, score_len: 0, dots: 0, apart: 0, abatch: 0, xinter: 0, pack: 0,
-            route: v.get(2048), hid: v.get(VT * (KX * I + 12288) * 4), hist: v.get(ABATCH * 2048 * 4), meta: v.get(ABATCH * 16), cnt: v.get(ABATCH * 1024), red: v.get(VT * 2048), vocab: v.get(VT * VOCAB * 4), token: v.get(256),
+            route: v.get(2048), hid: v.get(VT * (KX * I + 12288) * 4), hist: v.get(ABATCH * 2048 * 4), meta: v.get(ABATCH * 16), cnt: v.get(ABATCH * 1024), red: v.get(VT * 2048), vocab: v.get(VT * VOCAB * 4), token: v.get(WORDS),
             join: v.get(VT * 2 * H * 4), res: v.get(VT * H * 4), na: v.get(VT * H * 4), nb: v.get(VT * H * 4), dh: v.get(H * 4), dkv: v.get(KV_POS * 1280), guessed: v.get((FEW + EXTRA) * 4), rare: v.get(EXTRA * RARE),
         }
     }
@@ -1645,42 +1671,51 @@ impl Engine {
         // the routed experts' first layers run in the mixer's launches, see `beside` in nemochonk.cpp
         let mut beside = FfnA { sw: 0, ss: 0, sx: 0, sy: 0, arena: self.arena, route: sc.route, ex: sc.lat, ey: sc.hid + (VT * I * 4) as Ptr };
         let chats = rows.map(|r| ChatsA { first: std::array::from_fn(|i| r.first.get(i).copied().unwrap_or(n) as i32), chats: r.chats() as i32, from: std::array::from_fn(|i| r.from.get(i).copied().unwrap_or(0)), to: r.to });
+        let chain = if self.ep.is_some() { chains() } else { 0 };
         for (b, blk) in m.blocks.iter().enumerate() {
             self.hand_over(b);
             let moe = matches!(blk.ffn, Ffn::Moe(_));
             if let Ffn::Moe(q) = &blk.ffn {
                 beside.arena = self.arena_of(q.mi);
-                s.launch(kt.d_router[i], (128 + 192, 1), 96, &Router { gate: q.gate, dw: q.down.w, ds: q.down.s, x: sc.xr, logits: sc.logits, lat: sc.lat });
-                s.launch(k.d_route, (tn, 1), 32, &RouteA {
+                let r = Router { gate: q.gate, dw: q.down.w, ds: q.down.s, x: sc.xr, logits: sc.logits, lat: sc.lat };
+                let e = RouteA {
                     logits: sc.logits, bias: q.bias, lat: sc.lat, table: self.table + (q.mi * EXPERTS * 4) as Ptr, route: sc.route,
                     mail: p(self.mails) + (q.mi * VT * 4096) as Ptr, seq: seq_of(step, q.mi), batch: tn, rank, np,
-                });
+                };
+                if chain & 1 != 0 { s.launch(kt.d_pick[i], (320 + tn, 1), 96, &Pick { r, e, c: self.chain(0, 320, b) }); } else {
+                    s.launch(kt.d_router[i], (128 + 192, 1), 96, &r);
+                    self.decode_stamp("router");
+                    s.launch(k.d_route, (tn, 1), 32, &e);
+                }
             }
-            self.decode_stamp("router + route");
+            self.decode_stamp("route");
             match &blk.mixer {
                 Mixer::Gdp(g) => {
-                    let split = self.gdp_split();
+                    let split = if chats.is_some() { None } else { self.gdp_split() }; // the halves are made for the rows of one chat
                     if let Some((_, r)) = split {
                         #[repr(C)] #[derive(Clone, Copy)] struct Half { p: Gemv, rank: u32 }
                         s.launch(kt.d_gdp_proj_half[i], (9312 / 4, 1), 96, &Half { p: Gemv { w: g.proj.w, s: g.proj.s, x: sc.xa, y: sc.proj, rows: g.proj.n as i32 }, rank: r as u32 });
                     } else { self.gemv(&g.proj, sc.xa, sc.proj, n); }
                     self.decode_stamp("GDP projection");
                     let x = GdpA { x: sc.proj, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, out: sc.o, st: self.state, c: (gi * CONV) as Ptr, s: (32 * CONV + gi * SSM) as Ptr, ring: self.ring as i32, t: n as i32, eps };
-                    if let Some((b, r)) = split {
-                        #[repr(C)] #[derive(Clone, Copy)] struct Take { inbox: Ptr, out: Ptr, flag: Ptr, seq: u32, rank: u32 }
-                        let (_, send, recv, publish, flag, seq) = b.visit(r, n * 1536 * 4);
-                        let to = GdpSend { peer: send, count: b.count[r], flag: publish, seq, rank: r as u32 };
+                    if let Some((box_, r)) = split {
+                        let (_, send, recv, publish, flag, seq) = box_.visit(r, n * 1536 * 4);
+                        let to = GdpSend { peer: send, count: box_.count[r], flag: publish, seq, rank: r as u32 };
                         if moe { s.launch(kt.d_gdp_half_beside[i], (12 + tn * 80, 1), 256, &GdpHalfBeside { g: x, to, f: beside }); }
                         else { s.launch(k.d_gdp_half, (12, 1), 256, &GdpHalf { g: x, to }); }
                         self.decode_stamp("GDP recurrence + experts 1");
-                        s.launch(k.d_gdp_take, (tn, 1), 256, &Take { inbox: recv, out: sc.o, flag, seq, rank: r as u32 });
+                        let take = Take { inbox: recv, out: sc.o, flag, seq, rank: r as u32 };
+                        if chain & 8 != 0 {
+                            let out = Gemv { w: g.out.w, s: g.out.s, x: sc.o, y: sc.um, rows: g.out.n as i32 };
+                            s.launch(kt.d_take_out[i], (tn + groups(g.out.n, 8), 1), 96, &TakeOut { t: take, out, c: self.chain(1, tn, b) });
+                        } else { s.launch(k.d_gdp_take, (tn, 1), 256, &take); }
                         self.decode_stamp("GDP wait + gather");
                     } else if let Some(c) = chats {
                         let per = 24 * c.chats as u32;
                         if moe { s.launch(kt.c_gdp_beside[i], (per + tn * 80, 1), 256, &GdpBesideChats { g: x, f: beside, c }); } else { s.launch(k.c_gdp, (per, 1), 256, &GdpChats { g: x, c }); }
                     } else if moe { s.launch(kt.d_gdp_beside[i], (24 + tn * 80, 1), 256, &GdpBeside { g: x, f: beside }); } else { s.launch(k.d_gdp, (24, 1), 256, &x); }
                     self.decode_stamp("GDP recurrence + experts 1");
-                    self.gemv(&g.out, sc.o, sc.um, n);
+                    if split.is_none() || chain & 8 == 0 { self.gemv(&g.out, sc.o, sc.um, n); }
                     self.decode_stamp("GDP output");
                     gi += 1;
                 }
@@ -1701,6 +1736,7 @@ impl Engine {
                         else { s.launch(kt.d_prep_beside[i], (tn + tn * 80, 1), 256, &PrepBeside { a: t, f: beside }); }
                     } else if let Some(sk) = self.sk { s.launch(sk.d_prep_s, (tn, 1), 256, &self.spill_args(t)); }
                     else { s.launch(k.d_attn_prep, (tn, 1), 256, &t); }
+                    self.decode_stamp("attention prep + experts 1");
                     if end > TOPN {
                         s.launch(k.d_idx_norm, (tn, 1), 256, &AttnA { x: sc.xa, nw: a.qw, nb: a.qb_b, y: sc.us, ..t });
                         self.gemv(&a.qb, sc.us, self.sc.iq, n);
@@ -1709,6 +1745,7 @@ impl Engine {
                         else { s.launch(kt.d_idx_score[i], (groups(end, 128), 1), 32, &it); }
                         self.best(sc.score, sc.list, end, pos + 1, n);
                         t.list = sc.list;
+                        self.decode_stamp("attention search");
                     }
                     let g = groups(end.min(TOPN), 32);
                     // a_dot's results do not depend on its chunk; a_val's do, its chunks are sums of their own
@@ -1725,10 +1762,11 @@ impl Engine {
                         s.launch(k.a_val, (g, tn), 32, &t);
                         s.launch(k.d_attn_sum, (16, tn), 256, &t);
                     }
+                    self.decode_stamp("attention itself");
                     self.gemv(&a.out, sc.o, sc.um, n);
+                    self.decode_stamp("attention output");
                 }
             }
-            self.decode_stamp("attention rest");
             let (r1, r2) = self.next_reads(&m, b + 1);
             self.rest(&m, b, n, r1, r2);
         }
@@ -1741,11 +1779,16 @@ impl Engine {
         let (rows, rank) = match self.gdp_split() { Some((_, r)) => (9312, r as i32), None => (g.proj.n as i32, -1) };
         Some(Ahead { w: g.proj.w, s: g.proj.s, stop: self.sc.token + STOPS[wait], rows, batch, groups: FETCHERS, rank })
     }
+    /// For the launch of block `b` that has two steps: the first has `of` groups. `which` of `CHAINS`.
+    fn chain(&self, which: usize, of: u32, b: usize) -> Chain { Chain { at: self.sc.token + CHAINS[which], of, seq: (self.step as u32).wrapping_mul(64).wrapping_add(b as u32 + 1) } }
     /// Block `b` from the mixer's output on: the experts, and what the next block reads.
     fn rest(&self, m: &Model, b: usize, n: usize, r1: Option<(Ptr, &ReadOp)>, r2: Option<(Ptr, &ReadOp)>) {
         let (k, kt, s, sc, blk) = (self.k, self.kt, self.main, &self.sc, &m.blocks[b]);
         let (step, eps, i, tn, moe) = (self.step, m.eps, n - 1, n as u32, matches!(blk.ffn, Ffn::Moe(_)));
         let xf = sc.xr;
+        let rank = self.ep.as_ref().map_or(0, |e| e.rank as u32);
+        let chain = if self.ep.is_some() { chains() } else { 0 };
+        let mut up = true;
         match &blk.ffn {
             Ffn::None => self.wide(k.d_wide, n, Some((sc.um, 0, &blk.awrite)), r1, r2),
             Ffn::Dense(up, down) => {
@@ -1779,8 +1822,21 @@ impl Engine {
                 self.wide(k.d_wide, n, Some((sc.um, 0, &blk.awrite)), Some((xf, &blk.fread)), None);
                 let eh = sc.hid + (VT * I * 4) as Ptr;
                 let f = FfnA { sw: q.s1.w, ss: q.s1.s, sx: xf, sy: sc.hid, arena: self.arena_of(q.mi), route: sc.route, ex: sc.lat, ey: eh };
-                s.launch(kt.d_ffn1[i], (if moe { 1024 } else { 1024 + groups(n * 640, 3) }, 1), 96, &f);
-                s.launch(kt.d_ffn2[i], (768 + tn * 60, 1), 128, &FfnA { sw: q.s2.w, ss: q.s2.s, sx: sc.hid, sy: sc.us, ex: eh, ey: sc.part, ..f });
+                self.decode_stamp("wide");
+                // the visit begins here if the peer gets a half of the shared expert, see `share_halves`
+                let link = self.ep.as_ref().and(hip::INBOX.get()).filter(|b| b.mask & 1 != 0);
+                let share = link.filter(|b| !m.any && share_halves() && b.stride >= SHARE_AT + VT * H * 4).map(|b| b.visit(self.ep.as_ref().unwrap().rank, SHARE_AT + n * H * 4));
+                if share.is_some() {
+                    let p = Gemv { w: q.s1.w, s: q.s1.s, x: xf, y: sc.hid, rows: I as i32 };
+                    s.launch(kt.d_share_up[i], ((I / 8) as u32, 1), 96, &ShareUp { p, rank });
+                } else { s.launch(kt.d_ffn1[i], (if moe { 1024 } else { 1024 + groups(n * 640, 3) }, 1), 96, &f); }
+                self.decode_stamp("shared 1");
+                let f = FfnA { sw: q.s2.w, ss: q.s2.s, sx: sc.hid, sy: sc.us, ex: eh, ey: sc.part, ..f };
+                match share {
+                    Some((_, send, ..)) => s.launch(kt.d_share_down[i], ((H / 8) as u32 + tn * 60, 1), 128, &ShareDown { f, peer: send + SHARE_AT as Ptr, rank }),
+                    None => s.launch(kt.d_ffn2[i], (768 + tn * 60, 1), 128, &f),
+                }
+                self.decode_stamp("shared 2 + experts 2");
                 let seq = seq_of(step, q.mi);
                 let (flag, cpu) = (p(self.reply_flags) + (q.mi * 64) as Ptr, p(self.replies) + (q.mi * VT * L * 4) as Ptr);
                 match &self.ep {
@@ -1793,34 +1849,51 @@ impl Engine {
                     }
                     Some(ep) => {
                         // One exchange per visit: this rank's weighted partial into its slot, the flag, then the peer's.
-                        let link=hip::INBOX.get().filter(|b|b.mask&1!=0);
                         let bytes=n*L*4;
-                        let (mine,send,recv,publish,pf,v)=if let Some(b)=link { b.visit(ep.rank,bytes) } else {
+                        let (mine,send,recv,publish,pf,v)=if let Some(v)=share { v } else if let Some(b)=link { b.visit(ep.rank,bytes) } else {
                             let v=ep.next();
                             let at=((v%2) as usize*ep.slot) as Ptr;
                             let (pm,pf)=ep.peer();
                             (ep.mine+at,0,pm+at,ep.flag,pf,v)
                         };
                         let e = EpA { route: sc.route, part: sc.part, flag, seq, cpu, mine, peer: send, xflag: 0, xseq: 0, norm: 0, out: 0, eps: 0.0 };
-                        match self.ahead(m, b, tn, 0) {
+                        let told = chain & 2 != 0 && link.is_some_and(|b| b.shadow.is_none()); // the diagnostics' copy has to come before the flag
+                        let ahead = self.ahead(m, b, tn, 0);
+                        if told {
+                            let more = if ahead.is_some() { FETCHERS } else { 0 };
+                            let a = ahead.unwrap_or(Ahead { w: 0, s: 0, stop: 0, rows: 0, batch: tn, groups: 1, rank: -1 });
+                            s.launch(k.d_ep_sum_flag, (tn + more, 1), 256, &EpSumFlag { e, a, count: sc.token + CHAINS[2], flag: publish, v });
+                        } else { match ahead {
                             Some(a) => s.launch(k.d_ep_sum_ahead, (tn + FETCHERS, 1), 256, &EpAhead { e, a }),
                             None => s.launch(k.d_ep_sum, (tn, 1), 256, &e),
-                        }
+                        } }
                         self.decode_stamp("MoE partial");
                         self.inbox_shadow(link, ep.rank, v, mine, bytes);
-                        s.launch(k.d_flag, (1, 1), 1, &Flag { flag: publish, v });
+                        if !told { s.launch(k.d_flag, (1, 1), 1, &Flag { flag: publish, v }); }
                         self.decode_stamp("MoE flag");
                         let e = EpA { route: 0, part: 0, flag: 0, seq: 0, cpu: 0, mine, peer: recv, xflag: pf, xseq: v, norm: q.norm, out: sc.conv, eps };
-                        match self.ahead(m, b, tn, 1) {
+                        let ahead = self.ahead(m, b, tn, 1);
+                        if share.is_some() {
+                            let a = ahead.unwrap_or(Ahead { w: 0, s: 0, stop: 0, rows: 0, batch: tn, groups: 1, rank: -1 });
+                            let more = if ahead.is_some() { FETCHERS } else { 0 };
+                            let both = EpShare { e, a, theirs: recv + SHARE_AT as Ptr, sum: sc.us };
+                            if chain & 4 != 0 {
+                                up = false;
+                                let p = Gemv { w: q.up.w, s: q.up.s, x: sc.conv, y: sc.uu, rows: q.up.n as i32 };
+                                s.launch(kt.d_fin_up[i], (tn * 5 + (H / 16) as u32 + more, 1), 96, &FinUp { s: both, up: p, c: self.chain(3, tn, b) });
+                            } else { s.launch(k.d_ep_fin_share, (tn + tn * (H / 256) as u32 + more, 1), 256, &both); }
+                        } else { match ahead {
                             Some(a) => s.launch(k.d_ep_fin_ahead, (tn + FETCHERS, 1), 256, &EpAhead { e, a }),
                             None => s.launch(k.d_ep_fin, (tn, 1), 256, &e),
-                        }
+                        } }
                         self.inbox_check(link, ep.rank, v, recv, bytes, "MoE");
                         self.decode_stamp("MoE wait + merge");
                     }
                 }
-                self.gemv(&q.up, sc.conv, sc.uu, n);
+                if up { self.gemv(&q.up, sc.conv, sc.uu, n); }
+                self.decode_stamp("expert up");
                 self.wide(k.d_wide, n, Some((sc.us, sc.uu, &blk.fwrite)), r1, r2);
+                self.decode_stamp("wide");
             }
         }
     }
@@ -1886,6 +1959,7 @@ impl Engine {
         self.near.forget();
         self.look.heard = [0; 2];
         for at in STOPS { self.main.zero(self.sc.token + at, 4); }
+        for at in CHAINS { self.main.zero(self.sc.token + at, 8); } // a pass of the new count may have the number of an old one
     }
     /// One guess: takes in `n` pairs, then puts the most likely token after the last one at `out` and into `host`.
     /// The hidden state that led to it goes to sc.dh. Nothing here touches the model's own state.

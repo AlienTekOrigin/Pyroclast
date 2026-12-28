@@ -1916,6 +1916,7 @@ DEV Group group_of(const ExpertArgs& a, u32& id) { Group g = a.groups[gidy()]; i
 #else
 struct ExpertArgs { const Group* groups; const u32* tasks; const f16* x; f16* inter; f32* part; i32 kind; };
 #endif
+#define FEW_ROWS (!RDNA2)                   // most groups are not full: see gemm.h. On RDNA 2 it would take hundreds of registers too many
 KERNEL WG(256) void p_expert1(ExpertArgs a) {
     LDS Tile<128, 256, 64> m;
 #ifdef KM
@@ -1932,41 +1933,41 @@ KERNEL WG(256) void p_expert1(ExpertArgs a) {
     const auto x = [&](int t) { return a.x + (i64)token[t] * H; };
 #ifdef IQ
     switch (a.kind % 3) {
-        case 0: gemm<IQ8T, 2, 4, 4, 4, 64>(m, g.expert, 0, H, y * 256, 2 * XM, g.cnt, x, c); break;
-        case 1: gemm<IQ4T, 2, 4, 4, 4, 64>(m, g.expert, 0, H, y * 256, 2 * XM, g.cnt, x, c); break;
-        default: gemm<IQ4XT, 2, 4, 4, 4, 64>(m, g.expert, 0, H, y * 256, 2 * XM, g.cnt, x, c);
+        case 0: gemm<IQ8T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert, 0, H, y * 256, 2 * XM, g.cnt, x, c); break;
+        case 1: gemm<IQ4T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert, 0, H, y * 256, 2 * XM, g.cnt, x, c); break;
+        default: gemm<IQ4XT, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert, 0, H, y * 256, 2 * XM, g.cnt, x, c);
     }
     pair_out<2>(c, 1.0f, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * XM + y * 128 + r] = (f16)v; });
 #elif defined(NV4)
-    gemm<NV4T, 2, 4, 4, 4, 64>(m, g.expert, 0, H, y * 256, 2 * XM, g.cnt, x, c);
+    gemm<NV4T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert, 0, H, y * 256, 2 * XM, g.cnt, x, c);
     const f32* f = (const f32*)(g.expert + NV_FACTORS);
     pair_out2<2>(c, f[0], f[1], [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * XM + y * 128 + r] = (f16)v; });
 #else
 #ifdef ANY
     const AnyM gate = any_gate(g.expert, a.kind), up = any_up(g.expert, a.kind);
-    gemm<ANYT, 2, 4, 4, 4, 64>(m, g.expert, 0, H, y * 256, 2 * XM, g.cnt, x, c, 0, AnyRows<true, true>{gate, up, XM, H, y * 128});
+    gemm<ANYT, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert, 0, H, y * 256, 2 * XM, g.cnt, x, c, 0, AnyRows<true, true>{gate, up, XM, H, y * 128});
 #elif defined(KM)
     const u8* up = more_of(a.sh, a.kind, id).up;
     switch (km_up(a.kind)) {
-        case 4: gemm<K4T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c); break;
-        case 6: gemm<K6T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), up, H, y * 256, 2 * XM, g.cnt, x, c); break;
-        case 8: gemm<K8T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), up, H, y * 256, 2 * XM, g.cnt, x, c); break;
-        default: gemm<K40T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
+        case 4: gemm<K4T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c); break;
+        case 6: gemm<K6T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert + UP_AT(a.kind), up, H, y * 256, 2 * XM, g.cnt, x, c); break;
+        case 8: gemm<K8T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert + UP_AT(a.kind), up, H, y * 256, 2 * XM, g.cnt, x, c); break;
+        default: gemm<K40T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
     }
 #elif defined(K3)
-    if (a.kind == 4) gemm<I3T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
-    else if (a.kind == 5) gemm<I4T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
-    else gemm<K4T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
+    if (a.kind == 4) gemm<I3T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
+    else if (a.kind == 5) gemm<I4T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
+    else gemm<K4T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
 #elif defined(K4)
 #ifdef NEXT
-    if (a.kind == 4) gemm<IQ4T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
-    else if (a.kind == 5) gemm<IQ8T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
+    if (a.kind == 4) gemm<IQ4T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
+    else if (a.kind == 5) gemm<IQ8T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
     else
 #endif
-    if (a.kind & 1) gemm<K5T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
-    else gemm<K4T, 2, 4, 4, 4, 64>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
+    if (a.kind & 1) gemm<K5T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
+    else gemm<K4T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
 #else
-    gemm<Q8T, 2, 4, 4, 4, 64>(m, g.expert, g.expert + X1, H, y * 256, 2 * XM, g.cnt, x, c);
+    gemm<Q8T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert, g.expert + X1, H, y * 256, 2 * XM, g.cnt, x, c);
 #endif
     pair_out<2>(c, 1.0f, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * XM + y * 128 + r] = (f16)v; });
 #endif
@@ -1984,41 +1985,41 @@ KERNEL WG(256) void p_expert2(ExpertArgs a) {
     const auto x = [&](int t) { return a.inter + (i64)(g.off + t) * XM; };
 #ifdef IQ
     switch (a.kind / 3) {
-        case 0: gemm<IQ8T, 2, 4, 4, 4, 64>(m, g.expert + IQ_DOWN, 0, XM, r0, H, g.cnt, x, c); break;
-        case 1: gemm<IQ4T, 2, 4, 4, 4, 64>(m, g.expert + IQ_DOWN, 0, XM, r0, H, g.cnt, x, c); break;
-        default: gemm<IQ4XT, 2, 4, 4, 4, 64>(m, g.expert + IQ_DOWN, 0, XM, r0, H, g.cnt, x, c);
+        case 0: gemm<IQ8T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert + IQ_DOWN, 0, XM, r0, H, g.cnt, x, c); break;
+        case 1: gemm<IQ4T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert + IQ_DOWN, 0, XM, r0, H, g.cnt, x, c); break;
+        default: gemm<IQ4XT, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert + IQ_DOWN, 0, XM, r0, H, g.cnt, x, c);
     }
     gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * H + r0 + r] = v; });
 #elif defined(NV4)
-    gemm<NV4T, 2, 4, 4, 4, 64>(m, g.expert + NV_DOWN, 0, XM, r0, H, g.cnt, x, c);
+    gemm<NV4T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert + NV_DOWN, 0, XM, r0, H, g.cnt, x, c);
     const f32 fd = ((const f32*)(g.expert + NV_FACTORS))[2];
     gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * H + r0 + r] = v * fd; });
 #else
 #ifdef ANY
     const AnyM down = any_down(g.expert, a.kind);
-    gemm<ANYT, 2, 4, 4, 4, 64>(m, g.expert, 0, XM, r0, H, g.cnt, x, c, 0, AnyRows<false, true>{down, {}, H, XM, r0});
+    gemm<ANYT, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert, 0, XM, r0, H, g.cnt, x, c, 0, AnyRows<false, true>{down, {}, H, XM, r0});
 #elif defined(KM)
     const u8* more = more_of(a.sh, a.kind, id).down;
     switch (km_down(a.kind)) {
-        case 4: gemm<K4T, 2, 4, 4, 4, 64>(m, g.expert, 0, XM, r0, H, g.cnt, x, c); break;
-        case 6: gemm<K6T, 2, 4, 4, 4, 64>(m, g.expert, more, XM, r0, H, g.cnt, x, c); break;
-        case 8: gemm<K8T, 2, 4, 4, 4, 64>(m, g.expert, more, XM, r0, H, g.cnt, x, c); break;
-        default: gemm<K40T, 2, 4, 4, 4, 64>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
+        case 4: gemm<K4T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert, 0, XM, r0, H, g.cnt, x, c); break;
+        case 6: gemm<K6T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert, more, XM, r0, H, g.cnt, x, c); break;
+        case 8: gemm<K8T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert, more, XM, r0, H, g.cnt, x, c); break;
+        default: gemm<K40T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
     }
 #elif defined(K3)
-    gemm<K4T, 2, 4, 4, 4, 64>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
+    gemm<K4T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
 #elif defined(K4)
 #ifdef NEXT
-    if (a.kind & 4) gemm<K44T, 2, 4, 4, 4, 64>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
-    else if (a.kind & 2) gemm<K8T, 2, 4, 4, 4, 64>(m, g.expert, g.expert + Q8_MORE, XM, r0, H, g.cnt, x, c);
-    else gemm<K51T, 2, 4, 4, 4, 64>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
+    if (a.kind & 4) gemm<K44T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
+    else if (a.kind & 2) gemm<K8T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert, g.expert + Q8_MORE, XM, r0, H, g.cnt, x, c);
+    else gemm<K51T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
 #else
-    if (a.kind & 2) gemm<K6T, 2, 4, 4, 4, 64>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
-    else gemm<K5T, 2, 4, 4, 4, 64>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
+    if (a.kind & 2) gemm<K6T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
+    else gemm<K5T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
 #endif
 #else
     const u8* w = g.expert + X1 + X1S;
-    gemm<Q8T, 2, 4, 4, 4, 64>(m, w, w + X2, XM, r0, H, g.cnt, x, c);
+    gemm<Q8T, 2, 4, 4, 4, 64, false, FEW_ROWS>(m, w, w + X2, XM, r0, H, g.cnt, x, c);
 #endif
     gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * H + r0 + r] = v; });
 #endif

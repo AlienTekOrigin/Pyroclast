@@ -397,6 +397,15 @@ unsafe impl Send for Module {}
 unsafe impl Sync for Module {}
 impl Module {
     pub fn load(code: &[u8]) -> Result<Module, String> {
+        // A build with PYROCLAST_KERNELS embeds the kernels it did not build empty; say so instead of a HIP error.
+        if code.is_empty() {
+            let included = match gpu().codes() {
+                Some(c) => [("nemochonk", c.1), ("qwen4", c.2), ("probe", c.3), ("qwen4k", c.4), ("muse", c.5), ("qwen4n", c.6), ("qwen4k3", c.7), ("qwen4i", c.8), ("qwen4km", c.9), ("deepseek", c.10), ("qwen4f", c.11), ("qwen4a", c.12), ("nemochonka", c.13), ("nemochonki", c.14), ("qwen4g", c.15), ("deepseekm", c.16), ("nemochonkm", c.17)]
+                    .iter().filter(|(_, code)| !code.is_empty()).map(|(name, _)| *name).collect::<Vec<_>>().join(", "),
+                None => String::new(),
+            };
+            return Err(format!("this build does not contain the GPU kernels for this model: it was built with PYROCLAST_KERNELS (included: {included}). Rebuild without PYROCLAST_KERNELS, or add the kernels this model needs"));
+        }
         let mut m = null_mut();
         try_ck(unsafe { (api().hipModuleLoadData)(&mut m, code.as_ptr() as _) }, "hipModuleLoadData")?;
         Ok(Module(m))

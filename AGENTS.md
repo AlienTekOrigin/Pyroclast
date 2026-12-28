@@ -54,6 +54,7 @@ Layout:
   (override with `PYROCLAST_ROCM`; without that folder also what `HIP_PATH` or `ROCM_PATH` name) once per chip: RDNA 2 (gfx1030 to 1032), 3 (gfx1100 to 1103), 3.5 (gfx1150 to 1153), 4 (gfx1200, 1201).
   `src/hip.rs` picks the card and its code. What differs on RDNA 4 is behind `RDNA4` in `kernels/prelude.h`,
   what replaces the matrix units on RDNA 2 behind `RDNA2` (`mmuls`)
+- `PYROCLAST_KERNELS` (like `PYROCLAST_CHIPS`) builds only the named kernel variants; the others are embedded empty and `Module::load` refuses them with a message naming the included ones.
 - `tools/server_test.py` checks a running server from outside; `tools/bench.py` the standard benchmark
 
 Rules of the road:

@@ -94,6 +94,8 @@ cd Pyroclast
 cargo build --release
 ```
 
+That builds the kernels of every model for every card. For one card and one model it is much faster with both limits, for example in PowerShell `$env:PYROCLAST_CHIPS="gfx1200"; $env:PYROCLAST_KERNELS="muse"` before the build (gfx1200 is the RX 9060 XT; the kernel names are the ones in `build.rs`; the `probe` command also needs `nemochonk,probe`). Such a build refuses models whose kernels it does not contain.
+
 **3. Double-click `open-pyroclast.bat`.** The page opens in your browser and leads through the rest: it checks your PC, shows which models fit, downloads the one you
 choose and starts it. Close programs that use a lot of graphics memory first.
 

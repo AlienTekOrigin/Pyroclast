@@ -12,6 +12,10 @@ mod grids;
 /// 8 GB or more (gfx1030 to 1032). RDNA 2 inside processors is far too slow.
 const CHIPS: [&str; 13] = ["gfx1030", "gfx1031", "gfx1032", "gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1153", "gfx1200", "gfx1201"];
 
+/// Every kernel variant, the long ones first, so that the short ones fill the gaps. PYROCLAST_KERNELS builds only the named
+/// ones (for example PYROCLAST_KERNELS=muse); the others are embedded empty and refuse to load at run time.
+const KERNELS: [&str; 17] = ["nemochonk", "nemochonka", "nemochonki", "nemochonkm", "qwen4", "qwen4k", "qwen4k3", "qwen4km", "qwen4n", "qwen4i", "qwen4f", "qwen4a", "qwen4g", "deepseek", "deepseekm", "muse", "probe"];
+
 /// The third is where AMD's installer for Windows puts it, with the bitcode in amdgcn/bitcode.
 const CLANG: [&str; 5] = ["lib/llvm/bin/clang++.exe", "lib/llvm/bin/clang++", "bin/clang++.exe", "llvm/bin/clang++", "bin/clang++"];
 
@@ -20,6 +24,7 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     for v in ["PYROCLAST_ROCM", "HIP_PATH", "ROCM_PATH"] { println!("cargo:rerun-if-env-changed={v}"); }
     println!("cargo:rerun-if-env-changed=PYROCLAST_CHIPS");
+    println!("cargo:rerun-if-env-changed=PYROCLAST_KERNELS");
     println!("cargo:rerun-if-env-changed=PYROCLAST_CCACHE");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=kernels");
@@ -65,8 +70,17 @@ fn main() {
         Err(_) => CHIPS.iter().filter(|c| !(as_rdna4 || as_rdna2) || c.starts_with("gfx110")).map(|c| c.to_string()).collect(),
     };
     if let Some(c) = chips.iter().find(|c| !CHIPS.contains(&c.as_str())) { panic!("PYROCLAST_CHIPS: {c} is not one of {}", CHIPS.join(", ")); }
-    // the long ones first, so that the short ones fill the gaps
-    let jobs: Vec<(&str, &String)> = ["nemochonk", "nemochonka", "nemochonki", "nemochonkm", "qwen4", "qwen4k", "qwen4k3", "qwen4km", "qwen4n", "qwen4i", "qwen4f", "qwen4a", "qwen4g", "deepseek", "deepseekm", "muse", "probe"].iter().flat_map(|n| chips.iter().map(move |c| (*n, c))).collect();
+    let kernels: Vec<String> = match std::env::var("PYROCLAST_KERNELS") {
+        Ok(k) => k.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
+        Err(_) => KERNELS.iter().map(|k| k.to_string()).collect(),
+    };
+    if kernels.is_empty() { panic!("PYROCLAST_KERNELS: name at least one of {}", KERNELS.join(", ")); }
+    if let Some(k) = kernels.iter().find(|k| !KERNELS.contains(&k.as_str())) { panic!("PYROCLAST_KERNELS: {k} is not one of {}", KERNELS.join(", ")); }
+    // The kernels that are not built are embedded empty, so that codes.rs keeps its shape; loading one is refused at run time.
+    for name in KERNELS.iter().filter(|n| !kernels.iter().any(|k| k == *n)) {
+        for chip in &chips { std::fs::write(out.join(format!("{name}-{chip}.co")), []).unwrap(); }
+    }
+    let jobs: Vec<(&str, &String)> = KERNELS.iter().filter(|n| kernels.iter().any(|k| k == *n)).flat_map(|n| chips.iter().map(move |c| (*n, c))).collect();
     let next = AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len());
     std::thread::scope(|s| for _ in 0..threads {

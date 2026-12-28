@@ -1,0 +1,22 @@
+job 0: 2048 tokens, 19070974 outputs not zero of 19070976, 0 not finite
+  s_0_2_2_4_4_32_0_0         1.8819 ms  p10 1.8181 p90 1.9967    +0.0%   62.3 TFLOP/s  same bits
+  s_0_2_2_4_4_32_1_1         1.4528 ms  p10 1.4018 p90 1.5202   -22.8%   80.7 TFLOP/s  same bits
+job 1: 2048 tokens, 6291455 outputs not zero of 6291456, 0 not finite
+  s_1_2_2_4_4_32_0_0         0.5423 ms  p10 0.5218 p90 0.5706    +0.0%   71.3 TFLOP/s  same bits
+  s_1_2_2_4_4_32_1_1         0.4412 ms  p10 0.4259 p90 0.4588   -18.6%   87.6 TFLOP/s  same bits
+  s_1_2_2_4_4_32_1_2         0.4538 ms  p10 0.4346 p90 0.4735   -16.3%   85.2 TFLOP/s  same bits
+job 2: 128 tokens x 128 experts, 67108854 outputs not zero of 67108864, 0 not finite
+  s_2_2_4_4_2_32_1_0         1.4386 ms  p10 1.3989 p90 1.4426    +0.0%   71.7 TFLOP/s  same bits
+  s_2_2_4_4_2_32_1_1         1.4434 ms  p10 1.3862 p90 1.4487    +0.3%   71.4 TFLOP/s  same bits
+  s_2_2_4_4_2_32_1_2         1.4979 ms  p10 1.4659 p90 1.5013    +4.1%   68.8 TFLOP/s  same bits
+  s_2_2_4_4_4_32_1_2         1.4671 ms  p10 1.4334 p90 1.4697    +2.0%   70.3 TFLOP/s  same bits
+job 3: 128 tokens x 128 experts, 12582912 outputs not zero of 12582912, 0 not finite
+  s_3_2_4_4_4_64_0_0         1.7568 ms  p10 1.7138 p90 1.7661    +0.0%   58.7 TFLOP/s  same bits
+  s_3_2_4_4_4_32_1_1         1.5992 ms  p10 1.5667 p90 1.6198    -9.0%   64.5 TFLOP/s  same bits
+  s_3_2_4_4_4_32_1_2         1.6403 ms  p10 1.6199 p90 1.6489    -6.6%   62.8 TFLOP/s  same bits
+  s_3_2_2_4_4_32_1_1         1.5705 ms  p10 1.5546 p90 1.5794   -10.6%   65.6 TFLOP/s  same bits
+  s_3_2_2_4_4_32_1_2         1.6438 ms  p10 1.6185 p90 1.6563    -6.4%   62.7 TFLOP/s  same bits
+job 4: 2048 tokens, 524288 outputs not zero of 524288, 0 not finite
+  s_4_2_4_4_2_32_0_0         0.1300 ms  p10 0.1284 p90 0.1458    +0.0%   24.8 TFLOP/s  same bits
+  s_4_2_4_4_2_32_1_1         0.0666 ms  p10 0.0648 p90 0.0862   -48.8%   48.4 TFLOP/s  same bits
+  s_4_2_2_4_4_32_1_1         0.0952 ms  p10 0.0927 p90 0.1169   -26.7%   33.8 TFLOP/s  same bits

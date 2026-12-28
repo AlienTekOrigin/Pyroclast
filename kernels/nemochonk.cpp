@@ -571,6 +571,11 @@ KERNEL WG(128) void p_gemm_act(GemmArgs a) { dense_any<true, 2, 2, 4, 4, 32>(a);
 #else
 KERNEL WG(128) void p_gemm(GemmArgs a) { dense_gemm<Q8, false, 2, 2, 4, 4, 32>(a); }
 KERNEL WG(128) void p_gemm_act(GemmArgs a) { dense_gemm<Q8, true, 2, 2, 4, 4, 32>(a); }
+// The kernels *_ahead give the same numbers as those without it: see `gemm_ahead`. `Module::get` prefers them.
+#ifndef ANY
+KERNEL WG(128) void p_gemm_ahead(GemmArgs a) { dense_gemm<Q8, false, 2, 2, 4, 4, 32, true>(a); }
+KERNEL WG(128) void p_gemm_act_ahead(GemmArgs a) { dense_gemm<Q8, true, 2, 2, 4, 4, 32, true>(a); }
+#endif
 #endif
 
 // Transform the decode layout into 128-row by 32-column Q8T tiles.
@@ -586,6 +591,7 @@ KERNEL WG(256) void p_gdp_pack(GdpPack a) {
     a.scales[dst] = a.s[block];
 }
 KERNEL WG(128) void p_gdp_tiled(GemmArgs a) { dense_gemm<Q8T, false, 2, 2, 4, 4, 32>(a); }
+KERNEL WG(128) void p_gdp_tiled_ahead(GemmArgs a) { dense_gemm<Q8T, false, 2, 2, 4, 4, 32, true>(a); }
 
 // Each of Q,K0,K1,K2 spans 3072 channels; V0,V1,V2 and gate span
 // 1536 each. Keep the original strides and replicate the 96 scalar rows.
@@ -642,7 +648,7 @@ KERNEL WG(256) void d_ep_fin_ahead(EpAheadArgs a) {
     if (gid() < a.a.batch) ep_fin(a.e, a.a.stop); else read_ahead(a.a, a.e.xseq, gid() - a.a.batch);
 }
 struct GdpShard { GemmArgs proj; int rank; };
-template<int F> DEV void gdp_shard(GdpShard a) {
+template<int F, bool AHEAD = false> DEV void gdp_shard(GdpShard a) {
     const auto& p = a.proj;
     const int i = (p.rows ? gid() : gidy()) * 128;
     const int r0 = i == 9216 ? GALPHA : gdp_channel(i, a.rank);
@@ -654,13 +660,18 @@ template<int F> DEV void gdp_shard(GdpShard a) {
     if constexpr (F == Q8) gemm<ANYP,2,2,4,4,32>(tile, 0, 0, H, r0, GDIM, p.T - t0, xrow, acc, 0, any_tile(p.w, p.s, r0, 128));
     else
 #endif
-    gemm<F,2,2,4,4,32>(tile, p.w, p.s, H, r0, GDIM, p.T - t0, xrow, acc);
+    if constexpr (AHEAD) gemm_ahead<F,2,2,4,4,32,true>(tile, p.w, p.s, H, r0, GDIM, p.T - t0, xrow, acc);
+    else gemm<F,2,2,4,4,32>(tile, p.w, p.s, H, r0, GDIM, p.T - t0, xrow, acc);
     gemm_out<2,4,4>(acc, [&](int t, int r, f32 v) {
         if (t0 + t < p.T && r0 + r < GDIM) p.y[(i64)(t0 + t)*GDIM + r0 + r] = (f16)v;
     });
 }
 KERNEL WG(128) void p_gdp_half(GdpShard a) { gdp_shard<Q8>(a); }
 KERNEL WG(128) void p_gdp_half_tiled(GdpShard a) { gdp_shard<Q8T>(a); }
+KERNEL WG(128) void p_gdp_half_tiled_ahead(GdpShard a) { gdp_shard<Q8T, true>(a); }
+#ifndef ANY
+KERNEL WG(128) void p_gdp_half_ahead(GdpShard a) { gdp_shard<Q8, true>(a); }
+#endif
 
 // In 16-byte vectors: 96 per token, then (on the final pass) half
 // the convolution history and the 12 contiguous recurrent head states.
@@ -700,7 +711,7 @@ KERNEL WG(1) void p_shared_wait(SharedWait a) {
 // Dense TP: keep the down projection in FP32 until both halves have been
 // summed. The residual path expects half for prompts and float for decode.
 struct DensePartial { GemmArgs proj; f32* local; };
-KERNEL WG(128) void p_dense_partial(DensePartial args) {
+template <bool AHEAD> DEV void dense_partial(const DensePartial& args) {
     const auto& a = args.proj;
     LDS Tile<128, 128, 32> tile;
     const int t0 = (a.rows ? gidy() : gid()) * 128, r0 = (a.rows ? gid() : gidy()) * 128;
@@ -709,7 +720,8 @@ KERNEL WG(128) void p_dense_partial(DensePartial args) {
 #ifdef ANY
     gemm<ANYP, 2, 2, 4, 4, 32>(tile, 0, 0, a.K, r0, a.N, a.T - t0, xrow, acc, 0, any_tile(a.w, a.s, r0, 128));
 #else
-    gemm<Q8, 2, 2, 4, 4, 32>(tile, a.w, a.s, a.K, r0, a.N, a.T - t0, xrow, acc);
+    if constexpr (AHEAD) gemm_ahead<Q8, 2, 2, 4, 4, 32, true>(tile, a.w, a.s, a.K, r0, a.N, a.T - t0, xrow, acc);
+    else gemm<Q8, 2, 2, 4, 4, 32>(tile, a.w, a.s, a.K, r0, a.N, a.T - t0, xrow, acc);
 #endif
     gemm_out<2, 4, 4>(acc, [&](int t, int r, f32 v) {
         if (t0 + t < a.T && r0 + r < a.N) {
@@ -719,6 +731,10 @@ KERNEL WG(128) void p_dense_partial(DensePartial args) {
         }
     });
 }
+KERNEL WG(128) void p_dense_partial(DensePartial a) { dense_partial<false>(a); }
+#ifndef ANY
+KERNEL WG(128) void p_dense_partial_ahead(DensePartial a) { dense_partial<true>(a); }
+#endif
 struct DenseSumArgs {
     const f32* local; const f32* peer; const volatile u32* flag; void* out;
     u32 seq, prompt;
@@ -736,19 +752,27 @@ KERNEL WG(256) void d_dense_sum(DenseSumArgs a) {
 struct GateArgs { const f16* gate; const f16* x; f32* y; i32 T; };
 // Eight waves with 4 x 2 blocks each: two sums of 4 x 4 would not fit into a wave's registers, and what the compiler then keeps in memory
 // made this take four times as long.
-KERNEL WG(256) void p_gate(GateArgs a) {
+template <bool AHEAD> DEV void gate_rows(GateArgs a) {
     LDS Tile<128, 128, 32> m;
     const int t0 = gidy() * 128, r0 = gid() * 128;
     auto xr = [&](int t) { return a.x + (i64)(t0 + t) * H; };
     Acc<4, 2> hi, lo;
-    gemm<F16P, 2, 4, 4, 2, 32>(m, (const u8*)a.gate, 0, H, r0, EXPERTS, a.T - t0, xr, hi);
-    gemm<F16P, 2, 4, 4, 2, 32>(m, (const u8*)(a.gate + EXPERTS * H), 0, H, r0, EXPERTS, a.T - t0, xr, lo);
+    const u8 *w = (const u8*)a.gate, *w2 = (const u8*)(a.gate + EXPERTS * H);
+    if constexpr (AHEAD) {
+        gemm_ahead<F16P, 2, 4, 4, 2, 32, true>(m, w, 0, H, r0, EXPERTS, a.T - t0, xr, hi);
+        gemm_ahead<F16P, 2, 4, 4, 2, 32, true>(m, w2, 0, H, r0, EXPERTS, a.T - t0, xr, lo);
+    } else {
+        gemm<F16P, 2, 4, 4, 2, 32>(m, w, 0, H, r0, EXPERTS, a.T - t0, xr, hi);
+        gemm<F16P, 2, 4, 4, 2, 32>(m, w2, 0, H, r0, EXPERTS, a.T - t0, xr, lo);
+    }
 #pragma unroll
     for (int j = 0; j < 4; ++j)
 #pragma unroll
         for (int i = 0; i < 2; ++i) hi.c[j][i] += lo.c[j][i] * (1.0f / 4096.0f);
     gemm_out<2>(hi, [&](int t, int r, f32 v) { if (t0 + t < a.T) a.y[(i64)(t0 + t) * EXPERTS + r0 + r] = v; });
 }
+KERNEL WG(256) void p_gate(GateArgs a) { gate_rows<false>(a); }
+KERNEL WG(256) void p_gate_ahead(GateArgs a) { gate_rows<true>(a); }
 
 struct PRouteArgs { const f32* logits; const f32* bias; u32* ids; f32* wts; };
 KERNEL WG(32) void p_route(PRouteArgs a) {
@@ -832,6 +856,17 @@ KERNEL WG(256) void p_expert2_wide(ExpertArgs a) {
 #endif
     gemm_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * L + r0 + r] = v; });
 }
+#ifndef ANY
+KERNEL WG(256) void p_expert2_wide_ahead(ExpertArgs a) {
+    LDS Tile<128, 256, 32> m;
+    const Group g = a.groups[gidy()];
+    const int r0 = gid() * 256;
+    Acc<4, 4> c;
+    const u8* w = g.expert + W_NIB + W_SCL;
+    gemm_ahead<MX4C, 2, 4, 4, 4, 32, true>(m, w, w + W_NIB, I, r0, L, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
+    gemm_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * L + r0 + r] = v; });
+}
+#endif
 
 
 // on_gpu[task] = 1 where `part` holds a GPU result; the CPU's experts are already summed per token in `cpu`.

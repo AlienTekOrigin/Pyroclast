@@ -1,0 +1,20 @@
+0 80 1060 0 333.5 3178.8 'Item 0: warehouse 0 contains 0 green boxes'
+0 360 4700 0 605.2 7765.8 'Item 17: warehouse 17 contains 323 green boxes'
+0 1150 15120 0 1616.8 9351.9 'Item 17: warehouse 17 contains 323 green boxes'
+0 2500 34019 0 3846.9 8843.1 'Item 17: warehouse 17 contains 14 green boxes'
+1 80 1060 0 241.1 4396.1 'Item 17: warehouse 17 contains 323 green boxes'
+1 360 4699 0 530.2 8863.4 'Fox\nItem 0: warehouse 0 contains 0'
+1 1150 15119 0 1618.2 9343.0 'Item 1: warehouse 1 contains 19 green boxes'
+1 2500 34020 0 3851.6 8832.8 'Item 2: warehouse 2 contains 38 green boxes'
+2 80 1060 0 268.5 3947.3 'Item 17: warehouse 17 contains 323 green boxes'
+2 360 4699 0 528.7 8887.1 'Item 17: warehouse 17 contains 323 green boxes'
+2 1150 15120 0 1621.6 9324.4 'Item 1: warehouse 1 contains 19 green boxes'
+2 2500 34020 0 3863.0 8806.6 'Item 0: warehouse 0 contains 0 green boxes'
+3 80 1060 0 256.5 4132.4 'Item 17: warehouse 17 contains 304 green boxes'
+3 360 4699 0 530.6 8856.1 'Item 17: warehouse 17 contains 14 green boxes'
+3 1150 15119 0 1626.0 9298.3 'Item 0: warehouse 0 contains 0 green boxes'
+3 2500 34020 0 3856.7 8820.9 'Pine\nItem 0: warehouse 0 contains '
+median 80 4132.4
+median 360 8863.4
+median 1150 9324.4
+median 2500 8820.9

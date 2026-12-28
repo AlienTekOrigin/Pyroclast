@@ -1,0 +1,70 @@
+diff -u -r kernels/gemm.h /tmp/opencode/tile256/kernels/gemm.h
+--- kernels/gemm.h	2026-12-26 10:49:49.016921388 -0500
++++ /tmp/opencode/tile256/kernels/gemm.h	2026-12-27 19:22:39.734401631 -0500
+@@ -249,11 +249,11 @@
+                 }
+                 m.w[off / 8][r] = v;
+             }
+-        } else if constexpr (FMT == MX4) {
++        } else if constexpr (FMT == MX4 || FMT == MX4T) { // MX4T: tiles of 256 rows, whose blocks of the same columns lie together
+ #pragma unroll
+             for (int q = l; q < NN * (KS / 32); q += NT) {
+                 const int r = q / (KS / 32), off = (q % (KS / 32)) * 32, row = row0 + r;
+-                const i64 b = ((i64)row * K + k0 + off) >> 5;
++                const i64 b = FMT == MX4T ? ((i64)(row >> 8) * (K / 32) + ((k0 + off) >> 5)) * 256 + (row & 255) : ((i64)row * K + k0 + off) >> 5;
+                 const u32x4 v = ((const u32x4*)w)[b];
+                 const f16 sc = (f16)(0.5f * e8m0(s[b]));
+                 f16x8 e[4];
+diff -u -r kernels/gemv.h /tmp/opencode/tile256/kernels/gemv.h
+--- kernels/gemv.h	2026-12-26 10:49:49.016921388 -0500
++++ /tmp/opencode/tile256/kernels/gemv.h	2026-12-27 19:22:39.734283952 -0500
+@@ -17,7 +17,7 @@
+ #endif
+ 
+ // ================================================================ weight formats
+-enum { Q8, MX4, F16P, BF16P, Q8T, MX4C, K6, K4T, K5T, K6T, NV4T, I3T, I4T, KR4, KR5, XR4, IQ8T, IQ4T, IQ4XT, K8T, K40T, BFW, RAW0, RAW1, RAW2, K51T, K44T, ANYT, ANYP, ANYC }; // Q8T: Q8 stored in the tiles that `gemm` reads, see there; MX4C: MXFP4 by columns, NemoChonk's second expert matrix; K*, XR4, NV4T, IQ*: see below
++enum { Q8, MX4, F16P, BF16P, Q8T, MX4C, K6, K4T, K5T, K6T, NV4T, I3T, I4T, KR4, KR5, XR4, IQ8T, IQ4T, IQ4XT, K8T, K40T, BFW, RAW0, RAW1, RAW2, K51T, K44T, ANYT, ANYP, ANYC, MX4T }; // Q8T: Q8 stored in the tiles that `gemm` reads, see there; MX4C: MXFP4 by columns, NemoChonk's second expert matrix; K*, XR4, NV4T, IQ*: see below
+ 
+ // The K formats of 4-bit files, 4 to 6 bits per weight (see src/qwen4/kq.rs): the low four bits of 32 weights in 16 bytes, byte j
+ // holding weights j and j + 16; two bytes per 32 weights to scale them; two f16 per 256 weights of a row; the upper bits.
+diff -u -r kernels/nemochonk.cpp /tmp/opencode/tile256/kernels/nemochonk.cpp
+--- kernels/nemochonk.cpp	2026-12-26 22:13:02.237117870 -0500
++++ /tmp/opencode/tile256/kernels/nemochonk.cpp	2026-12-27 19:22:39.734721059 -0500
+@@ -776,7 +776,7 @@
+ #ifdef ANY
+     x_expert1<1>(m, g.expert, a.kind, r0, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
+ #else
+-    gemm<MX4, 1, 4, 4, 4, 32>(m, g.expert, g.expert + W_NIB, L, r0, I, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
++    gemm<MX4T, 1, 4, 4, 4, 32>(m, g.expert, g.expert + W_NIB, L, r0, I, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
+ #endif
+     gemm_out<1>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * I + r0 + r] = (f16)act(v); });
+ }
+@@ -803,7 +803,7 @@
+ #ifdef ANY
+     x_expert1<2>(m, g.expert, a.kind, r0, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
+ #else
+-    gemm<MX4, 2, 4, 4, 4, 32>(m, g.expert, g.expert + W_NIB, L, r0, I, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
++    gemm<MX4T, 2, 4, 4, 4, 32>(m, g.expert, g.expert + W_NIB, L, r0, I, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
+ #endif
+     gemm_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * I + r0 + r] = (f16)act(v); });
+ }
+@@ -814,7 +814,7 @@
+     const Group g = a.groups[gidy()];
+     const int r0 = gid() * 128;
+     Acc<4, 2> c;
+-    gemm<MX4, 2, 4, 4, 2, 32, SWIZZLE>(m, g.expert, g.expert + W_NIB, L, r0, I, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
++    gemm<MX4T, 2, 4, 4, 2, 32, SWIZZLE>(m, g.expert, g.expert + W_NIB, L, r0, I, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
+     gemm_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * I + r0 + r] = (f16)act(v); });
+ }
+ KERNEL WG(256) void p_up256(ExpertArgs a) { expert_up256<false>(a); }
+--- src/nemochonk/model.rs	2026-12-26 18:30:31.097797952 -0500
++++ /tmp/opencode/tile256/src/nemochonk/model.rs	2026-12-27 19:22:39.735007737 -0500
+@@ -892,6 +892,8 @@
+ /// The blocks `bs` of W1: the scales go behind all the weights. `src` begins with the first of them, `dst` is all of W1.
+ pub(super) unsafe fn pack1(src: &[u8], dst: *mut u8, bs: std::ops::Range<usize>) {
+     for (x, b) in src.chunks_exact(17).zip(bs) {
++        let (r, c) = (b / 24, b % 24);
++        let b = (r / 256 * 24 + c) * 256 + r % 256;
+         *dst.add(W_NIB + b) = x[0];
+         std::ptr::copy_nonoverlapping(x.as_ptr().add(1), dst.add(b * 16), 16);
+     }

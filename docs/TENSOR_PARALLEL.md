@@ -34,6 +34,14 @@ These are end-to-end measurements, not a perfectly isolated TP-only benchmark. G
 
 ### Pre-fill speed improvements
 
+#### Reading ahead, and experts beside attention
+
+The matrix kernels load their next step while they multiply (`PYROCLAST_AHEAD=0`: not), and the routed experts also run beside attention (`PYROCLAST_BESIDE_ATTENTION=0`: not). With the change below, two GPUs went from about 9,053 to 9,993 tok/s at 15K tokens in neighbouring launches. See the [results and checks](bench-results/2026-12-27-fetch-ahead/README.md).
+
+#### Experts beside linear attention
+
+On two GPUs a prompt's routed experts run on a second queue beside the layer's linear attention: 9,119 to 9,362 tok/s at 15K tokens, 2.6% to 4.9% from 34K down to 1K. `PYROCLAST_BESIDE=0` turns it off. A 256-row expert layout was tried as well and gave nothing. See the [results and checks](bench-results/2026-12-27-beside-mixer/README.md).
+
 #### Decode changes from PR #73
 
 The three NemoChonk decode changes of [PR #73](https://github.com/AlienTekOrigin/Pyroclast/pull/73) by CodeXTF2 are ported to the two-GPU path. Two RX 7900 XTX, 20 different short-chat prompts, four server starts per build:

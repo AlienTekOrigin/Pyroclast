@@ -400,6 +400,8 @@ pub struct Engine {
     ahead_done: Relay,
     // the inputs of a prompt's experts go to RAM (for the CPU's share) on a queue of their own: the main one goes on meanwhile
     back: Stream,
+    beside: bool, // this layer's experts run beside its mixer, on a queue of their own: see `chunk_rows`
+    beside_done: Relay,
     lat_ready: Event,
     lat_copied: Event,
     // prefill host buffers
@@ -784,7 +786,7 @@ impl Engine {
         let mut e = Engine {
             own, sizes, lent: 0, k, kt, sk, states, small: sc, look: Lookup::default(), pace: PACE, rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, sketched: Sketched::default(), main, copy, dev, ferry: Ferry::new_on(dev), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, kvkvb, kv_layer, kv_stage, kv_idxb, stage: 0, win_base: if plan.win > 0 { arena + arena_len as Ptr - (plan.win * kvkvb) as Ptr } else { 0 }, win: plan.win, win_mask: plan.win_mask, first: 0, spill_host, spill_dev, spill_blocks: plan.spill_blocks, spill_src: Relay::new_on(dev), spill_dst: Relay::new_on(dev), spill_copy: stream(), stage_bufs: [0; 2], stage_ready: [Relay::new_on(dev), Relay::new_on(dev)], stage_free: [Relay::new_on(dev), Relay::new_on(dev)], table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], passing: 0, chats: std::iter::once((0, Own::default())).chain(more).zip(shown).map(|((s, o), h)| Chat::new(s, o, kv_top, h)).collect(), cur: 0, ids_at: 0, pays: std::array::from_fn(Pays::new), pause: None, lead: None, splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)),
             svc, pool: Pool::new_at(opt.threads, ranked.map_or(0, |(r, _)| r * (cpu::cores().len() / 2))), mails: co((MOE + 1) * VT * MAIL) as _, share: None, replies: co(MOE * VT * XO * 4) as _, reply_flags: co(MOE * 64) as _, outs: co(8192) as _,
-            step: 0, ev: (0..8).map(|_| Event::new_on(dev)).collect(), part_done: (0..MAX_PARTS).map(|_| Relay::new_on(dev)).collect(), belt: vec![], lanes: vec![], leaving: VecDeque::new(), refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS).map(|_| Relay::new_on(dev)).collect(), early: vec![], turn: 0, from_ssd: FromSsd { read: vec![0; ALL], ..Default::default() }, coming: vec![], ahead_ready: Relay::new_on(dev), ahead_done: Relay::new_on(dev), back: stream(), lat_ready: Event::new_on(dev), lat_copied: Event::new_on(dev),
+            beside: false, beside_done: Relay::new_on(dev), step: 0, ev: (0..8).map(|_| Event::new_on(dev)).collect(), part_done: (0..MAX_PARTS).map(|_| Relay::new_on(dev)).collect(), belt: vec![], lanes: vec![], leaving: VecDeque::new(), refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS).map(|_| Relay::new_on(dev)).collect(), early: vec![], turn: 0, from_ssd: FromSsd { read: vec![0; ALL], ..Default::default() }, coming: vec![], ahead_ready: Relay::new_on(dev), ahead_done: Relay::new_on(dev), back: stream(), lat_ready: Event::new_on(dev), lat_copied: Event::new_on(dev),
             h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
             h_groups: co(1 << 20) as _, h_tasks: co(c * KX * 4 + 4096) as _, h_table: co(ALL * 4) as _, flag: co(4096) as _, flag_seq: 0,
             h_adjust: std::ptr::null_mut(), adjust: [0; VT], usual: 0..VOCAB as u32, pictures: vec![], unread: vec![], eyes: None, placed: (0, 0, 0),
@@ -2772,6 +2774,8 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         });
         self.pool.hot(false);
     }
+    /// The queue that a prompt's routed experts are launched on: the main one, or one beside it (`beside`).
+    fn expert_queue(&self) -> Stream { if self.beside { self.spill_copy } else { self.main } }
     /// Routed experts of one layer pass. Returns whether the CPU computed any.
     fn experts(&mut self, mi: usize, t: usize, seq: u32) -> bool {
         let t0 = Instant::now();
@@ -2891,7 +2895,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                 b.mid = b.g0 + groups.partition_point(|g| g.cnt > 64);
             }
         }
-        let (k, main, copy) = (self.k, self.main, self.copy);
+        let (k, main, copy) = (self.k, self.expert_queue(), self.copy);
         #[repr(C)] #[derive(Clone, Copy)] struct Cp { dst: Ptr, src: Ptr }
         main.launch(k.d_copy, (groups(w.ng * 16, 4096), 1), 256, &Cp { dst: self.sc.groups, src: p(self.h_groups) });
         main.launch(k.d_copy, (groups(w.nt * 4, 4096), 1), 256, &Cp { dst: self.sc.tasks, src: p(self.h_tasks) });
@@ -2901,18 +2905,18 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         };
         for b in w.batches.iter().filter(|b| b.part.is_none()) { go(b); }
         self.stamp("experts in VRAM");
-        self.flush();
+        self.expert_queue().hand_over(self.ev[7]);
         if !coming.is_empty() {
             main.wait_event(self.ahead_ready.last());
             for b in w.batches.iter().filter(|b| b.part == Some(usize::MAX)) { go(b); }
-            self.flush();
+            self.expert_queue().hand_over(self.ev[7]);
         }
         self.stamp("experts fetched ahead");
         let mut calculated = false;
         for (i, (h, part)) in parts.iter().enumerate() {
             let h = *h;
             if i >= near {
-                self.flush();
+                self.expert_queue().hand_over(self.ev[7]);
                 if !calculated { calculated = true; self.cpu_share(t, lay, &cold, &start, &tasks); }
                 let t = Instant::now();
                 while part.iter().any(|&e| !self.m.store.has(lay + e)) { ssd.pump(c, &self.m.store, &svc.fetch, lay); self.drive(t); }
@@ -2930,6 +2934,18 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             self.part_done[h].record(&main);
             if self.m.store.on_ssd { for &e in part { ssd.read[lay + e] = ssd.pass; } }
             if i >= near { ssd.held.push_back((self.part_ready[h].last(), ssd.pass, part.iter().map(|e| lay + e).collect())); ssd.pump(c, &self.m.store, &svc.fetch, lay); }
+        }
+        // PYROCLAST_CHECK_BESIDE=1: what ran beside the mixer must be, to the last bit, what the same experts compute alone.
+        if self.beside && std::env::var("PYROCLAST_CHECK_BESIDE").as_deref() == Ok("1") {
+            main.sync();
+            self.main.sync();
+            let got = grab(main, self.sc.part, self.sc.score_len * 4);
+            let kept = parts.len().saturating_sub(ring); // earlier parts of the ring are overwritten by now
+            let mut again = 0;
+            for b in w.batches.iter().filter(|b| b.part.is_none_or(|i| i == usize::MAX || i >= kept)) { self.run_experts(mi, b, shape); again += 1; }
+            main.sync();
+            assert!(got == grab(main, self.sc.part, self.sc.score_len * 4), "experts beside the mixer differ at layer {mi}");
+            if mi % 10 == 0 { eprintln!("  beside check: layer {mi}, {t} tokens, {again} of {} batches the same", w.batches.len()); }
         }
         // Streamed experts are in VRAM now. A busy one stays: it takes over its stage slot, and the slot of the idlest
         // resident expert becomes the new stage slot. Only the last round of the ring is still there.

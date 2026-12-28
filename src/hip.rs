@@ -590,8 +590,14 @@ impl Module {
     }
     pub fn get(&self, name: &str) -> Kernel {
         if let Some(index) = self.1 { if let Err(e) = bind_device(index) { panic!("{e}"); } }
-        let c = CString::new(name).unwrap();
         let mut f = null_mut();
+        // A prompt's kernel may have a twin that gives the same numbers sooner (`gemm_ahead` in kernels/gemm.h). PYROCLAST_AHEAD=0 leaves it out.
+        if name.starts_with("p_") && std::env::var("PYROCLAST_AHEAD").as_deref() != Ok("0") {
+            let c = CString::new(format!("{name}_ahead")).unwrap();
+            if unsafe { (api().hipModuleGetFunction)(&mut f, self.0, c.as_ptr()) } == 0 && !f.is_null() { return Kernel(f); }
+            f = null_mut();
+        }
+        let c = CString::new(name).unwrap();
         ck(unsafe { (api().hipModuleGetFunction)(&mut f, self.0, c.as_ptr()) }, name);
         Kernel(f)
     }

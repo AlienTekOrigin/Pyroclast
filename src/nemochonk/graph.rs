@@ -25,6 +25,18 @@ const HINT: usize = 0; // where in a mail the guess at the next layer's experts 
 const SSD_CHUNK: usize = 8192; // the longest chunk of a prompt if some experts stay on the SSD
 const MAX_PARTS: usize = 12; // of the staging ring while a prompt is read
 const ABATCH: usize = 128; // prompt tokens per attention batch
+const PACKED: usize = GDIM.next_multiple_of(128) * H; // the weights of a packed GDP projection; its scales follow
+/// The same beside attention, while its scores fit elsewhere (`scores_apart`). PYROCLAST_BESIDE_ATTENTION=0: only beside linear attention.
+fn besides_attention() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| besides_mixer() > 0 && std::env::var("PYROCLAST_BESIDE_ATTENTION").as_deref() != Ok("0"))
+}
+/// Two ranks: whether a prompt's routed experts run beside linear attention, on a second queue (1), and the shared expert too while they
+/// last (2). PYROCLAST_BESIDE=0 runs everything in a row.
+fn besides_mixer() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| if hip::ROWS.get().is_none() { 0 } else { std::env::var("PYROCLAST_BESIDE").ok().and_then(|v| v.parse().ok()).unwrap_or(1) })
+}
 const SEEN: usize = 2048; // pairs the draft head attends to
 use super::model::{FEW, SHORT}; // the draft head proposes the most common tokens: the first rows of the output head
 const EXTRA: usize = 4096; // rare words, from behind those rows, that it may propose besides because the chats have shown them; whole groups of `s_max`
@@ -1313,12 +1325,13 @@ struct Scratch {
     iq: Ptr, aq: Ptr, aiw: Ptr, route: Ptr, hid: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr, list: Ptr, red: Ptr, vocab: Ptr, token: Ptr, groups: Ptr, tasks: Ptr,
     join: Ptr, res: Ptr, na: Ptr, nb: Ptr, dh: Ptr, dkv: Ptr, guessed: Ptr, rare: Ptr, // draft head
     score: Ptr, score_len: usize, dots: Ptr, apart: Ptr, abatch: usize,
+    xinter: Ptr, pack: Ptr, // for experts beside the mixer, see `chunk_rows`; 0 without
 }
 
 impl Scratch {
     /// The buffers whose size is always the same.
     fn fixed(v: &mut Vram) -> Scratch {
-        Scratch { st: 0, xa: 0, xr: 0, um: 0, us: 0, uu: 0, logits: 0, lat: 0, inter: 0, part: 0, proj: 0, conv: 0, o: 0, iq: 0, aq: 0, aiw: 0, list: 0, groups: 0, tasks: 0, score: 0, score_len: 0, dots: 0, apart: 0, abatch: 0,
+        Scratch { st: 0, xa: 0, xr: 0, um: 0, us: 0, uu: 0, logits: 0, lat: 0, inter: 0, part: 0, proj: 0, conv: 0, o: 0, iq: 0, aq: 0, aiw: 0, list: 0, groups: 0, tasks: 0, score: 0, score_len: 0, dots: 0, apart: 0, abatch: 0, xinter: 0, pack: 0,
             route: v.get(2048), hid: v.get(VT * (KX * I + 12288) * 4), hist: v.get(ABATCH * 2048 * 4), meta: v.get(ABATCH * 16), cnt: v.get(ABATCH * 1024), red: v.get(VT * 2048), vocab: v.get(VT * VOCAB * 4), token: v.get(256),
             join: v.get(VT * 2 * H * 4), res: v.get(VT * H * 4), na: v.get(VT * H * 4), nb: v.get(VT * H * 4), dh: v.get(H * 4), dkv: v.get(KV_POS * 1280), guessed: v.get((FEW + EXTRA) * 4), rare: v.get(EXTRA * RARE),
         }
@@ -1329,12 +1342,14 @@ impl Scratch {
         let abatch = c.min(ABATCH);
         let (dots, apart) = (abatch * 16 * TOPN * 4, abatch * 64 * 4096 * 4);
         let part = if c <= 8 { (VT * KX * L * 4).max((VT + 1) * ctx * 4) } else { (c * KX * L * 4).max(64 << 20) };
-        let (partp, interp) = (get(part), get(if c <= 8 { dots + apart } else { (c.min(TASKS / KX + 1) * KX).clamp(sub, TASKS).max(TASKS.min(c * KX)) * I * 2 }.max(dots + apart)));
+        let inter = (c.min(TASKS / KX + 1) * KX).clamp(sub, TASKS).max(TASKS.min(c * KX)) * I * 2;
+        let (xinter, pack) = if c > 8 && besides_mixer() > 0 { (get(inter), get(PACKED + PACKED / 16)) } else { (0, 0) };
+        let (partp, interp) = (get(part), get(if c <= 8 { dots + apart } else { inter }.max(dots + apart)));
         Scratch {
             st: get(c * 3 * H * 4), xa: get(c * H * 4), xr: get(c * H * if c <= 8 { 4 } else { 2 }), um: get(c * H * if c <= 8 { 4 } else { 2 }), us: get(c * H * if c <= 8 { 4 } else { 2 }), uu: get(c * H * if c <= 8 { 4 } else { 2 }),
             logits: get(c * EXPERTS * 4), lat: get(c * L * 4), inter: interp, part: partp, proj: get(sub * GDIM * if c <= 8 { 4 } else { 2 }), conv: get(sub * 16896 * 2), o: get(sub * 4096 * if c <= 8 { 4 } else { 2 }),
             iq: get(sub * 512 * 4), aq: get(sub * 4096 * 4), aiw: get(sub * 16), list: get(abatch * TOPN * 4), groups: get(1 << 20), tasks: get(c * KX * 4 + 4096),
-            score: partp, score_len: part / 4, dots: interp, apart: interp + dots as Ptr, abatch, ..self
+            score: partp, score_len: part / 4, dots: interp, apart: interp + dots as Ptr, abatch, xinter, pack, ..self
         }
     }
     fn size(self, c: usize) -> usize { let mut at = 0usize; self.sized(&mut |n| { at += n.next_multiple_of(4096); 0 }, c, 0); at }
@@ -1414,8 +1429,8 @@ impl Engine {
         let x = self.expert_args(layer, b);
         let launch = |args: ExpertA, count: usize, threads, up, down| {
             if count == 0 { return; }
-            self.main.launch(up, (XG.0, count as u32), threads, &args);
-            self.main.launch(down, (XG.1, count as u32), threads, &args);
+            self.expert_queue().launch(up, (XG.0, count as u32), threads, &args);
+            self.expert_queue().launch(down, (XG.1, count as u32), threads, &args);
         };
         // On gfx1100 the 128-row up tile reduces VGPR pressure. Keep the
         // 256-row down tile and the original kernels for short groups.
@@ -1426,15 +1441,15 @@ impl Engine {
             let count = (b.mid - b.g0) as u32;
             static LDS_UP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let swizzle = *LDS_UP.get_or_init(|| std::env::var("PYROCLAST_LDS_UP").as_deref() != Ok("0"));
-            self.main.launch(if swizzle { self.k.p_up256_lds } else { self.k.p_up256 }, (XG.0 * 2, count), th, &x);
+            self.expert_queue().launch(if swizzle { self.k.p_up256_lds } else { self.k.p_up256 }, (XG.0 * 2, count), th, &x);
             if swizzle && count > 0 && std::env::var("PYROCLAST_CHECK_LDS_UP").as_deref() == Ok("1") {
                 let groups = unsafe { std::slice::from_raw_parts(self.h_groups.add(b.g0), count as usize) };
                 let bytes = groups.iter().map(|g| (g.off + g.cnt) as usize).max().unwrap() * I * 2;
-                let candidate = grab(self.main, x.inter, bytes);
-                self.main.launch(self.k.p_up256, (XG.0 * 2, count), th, &x);
-                assert!(candidate == grab(self.main, x.inter, bytes), "LDS up mismatch at layer {layer}, batch {}", b.g0);
+                let candidate = grab(self.expert_queue(), x.inter, bytes);
+                self.expert_queue().launch(self.k.p_up256, (XG.0 * 2, count), th, &x);
+                assert!(candidate == grab(self.expert_queue(), x.inter, bytes), "LDS up mismatch at layer {layer}, batch {}", b.g0);
             }
-            self.main.launch(second, (XG.1, count), th, &x);
+            self.expert_queue().launch(second, (XG.1, count), th, &x);
         } else {
             launch(x, b.mid - b.g0, th, first, second);
         }
@@ -1443,13 +1458,13 @@ impl Engine {
         if (tuned || b.mid < b.g1) && std::env::var("PYROCLAST_CHECK_EXPERT_TP").as_deref() == Ok("1") {
             let bytes = unsafe { std::slice::from_raw_parts(self.h_groups.add(b.g0), b.g1 - b.g0) }
                 .iter().map(|g| (g.off + g.cnt) as usize).max().unwrap() * I * 2;
-            let read = || (grab(self.main, x.inter, bytes), grab(self.main, x.part, self.sc.score_len * 4));
+            let read = || (grab(self.expert_queue(), x.inter, bytes), grab(self.expert_queue(), x.part, self.sc.score_len * 4));
             let candidate = read();
             launch(x, b.g1 - b.g0, th, first, second);
             assert!(candidate == read(), "expert TP changed layer {layer}, batch {}", b.g0);
         }
     }
-    fn expert_args(&self, layer: usize, b: &Batch) -> ExpertA { let sc = &self.sc; ExpertA { groups: sc.groups + (b.g0 * 16) as Ptr, tasks: sc.tasks + (b.t0 * 4) as Ptr, lat: sc.lat, inter: sc.inter, part: sc.part, kind: self.m.kind(layer) as i32 } }
+    fn expert_args(&self, layer: usize, b: &Batch) -> ExpertA { let sc = &self.sc; ExpertA { groups: sc.groups + (b.g0 * 16) as Ptr, tasks: sc.tasks + (b.t0 * 4) as Ptr, lat: sc.lat, inter: if self.beside { sc.xinter } else { sc.inter }, part: sc.part, kind: self.m.kind(layer) as i32 } }
     /// Where the experts are, and what those of a layer are: the kernels for any formats find that in the lower bits.
     fn arena_of(&self, layer: usize) -> Ptr { debug_assert!(self.arena % 4096 == 0); self.arena + self.m.kind(layer) as Ptr }
     /// How the experts of a prompt chunk of `t` tokens run: tokens per group, threads per group, the two kernels.
@@ -2352,9 +2367,10 @@ impl Engine {
                         let mut proj = Gemm { w: g.proj.w, s: g.proj.s, x, y: sc.proj, t: n as i32, k: H as i32, n: GDIM as i32, rows: 0 };
                         if pack { // see `chunk`
                             #[repr(C)] #[derive(Clone, Copy)] struct Pack { w: Ptr, s: Ptr, out: Ptr, scales: Ptr }
-                            let scales = sc.part + (GDIM.next_multiple_of(128) * H) as Ptr;
-                            if j == 0 { s.launch(k.p_gdp_pack, (groups(GDIM * H / 32, 256), 1), 256, &Pack { w: g.proj.w, s: g.proj.s, out: sc.part, scales }); }
-                            (proj.w, proj.s) = (sc.part, scales);
+                            let to = if sc.pack != 0 { sc.pack } else { sc.part };
+                            let scales = to + PACKED as Ptr;
+                            if j == 0 { s.launch(k.p_gdp_pack, (groups(GDIM * H / 32, 256), 1), 256, &Pack { w: g.proj.w, s: g.proj.s, out: to, scales }); }
+                            (proj.w, proj.s) = (to, scales);
                         }
                         #[repr(C)] #[derive(Clone, Copy)] struct Shard { proj: Gemm, rank: i32 }
                         let (grid, rows) = hip::tiles(n, 9216 + 96);
@@ -2450,8 +2466,20 @@ impl Engine {
                     self.wide_rows(k.p_wide, own.clone(), 2, Some((um, 0, &blk.awrite)), Some((xr, &blk.fread)), None);
                     self.stamp("wide");
                     self.flush();
+                    // Linear attention often leaves most of the card idle: its recurrence is a few groups, and it waits for the peer. The experts
+                    // need nothing from it, only the lists that the host has by now. They use sc.part, where attention has its scores if they are many.
+                    let apart = matches!(blk.mixer, Mixer::Gdp(_)) || self.scores_apart(pos + t);
+                    let beside = if apart && self.sc.xinter != 0 && self.win == 0 { besides_mixer() } else { 0 };
+                    self.beside = beside > 0;
                     let cpu = self.experts(q.mi, t, seq);
                     self.stamp("waiting for the CPU's experts");
+                    if beside > 0 {
+                        self.beside_done.record(&self.expert_queue());
+                        self.beside = false;
+                        if beside > 1 { self.shared_rows(q, own.start, own.end); }
+                        s.wait_event(self.beside_done.last());
+                        self.stamp("waiting for the experts beside");
+                    }
                     let (sc, ep) = (&self.sc, self.ep.as_ref().unwrap());
                     s.launch(k.p_ep_sum, (t as u32, 1), 256, &PEpA { wts: p(self.h_wts), on_gpu: p(self.h_on), part: sc.part, cpu: if cpu { p(self.h_cpu) } else { 0 }, mine: 0, peer: sums, xflag: 0, xseq: 0, norm: 0, out: 0, eps: 0.0 });
                     let (to, flag, v) = link.send(rank, Hand::Part as usize);
@@ -2461,7 +2489,7 @@ impl Engine {
                     self.raise(back, flag, v);
                     ep.rows[5].record(&back);
                     self.stamp("partial sums");
-                    self.shared_rows(q, own.start, own.end); // while they cross
+                    if beside < 2 { self.shared_rows(q, own.start, own.end); } // while they cross
                     let (peer, xflag, xseq) = link.take(rank, Hand::Part as usize);
                     let lat = at(sc.lat, own.start, L * 2);
                     self.await_flag(s, xflag, xseq);
@@ -2727,9 +2755,13 @@ impl Engine {
     }
 
     fn attention(&self, a: &Attn, x: Ptr, um: Ptr, pos: usize, n: usize) { self.attention_of(a, x, um, pos, n, 0..n); }
+    /// Whether attention up to position `end` can have its scores where linear attention has its packed weights. Then sc.part is free for the experts.
+    fn scores_apart(&self, end: usize) -> bool { self.sc.pack != 0 && end <= SIFT_FROM && end * ABATCH * 4 <= PACKED && besides_attention() }
     /// All `n` tokens' keys and values go to the cache, but only those in `own` look something up.
     fn attention_of(&self, a: &Attn, x: Ptr, um: Ptr, pos: usize, n: usize, own: std::ops::Range<usize>) {
-        let (k, s, sc) = (self.k, self.main, &self.sc);
+        let (k, s, mut sc) = (self.k, self.main, self.sc);
+        if self.scores_apart(pos + n) { (sc.score, sc.score_len) = (sc.pack, PACKED / 4); }
+        let sc = &sc;
         self.gemm(&a.proj, x, sc.proj, n, false);
         let end = pos + n;
         let base = AttnA { x: sc.proj, kv: self.kv_end, q: sc.aq, iw: sc.aiw, nw: a.kw, nb: a.kb, y: sc.o, score: sc.score, list: 0, dots: sc.dots, part: sc.apart, layer: a.layer as i32, pos: pos as i32, t: n as i32, chunk: 64, stride: end as i32, eps: 1e-6 };

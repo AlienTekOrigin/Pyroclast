@@ -188,7 +188,7 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | `--threads` | the processor's cores, at most 16 | processor threads for the experts |
 | `--simd` | the best there is | `avx2` or `avx512`: instructions for the experts on the processor |
 | `--card` | all there is | use no more graphics memory than a card with this many GiB has |
-| `--park` | 8 | GiB of RAM for keeping other chats ready (0 = off) |
+| `--park` | 8 (Muse 24) | GiB of RAM for keeping other chats ready (0 = off) |
 | `--keep-chats` | 0 (off) | GiB on the SSD for long chats, so that they need not be read again after a restart. [More](#chats-that-outlast-a-restart) |
 | `--slot-save-path` | off | a folder for chats that a program saves and restores by request. [More](#chats-that-outlast-a-restart) |
 | `--ram` | what is free | GiB of RAM Pyroclast may use. If the experts do not fit, some are kept in graphics memory only, and the rarest on the SSD |
@@ -205,6 +205,8 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | `--kv-spill` | 0 (off) | GiB of page-locked RAM for streaming old KV blocks out of VRAM. Rounded down to whole blocks of the selected `--kv` format: 32 MiB for NemoChonk, 52, 27.6, 17.9 or 14.6 MiB for Muse Glimmer `f16`, `int8`, `k6v4` or `q4_0`, and 90, 51.25 or 32.5 MiB for Qwen4 `f16`, `int8` or 4-bit. Prompt reading stages spilled rows ahead in VRAM; Muse also stages them during writing, while NemoChonk and Qwen4 writing reads them directly over PCIe. Muse writing at 262K tokens is slower than without spill with an 8-block window (INT4: 197.5 tok/s off, 128.2 on; the automatic window reaches 199.9; [measurements](bench-results/2026-12-23-muse-kv-spill/README.md)) |
 | `--kv-window` | automatic | blocks of 4,096 positions kept in VRAM for streamed KV; a power of two. Automatic keeps at most 8 blocks for NemoChonk and Qwen4; Muse Glimmer chooses the largest power of two that preserves the most context and fits its two staging buffers. Requires `--kv-spill`; must hold the prompt chunk and at least one open block |
 | `--ple` | off | Qwen4 only: the word table for the layers from a file of its own, instead of the one in the model file. [More](MODELS.md#a-word-table-from-another-file) |
+| `--lora` | off | Muse Glimmer 1.5 only: a GGUF LoRA adapter, rank 16 for `attn_output` and `ffn_down` |
+| `--lora-scale` | 1 | strength of `--lora`; 0 turns it off and keeps the base model |
 | `--draft` | found by itself | draft head: a folder for NemoChonk, a file for Qwen4 and Muse, or `off` |
 | `--eyes` | found by itself | picture reader file, or `off` |
 
@@ -325,7 +327,7 @@ Muse Glimmer also takes `medium` and `xhigh` as `reasoning_effort`; without it, 
 
 **Pictures** go into user messages or tool results as base64 `data:` URLs; links are not fetched. [What a picture costs](MODELS.md#pictures).
 
-Answers carry OpenAI's `usage` and llama.cpp's `timings`.
+Answers carry OpenAI's `usage` and llama.cpp's `timings`, including `switch_ms`, `prepare_ms`, `slot_id`, `queue_ms`, `prefill_ms`, `ttft_ms` and `cache_diag`. `serve` writes JSON lines to stdout for token gaps over 500 ms, phases over 1 s and one summary per request; `/stats` keeps the last summary under `stall`. Token text is never recorded.
 
 **Prompt progress.** With `"stream": true` and `"return_progress": true`, `/v1/chat/completions` says how far the prompt is, the way
 [llama.cpp does](https://github.com/ggml-org/llama.cpp/commit/d7302849d26676f2a9f4b8f70c2e7e70c1b5da69): chunks with a `prompt_progress` of `total` (tokens

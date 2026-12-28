@@ -1,0 +1,5 @@
+Pyroclast 0.5.9 on AMD Radeon RX 7900 XTX (gfx1100, RDNA 3, 24 GiB), processor with 8 cores, AVX2 | other programs hold 1.4 GiB of VRAM, reserving 3.00
+  weights loaded after 32.7 s (15.75 GiB in VRAM)
+  LoRA adapter: /home/nicky/Desktop/LocalAI/models/Muse-Glimmer-1.5-30B-INT4/Muse-Glimmer-1.5-30B-Unbound-rank16-LoRA.gguf (rank 16, scale 1.00)
+  ready after 33.6 s: context up to 131072, prompts in chunks of 1024, 17.86 GiB of VRAM in all
+Warning: Resource leak detected by SharedSignalPool, 15595 Signals leaked.

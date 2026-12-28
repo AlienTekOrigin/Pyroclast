@@ -1,0 +1,16 @@
+Kernel spills for kernels/muse.cpp, merged PR #90 on upstream 0.6.4 (7c87ef6).
+
+Compiled for gfx1030, gfx1100 and gfx1200 with the same flags as build.rs, using clang++ from /tmp/rocm-compat:
+clang++ -c -x hip --offload-device-only --no-gpu-bundle-output --offload-arch=$chip -nogpuinc -nostdinc -O3 -std=c++20 -ffp-contract=fast -fno-math-errno -mno-wavefrontsize64 -Wall -Wno-unused-function --rocm-path=/tmp/rocm-compat --rocm-device-lib-path=/tmp/rocm-compat/amdgcn/bitcode -o out-$chip.co kernels/muse.cpp
+The baseline compile extracted the complete kernels folder from 7c87ef6 (`git archive 7c87ef6 kernels`), so it used 0.6.4's own sample.h and other headers; -I<build out> supplied the generated grids.h for both trees. The merged compile used the merged worktree. All three chips compiled with exit 0 for both trees.
+Spills were read with `/usr/lib/llvm-21/bin/llvm-readelf -n` from `.vgpr_spill_count`.
+
+merged-064 gfx1030: 113 kernels, max 82, m_lora_a=0 m_lora_b=0, nonzero=[('v_mul_q', 82), ('v_mul', 46), ('p_attn', 18), ('v_dot', 12), ('v_val', 12), ('a_flash_s_k6', 9), ('a_flash_s_q4', 8), ('p_mul_k6', 7), ('p_attn_i8', 6), ('a_flash_s_i8', 5), ('a_long_i8', 3), ('p_mul_k4', 3), ('a_long', 2), ('p_attn_k6', 2), ('p_ffn1', 2), ('p_mul_q8', 2), ('a_flash', 1), ('j_flash', 1)]
+merged-064 gfx1100: 113 kernels, max 74, m_lora_a=0 m_lora_b=0, nonzero=[('p_attn_s', 74), ('p_attn_s_i8', 74), ('p_attn_s_k6', 74), ('p_attn_s_q4', 74), ('v_dot', 16)]
+merged-064 gfx1200: 113 kernels, max 0, m_lora_a=0 m_lora_b=0, nonzero=[]
+baseline-064 gfx1030: 111 kernels, max 82, m_lora_a=None m_lora_b=None, nonzero=[('v_mul_q', 82), ('v_mul', 46), ('p_attn', 18), ('v_dot', 12), ('v_val', 12), ('a_flash_s_k6', 9), ('a_flash_s_q4', 8), ('p_attn_i8', 6), ('a_flash_s_i8', 5), ('p_mul_k6', 5), ('a_long_i8', 3), ('a_long', 2), ('p_attn_k6', 2), ('a_flash', 1), ('j_flash', 1), ('p_ffn1', 1), ('p_mul_k4', 1), ('p_mul_q8', 1)]
+baseline-064 gfx1100: 111 kernels, max 83, m_lora_a=None m_lora_b=None, nonzero=[('p_mul_q8_tall', 83), ('p_attn_s', 74), ('p_attn_s_i8', 74), ('p_attn_s_k6', 74), ('p_attn_s_q4', 74), ('v_dot', 16)]
+baseline-064 gfx1200: 111 kernels, max 0, m_lora_a=None m_lora_b=None, nonzero=[]
+built muse-gfx1100.co: s_pick=0, t_row=0, t_hist=0
+built nemochonk-gfx1100.co: s_pick=0, t_row=0, t_hist=0
+built qwen4-gfx1100.co: s_pick=0, t_row=0, t_hist=0

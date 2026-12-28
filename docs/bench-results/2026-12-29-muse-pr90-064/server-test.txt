@@ -1,0 +1,50 @@
+ok      health on both ports  | muse, context 262144, 0 experts in VRAM
+ok      models  | Muse-Glimmer-1.5-30B-Ora-3.1bpw
+ok      web pages refused, proxies served  | [200, 200, 403, 403, 403]
+ok      short answer without reasoning  | 391
+ok      streamed answer with reasoning  | ☀️ The sky is blue because shorter blue wavelengths of sunlight scatter much more strongly in the air than lon
+ok      drafted tokens reported  | 116 of 781 right, 175 written
+ok      stats
+ok      tool calls  | [{'city': 'Oslo'}, {'city': 'Lima'}]
+ok      answer from the tool results  | - **Oslo:** -3°C, snow - **Lima:** 24°C, sunny
+ok      earlier part of the chat reused  | read 49 of 1004 tokens
+ok      an answer sent back with other spaces is not read again  | wrote 656, then read 22 tokens
+ok      a new chat does not read the same instructions again  | read 2821, then 10 tokens
+ok      a new chat after a long chat does not read the same instructions again  | read 5453, then 10 tokens
+ok      a whole file as tool argument is valid Python  | 1328 characters
+ok      forced tool
+ok      required tool
+ok      stop string  | 7 8 9 10 11 
+ok      length limit
+ok      wrong requests get error 400
+ok      web pages from elsewhere are refused
+ok      too long a prompt  | request (312297 tokens) exceeds the available context size (262144 tokens), try 
+ok      a limit for the thoughts is taken as an effort
+ok      responses: an answer  | '391', 34 of 39 tokens thought
+ok      responses: a streamed tool call  | 59 events
+ok      responses: the answer from its result, the chat not read again  | read 26 of 858 tokens; The weather in Oslo is **-3°C with snow**.
+ok      responses: JSON by a schema
+ok      responses: limits and errors
+ok      model details
+ok      JSON by a schema  | {"name": "Ada Lovelace", "age": 36, "city": "London"}
+ok      the schema holds even against the wish for a poem  | {"mood": "calm", "score": 1.2, "lines": ["Salt winds kiss the shore", "Waves hum soft and low", "Moonlight drifts on tide", "I breathe the sea's calm"
+ok      any JSON object  | {    	}
+ok      a tool call is still possible instead
+ok      penalties stop repetition, zero changes nothing  | {'none': 200, 'zero': 200, 'frequency': 9, 'presence': 200, 'repeat': 10, 'vllm': 10}
+ok      sees a picture  | 272 tokens in 6114 ms: red, blue
+ok      goes on talking about a picture without reading it again  | read 19 of 533 tokens
+ok      another picture of the same size is not mixed up with it  | A green circle
+ok      two pictures in one message  | second
+ok      a picture from a tool  | Green
+ok      damaged pictures and links get error 400
+ok      client leaves while the answer is written  | free after 0.1 s
+ok      client leaves while a long prompt is read  | free after 0.1 s
+ok      the cancelled prompt sent again is read correctly  | 6293 of 48669 tokens reused; Line 4321: **4066**  Line 77: **9343**
+ok      context grows while writing  | 3645 to 4145 tokens
+ok      switching between two long chats keeps both  | reused 8886 and 8855 of 8887 tokens, ready in 389 ms
+ok      same text after a switch as without one  | 300 tokens: 
+ok      the restored chat knows its own document  | code 13752
+ok      four requests at once, answers not mixed up
+ok      idle again
+ALL CHECKS PASSED
+EXIT=0

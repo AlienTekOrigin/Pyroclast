@@ -36,7 +36,7 @@ pub fn matrix_units() -> Result<(), String> {
         let want = if gpu().rdna4() { (c + 16 * (r / 8), r % 8, 1.0) } else { (c + 16 * (r % 2), r / 2, 1.0) };
         if hit != vec![want] { wrong.push(format!("A[{r}][{k}] * B[{c}][{k}] lands at (lane, component, value) {hit:?}, expected {want:?}")); }
     }
-    for p in [ha as *mut u8, hb as _, hc as _] { host_free(p); }
+    for p in [ha as *mut u8, hb as _, hc as _] { host_free(p, 1024); }
     if wrong.is_empty() { Ok(()) } else { Err(format!("the matrix units of this card ({}) order their data differently than expected:\n  {}", gpu().chip, wrong.join("\n  "))) }
 }
 
@@ -49,7 +49,7 @@ fn tiny_kept() -> bool {
     s.launch(m.get("p_wmma"), (1, 1), 32, &(ha as Ptr, hb as Ptr, hc as Ptr));
     s.sync();
     let kept = unsafe { std::slice::from_raw_parts(hc, 256) }.iter().all(|&x| x == 16.0 / 1048576.0);
-    for p in [ha as *mut u8, hb as _, hc as _] { host_free(p); }
+    for p in [ha as *mut u8, hb as _, hc as _] { host_free(p, 1024); }
     kept
 }
 

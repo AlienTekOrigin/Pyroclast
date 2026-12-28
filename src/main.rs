@@ -22,6 +22,7 @@ mod responses;
 mod rows;
 mod run;
 mod server;
+mod stall;
 mod source;
 mod store;
 mod tok;
@@ -39,7 +40,7 @@ use std::time::Instant;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B or Muse Glimmer 1.5 30B on this PC, with one Radeon (RDNA 2, 3 or 4)
 
-  pyroclast serve [--port 8083,8082] [--park 8]                      OpenAI-compatible server (--park: GiB of RAM for conversations set aside)
+  pyroclast serve [--port 8083,8082] [--park 8 (Muse 24)]                      OpenAI-compatible server (--park: GiB of RAM for conversations set aside)
                  [--slots 1]                                        chats at once; more requests than that wait in line
                   [--turns reading|even|writing]                     with --slots, who comes first while a long prompt is read
                   [--keep-chats GIB]                                 long chats stay on the SSD, in the folder saved-chats, and outlast a restart
@@ -61,7 +62,7 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B or Muse Glimm
   pyroclast probe                                                    hardware checks, no model needed
   pyroclast --version                                                which version this is
 
-Common: --model nemochonk|qwen4|muse|DIR  --ple FILE (Qwen4: n-gram table from a separate GGUF)  --ctx N (longest chat in tokens; without it what the model was made for, if it fits)  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16 (8-bit Qwen4: 32)  --guess N (most tokens guessed per pass: 5 for Qwen, otherwise 3; 0 = off)  --draft DIR|off (draft head or draft model)
+Common: --model nemochonk|qwen4|muse|DIR  --ple FILE (Qwen4: n-gram table from a separate GGUF)  --lora FILE (Muse: GGUF LoRA adapter)  --lora-scale F (default 1; 0 = off)  --ctx N (longest chat in tokens; without it what the model was made for, if it fits)  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16 (8-bit Qwen4: 32)  --guess N (most tokens guessed per pass: 5 for Qwen, otherwise 3; 0 = off)  --draft DIR|off (draft head or draft model)
         --gpu N (which graphics card, if there are several)  --card GIB (use no more VRAM than a card of this size has)  --ram GIB (use no more RAM than this)
         --ssd auto|on|off (whether the rarest experts may stay on the SSD: if they fit nowhere else, for a longer context too, or never)
         --table auto|ram|disk (Qwen4: whether its word table for the layers lies in RAM or stays on the SSD)
@@ -107,6 +108,7 @@ fn model_dir(a: &Args) -> Result<PathBuf, String> {
         "muse" => ("Muse-Glimmer-1.5-30B-Unbound-GGUF", "Muse-Glimmer-1.5-30B-Unbound-Q4_K_M.gguf"),
         "muse-int4" => ("Muse-Glimmer-1.5-30B-INT4", "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"),
         "muse-3bit" => ("Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF", "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf"),
+        "muse-ora" => ("Muse-Glimmer-1.5-30B-Ora-3.1bpw", "Muse-Glimmer-1.5-30B-Ora-3.1bpw.gguf"),
         "deepseek" => ("DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00005.gguf"),
         m => return Ok(m.into()),
     };
@@ -140,7 +142,7 @@ fn eyes_file(a: &Args) -> Option<PathBuf> {
     if family == tok::Family::DeepSeek { return find(dir, picture::Kind::Deep).or_else(|| find(up, picture::Kind::Deep)); }
     if family == tok::Family::Qwen { return find(dir.clone(), picture::Kind::Qwen).or_else(|| find(up, picture::Kind::Qwen)).or_else(|| near(picture::Kind::Qwen, if next { flash::model::H } else { qwen4::model::H } as i64)); }
     if family == tok::Family::Muse { return find(dir.clone(), picture::Kind::Muse).or_else(|| find(up, picture::Kind::Muse)).or_else(|| near(picture::Kind::Muse, muse::model::H as i64)); }
-    find(up.join("NemoChonk-llama"), picture::Kind::Nemo).or_else(|| near(picture::Kind::Nemo, nemochonk::model::H as i64)).or_else(|| find(dir, picture::Kind::Qwen)).or_else(|| find(up, picture::Kind::Qwen))
+    find(dir.join("NemoChonk-llama"), picture::Kind::Nemo).or_else(|| find(up.join("NemoChonk-llama"), picture::Kind::Nemo)).or_else(|| near(picture::Kind::Nemo, nemochonk::model::H as i64)).or_else(|| find(dir, picture::Kind::Qwen)).or_else(|| find(up, picture::Kind::Qwen))
 }
 
 fn prefill_cost(a: &Args) -> Result<(f64, Option<f64>), String> {
@@ -215,11 +217,26 @@ fn table_fits(g: &gguf::Gguf) -> bool {
 fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let t0 = Instant::now();
     cpu::choose(a.str("simd"))?;
+    if a.str("lora").is_none() && a.str("lora-scale").is_some() { return Err("--lora-scale needs --lora FILE".into()); }
+    let lora_scale = match a.str("lora") {
+        Some(_) => {
+            let s: f32 = a.num("lora-scale", 1.0f32)?;
+            if !s.is_finite() || s < 0.0 { return Err("--lora-scale must be non-negative and finite".into()); }
+            Some(s)
+        }
+        None => None,
+    };
     let (prefill_cpu_cost, prefill_cpu_cost_1k) = prefill_cost(a)?;
     // whoever sets the cost by hand means it relative to the estimate itself
     let cpu_pace = ["prefill-cpu-cost", "prefill-cpu-cost-1k"].iter().any(|k| a.str(k).is_some()).then_some((1.0, 1.0));
     let mut g = gguf::Gguf::open(&model_dir(a)?)?;
     let tk = tok::Tokenizer::load(&g)?;
+    if a.str("lora").is_some() && tk.family != tok::Family::Muse { return Err("--lora is only for Muse Glimmer 1.5".into()); }
+    let lora_file = a.str("lora").map(str::to_string);
+    let lora_prepared = match (lora_file.as_deref(), lora_scale) {
+        (Some(file), Some(scale)) if scale > 0.0 => Some(muse::lora::Lora::prepare(std::path::Path::new(file), scale)?),
+        _ => None,
+    };
     let (qwen, deepseek) = (tk.family == tok::Family::Qwen, tk.family == tok::Family::DeepSeek);
     if let Some(file) = a.str("ple") {
         if !qwen && !deepseek { return Err("--ple is only for Qwen4 and DeepSeek models".into()); }
@@ -287,7 +304,14 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     show("with the weights", vram);
     eprintln!("  weights loaded after {:.1} s ({:.2} GiB in VRAM)", t0.elapsed().as_secs_f32(), vram as f64 / (1u64 << 30) as f64);
     // What the experts may take: without --ram all that is free now, less what Windows and the picture reader need.
-    *keep::FILES.lock().unwrap() = g.paths.iter().chain(&drafts).cloned().collect();
+    let mut files: Vec<PathBuf> = g.paths.iter().chain(&drafts).cloned().collect();
+    if lora_prepared.is_some() {
+        if let Some(file) = &lora_file {
+            let path = PathBuf::from(file);
+            if !files.contains(&path) { files.push(path); }
+        }
+    }
+    *keep::FILES.lock().unwrap() = files;
     let host = match &m { Loaded::N(m) => m.host, Loaded::Q(m) => m.host, Loaded::F(m) => m.host, Loaded::M(m, d) => m.table_bytes + d.as_ref().map_or(0, |d| d.host), Loaded::D(m) => m.host };
     let gib = |x: f64| (x * (1u64 << 30) as f64) as usize;
     let ram = match a.str("ram") { Some(_) => Some(gib(a.num("ram", 0.0)?).saturating_sub(host)), None => win::free_ram().map(|n| n.saturating_sub(ram_left(a))) };
@@ -300,11 +324,26 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let ssd = match a.str("ssd").unwrap_or("auto") { "auto" => None, "on" => Some(true), "off" => Some(false), x => return Err(format!("--ssd {x}: it is auto, on or off")) };
     let opt = Options { ssd, ram, cpu_pace, cpu_times: None, prefill_cpu_cost, prefill_cpu_cost_1k,
         chunk: a.num("chunk", 16384usize)?.clamp(256, 16384).next_multiple_of(128), reserve, card: (card * (1u64 << 30) as f64) as usize, threads: a.num("threads", if cpu::cores().is_empty() { 16 } else { cpu::cores().len() })?.clamp(1, 16), ctx: a.num("ctx", LONGEST)?, ctx_asked: a.str("ctx").is_some() || deepseek /* its context is small: a million tokens cost 0.5% of the places for experts */,
-        swaps: a.num("swaps", busy)?, belt: a.str("belt").map(|_| a.num("belt", 1)).transpose()?, guess: a.num("guess", if deepseek { deepseek::args::GT } else if matches!(m, Loaded::Q(_) | Loaded::F(_)) { 5 } else { 3 })?, copy: a.num("copy", if tk.family == tok::Family::Muse { 15 } else { 7 })?, bar: a.num("bar", if deepseek || matches!(m, Loaded::F(_)) { 0.45 } else { 0.35 })?, memory: a.num("memory", 160.0)?, checkpoints: a.num("checkpoints", 16)?, park: (a.num("park", 8.0f64)? * (1u64 << 30) as f64) as usize, kv: a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?, profile: Some(g.dir.join(if qwen { "qwen4.eprof" } else if deepseek { "deepseek.eprof" } else { "nemochonk.eprof" })),
+        swaps: a.num("swaps", busy)?, belt: a.str("belt").map(|_| a.num("belt", 1)).transpose()?, guess: a.num("guess", if deepseek { deepseek::args::GT } else if matches!(m, Loaded::Q(_) | Loaded::F(_)) { 5 } else { 3 })?, copy: a.num("copy", if tk.family == tok::Family::Muse { 15 } else { 7 })?, bar: a.num("bar", if deepseek || matches!(m, Loaded::F(_)) { 0.45 } else { 0.35 })?, memory: a.num("memory", 160.0)?, checkpoints: a.num("checkpoints", 16)?, park: (a.num("park", if tk.family == tok::Family::Muse { 24.0f64 } else { 8.0f64 })? * (1u64 << 30) as f64) as usize, kv: a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?, profile: Some(g.dir.join(if qwen { "qwen4.eprof" } else if deepseek { "deepseek.eprof" } else { "nemochonk.eprof" })),
         slots: a.num("slots", 1usize)?.clamp(1, server::MOST_SLOTS), kv_spill: (kv_spill_gib * (1u64 << 30) as f64) as usize, kv_window: a.num("kv-window", 0usize)?,
     };
     let chunk = opt.chunk;
-    let mut e: Box<dyn Engine> = match m { Loaded::N(m) => Box::new(nemochonk::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::Q(m) => Box::new(qwen4::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::F(m) => Box::new(flash::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::M(m, d) => Box::new(muse::engine::Engine::new(m, d, opt)?), Loaded::D(m) => Box::new(deepseek::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, 16, n, d, k))?) };
+    let mut e: Box<dyn Engine> = match m { Loaded::N(m) => Box::new(nemochonk::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::Q(m) => Box::new(qwen4::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::F(m) => Box::new(flash::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::M(m, d) => {
+        let lora = match (&lora_file, lora_prepared) {
+            (Some(file), Some(p)) => {
+                let l = muse::lora::Lora::upload(p)?;
+                eprintln!("  LoRA adapter: {file} (rank {}, scale {:.2})", muse::lora::RANK, l.scale);
+                Some(l)
+            }
+            (Some(file), None) => {
+                eprintln!("  LoRA adapter: {file} (off: --lora-scale 0)");
+                None
+            }
+            _ => None,
+        };
+        Box::new(muse::engine::Engine::new(m, d, opt, lora)?)
+    }
+    Loaded::D(m) => Box::new(deepseek::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, 16, n, d, k))?) };
     pins::ready();
     e.set_usual(tk.usual());
     show("with the engine", e.vram_bytes());
@@ -386,7 +425,7 @@ fn chat(a: &Args) -> Result<(), String> {
         ids
     };
     let t = Instant::now();
-    e.prepare(&ids);
+    e.prepare(&ids)?;
     let tp = t.elapsed().as_secs_f64();
     let before = e.stats();
     let (mut n, mut first) = (0usize, 0.0);
@@ -405,7 +444,7 @@ fn chat(a: &Args) -> Result<(), String> {
     if a.str("verify").is_some() {
         let mut all = ids.clone();
         all.extend(e.tokens()[ids.len()..].iter().take(12));
-        println!("\n\n{}", both_paths(&mut *e, &all, ids.len() - 1));
+        println!("\n\n{}", both_paths(&mut *e, &all, ids.len() - 1)?);
     }
     if let Some(f) = a.str("save-ids") {
         let all: Vec<String> = ids.iter().chain(&e.tokens()[ids.len().min(e.tokens().len())..]).map(|x| x.to_string()).collect();
@@ -434,7 +473,7 @@ fn bench(a: &Args) -> Result<(), String> {
         e.reset();
         *e.times() = [0.0; 6];
         let t = Instant::now();
-        e.prepare(&p);
+        e.prepare(&p)?;
         let s = t.elapsed().as_secs_f64();
         let x = *e.times();
         println!("round {}: read {pp} tokens in {s:.3} s = {:.0} tok/s  (waiting {:.2}, planning {:.2}, CPU {:.2}, end {:.2} s)", r + 1, pp as f64 / s, x[0], x[1], x[2], x[4]);
@@ -465,7 +504,7 @@ fn with_picture(a: &Args, e: &mut dyn run::Engine, tk: &tok::Tokenizer, ids: &mu
     let all = vec![(at, p.clone())];
     e.open_eyes(eyes_file(a).as_deref(), &all)?;
     e.set_pictures(all);
-    e.prepare(&ids[..(at + p.tokens() + 1).min(ids.len())]); // reads the picture
+    e.prepare(&ids[..(at + p.tokens() + 1).min(ids.len())])?; // reads the picture
     e.reset();
     eprintln!("picture: tokens {at} to {}", at + p.tokens() - 1);
     Ok(())
@@ -516,24 +555,24 @@ fn kl(a: &[f32], b: &[f32]) -> (f64, bool) {
 }
 
 /// Runs ids[from..] through both paths from the same checkpoint: decode (one by one) and prefill (as a block).
-fn both_paths(e: &mut dyn Engine, ids: &[u32], from: usize) -> String {
+fn both_paths(e: &mut dyn Engine, ids: &[u32], from: usize) -> Result<String, String> {
     let (mut x, mut y) = (vec![], vec![]);
     let n = ids.len() - from;
-    e.prepare(&ids[..from + 1]);
+    e.prepare(&ids[..from + 1])?;
     e.feed(&ids[from..], 1, Some(&mut |l| y.push(l.to_vec())));
     let mut sizes = vec![];
     for t in 2..=e.widest() {
         let mut z = vec![];
-        e.prepare(&ids[..from + 1]);
+        e.prepare(&ids[..from + 1])?;
         e.feed(&ids[from..], t, Some(&mut |l| z.push(l.to_vec())));
         let same = y.iter().zip(&z).filter(|(a, b)| a == b).count();
         sizes.push(if same == n { format!("{t}: yes") } else { format!("{t}: NO, {same}/{n}, worst KL {:.1e}", y.iter().zip(&z).map(|(a, b)| kl(a, b).0).fold(0.0, f64::max)) });
     }
     let ix = e.verify_indexer().unwrap_or_else(|x| format!("WRONG: {x}"));
-    e.prepare(&ids[..from + 1]);
+    e.prepare(&ids[..from + 1])?;
     e.prefill_logits(&ids[from..], 0, &mut |l| x.push(l.to_vec()));
     let r: Vec<(f64, bool)> = x.iter().zip(&y).map(|(a, b)| kl(a, b)).collect();
-    format!("position {from:6}: mean KL {:.6}, worst {:.6}, same best token {}/{n}\n  identical to the last bit, by tokens per pass: {}\n  indexer: {ix}", r.iter().map(|x| x.0).sum::<f64>() / n as f64, r.iter().map(|x| x.0).fold(0.0, f64::max), r.iter().filter(|x| x.1).count(), sizes.join(", "))
+    Ok(format!("position {from:6}: mean KL {:.6}, worst {:.6}, same best token {}/{n}\n  identical to the last bit, by tokens per pass: {}\n  indexer: {ix}", r.iter().map(|x| x.0).sum::<f64>() / n as f64, r.iter().map(|x| x.0).fold(0.0, f64::max), r.iter().filter(|x| x.1).count(), sizes.join(", ")))
 }
 fn check(a: &Args) -> Result<(), String> {
     let text = match a.str("text") { Some(f) => std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?, None => SAMPLE.concat() };
@@ -547,7 +586,7 @@ fn check(a: &Args) -> Result<(), String> {
         let from: usize = f.trim().parse().map_err(|_| format!("--at: '{f}' is not a position"))?;
         while ids.len() < from + n { ids.extend_from_within(1..); }
         e.reset();
-        println!("{}", both_paths(&mut *e, &ids[..from + n], from));
+        println!("{}", both_paths(&mut *e, &ids[..from + n], from)?);
     }
     e.reset();
     println!("drawing: {}", e.verify_sampler().unwrap_or_else(|x| format!("WRONG: {x}")));
@@ -623,14 +662,14 @@ fn same(a: &Args) -> Result<(), String> {
         let mut p = vec![start];
         p.extend(&ids[from..2 * from]);
         e.reset();
-        e.prepare(&p);
+        e.prepare(&p)?;
         for temp in [0.0, 0.7, 1.0] {
             let sp = Sampling { temp, top_p: if temp == 1.0 { 1.0 } else { 0.95 }, min_p: 0.005, top_k: 0, seed: 7, penalty: a.sampling()?.penalty };
             let mut runs: Vec<(Vec<u32>, f64, Stats)> = vec![];
             for guess in [0, 0, 3] {
                 e.opt().guess = guess;
                 e.opt().swaps = swaps;
-                e.prepare(&p);
+                e.prepare(&p)?;
                 let mut rules = words.as_ref().map(|w| grammar::Rules::new(None, w.clone(), false, false)).transpose()?;
                 let before = e.stats();
                 let mut out = vec![];
@@ -675,7 +714,7 @@ fn tune(a: &Args) -> Result<(), String> {
                 ids
             };
             e.reset();
-            e.prepare(&ids);
+            e.prepare(&ids)?;
             let (t, mut k) = (Instant::now(), 0);
             e.generate(*ids.last().unwrap(), n, &Sampling { temp: 0.7, top_p: 0.95, min_p: 0.005, top_k: 0, seed: 11 + i as u64, penalty: Penalty::default() }, None, &mut |t| { k += 1; t != tk.c.eos });
             let s = t.elapsed().as_secs_f64();

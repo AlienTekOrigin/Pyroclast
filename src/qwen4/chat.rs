@@ -158,7 +158,7 @@ pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, look: Option<Look>) -> R
     }
     o.flush();
     let schemas = tools.iter().map(|t| (t.0.clone(), t.1.get("function").and_then(|f| f.get("parameters")).cloned().unwrap_or(J::Null))).collect();
-    Ok(Prompt { ids: o.ids, start, tools: tools.into_iter().map(|t| t.0).collect(), base, pictures: o.pictures, begun, schemas })
+    Ok(Prompt { ids: o.ids, start, tools: tools.into_iter().map(|t| t.0).collect(), base, stable: 0, shared: 0, pictures: o.pictures, begun, schemas })
 }
 /// How a forced call begins. Only a whole name: cut off after "<function=", the text would end where the model never ends a token,
 /// and it went astray.

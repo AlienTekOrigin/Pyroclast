@@ -1,0 +1,12 @@
+Pyroclast 0.6.4 on AMD Radeon RX 7900 XTX (gfx1100, RDNA 3, 24 GiB), processor with 8 cores, AVX2 | other programs hold 0.7 GiB of VRAM, reserving 3.00
+  weights loaded after 32.6 s (15.90 GiB in VRAM)
+  LoRA adapter: /home/nicky/Desktop/LocalAI/models/Muse-Glimmer-1.5-30B-INT4/Muse-Glimmer-1.5-30B-Unbound-rank16-LoRA.gguf (rank 16, scale 1.00)
+  ready after 33.8 s: context up to 16384, prompts in chunks of 1536, 16.71 GiB of VRAM in all
+prompt 900, temperature 0, text 1c2e2529: control 200/200 identical, guessed 200/200 identical (35 passes, 165 guesses right, 175 against 40 tok/s)
+prompt 900, temperature 0.7, text a3428aff: control 200/200 identical, guessed 200/200 identical (32 passes, 168 guesses right, 188 against 39 tok/s)
+prompt 900, temperature 1, text 1f368e6b: control 200/200 identical, guessed 200/200 identical (49 passes, 151 guesses right, 124 against 39 tok/s)
+prompt 5000, temperature 0, text cdfca71c: control 200/200 identical, guessed 200/200 identical (29 passes, 171 guesses right, 202 against 39 tok/s)
+prompt 5000, temperature 0.7, text 39eea7e7: control 200/200 identical, guessed 200/200 identical (43 passes, 157 guesses right, 135 against 39 tok/s)
+prompt 5000, temperature 1, text 48f9fc0a: control 200/200 identical, guessed 200/200 identical (62 passes, 138 guesses right, 95 against 39 tok/s)
+Warning: Resource leak detected by SharedSignalPool, 28072 Signals leaked.
+EXIT=0

@@ -193,7 +193,7 @@ pub fn run_jobs(g: &Gguf, mut jobs: Vec<Job>, threads: usize) -> Result<(), Stri
             let (s, stage) = (Stream::new(), hip::host_alloc(STAGE, false));
             let mut bufs: Vec<Aligned> = (0..4).map(|_| Aligned::new()).collect();
             while let Some(j) = jobs.get(next.fetch_add(1, Relaxed)) { if let Err(e) = run(g, j, &mut bufs, stage, &s) { *err.lock().unwrap() = Some(e); break; } }
-            hip::host_free(stage);
+            hip::host_free(stage, STAGE);
         });
     });
     err.into_inner().unwrap().map_or(Ok(()), Err)
@@ -266,7 +266,7 @@ impl Model {
                     };
                     if let Err(e) = r { *err.lock().unwrap() = Some(e); break; }
                 }
-                hip::host_free(stage);
+                hip::host_free(stage, STAGE);
             });
         });
         if let Some(e) = err.into_inner().unwrap() { return Err(e); }

@@ -187,7 +187,7 @@ pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, look: Option<Look>) -> R
     }
     o.flush();
     let schemas = tools.iter().map(|t| (t.0.clone(), t.1.get("parameters").cloned().unwrap_or(J::Null))).collect();
-    Ok(Prompt { ids: o.ids, start, tools: tools.into_iter().map(|t| t.0).collect(), base, pictures: o.pictures, begun, schemas })
+    Ok(Prompt { ids: o.ids, start, tools: tools.into_iter().map(|t| t.0).collect(), base, stable: 0, shared: 0, pictures: o.pictures, begun, schemas })
 }
 /// How a forced call begins: up to where a token of the model ends anyway.
 pub fn begin(s: &Start) -> String { match s { Start::Text => String::new(), Start::ToolName => format!("\n\n<{MARK} calls>\n"), Start::ToolArgs(n) => format!("\n\n<{MARK} calls>\n<{MARK} invoke name=\"{n}\">\n") } }

@@ -276,12 +276,22 @@ pub fn tiles(tokens: usize, rows: usize) -> ((u32, u32), bool) {
 /// Page-locked host memory. `coherent`: GPU and CPU see each other's writes while a kernel runs.
 pub fn host_alloc(n: usize, coherent: bool) -> *mut u8 { try_host_alloc(n, coherent).unwrap_or_else(|e| panic!("{e} ({:.1} MiB)", n as f64 / 1048576.0)) }
 pub fn try_host_alloc(n: usize, coherent: bool) -> Result<*mut u8, String> {
+    let p = try_host_alloc_raw(n, coherent)?;
+    unsafe { std::ptr::write_bytes(p, 0, n) };
+    Ok(p)
+}
+/// Page-locked host memory whose contents are not initialized; the caller must write before reading.
+pub fn try_host_alloc_raw(n: usize, coherent: bool) -> Result<*mut u8, String> {
     let mut p = null_mut();
     try_ck(unsafe { (api().hipHostMalloc)(&mut p, n, if coherent { 0x4000_0000 } else { 0x8000_0000 }) }, "hipHostMalloc")?;
-    unsafe { std::ptr::write_bytes(p as *mut u8, 0, n) };
+    crate::mem::lock_resident(p as *mut u8, n);
     Ok(p as *mut u8)
 }
-pub fn host_free(p: *mut u8) { ck(unsafe { (api().hipHostFree)(p as H) }, "hipHostFree"); }
+/// Frees host memory allocated by `host_alloc`; `n` is the allocation's size.
+pub fn host_free(p: *mut u8, n: usize) {
+    crate::mem::unlock_resident(p, n);
+    ck(unsafe { (api().hipHostFree)(p as H) }, "hipHostFree");
+}
 pub fn host_register(p: *mut u8, n: usize) -> Result<Ptr, String> {
     try_ck(unsafe { (api().hipHostRegister)(p as H, n, 2) }, "hipHostRegister")?; // 2 = mapped
     let mut d = null_mut();
@@ -297,7 +307,7 @@ pub fn device_ptr(p: *const u8) -> Result<Ptr, String> {
 pub fn host_unregister(p: *mut u8) { ck(unsafe { (api().hipHostUnregister)(p as H) }, "hipHostUnregister"); }
 
 /// The way into VRAM for RAM that Windows did not let us page-lock: piece by piece through a small page-locked ring.
-/// Always for the same stream: a half of the ring is free again once that stream has passed the event at its end.
+/// All copies on the ring are ordered by events: a half is free again once the stream that last used it has passed the event at its end.
 pub struct Ferry { ring: *mut u8, passed: [Event; 2], at: Cell<usize> }
 impl Ferry {
     const PIECE: usize = 4 << 20;

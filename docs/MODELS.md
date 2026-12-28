@@ -18,6 +18,7 @@ One model runs at a time. Every model needs its own GPU code, so other models do
 | **Muse Glimmer 1.5 30B** | 80,000 to 100,000 tokens on a 24 GB card | 32,000 | a 24 GB graphics card | `--model muse` |
 | **Muse Glimmer 1.5 30B, INT4** | 369,664 tokens on a 24 GB card, about 57,000 with 20 GB | 59,000 | a 20 GB graphics card (simulated) | `--model muse-int4` |
 | **Muse Glimmer 1.5 30B, 3-bit** | 761,856 tokens on a 24 GB card, about 127,000 with 16 GB | 59,000 | a 16 GB graphics card | `--model muse-3bit` |
+| **Muse Glimmer 1.5 30B, Ora 3.1 bpw** | at least 262,144 tokens | 262,144 | a 24 GB graphics card | `--model muse-ora` |
 | **Qwen3.8-Flash-Next** | 262,144 tokens | 151,045 | 96 GB of RAM, a 24 GB graphics card and an SSD | `--model flash-next` |
 | **DeepSeek V4.1 Flash, 2-bit** | 1,048,576 tokens | 553,455 | 96 GB of RAM, a 24 GB graphics card and a fast SSD with 242 GiB of room | `--model deepseek` |
 
@@ -389,6 +390,9 @@ Compared with the Unbound file it reads about 5% faster and writes 23% faster on
 With a long prompt it can miss the task: asked to ignore a list of 300 lines and count, it repeats the list, and full precision prefers that too.
 [Numbers and checks](bench-results/2026-12-22-muse-int4/README.md). Support by [noctrex](https://github.com/noctrex).
 
+An Unbound LoRA adapter can be applied to the INT4 base without another model file: `pyroclast serve --model muse-int4 --lora path\to\Muse-Glimmer-1.5-30B-Unbound-rank16-LoRA.gguf` (`--lora-scale 0` turns it off).
+The `rank16` adapter (59.3 MiB, SHA-256 `475e811c5076979bf9c5e79f9d0d43a6966be814afce5609e9a5e027b18ca706`) comes from [jpashazade/Muse-Glimmer-1.5-30B-Unbound-LoRA-GGUF](https://huggingface.co/jpashazade/Muse-Glimmer-1.5-30B-Unbound-LoRA-GGUF), a third-party repository, not from nokeepai. Its author describes it as an SVD extraction of the difference between `nokeepai/Muse-Glimmer-1.5-30B-Unbound` and `meta-models/Muse-Glimmer-1.5-30B`; spot checks of sampled tensors agree (cosine similarity 0.99 on three attention matrices and 0.97 to 0.99 on sampled feed-forward rows; one checked unchanged matrix matched exactly). It carries the upstream Apache-2.0 NOTICE. Like the Unbound model, it removes refusals and needs moderation.
+
 ### The 3-bit file
 
 For cards with 16 GB, and the fastest of the three. [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) made it with GSQ-RCO, which gives every matrix the format that hurts it least,
@@ -409,6 +413,25 @@ hf download meta-models/Muse-Glimmer-1.5-30B-GGUF dflash-Muse-Glimmer-1.5-30B-IN
 16 and 12 GB were tried by limiting a 24 GB card. Two owners of real 16 GB cards got 120,832 ([RX 9070 XT](https://github.com/AlienTekOrigin/Pyroclast/issues/81)) and 125,952 tokens ([RX 6800 XT](https://github.com/AlienTekOrigin/Pyroclast/issues/70)). Without the draft model it writes much more slowly.
 Given a long list and a question about it, it sometimes repeats the list in its thoughts first, as the INT4 file does.
 The larger IQ3_S [passed `check` on an RX 9060 XT](https://github.com/AlienTekOrigin/Pyroclast/issues/76), with room for 57,344 tokens. Other files of that page may work too, because all formats from 1 to 8 bits are supported. [Numbers and checks](bench-results/v0.5.11/README.md).
+
+### The Ora 3.1 bpw file
+
+[Ora Computing](https://huggingface.co/oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF) made this 3.1 bits-per-weight file from the original model. The language model is 10.0 GiB (10.7 GB). It uses the mixed formats that the other Muse files use. The draft model is Meta's DFlash-2 file, the same as for the INT4 and 3-bit files. The Ora repository has no picture reader; the server test borrowed the INT4 file's picture reader from the sibling folder.
+
+```powershell
+$to = "models\Muse-Glimmer-1.5-30B-Ora-3.1bpw"
+hf download oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF Muse-Glimmer-1.5-30B-Ora-3.1bpw.gguf --local-dir $to
+hf download meta-models/Muse-Glimmer-1.5-30B-GGUF dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --local-dir $to
+```
+
+| File | Size | Content |
+| --- | ---: | --- |
+| `Muse-Glimmer-1.5-30B-Ora-3.1bpw.gguf` | 10.0 GiB | the language model, 3.1 bits per weight |
+| `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` | 1.8 GiB | the draft model, Q4_K with BF16 parts |
+
+Start it with `pyroclast serve --model muse-ora`, or name the folder or the first file. The draft model in the same folder is found by its name. The Unbound `rank16` LoRA from the INT4 section also loads with this file: add `--lora path\to\Muse-Glimmer-1.5-30B-Unbound-rank16-LoRA.gguf`.
+
+The checks ran on an RX 7900 XTX (24 GB) with the draft model and that LoRA. `check` and `same` used `--ctx 16384 --reserve 3`. The weights loaded in 24.2 s and the engine was ready in 25.0 s, with 12.15 GiB of VRAM in all (11.34 GiB of weights). `check` passed position 1: mean KL 0.000001, same best token 1/1, and tokens per pass 2 to 16 identical to the last bit. `same --at 900 --n 60` gave 60 of 60 identical tokens at temperatures 0, 0.7 and 1, with and without guesses. Guessing took 16, 12 and 14 passes for the 60 tokens and got 44, 48 and 46 guesses right. The server test (`--ctx 262144 --reserve 3`) passed all 48 checks, including `context grows while writing` and the picture checks with the INT4 picture reader. [Numbers and checks](bench-results/2026-12-27-muse-ora-3.1bpw/README.md).
 
 ### Muse finetunes and other files
 

@@ -1,0 +1,28 @@
+Binary: target/release/pyroclast (PR #90 branch muse-glimmer-local-optimizations, commit fa603cc + muse-ora alias + UI label)
+Binary SHA-256: c6f0b0f41bc1d3c3d9aec99818d55be308d3af3ba8884948ac29ceb79e4c51bc
+Model: Muse-Glimmer-1.5-30B-Ora-3.1bpw.gguf (10,740,545,472 bytes, SHA-256 96dafa5e967489dd0b4fdecd9a1854588f6b667bcc1e86de1534bd3ca9e63c52)
+Draft: dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf (1,883,980,192 bytes, SHA-256 f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2)
+LoRA: Muse-Glimmer-1.5-30B-Unbound-rank16-LoRA.gguf (rank 16, scale 1.00; 475e811c5076979bf9c5e79f9d0d43a6966be814afce5609e9a5e027b18ca706)
+Machine: AMD Radeon RX 7900 XTX (24 GiB), AMD Ryzen 7 3700X (8 cores), 64 GB DDR4 3600 MT/s, Ubuntu 26.04.1 LTS
+Command check: /usr/bin/time -v pyroclast check --model muse-ora --lora /home/nicky/Desktop/LocalAI/models/Muse-Glimmer-1.5-30B-INT4/Muse-Glimmer-1.5-30B-Unbound-rank16-LoRA.gguf --lora-scale 1 --ctx 16384 --reserve 3 --at 1 --n 1
+check sysfs card1 mem_info_vram_used before bytes: 2535673856
+check sysfs card1 mem_info_vram_used peak bytes: 16471572480
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:26.19
+	Maximum resident set size (kbytes): 2517384
+Command same: /usr/bin/time -v pyroclast same --model muse-ora --lora /home/nicky/Desktop/LocalAI/models/Muse-Glimmer-1.5-30B-INT4/Muse-Glimmer-1.5-30B-Unbound-rank16-LoRA.gguf --lora-scale 1 --ctx 16384 --reserve 3 --at 900 --n 60
+same sysfs card1 mem_info_vram_used before bytes: 2609229824
+same sysfs card1 mem_info_vram_used peak bytes: 16261939200
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:34.86
+	Maximum resident set size (kbytes): 2528784
+Command server test: /usr/bin/time -v pyroclast serve --model muse-ora --lora /home/nicky/Desktop/LocalAI/models/Muse-Glimmer-1.5-30B-INT4/Muse-Glimmer-1.5-30B-Unbound-rank16-LoRA.gguf --lora-scale 1 --ctx 262144 --reserve 3 --port 8083,8082
+server-test client: python3 tools/server_test.py
+server-test sysfs card1 mem_info_vram_used before bytes: 1954643968
+server-test sysfs card1 mem_info_vram_used peak bytes: 19302924288
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 3:37.53
+	Maximum resident set size (kbytes): 8782192
+server-test server startup:
+  weights loaded after 23.9 s (11.34 GiB in VRAM)
+  LoRA adapter: /home/nicky/Desktop/LocalAI/models/Muse-Glimmer-1.5-30B-INT4/Muse-Glimmer-1.5-30B-Unbound-rank16-LoRA.gguf (rank 16, scale 1.00)
+  ready after 24.7 s: context up to 262144, prompts in chunks of 1536, 15.19 GiB of VRAM in all
+server-test picture reader: /home/nicky/Desktop/LocalAI/models/Muse-Glimmer-1.5-30B-INT4/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf (found automatically in the sibling folder; vision true)
+server-test result: 48 checks passed, ALL CHECKS PASSED, EXIT:0 (server-test.txt)

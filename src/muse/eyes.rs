@@ -188,8 +188,8 @@ impl Reader for Eyes {
 
     fn room(p: &Picture) -> usize { Self::lay(0, p.gw * 2, p.gh * 2).1 as usize }
 
-    fn read(&self, pic: &Picture, at: Ptr, main: Stream, copy: Stream, ferry: &Ferry) {
-        if pic.seen().is_some() { return; }
+    fn read(&mut self, pic: &Picture, at: Ptr, main: Stream, copy: Stream, ferry: &Ferry) -> Result<(), String> {
+        if pic.seen().is_some() { return Ok(()); }
         let px = pic.take_patches();
         let (gw, gh) = (pic.gw * 2, pic.gh * 2);
         let n = gw * gh;
@@ -316,6 +316,7 @@ impl Reader for Eyes {
         main.sync();
         for e in ready.into_iter().chain(done) { e.free(); }
         pic.set_seen(out);
+        Ok(())
     }
 }
 

@@ -344,7 +344,7 @@ fn run_all(g: &Gguf, mut jobs: Vec<Job>, threads: usize, store: &Store, kinds: &
                 if let Err(e) = run(g, j, &mut buf, stage, &s, store, kinds, em as *mut u8) { *err.lock().unwrap() = Some(e); break; }
             }
             s.sync();
-            hip::host_free(stage);
+            hip::host_free(stage, STAGE);
         });
     });
     match err.into_inner().unwrap() { Some(e) => Err(e), None => Ok(()) }

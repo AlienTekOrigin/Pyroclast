@@ -622,7 +622,7 @@ fn mixture(l: &mut Lab) {
         let got = l.get::<f32>(u, T * H);
         l.near(&format!("{name}: all experts of a token together"), &got, &want, 1e-6);
         for p in [pl, pb, px, pt, pa, ps, pm, pc, route, y1, y2, u] { hip::free(p); }
-        hip::host_free(mail); hip::host_free(flag);
+        hip::host_free(mail, T * MAIL); hip::host_free(flag, 4096);
     }
     l.more = false;
 }
@@ -840,7 +840,7 @@ fn guesser(l: &mut Lab) {
         sum
     }).collect();
     let got = l.get::<f32>(u, T * H); l.near("the guesser's experts, all together", &got, &want, 1e-6);
-    hip::host_free(told);
+    hip::host_free(told, 4096);
     for p in [pg, p1, p2, px, sc, mid, u, pl, pb, pt, pa, route, y1, y2, y3] { hip::free(p); }
     // the guesses themselves
     const V: usize = super::model::VOCAB;
@@ -870,15 +870,15 @@ fn guesser(l: &mut Lab) {
         let (temp, u) = (0.6 + (i % 5) as f32 * 0.2, (i as f32 + 0.5) / 40.0);
         l.run("g_markov", (V.div_ceil(MROWS), 1), 256, &MarkovArgs { inv_temp: 1.0 / temp, u, ..a });
         l.run("g_best", (1, 1), 256, &MarkovArgs { inv_temp: 1.0 / temp, u, ..a });
-        #[repr(C)] #[derive(Clone, Copy)] struct Sample { logits: Ptr, red: Ptr, list: Ptr, token: Ptr, out: Ptr, seq: u32, mode: i32, top_k: i32, inv_temp: f32, top_p: f32, min_p: f32, u: [f32; 8] }
-        let b = Sample { logits: pf, red, list: red, token: part, out: out as u64, seq: 1, mode: 2, top_k: 0, inv_temp: 1.0 / temp, top_p: 1.0, min_p: 0.0, u: [u; 8] };
+        #[repr(C)] #[derive(Clone, Copy)] struct Sample { logits: Ptr, red: Ptr, list: Ptr, token: Ptr, out: Ptr, seq: u32, mode: i32, top_k: i32, inv_temp: f32, top_p: f32, min_p: f32, u: [f32; 12] }
+        let b = Sample { logits: pf, red, list: red, token: part, out: out as u64, seq: 1, mode: 2, top_k: 0, inv_temp: 1.0 / temp, top_p: 1.0, min_p: 0.0, u: [u; 12] };
         for (k, n) in [("s_max", 64), ("s_gum", 64), ("s_pick", 1)] { l.run(k, (n, 1), 256, &b); }
         same += (unsafe { *(host as *const u32) } == unsafe { *(out as *const u32).add(1) }) as usize;
     }
     l.told("g_markov draws as the sampler does", same >= 39, format!("{same} of 40")); // rounding may turn a near tie
-    hip::host_free(out);
+    hip::host_free(out, 4096);
     for p in [pf, red] { hip::free(p); }
-    hip::host_free(host);
+    hip::host_free(host, 4096);
     for p in [pl, pc, px, p2, p1, token, part] { hip::free(p); }
 }
 

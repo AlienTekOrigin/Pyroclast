@@ -181,11 +181,7 @@ impl Engine {
         self.main.sync();
         let n = self.tokens.len().next_multiple_of(16);
         let bytes = n * self.form.both() * FULL_LAYERS;
-        while !self.parked.is_empty() && self.parked.iter().map(|p| self.weight(p)).sum::<usize>() + bytes > self.opt.park {
-            let old = (0..self.parked.len()).min_by_key(|&i| self.parked[i].used).unwrap();
-            let p = self.parked.remove(old);
-            self.forget(p);
-        }
+        self.make_park_room(bytes);
         let mut v = vec![0u8; bytes];
         self.whole(n, n, v.as_mut_ptr(), false);
         self.main.sync();
@@ -202,7 +198,7 @@ impl Engine {
     /// The chat in slot `i` goes to RAM if there is room for it, and its slot is empty.
     fn empty(&mut self, i: usize) {
         self.select(i);
-        if self.tokens.len() >= 2048 && self.opt.park > 0 { self.set_aside(0); }
+        if self.tokens.len() >= 2048 && self.opt.park > 0 { self.set_aside(0, None); }
         crate::run::Engine::reset(self);
         (self.chats[i].room, self.chats[i].plan) = (0, None);
     }
@@ -285,7 +281,8 @@ impl Engine {
         let (from, to) = (self.chats[j].base, self.chats[self.cur].base);
         let n = pos.next_multiple_of(16);
         for (part, size) in self.home.kv.iter().enumerate().filter(|x| full(x.0)).flat_map(|x| [(x.1.0, self.form.k), (x.1.1, self.form.v)]) { self.main.copy_d2d(part + (to * size) as Ptr, part + (from * size) as Ptr, n * size); }
-        self.window(pos, self.chats[j].marks[k].buf, true);
+        let main = self.main;
+        self.window(&main, pos, self.chats[j].marks[k].buf, true);
         self.main.sync();
         self.tokens = self.chats[j].tokens[..pos].to_vec();
         self.held = (pos.saturating_sub(WINDOW), pos);
@@ -297,6 +294,7 @@ impl Engine {
     pub(super) fn borrow_mark(&mut self) {
         let Some(c) = self.chats.iter_mut().filter(|c| c.marks.len() > 2).max_by_key(|c| c.marks.len()) else { return };
         let m = c.marks.remove(0);
+        self.wait_copy(m.buf);
         self.spare.push(m.buf);
     }
 
@@ -330,9 +328,11 @@ impl Engine {
         let (slots, each) = (self.chats.len(), self.held_bytes());
         let bytes = |p: *mut u8, n: usize| unsafe { std::slice::from_raw_parts(p, n) };
         if i >= slots {
+            for m in &self.parked[i - slots].marks { self.clear_checkpoint_tail(m.pos, m.buf); }
             let p = &self.parked[i - slots];
-            let h = Head { tokens: p.tokens.clone(), marks: p.marks.iter().map(|m| (m.pos, m.base, m.seen)).collect(), bytes: self.weight(p) };
-            return Ok(out(Piece::Head(&h)) && bytes(p.kv, p.size).chunks(32 << 20).all(|c| out(Piece::Bytes(c))) && p.marks.iter().all(|m| out(Piece::Bytes(bytes(m.buf, each)))));
+            let size = p.tokens.len().next_multiple_of(16) * self.form.both() * FULL_LAYERS;
+            let h = Head { tokens: p.tokens.clone(), marks: p.marks.iter().map(|m| (m.pos, m.base, m.seen)).collect(), bytes: size + p.marks.len() * each };
+            return Ok(out(Piece::Head(&h)) && bytes(p.kv, size).chunks(32 << 20).all(|c| out(Piece::Bytes(c))) && p.marks.iter().all(|m| out(Piece::Bytes(bytes(m.buf, each)))));
         }
         Engine::select(self, i);
         self.mark(false); // its end
@@ -340,8 +340,10 @@ impl Engine {
         if len == 0 || self.marks.last().is_none_or(|m| m.pos != len) { return Err("this chat cannot be kept now".into()); }
         self.main.sync();
         if self.win > 0 { self.spill_copy.sync(); }
+        self.wait_copies();
         let last = self.marks.len().saturating_sub(3);
         let keep: Vec<&Checkpoint> = self.marks.iter().enumerate().filter(|(i, m)| m.base || *i >= last).map(|x| x.1).collect();
+        for m in &keep { self.clear_checkpoint_tail(m.pos, m.buf); }
         let room = len.next_multiple_of(16);
         let h = Head { tokens: self.tokens.clone(), marks: keep.iter().map(|m| (m.pos, m.base, m.seen)).collect(), bytes: room * self.form.both() * FULL_LAYERS + keep.len() * each };
         Ok(out(Piece::Head(&h)) && (0..LAYERS).filter(|&l| full(l)).all(|l| [false, true].into_iter().all(|v| self.column(l, v, room, out))) && keep.iter().all(|m| out(Piece::Bytes(bytes(m.buf, each)))))
@@ -352,18 +354,16 @@ impl Engine {
         if len == 0 || h.bytes != size + h.marks.len() * each || h.marks.last().is_none_or(|m| m.0 != len) || h.marks.iter().any(|m| m.0 == 0 || m.2 > m.0) || h.marks.windows(2).any(|w| w[0].0 >= w[1].0) { return Err("the file does not fit this model".into()); }
         if len >= self.ctx { return Err(format!("the chat has {len} tokens, and {} is the longest possible now", self.ctx)); }
         if h.bytes > self.opt.park { return Err(format!("the chat takes {:.1} GiB, and --park allows {:.1} GiB of RAM for chats", h.bytes as f64 / (1u64 << 30) as f64, self.opt.park as f64 / (1u64 << 30) as f64)); }
-        while self.parked.iter().map(|p| self.weight(p)).sum::<usize>() + h.bytes > self.opt.park {
-            let i = (0..self.parked.len()).min_by_key(|&i| self.parked[i].used).unwrap();
-            let p = self.parked.remove(i);
-            self.forget(p);
-        }
-        let mut p = Parked { tokens: h.tokens, kv: hip::try_host_alloc(size, false)?, size, marks: vec![], used: 0 };
+        if !self.make_park_room(h.bytes) { return Err("there is no room in --park for this chat".into()); }
+        let tail: Vec<usize> = h.marks.iter().map(|m| self.checkpoint_bytes(m.0)).collect();
+        let mut p = Parked { tokens: h.tokens, kv: hip::try_host_alloc(size, false)?, cap: size, marks: vec![], used: 0 };
         let mut all = || -> Result<(), String> {
             read(unsafe { std::slice::from_raw_parts_mut(p.kv, size) })?;
-            for m in &h.marks {
+            for (m, &used) in h.marks.iter().zip(&tail) {
                 let buf = hip::try_host_alloc(each, false)?;
                 p.marks.push(Checkpoint { pos: m.0, buf, base: m.1, seen: m.2 });
                 read(unsafe { std::slice::from_raw_parts_mut(buf, each) })?;
+                if used < each { unsafe { std::ptr::write_bytes(buf.add(used), 0, each - used); } }
             }
             Ok(())
         };
@@ -542,6 +542,7 @@ impl Engine {
     fn pass_all(&mut self, parts: &[Part], ids: &[u32]) {
         let at = unsafe { self.h_ids.add(self.ctx) };
         for (i, &id) in ids.iter().enumerate() { unsafe { *at.add(i) = word(id) }; }
+        for p in parts { self.protect_ring(p.pos, p.n); }
         self.graph(p(at), 0, ids.len(), false, false, Some(parts));
         self.head_ready(self.sc.x, ids.len());
         self.step = self.step.wrapping_add(1).max(1);

@@ -1,0 +1,27 @@
+Pyroclast 0.6.2 on AMD Radeon RX 7900 XTX (gfx1100, RDNA 3, 24 GiB), processor with 8 cores, AVX2 | other programs hold 1.2 GiB of VRAM, reserving 3.00
+  weights loaded after 32.9 s (15.90 GiB in VRAM)
+  LoRA adapter: /home/nicky/Desktop/LocalAI/models/Muse-Glimmer-1.5-30B-INT4/Muse-Glimmer-1.5-30B-Unbound-rank16-LoRA.gguf (rank 16, scale 1.00)
+  ready after 34.0 s: context up to 16384, prompts in chunks of 1536, 16.71 GiB of VRAM in all
+position      1: mean KL 0.000001, worst 0.000002, same best token 12/12
+  identical to the last bit, by tokens per pass: 2: yes, 3: yes, 4: yes, 5: yes, 6: yes, 7: yes, 8: yes, 9: yes, 10: yes, 11: yes, 12: yes, 13: yes, 14: yes, 15: yes, 16: yes
+  indexer: none in this engine; guesses that branch: identical to the last bit
+position     60: mean KL 0.000000, worst 0.000002, same best token 12/12
+  identical to the last bit, by tokens per pass: 2: yes, 3: yes, 4: yes, 5: yes, 6: yes, 7: yes, 8: yes, 9: yes, 10: yes, 11: yes, 12: yes, 13: yes, 14: yes, 15: yes, 16: yes
+  indexer: none in this engine; guesses that branch: identical to the last bit
+position   1500: mean KL 0.000000, worst 0.000000, same best token 12/12
+  identical to the last bit, by tokens per pass: 2: yes, 3: yes, 4: yes, 5: yes, 6: yes, 7: yes, 8: yes, 9: yes, 10: yes, 11: yes, 12: yes, 13: yes, 14: yes, 15: yes, 16: yes
+  indexer: none in this engine; guesses that branch: identical to the last bit
+position   2040: mean KL 0.000000, worst 0.000000, same best token 12/12
+  identical to the last bit, by tokens per pass: 2: yes, 3: NO, 8/12, worst KL 1.9e-7, 4: yes, 5: NO, 8/12, worst KL 5.9e-7, 6: NO, 8/12, worst KL 2.6e-7, 7: NO, 8/12, worst KL 2.6e-7, 8: yes, 9: NO, 8/12, worst KL 1.9e-7, 10: NO, 8/12, worst KL 5.9e-7, 11: NO, 8/12, worst KL 2.6e-7, 12: NO, 8/12, worst KL 2.6e-7, 13: NO, 8/12, worst KL 2.6e-7, 14: NO, 8/12, worst KL 2.6e-7, 15: NO, 8/12, worst KL 2.6e-7, 16: NO, 8/12, worst KL 2.6e-7
+  indexer: none in this engine; guesses that branch: identical to the last bit
+position   2200: mean KL 0.000000, worst 0.000001, same best token 12/12
+  identical to the last bit, by tokens per pass: 2: yes, 3: yes, 4: yes, 5: yes, 6: yes, 7: yes, 8: yes, 9: yes, 10: yes, 11: yes, 12: yes, 13: yes, 14: yes, 15: yes, 16: yes
+  indexer: none in this engine; guesses that branch: identical to the last bit
+position   3000: mean KL 0.000000, worst 0.000000, same best token 12/12
+  identical to the last bit, by tokens per pass: 2: yes, 3: yes, 4: yes, 5: yes, 6: yes, 7: yes, 8: yes, 9: yes, 10: yes, 11: yes, 12: yes, 13: yes, 14: yes, 15: yes, 16: yes
+  indexer: none in this engine; guesses that branch: identical to the last bit
+position   5000: mean KL 0.000000, worst 0.000002, same best token 12/12
+  identical to the last bit, by tokens per pass: 2: yes, 3: yes, 4: yes, 5: yes, 6: yes, 7: yes, 8: yes, 9: yes, 10: yes, 11: yes, 12: yes, 13: yes, 14: yes, 15: yes, 16: yes
+  indexer: none in this engine; guesses that branch: identical to the last bit
+drawing: the kernels of the other engines
+Warning: Resource leak detected by SharedSignalPool, 17607 Signals leaked.

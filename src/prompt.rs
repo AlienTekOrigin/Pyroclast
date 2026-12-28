@@ -8,8 +8,14 @@ use std::sync::Arc;
 /// What the answer starts with.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Start { Text, ToolName, ToolArgs(String) }
-pub struct Prompt { pub ids: Vec<u32>, pub start: Start, pub tools: Vec<String>, /// tokens before the first user message
-    pub base: usize, /// where each picture starts
+pub struct Prompt { pub ids: Vec<u32>, pub start: Start, pub tools: Vec<String>,
+    /// tokens before the first user message
+    pub base: usize,
+    /// end of the last complete non-system message before the final message that ends on a token boundary
+    pub stable: usize,
+    /// end of the prompt tokens that a later turn can reuse, before an answer-only suffix
+    pub shared: usize,
+    /// where each picture starts
     pub pictures: Vec<(usize, Arc<Picture>)>, /// what of the answer stands at the end of the prompt already and belongs to it when it is sent back
     pub begun: Vec<u32>, /// Qwen4: what the tools take, by name
     pub schemas: Vec<(String, J)> }
@@ -106,7 +112,7 @@ pub fn role(m: &J) -> &str {
 
 pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, look: Option<Look>) -> Result<Prompt, String> {
     match tk.family { tok::Family::Qwen if tk.next => return crate::flash::chat::build(body, tk, memory, look), tok::Family::Qwen => return crate::qwen4::chat::build(body, tk, memory, look), tok::Family::Muse => return crate::muse::chat::build(body, tk, memory, &crate::muse::chat::today(), look), tok::Family::DeepSeek => return crate::deepseek::chat::build(body, tk, memory, look), tok::Family::Tekken => {} }
-    let mut base = 0;
+    let (mut base, mut stable) = (0, 0);
     let msgs = body.get("messages").ok_or("'messages' is missing")?.arr();
     if msgs.is_empty() { return Err("'messages' is empty".into()); }
     let mut o = Out { tk, ids: vec![], buf: String::new(), look, pictures: vec![] };
@@ -137,6 +143,7 @@ pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, look: Option<Look>) -> R
                 if !settings {
                     settings = true;
                     if !tools.is_empty() { o.special(tok::TOOLS); o.text(&J::Arr(tools.clone()).python()); o.special(tok::TOOLS_END); }
+                    o.flush();
                     if effort != "none" { o.special(tok::SETTINGS); o.text(&format!("{{\"reasoning_effort\": \"{effort}\"}}")); o.special(tok::SETTINGS_END); }
                 }
                 if base == 0 { o.flush(); base = o.ids.len(); }
@@ -150,6 +157,7 @@ pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, look: Option<Look>) -> R
                     o.flush();
                     o.ids.extend(ids);
                     o.special(tok::EOS);
+                    if i + 1 < msgs.len() { stable = o.ids.len(); }
                     calls = m.get("tool_calls").map_or(&[][..], |c| c.arr()).iter().collect();
                     continue;
                 }
@@ -186,7 +194,10 @@ pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, look: Option<Look>) -> R
             }
             r => return Err(format!("role '{r}' is unknown")),
         }
+        if i + 1 < msgs.len() && r != "system" && o.buf.is_empty() { stable = o.ids.len(); }
     }
+    o.flush();
+    let shared = o.ids.len();
     // A forced tool call: the answer is started for the model.
     let mut start = Start::Text;
     let named = choice.and_then(|c| c.get("function").unwrap_or(c).get("name")).and_then(|n| n.str());
@@ -201,7 +212,7 @@ pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, look: Option<Look>) -> R
     } else if effort == "none" && role(msgs.last().unwrap()) != "assistant" { o.special(tok::THINK); o.special(tok::THINK_END); }
     o.flush();
     let tools = tools.iter().filter_map(|t| t.get("function")?.get("name")?.str().map(|s| s.to_string())).collect();
-    Ok(Prompt { ids: o.ids, start, tools, base, pictures: o.pictures, begun: vec![], schemas: vec![] })
+    Ok(Prompt { ids: o.ids, start, tools, base, stable, shared, pictures: o.pictures, begun: vec![], schemas: vec![] })
 }
 
 /// One question to Qwen4, up to where its thoughts begin.
@@ -238,6 +249,15 @@ pub fn qwen_chat(tk: &Tokenizer, system: Option<&str>, effort: &str, text: &str,
 // ---------------------------------------------------------------- answers
 #[derive(Debug, PartialEq, Clone)]
 pub enum Piece { Think(String), Text(String), Call { name: String, args: String } }
+
+/// What kind of output the model is writing at a token boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenKind { Reasoning, Text, ToolCall }
+impl TokenKind {
+    pub const ALL: [TokenKind; 3] = [TokenKind::Reasoning, TokenKind::Text, TokenKind::ToolCall];
+    pub fn as_str(self) -> &'static str { match self { TokenKind::Reasoning => "reasoning", TokenKind::Text => "text", TokenKind::ToolCall => "tool_call" } }
+    pub fn index(self) -> usize { match self { TokenKind::Reasoning => 0, TokenKind::Text => 1, TokenKind::ToolCall => 2 } }
+}
 
 #[derive(PartialEq, Clone, Copy, Debug)]
 enum Mode { Text, Think, Name, Id, Args, /// a tool call of Qwen4, from tag to tag
@@ -314,6 +334,14 @@ impl Answer {
             _ => {}
         }
         true
+    }
+    /// The kind of output the next token belongs to, after `token` has handled the previous one.
+    pub fn kind(&self) -> TokenKind {
+        match self.mode {
+            Mode::Think => TokenKind::Reasoning,
+            Mode::Text => TokenKind::Text,
+            Mode::Name | Mode::Id | Mode::Args | Mode::Tags => TokenKind::ToolCall,
+        }
     }
     /// Returns false when the answer is over.
     pub fn token(&mut self, id: u32, raw: &[u8], special: bool, out: &mut Vec<Piece>) -> bool {
@@ -463,6 +491,36 @@ mod tests {
         (out, true)
     }
     const T: u32 = 5000;
+    #[test] fn token_kinds_follow_mode() {
+        let mut a = Answer::new(&Start::Text, vec![], false, vec![]);
+        let mut out = vec![];
+        assert_eq!(a.kind(), TokenKind::Text);
+        a.token(tok::THINK, b"", true, &mut out);
+        assert_eq!(a.kind(), TokenKind::Reasoning);
+        a.token(T, b"hm", false, &mut out);
+        assert_eq!(a.kind(), TokenKind::Reasoning);
+        a.token(tok::THINK_END, b"", true, &mut out);
+        assert_eq!(a.kind(), TokenKind::Text);
+        a.token(tok::CALLS, b"", true, &mut out);
+        assert_eq!(a.kind(), TokenKind::ToolCall);
+        a.token(T, b"w", false, &mut out);
+        assert_eq!(a.kind(), TokenKind::ToolCall);
+        a.token(tok::ARGS, b"", true, &mut out);
+        assert_eq!(a.kind(), TokenKind::ToolCall);
+        a.token(T, b"{}", false, &mut out);
+        assert_eq!(a.kind(), TokenKind::ToolCall);
+        use tok::qwen::*;
+        let mut q = Answer::qwen(&Start::Text, vec![], false, vec![], vec![], true);
+        assert_eq!(q.kind(), TokenKind::Reasoning);
+        q.token(THINK_END, b"", true, &mut out);
+        assert_eq!(q.kind(), TokenKind::Text);
+        q.token(CALL, b"", true, &mut out);
+        assert_eq!(q.kind(), TokenKind::ToolCall);
+        q.token(T, b"x", false, &mut out);
+        assert_eq!(q.kind(), TokenKind::ToolCall);
+        q.token(CALL_END, b"", true, &mut out);
+        assert_eq!(q.kind(), TokenKind::Text);
+    }
     #[test] fn calls_and_thoughts() {
         let mut a = Answer::new(&Start::Text, vec![], false, vec![]);
         let (p, go) = run(&mut a, &[(tok::THINK, b""), (T, b"hm"), (tok::THINK_END, b""), (T, b"Ok."), (tok::CALLS, b""), (T, b"re"), (T, b"ad"), (tok::ARGS, b""), (T, b"{\"a\":"), (T, b" 1}"),

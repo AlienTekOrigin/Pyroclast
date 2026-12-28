@@ -1,0 +1,11 @@
+Command: clang++ -x hip --offload-device-only --no-gpu-bundle-output --offload-arch=<chip> -nogpuinc -nostdinc -O3 -std=c++20 -ffp-contract=fast -fno-math-errno -mno-wavefrontsize64 -Wall -Wno-unused-function --rocm-path=/tmp/rocm-compat --rocm-device-lib-path=/tmp/rocm-compat/amdgcn/bitcode -o /tmp/muse-<chip>-verify.co kernels/muse.cpp
+Note: kernels/muse.cpp includes kernels/dflash.h.
+
+gfx1030: compiled OK, 75 kernels, .vgpr_spill_count max 82, nonzero kernels: [('v_dot', 12), ('v_val', 12), ('v_mul', 46), ('v_mul_q', 82)]
+  affected kernels present with spills: none
+
+gfx1100: compiled OK, 75 kernels, .vgpr_spill_count max 16, nonzero kernels: [('v_dot', 16)]
+  affected kernels present with spills: none
+
+gfx1200: compiled OK, 75 kernels, .vgpr_spill_count max 0, nonzero kernels: none
+  affected kernels present with spills: none

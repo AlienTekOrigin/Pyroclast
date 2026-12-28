@@ -1,0 +1,14 @@
+Merged tree (upstream 0.6.2 + PR), kernels/muse.cpp, same clang flags as build.rs:
+gfx1030: compiled OK, 107 kernels, .vgpr_spill_count max 82, nonzero: [('a_flash', 32), ('a_long', 2), ('p_attn', 18), ('p_attn_i8', 6), ('a_long_i8', 3), ('a_flash_s_i8', 5), ('p_attn_k6', 2), ('a_flash_s_k6', 9), ('a_flash_s_q4', 8), ('p_mix', 53), ('p_mix_ffn', 53), ('v_dot', 12), ('v_val', 12), ('v_mul', 46), ('v_mul_q', 82)]
+gfx1100: compiled OK, 107 kernels, .vgpr_spill_count max 74, nonzero: [('p_attn_s', 74), ('p_attn_s_i8', 74), ('p_attn_s_k6', 74), ('p_attn_s_q4', 74), ('p_mix', 10), ('p_mix_ffn', 10), ('v_dot', 16)]
+gfx1200: compiled OK, 107 kernels, .vgpr_spill_count max 0, nonzero: []
+
+Upstream 0.6.2 baseline, kernels/muse.cpp, same clang flags:
+gfx1030: compiled OK, 105 kernels, .vgpr_spill_count max 82, nonzero: [('p_mul_k6', 3), ('a_flash', 32), ('a_long', 2), ('p_attn', 18), ('p_attn_i8', 6), ('a_long_i8', 3), ('a_flash_s_i8', 5), ('p_attn_k6', 2), ('a_flash_s_k6', 9), ('a_flash_s_q4', 8), ('p_mix', 53), ('p_mix_ffn', 53), ('v_dot', 12), ('v_val', 12), ('v_mul', 46), ('v_mul_q', 82)]
+gfx1100: compiled OK, 105 kernels, .vgpr_spill_count max 74, nonzero: [('p_mul_k6', 1), ('p_attn_s', 74), ('p_attn_s_i8', 74), ('p_attn_s_k6', 74), ('p_attn_s_q4', 74), ('p_mix', 10), ('p_mix_ffn', 10), ('v_dot', 16)]
+gfx1200: compiled OK, 105 kernels, .vgpr_spill_count max 0, nonzero: []
+
+The merged set equals upstream 0.6.2 except that p_mul_k6 no longer spills (-3 gfx1030, -1 gfx1100).
+The two kernels added by this PR (m_lora_a, m_lora_b) have 0 spills on all three chips.
+All other kernels changed by this PR (InDown in d_mul_k4/d_mul_k6, the pmul_body/pmul_out prompt kernels, FA_SPLIT attention kernels, and the bundled dflash.h kernels) stay within the counts above: none adds a spill.
+Shared kernels/sample.h: s_pick has .vgpr_spill_count 0 in the built gfx1100 Muse, NemoChonk and Qwen4 objects.

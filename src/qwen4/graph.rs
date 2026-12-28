@@ -2390,7 +2390,7 @@ impl Engine {
             println!("    same bits: {} of {}, not zero: {}", a.iter().zip(b).filter(|(x, y)| x == y).count(), a.len(), a.iter().filter(|x| **x != 0).count());
         }
         let split = self.route_test(&x);
-        for h in [to, xh, out] { hip::host_free(h); }
+        for (h, size) in [(to, sets * 4096), (xh, VT * H * 4), (out, VT * KX * H * 4 * 2)] { hip::host_free(h, size); }
         hip::free(buf);
         split?;
         if bad > 0 { return Err(format!("{bad} of {tried} values differ between RAM and VRAM")); }
@@ -2442,7 +2442,7 @@ impl Engine {
             }
         }
         println!("  d_route_share, 400 made-up passes: {wrong} tokens wrong; of {missing} missing experts the GPU took {taken}");
-        hip::host_free(mails); hip::host_free(near); hip::free(far);
+        hip::host_free(mails, VT * MAIL); hip::host_free(near, 1 << 16); hip::free(far);
         if wrong > 0 { Err(format!("d_route_share: {wrong} wrong")) } else { Ok(()) }
     }
     fn ffn_args(&self, q: &Moe) -> FfnA { let sc = &self.sc; FfnA { arena: self.arena, route: sc.route, x: sc.lat, ey: sc.ey, sh: q.s2.w, sy: sc.sy, sg: sc.sg, us: sc.us, part: sc.part, scale: q.s2.scale, kind: q.kind } }

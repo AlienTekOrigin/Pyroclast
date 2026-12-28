@@ -125,10 +125,10 @@ impl Rd<'_> {
 }
 
 /// One GGUF v3 file only, without the other parts of a split model: the file, its metadata, its tensors.
-fn open_one(path: &Path) -> Result<(File, HashMap<String, Value>, Vec<Tensor>), String> { open_part(path, None) }
-/// The same for a file of which only the beginning is there. `whole`: the size it has when it is complete.
-fn open_part(path: &Path, whole: Option<u64>) -> Result<(File, HashMap<String, Value>, Vec<Tensor>), String> {
-    let f = open_raw(path).map_err(|e| format!("{}: {e}", path.display()))?;
+fn open_one(path: &Path) -> Result<(File, HashMap<String, Value>, Vec<Tensor>), String> { open_part_with(path, None, false) }
+/// The same, optionally through the page cache (for picture readers, which stream their layers from the file).
+fn open_part_with(path: &Path, whole: Option<u64>, cached: bool) -> Result<(File, HashMap<String, Value>, Vec<Tensor>), String> {
+    let f = if cached { File::open(path) } else { open_raw(path) }.map_err(|e| format!("{}: {e}", path.display()))?;
     let size = match whole { Some(n) => n, None => f.metadata().map_err(|e| e.to_string())?.len() };
     let mut r = Rd::new(&f);
     if r.bytes(4)? != b"GGUF" || r.u32()? != 3 { return Err(format!("{}: not a GGUF v3 file", path.display())); }
@@ -205,6 +205,10 @@ pub fn table_near(dir: &Path) -> Option<PathBuf> {
 /// Files that lie beside a model without being part of it: draft models and picture readers.
 pub fn is_draft(name: &str) -> bool { let n = name.to_lowercase(); n.starts_with("mtp") || n.starts_with("dspark") || n.starts_with("dflash") || n.ends_with("-dflash.gguf") }
 pub fn is_companion(name: &str) -> bool { is_draft(name) || name.to_lowercase().contains("mmproj") }
+/// A LoRA or other adapter file, not a model or a model shard.
+fn is_adapter(path: &Path) -> bool {
+    open_one(path).is_ok_and(|(_, meta, _)| matches!(meta.get("general.type"), Some(Value::Str(t)) if t.as_slice() == b"adapter"))
+}
 /// A draft model (or a picture reader) for the model in `dir`: a file whose name `is` one, in that folder or, if there is none, in the folder of another model
 /// that lies in the same `models` folder and that `fits`. Finetunes rarely come with one, and that of the model they were made from still
 /// guesses well. What it guesses is checked, so it changes how fast the text comes and not the text.
@@ -237,21 +241,29 @@ fn shards(path: &Path) -> Result<Vec<PathBuf>, String> {
         .filter(|p| match key { Some(k) => shard_key(p) == Some(k), None => !ple_only(p) }).collect();
     if key.is_none() && v.iter().any(|p| !is_companion(&name_of(p))) {
         v.retain(|p| !is_companion(&name_of(p)));
+        v.retain(|p| !is_adapter(p));
     }
     v.sort();
     if v.is_empty() { Err(format!("no .gguf file in {}", dir.display())) } else { Ok(v) }
 }
 
 impl Gguf {
-    pub fn open(path: &Path) -> Result<Gguf, String> { Gguf::of(shards(path)?.into_iter().map(|p| (p, None)).collect()) }
+    pub fn open(path: &Path) -> Result<Gguf, String> { Self::open_with(path, false) }
+    /// Opens through the page cache. Used for picture readers, which stream their layers from the file instead of staying in RAM.
+    pub fn open_cached(path: &Path) -> Result<Gguf, String> { Self::open_with(path, true) }
+    fn open_with(path: &Path, cached: bool) -> Result<Gguf, String> {
+        let list = shards(path)?;
+        Gguf::of_with(list.into_iter().map(|p| (p, None)).collect(), cached)
+    }
     /// A model of which only the beginnings of its files are here, each with the size of the whole file: enough to say whether it can run,
     /// not to load it.
     pub fn beginnings(list: Vec<(PathBuf, u64)>) -> Result<Gguf, String> { Gguf::of(list.into_iter().map(|(p, n)| (p, Some(n))).collect()) }
-    fn of(list: Vec<(PathBuf, Option<u64>)>) -> Result<Gguf, String> {
+    fn of(list: Vec<(PathBuf, Option<u64>)>) -> Result<Gguf, String> { Gguf::of_with(list, false) }
+    fn of_with(list: Vec<(PathBuf, Option<u64>)>, cached: bool) -> Result<Gguf, String> {
         let first = list.first().ok_or("no file")?;
         let mut g = Gguf { meta: HashMap::new(), tensors: HashMap::new(), files: vec![], paths: list.iter().map(|p| p.0.clone()).collect(), dir: first.0.parent().unwrap().into() };
         for (fi, (p, whole)) in list.iter().enumerate() {
-            let (f, meta, tensors) = open_part(p, *whole)?;
+            let (f, meta, tensors) = open_part_with(p, *whole, cached)?;
             for (k, v) in meta { g.meta.entry(k).or_insert(v); }
             for mut t in tensors {
                 t.file = fi;
@@ -287,6 +299,18 @@ impl Gguf {
     pub fn int(&self, k: &str) -> Option<i64> { match self.meta.get(k) { Some(Value::Int(i)) => Some(*i), _ => None } }
     pub fn tensor(&self, name: &str) -> Result<&Tensor, String> { self.tensors.get(name).ok_or_else(|| format!("the model has no tensor {name}")) }
 
+    /// Reads elements [first, first + n) of a tensor into `dst`, for a handle opened through the page cache.
+    pub fn read_into(&self, t: &Tensor, first: usize, n: usize, dst: &mut [u8]) -> Result<(), String> {
+        let len = t.bytes_of(n);
+        if dst.len() < len { return Err(format!("reading {}: buffer too small", t.name)); }
+        let (mut got, off) = (0, t.off + t.bytes_of(first) as u64);
+        while got < len {
+            let r = pread(&self.files[t.file], &mut dst[got..len], off + got as u64).map_err(|e| format!("reading {}: {e}", t.name))?;
+            if r == 0 { return Err(format!("reading {}: unexpected end of file", t.name)); }
+            got += r;
+        }
+        Ok(())
+    }
     /// The same files opened once more, for a thread of its own: Windows does the reads through one open file one after another.
     pub fn twin(&self) -> Result<Gguf, String> {
         let files = self.paths.iter().map(|p| open_raw(p).map_err(|e| format!("{}: {e}", p.display()))).collect::<Result<Vec<_>, _>>()?;

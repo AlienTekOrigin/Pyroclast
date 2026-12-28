@@ -140,7 +140,7 @@ template <int FMT, class S, class Out> DEV void mul_all(const MulArgs& a, Out ou
 }
 // Measured on an RX 7900 XTX with the model's weights, for each kind of matrix. The steps (K / 32) must divide by shares times parts.
 typedef Shape<4, 1, 2, 3> InQ8;                            // 128 lanes, 32 rows a group
-typedef Shape<16, 1, 2, 1> InDown;                         // 512 lanes, 32 rows; 3 parts
+typedef Shape<16, 1, 2, 2> InDown;                         // 512 lanes, 32 rows; two steps ahead (also used by the draft model)
 typedef Shape<16, 1, 4, 1> InPair;                         // 512 lanes, 64 rows
 typedef Shape<4, 2, 4, 1> InHead;                          // 256 lanes, 128 rows
 // y: [part][16 tokens][stride], `stride` being also the number of real rows.
@@ -219,15 +219,13 @@ template <int FMT> DEV void decoded(const Coded& c, f16x8 (&e)[4]) {
             }
     }
 }
-template <int FMT, int ROWS, class Out> DEV void pmul(const MulArgs& a, Out out) {
-    LDS Tile<128, ROWS, 32> m;
+template <int FMT, int ROWS, int N, class Out> DEV void pmul_body(const MulArgs& a, Tile<128, ROWS, 32>& m, int t0, int r0, int cnt, Out out) {
     const int l = tid(), wave = l >> 5, n = l & 15, K = a.K;
-    const int t0 = (a.parts > 1 ? gidy() : gid()) * 128, r0 = (a.parts > 1 ? gid() : gidy()) * ROWS, cnt = a.T - t0; // see `launch_mul`
     const int tw = (wave & 1) * 64, rw = (wave >> 1) * 64; // the first token and row of this wave
     const KParts parts = kq_parts(a.w, (i64)a.N * K);
-    Acc<4, 4> acc;
+    Acc<N, 4> acc;
 #pragma unroll
-    for (int j = 0; j < 4; ++j)
+    for (int j = 0; j < N; ++j)
 #pragma unroll
         for (int i = 0; i < 4; ++i) acc.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
     f16x8 v[512 / ROWS]; Coded c;                          // a lane fetches 8 columns of a few tokens and 32 of one row
@@ -261,16 +259,16 @@ template <int FMT, int ROWS, class Out> DEV void pmul(const MulArgs& a, Out out)
             const int half = (l >> 4) & 1;                 // a lane needs only its 8 of the 16 columns
 #endif
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int at = rw + j * 16 + n;
+            for (int i = 0; i < 4; ++i) {
+                const int at = rw + i * 16 + n;
 #if RDNA4
-                fb[j] = m.w[st * 2 + half][at];
+                fb[i] = m.w[st * 2 + half][at];
 #else
-                fb[j].lo = m.w[st * 2][at]; fb[j].hi = m.w[st * 2 + 1][at];
+                fb[i].lo = m.w[st * 2][at]; fb[i].hi = m.w[st * 2 + 1][at];
 #endif
             }
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {                  // the inputs one after the other: fewer registers
+            for (int j = 0; j < N; ++j) {                  // the inputs one after the other: fewer registers
                 const int at = tw + j * 16 + n;
                 Operand fa;
 #if RDNA4
@@ -286,9 +284,29 @@ template <int FMT, int ROWS, class Out> DEV void pmul(const MulArgs& a, Out out)
     }
     out(t0, r0, acc);
 }
+template <int FMT, int ROWS, class Out> DEV void pmul(const MulArgs& a, Out out) {
+    LDS Tile<128, ROWS, 32> m;
+    const int t0 = (a.parts > 1 ? gidy() : gid()) * 128, r0 = (a.parts > 1 ? gid() : gidy()) * ROWS, cnt = a.T - t0; // see `launch_mul`
+    // A short token tile needs fewer 16-token chunks; the count is a template parameter so unused chunks add no work or registers.
+    // Tiles above 64 tokens keep 4 chunks: a branch for the shorter second wave makes the full path spill registers.
+    if (cnt <= 16) pmul_body<FMT, ROWS, 1>(a, m, t0, r0, cnt, out);
+    else if (cnt <= 32) pmul_body<FMT, ROWS, 2>(a, m, t0, r0, cnt, out);
+    else if (cnt <= 48) pmul_body<FMT, ROWS, 3>(a, m, t0, r0, cnt, out);
+    else pmul_body<FMT, ROWS, 4>(a, m, t0, r0, cnt, out);
+}
+// The output follows the 64-token waves of `pmul_body`, including its inactive second token wave.
+template <int P, int Q, class Store> DEV void pmul_out(const Acc<P, Q>& c, Store store) {
+    const int l = tid(), wave = l >> 5, n = l & 31;
+#pragma unroll
+    for (int j = 0; j < P; ++j)
+#pragma unroll
+        for (int i = 0; i < Q; ++i)
+#pragma unroll
+            for (int q = 0; q < 8; ++q) store(mm_token((wave & 1) * 64 + j * 16, n, q), (wave >> 1) * 64 + i * 16 + (n & 15), c.c[j][i][q]);
+}
 template <int FMT, int ROWS> DEV void pmul_plain(const MulArgs& a) {
-    pmul<FMT, ROWS>(a, [&](int t0, int r0, const Acc<4, 4>& c) {
-        gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t0 + t < a.T && r0 + r < a.stride) a.y[(i64)(t0 + t) * a.stride + r0 + r] = v * a.scale; });
+    pmul<FMT, ROWS>(a, [&](int t0, int r0, const auto& c) {
+        pmul_out(c, [&](int t, int r, f32 v) { if (t0 + t < a.T && r0 + r < a.stride) a.y[(i64)(t0 + t) * a.stride + r0 + r] = v * a.scale; });
     });
 }
 KERNEL WG(128) void p_mul_q8(MulArgs a) { pmul_plain<Q8T, 128>(a); }
@@ -298,19 +316,20 @@ KERNEL WG(128) void p_mul_z4(MulArgs a) { pmul_plain<Z4T, 128>(a); }        // t
 KERNEL WG(256) void p_mul_q8_tall(MulArgs a) { pmul_plain<Q8T, 256>(a); }
 KERNEL WG(256) void p_mul_k4_tall(MulArgs a) { pmul_plain<K4T, 256>(a); }
 KERNEL WG(256) void p_mul_k6_tall(MulArgs a) { pmul_plain<K6T, 256>(a); }
+template <int P> DEV void ffn1_out(const MulArgs& a, int t0, int r0, const Acc<P, 4>& c) {
+    const int l = tid(), wave = l >> 5, n = l & 31, at = r0 / 2 + (wave >> 1) * 32 + (n & 15);
+#pragma unroll
+    for (int j = 0; j < P; ++j)
+#pragma unroll
+        for (int q = 0; q < 2; ++q)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const i64 t = t0 + mm_token((wave & 1) * 64 + j * 16, n, i);
+                if (t < a.T) ((f16*)a.y)[t * a.stride + at + q * 16] = (f16)(silu(c.c[j][q][i]) * c.c[j][q + 2][i] * MID);
+            }
+}
 template <int ROWS> DEV void pmul_ffn(const MulArgs& a) {
-    pmul<K4T, ROWS>(a, [&](int t0, int r0, const Acc<4, 4>& c) {
-        const int l = tid(), wave = l >> 5, n = l & 31, at = r0 / 2 + (wave >> 1) * 32 + (n & 15);
-#pragma unroll
-        for (int j = 0; j < 4; ++j)
-#pragma unroll
-            for (int q = 0; q < 2; ++q)
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const i64 t = t0 + mm_token((wave & 1) * 64 + j * 16, n, i);
-                    if (t < a.T) ((f16*)a.y)[t * a.stride + at + q * 16] = (f16)(silu(c.c[j][q][i]) * c.c[j][q + 2][i] * MID);
-                }
-    });
+    pmul<K4T, ROWS>(a, [&](int t0, int r0, const auto& c) { ffn1_out(a, t0, r0, c); });
 }
 KERNEL WG(128) void p_ffn1(MulArgs a) { pmul_ffn<128>(a); }
 KERNEL WG(256) void p_ffn1_tall(MulArgs a) { pmul_ffn<256>(a); }
@@ -554,7 +573,7 @@ DEV f32 whole_score(f32 parts, f32 down) {
     return parts * down;
 }
 DEV f32 lane_f32(f32 v, int lane) { return as_f32(__builtin_amdgcn_readlane(as_u32(v), lane)); }
-#define FA_SPLIT 8
+#define FA_SPLIT 32
 // A lane's part of a wave's N operands, from one head of a key; d0: the wave's first element.
 template <int KV, int N> DEV void keys_of(const u8* rec, int d0, int half, Operand* ko) {
     constexpr int B = K_BITS<KV>;
@@ -1061,6 +1080,85 @@ KERNEL WG(32 * PA) ATTN_W6 void p_attn(AttnArgs a) { LDS f32x8 ex[PA][PA][32]; f
 #undef KERNEL_OF
 #undef KIND
 KERNEL WG(128) void p_sum(AttnArgs a) { join(a, PA_SPLIT); }
+
+// ================================================================ LoRA adapters (rank 16, attn_output and ffn_down)
+// A is [K/16][16][16] in 16 x 16 blocks (see src/muse/lora.rs), B is [N][16] row by row in f16; Z is [T][16] in f16.
+constexpr int LORA_TILE = 16;
+struct LoraAArgs { const f16* x; const f16* a; f16* z; i32 T, K; };
+struct LoraBArgs { const f16* z; const f16* b; f32* y; f32 scale; i32 T, N, stride; };
+DEV Operand lora_zero() {
+#if RDNA4
+    return (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
+#else
+    return (f16x16){0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+#endif
+}
+DEV f32x8 lora_zero8() { return (f32x8){0, 0, 0, 0, 0, 0, 0, 0}; }
+// One operand tile: lane n holds row n % 16 and columns k0 + fa_col(n, 0) .. + FA_OP.
+DEV Operand lora_load(const f16* mat, i64 stride, int row, int k0) {
+    const int n = tid() & 31;
+    const f16* p = mat + (i64)row * stride + k0 + fa_col(n, 0);
+#if RDNA4
+    return *(const f16x8*)p;
+#else
+    Operand o;
+    o.lo = *(const f16x8*)p;
+    o.hi = *(const f16x8*)(p + 8);
+    return o;
+#endif
+}
+// Z = X A^T: up to 16 tokens per workgroup, the 16 rows of A are the rank. Four waves split K.
+KERNEL WG(128) void m_lora_a(LoraAArgs a) {
+    LDS f32 part[4][32][8];
+    const int l = tid(), wave = l >> 5, n = l & 31, row = n & 15;
+    const int t0 = gid() * 16;
+    const int steps = a.K >> 4, per = (steps + 3) >> 2;
+    const int from = wave * per, to = from + per < steps ? from + per : steps;
+    const int xrow = t0 + row < a.T ? t0 + row : a.T - 1;
+    f32x8 acc = lora_zero8();
+    auto load = [&](int s, Operand& fx, Operand& fa) {
+        fx = lora_load(a.x, a.K, xrow, s * 16);
+        fa = lora_load(a.a, LORA_TILE, row, s * LORA_TILE * LORA_TILE);
+    };
+    int s = from;
+    for (; s + 7 < to; s += 8) {
+        Operand fx[8], fa[8];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) load(s + u, fx[u], fa[u]);
+#pragma unroll
+        for (int u = 0; u < 8; ++u) acc = mmul(fx[u], fa[u], acc);
+    }
+    for (; s < to; ++s) {
+        Operand fx, fa;
+        load(s, fx, fa);
+        acc = mmul(fx, fa, acc);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) part[wave][n][i] = acc[i];
+    barrier();
+    if (wave == 0)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const f32 v = part[0][n][i] + part[1][n][i] + part[2][n][i] + part[3][n][i];
+            const int t = mm_token(t0, n, i);
+            if (t < a.T) a.z[(i64)t * 16 + row] = (f16)v;
+        }
+}
+// Y += scale Z B^T: one wave for 16 tokens and 16 output rows.
+KERNEL WG(128) void m_lora_b(LoraBArgs a) {
+    const int l = tid(), wave = l >> 5, n = l & 31, row = n & 15;
+    const int tile = gid() * 4 + wave, t0 = gidy() * 16;
+    const bool ok = tile * 16 < a.N;
+    const int out_row = tile * 16 + row, tt = t0 + row;
+    const Operand fz = tt < a.T ? lora_load(a.z, 16, tt, 0) : lora_zero();
+    const Operand fb = (ok && out_row < a.N) ? lora_load(a.b, 16, out_row, 0) : lora_zero();
+    const f32x8 acc = mmul(fz, fb, lora_zero8());
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int t = mm_token(t0, n, i);
+        if (t < a.T && ok && out_row < a.N) a.y[(i64)t * a.stride + out_row] += acc[i] * a.scale;
+    }
+}
 
 // ================================================================ streamed full-context KV
 // Separate twins of a_flash and p_attn: the window ring holds the newest blocks, `old` holds the older blocks

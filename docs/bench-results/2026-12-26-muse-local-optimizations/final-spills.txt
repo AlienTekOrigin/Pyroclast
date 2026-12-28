@@ -1,0 +1,4 @@
+Pre-merge 0.6.1 compile; see merge-spills.txt for the merged 0.6.2 result.
+gfx1030: compiled OK, 84 kernels, .vgpr_spill_count max 82, nonzero kernels: [('a_flash', 32), ('a_long', 2), ('p_attn', 18), ('p_mix', 53), ('p_mix_ffn', 53), ('v_dot', 12), ('v_mul', 46), ('v_mul_q', 82), ('v_val', 12)]
+gfx1100: compiled OK, 84 kernels, .vgpr_spill_count max 16, nonzero kernels: [('p_mix', 10), ('p_mix_ffn', 10), ('v_dot', 16)]
+gfx1200: compiled OK, 84 kernels, .vgpr_spill_count max 0, nonzero kernels: []

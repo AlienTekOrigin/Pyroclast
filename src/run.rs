@@ -11,6 +11,20 @@ pub type ProgressCallback = Box<dyn FnMut(usize, usize) + Send>;
 pub struct Stats { pub lookups: u64, pub cold: u64, pub reads: u64, pub swaps: u64, pub cpu_us: u64, pub passes: u64, pub guesses: u64, pub right: u64, /// experts read from the SSD while writing, and how long the GPU waited for them
     pub ssd: u64, pub ssd_us: u64 }
 
+/// Additive cache diagnostics for one request, without changing any model math.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CacheDiag {
+    pub tokens_before: usize, pub common: usize, pub resume: usize,
+    pub rollback: bool, pub ckpt: usize, pub ckpt_kind: u8,
+    pub marks_base: usize, pub marks_plain: usize, pub marks_total: usize, pub marks_full: bool,
+    pub park_restore: bool, pub park_restore_tokens: usize, pub park_save: usize, pub park_refuse: usize,
+    pub park_evict: usize, pub park_drop: usize, pub park_branch: usize, pub park_take: usize, pub parked: usize, pub parked_bytes: usize,
+    pub park_ms: f64, pub restore_ms: f64, pub prefill_ms: f64,
+}
+impl CacheDiag {
+    pub fn kind(&self) -> &'static str { match self.ckpt_kind { 1 => "base", 4 => "plain", _ => "none" } }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Sampling { pub temp: f32, pub top_p: f32, pub min_p: f32, pub top_k: i32, pub seed: u64, pub penalty: Penalty }
 /// `repeat` divides the score of every token among the last `window` ones, the question included; `frequency` (times how often)
@@ -83,7 +97,7 @@ pub struct Told { pub passes: u64, pub guesses: u64, pub right: u64, pub lookups
 
 /// One model on one GPU, with one conversation at a time or, with --slots, several. src/engine.rs implements it once per model.
 pub trait Engine: Send {
-    fn prepare(&mut self, ids: &[u32]) -> (usize, usize);
+    fn prepare(&mut self, ids: &[u32]) -> Result<(usize, usize), String>;
     fn generate(&mut self, first: u32, max: usize, sp: &Sampling, rules: Option<&mut Rules>, f: &mut dyn FnMut(u32) -> bool);
     fn feed(&mut self, ids: &[u32], n: usize, logits: Option<&mut dyn FnMut(&[f32])>);
     fn prefill(&mut self, ids: &[u32]);
@@ -91,6 +105,9 @@ pub trait Engine: Send {
     fn reset(&mut self);
     fn switch_to(&mut self, ids: &[u32]) -> bool;
     fn split_at(&mut self, pos: usize);
+    fn stable_at(&mut self, _pos: usize) {}
+    fn begin_request(&mut self) {}
+    fn diag(&mut self) -> CacheDiag { CacheDiag::default() }
     /// The next prompt's last `n` tokens will be missing when the chat goes on: `prepare` keeps its checkpoint before them.
     fn passing(&mut self, _n: usize) {}
     /// Values per token between the layers: what a picture reader has to put out.

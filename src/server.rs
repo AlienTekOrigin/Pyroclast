@@ -1,11 +1,12 @@
 // The OpenAI-compatible HTTP server. One thread owns the engine and answers one request after another; every connection has
 // its own thread that reads the request, builds the prompt and passes the answer on as it is written.
-use crate::run::{Engine, Pen, Penalty, ProgressCallback, Sampling, Told};
+use crate::run::{CacheDiag, Engine, Pen, Penalty, ProgressCallback, Sampling, Told};
 use crate::grammar::{Rules, Words};
 use crate::json::{q, J};
 use crate::keep::{Ask, Keeper};
 use crate::picture::{Album, Kind, Picture};
 use crate::prompt::{self, Answer, Piece};
+use crate::stall::{self, Host};
 use crate::tok::{Family, Tokenizer};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -60,6 +61,7 @@ pub struct Shared {
     last_prompt: AtomicU64,
     last_gen: AtomicU64,
     last: Mutex<String>,
+    last_stall: Mutex<String>,
     read: Mutex<(u64, f64)>, // tokens read and the milliseconds that took, counted after every portion of a prompt
     connections: AtomicUsize,
     serial: AtomicU64,
@@ -77,7 +79,7 @@ pub struct Shared {
 }
 impl Shared {
     fn new(name: String, kind: usize, hosts: Vec<String>, https_host: Option<String>) -> Shared {
-        Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host }
+        Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), last_stall: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host }
     }
     /// The slots as JSON; none with one slot, where the other numbers say it all.
     fn agents(&self) -> String {
@@ -102,7 +104,7 @@ impl Shared {
         self.active.load(SeqCst).saturating_sub(run)
     }
 }
-struct Job { seen: usize, begun: Vec<u32>, schemas: Vec<(String, J)>, ids: Vec<u32>, base: usize, start: prompt::Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, max: usize, sp: Sampling, rules: Option<Rules>, pictures: Vec<(usize, Arc<Picture>)>, to: Sender<Event>, cancel: Arc<AtomicBool>, return_progress: bool }
+struct Job { seen: usize, begun: Vec<u32>, schemas: Vec<(String, J)>, ids: Vec<u32>, base: usize, stable: usize, shared: usize, start: prompt::Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, max: usize, sp: Sampling, rules: Option<Rules>, pictures: Vec<(usize, Arc<Picture>)>, to: Sender<Event>, cancel: Arc<AtomicBool>, id: String, enqueued: Instant, return_progress: bool }
 #[derive(Clone, Copy)]
 struct Progress { total: usize, cache: usize, processed: usize, time_ms: f64 }
 enum Event { Piece(Piece), Progress(Progress), Done(Report), Failed(String) }
@@ -126,7 +128,7 @@ fn progress_callback(sh: Arc<Shared>, slot: usize, to: Option<Sender<Event>>, to
 }
 #[derive(Clone)]
 /// drafted/accepted: tokens guessed ahead and kept (MTP head and repeated text together), llama.cpp's draft_n / draft_n_accepted.
-struct Report { finish: &'static str, prompt: usize, cached: usize, written: usize, thought: usize, drafted: usize, accepted: usize, read_ms: f64, write_ms: f64 }
+struct Report { finish: &'static str, prompt: usize, cached: usize, written: usize, thought: usize, drafted: usize, accepted: usize, read_ms: f64, write_ms: f64, queue_ms: f64, ttft_ms: f64, switch_ms: f64, prep_ms: f64, slot: usize, cache: CacheDiag }
 impl Report {
     fn usage(&self) -> String {
         format!("{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}", self.prompt, self.written, self.prompt + self.written, self.cached)
@@ -134,8 +136,12 @@ impl Report {
     fn timings(&self) -> String {
         let rate = |n: usize, ms: f64| if ms > 0.0 { n as f64 / ms * 1000.0 } else { 0.0 };
         let read = self.prompt - self.cached;
-        format!("{{\"cache_n\":{},\"prompt_n\":{read},\"prompt_ms\":{:.1},\"prompt_per_second\":{:.1},\"predicted_n\":{},\"predicted_ms\":{:.1},\"predicted_per_second\":{:.1},\"draft_n\":{},\"draft_n_accepted\":{}}}",
-            self.cached, self.read_ms, rate(read, self.read_ms), self.written, self.write_ms, rate(self.written.saturating_sub(1), self.write_ms), self.drafted, self.accepted)
+        let d = &self.cache;
+        let diag = format!("{{\"tokens_before\":{},\"common\":{},\"resume\":{},\"rollback\":{},\"ckpt\":{},\"ckpt_kind\":\"{}\",\"marks_base\":{},\"marks_plain\":{},\"marks_total\":{},\"marks_full\":{},\"parked\":{},\"parked_bytes\":{},\"park_restore\":{},\"park_restore_tokens\":{},\"park_save\":{},\"park_refuse\":{},\"park_evict\":{},\"park_drop\":{},\"park_branch\":{},\"park_take\":{},\"park_ms\":{:.1},\"restore_ms\":{:.1}}}",
+            d.tokens_before, d.common, d.resume, d.rollback, d.ckpt, d.kind(), d.marks_base, d.marks_plain, d.marks_total, d.marks_full,
+            d.parked, d.parked_bytes, d.park_restore, d.park_restore_tokens, d.park_save, d.park_refuse, d.park_evict, d.park_drop, d.park_branch, d.park_take, d.park_ms, d.restore_ms);
+        format!("{{\"cache_n\":{},\"prompt_n\":{read},\"prompt_ms\":{:.1},\"prompt_per_second\":{:.1},\"predicted_n\":{},\"predicted_ms\":{:.1},\"predicted_per_second\":{:.1},\"draft_n\":{},\"draft_n_accepted\":{},\"switch_ms\":{:.1},\"prepare_ms\":{:.1},\"slot_id\":{},\"queue_ms\":{:.1},\"prefill_ms\":{:.1},\"ttft_ms\":{:.1},\"cache_diag\":{diag}}}",
+            self.cached, self.read_ms, rate(read, self.read_ms), self.written, self.write_ms, rate(self.written.saturating_sub(1), self.write_ms), self.drafted, self.accepted, self.switch_ms, self.prep_ms, self.slot, self.queue_ms, self.cache.prefill_ms, self.ttft_ms)
     }
 }
 
@@ -192,30 +198,51 @@ impl Server {
         let mut sources = crate::source::Sources::default();
         while let Some(mut job) = self.wait(&mut *e, &mut x.keeper) {
             if job.cancel.load(SeqCst) { continue; }
+            let engine_start = Instant::now();
+            let queue_ms = (engine_start - job.enqueued).as_secs_f64() * 1000.0;
             e.set_cancel(job.cancel.clone());
+            e.begin_request();
             let t = Instant::now();
             if !job.pictures.is_empty() { if let Err(x) = e.open_eyes(eyes.as_deref(), &job.pictures) { println!("{} {x}", clock()); let _ = job.to.send(Event::Failed(x)); continue; } }
             e.set_pictures(std::mem::take(&mut job.pictures));
             e.split_at(job.base);
+            e.stable_at(job.stable);
+            e.split_at(job.shared);
             e.passing(job.passing(&tk));
             if let Some(k) = &mut x.keeper { k.before(&mut *e, &job.ids); }
+            let t_switch = Instant::now();
+            let setup_ms = (t_switch - engine_start).as_secs_f64() * 1000.0;
             let swapped = e.switch_to(&job.ids);
+            let switch_ms = t_switch.elapsed().as_secs_f64() * 1000.0;
+            let t_prep = Instant::now();
             // what the answer may copy is made ready meanwhile, so that it does not hold up the first word
             self.shared.takes(0, job.ids.len());
             e.set_progress(Some(progress_callback(self.shared.clone(), 0, job.return_progress.then(|| job.to.clone()), job.ids.len(), t, None, 0.0)));
-            let ((cached, _), texts) = std::thread::scope(|s| { let texts = s.spawn(|| sources.of(&tk, &job.ids)); (e.prepare(&job.ids), texts.join().unwrap_or_default()) });
+            let (prepared, texts) = std::thread::scope(|s| { let texts = s.spawn(|| sources.of(&tk, &job.ids)); (e.prepare(&job.ids), texts.join().unwrap_or_default()) });
             e.set_progress(None);
             self.shared.lanes[0].doing.store(IDLE, SeqCst); // with one slot this only says whether a prompt is being read
+            let (cached, _) = match prepared { Ok(x) => x, Err(x) => { println!("{} {x}", clock()); let _ = job.to.send(Event::Failed(x)); continue; } };
             // The engine leaves the last token for generation; close the bar at the full prompt length.
             if job.return_progress { send_progress(&job.to, job.ids.len(), t, cached, job.ids.len()); }
             e.sources(texts);
+            let prep_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
             let read_ms = t.elapsed().as_secs_f64() * 1000.0;
+            let prefill_ms = e.diag().prefill_ms;
+            let mut slow_phases: Vec<(&'static str, f64, String)> = Vec::new();
+            if queue_ms > stall::PHASE_LOG_MS { slow_phases.push(("queue", queue_ms, String::new())); }
+            if setup_ms > stall::PHASE_LOG_MS { slow_phases.push(("setup", setup_ms, format!(",\"queue_ms\":{queue_ms:.3}"))); }
+            if switch_ms > stall::PHASE_LOG_MS { slow_phases.push(("switch", switch_ms, String::new())); }
+            if prep_ms > stall::PHASE_LOG_MS {
+                let extra = format!(",\"prefill_ms\":{prefill_ms:.3},\"fresh_tokens\":{},\"cached_tokens\":{cached}", job.ids.len().saturating_sub(cached));
+                slow_phases.push(("prepare", prep_ms, extra));
+            }
+            for (phase, ms, extra) in slow_phases { stall::log_phase(&job.id, 0, phase, ms, extra); }
             if job.cancel.load(SeqCst) { println!("{} request cancelled while reading ({} tokens)", clock(), job.ids.len()); continue; }
             self.shared.did_read(job.ids.len().saturating_sub(cached), read_ms);
             let before = e.stats();
             let (first, max, sp) = (*job.ids.last().unwrap(), job.max, job.sp);
             let mut rules = job.rules.take();
-            let mut talk = Talk::new(job, &tk, cached, swapped, read_ms);
+            let mut talk = Talk::new(job, &tk, cached, swapped, read_ms, queue_ms, switch_ms, prep_ms);
             {
                 let _d = Count::new(&self.shared.decoding);
                 e.generate(first, max, &sp, rules.as_mut(), &mut |id| talk.token(id, &tk, &self.shared));
@@ -223,7 +250,8 @@ impl Server {
             let s = e.stats();
             let told = Told { passes: s.passes - before.passes, guesses: s.guesses.saturating_sub(before.guesses), right: s.right.saturating_sub(before.right), lookups: s.lookups - before.lookups, cold: s.cold - before.cold };
             self.shared.vram_experts.store(e.vram_experts(), SeqCst);
-            talk.end(told, rules.as_ref(), &self.shared, e.all_experts() > 0);
+            let cache = e.diag();
+            talk.end(told, rules.as_ref(), &self.shared, e.all_experts() > 0, cache);
         }
     }
 
@@ -254,7 +282,7 @@ impl Server {
     /// written go on in between; those get their tokens in shared passes. What there is no slot or no room for waits in line.
     fn run_many(self, mut e: Box<dyn Engine>, tk: Arc<Tokenizer>, eyes: Option<std::path::PathBuf>, mut x: Extras) {
         /// A prompt that is being read.
-        struct Prompt { job: Job, slot: usize, rules: Option<Rules>, cached: Option<usize>, swapped: bool, since: Instant, serial: u64, read_ms: f64 }
+        struct Prompt { job: Job, slot: usize, rules: Option<Rules>, cached: Option<usize>, swapped: bool, since: Instant, serial: u64, queue_ms: f64, switch_ms: f64, prep_start: Instant, read_ms: f64 }
         struct Talking<'a> { talk: Talk, slot: usize, rules: Option<Rules>, serial: u64, _d: Count<'a> }
         let sh = self.shared.clone();
         let (mut waiting, mut reading, mut talks): (VecDeque<(Job, Instant)>, Vec<Prompt>, Vec<Talking>) = Default::default();
@@ -285,17 +313,24 @@ impl Server {
                 busy.sort();
                 let busy: Vec<usize> = busy.into_iter().map(|b| b.1).collect();
                 if !job.pictures.is_empty() { if let Err(x) = e.open_eyes(eyes.as_deref(), &job.pictures) { println!("{} {x}", clock()); let _ = job.to.send(Event::Failed(x)); waiting.pop_front(); continue; } }
+                let t_seat = Instant::now();
                 if let Some(k) = &mut x.keeper { k.before(&mut *e, &job.ids); }
                 let Some((slot, swapped)) = e.seat(&job.ids, &job.pictures, &busy) else { break };
                 let (mut job, since) = waiting.pop_front().unwrap();
+                let queue_ms = (t_seat - since).as_secs_f64() * 1000.0;
                 e.set_cancel(job.cancel.clone());
+                e.begin_request();
                 e.set_pictures(std::mem::take(&mut job.pictures));
                 e.split_at(job.base);
+                e.stable_at(job.stable);
+                e.split_at(job.shared);
                 e.passing(job.passing(&tk));
                 e.sources(sources.of(&tk, &job.ids));
+                let switch_ms = t_seat.elapsed().as_secs_f64() * 1000.0;
                 serial += 1;
                 sh.takes(slot, job.ids.len());
-                reading.push(Prompt { rules: job.rules.take(), job, slot, cached: None, swapped, since, serial, read_ms: 0.0 });
+                sh.lanes[slot].read.store(e.tokens().len().min(job.ids.len()), SeqCst);
+                reading.push(Prompt { rules: job.rules.take(), job, slot, cached: None, swapped, since, serial, queue_ms, switch_ms, prep_start: Instant::now(), read_ms: 0.0 });
             }
             sh.reading.store(reading.len(), SeqCst);
 
@@ -327,7 +362,8 @@ impl Server {
                     if p.job.return_progress { send_progress(&p.job.to, p.job.ids.len(), p.since, p.cached.unwrap_or(cached), p.job.ids.len()); }
                     let p = reading.pop().unwrap();
                     e.begin(*p.job.ids.last().unwrap(), p.job.max, &p.job.sp);
-                    talks.push(Talking { talk: Talk::new(p.job, &tk, p.cached.unwrap(), p.swapped, p.read_ms), slot: p.slot, rules: p.rules, serial: p.serial, _d: Count::new(&sh.decoding) });
+                    let queue_ms = p.queue_ms; let switch_ms = p.switch_ms; let prep_ms = p.prep_start.elapsed().as_secs_f64() * 1000.0;
+                    talks.push(Talking { talk: Talk::new(p.job, &tk, p.cached.unwrap(), p.swapped, p.read_ms, queue_ms, switch_ms, prep_ms), slot: p.slot, rules: p.rules, serial: p.serial, _d: Count::new(&sh.decoding) });
                     talks.last_mut().unwrap().talk.slot = Some(p.slot);
                     sh.lanes[p.slot].read.store(sh.lanes[p.slot].prompt.load(SeqCst), SeqCst);
                     sh.lanes[p.slot].doing.store(WRITES, SeqCst);
@@ -367,7 +403,8 @@ impl Server {
                     sh.vram_experts.store(e.vram_experts(), SeqCst);
                     drop(t._d);
                     sh.lanes[t.slot].doing.store(IDLE, SeqCst);
-                    t.talk.end(told, t.rules.as_ref(), sh, e.all_experts() > 0);
+                    let cache = e.diag();
+                    t.talk.end(told, t.rules.as_ref(), sh, e.all_experts() > 0, cache);
                 }
             }
             for j in come.into_inner() { waiting.push_back((j, Instant::now())); }
@@ -385,9 +422,10 @@ impl Job {
     fn passing(&self, tk: &Tokenizer) -> usize { if tk.family == Family::Tekken && self.ids.ends_with(&[tk.c.think, tk.c.think_end]) { 2 } else { 0 } }
 }
 /// An answer that is being written, as its reader sees it.
-struct Talk { job: Job, a: Answer, muse: bool, slot: Option<usize>, cached: usize, swapped: bool, pictures: usize, read_ms: f64, n: usize, over: bool, first: Instant, thinking: bool, thought: usize, out: Vec<Piece>, wrote: Vec<u32>, said: (String, String, Vec<(String, String)>) }
+struct Talk { job: Job, a: Answer, muse: bool, slot: Option<usize>, cached: usize, swapped: bool, pictures: usize, read_ms: f64, n: usize, over: bool, first: Instant, thinking: bool, thought: usize, out: Vec<Piece>, wrote: Vec<u32>, said: (String, String, Vec<(String, String)>), rec: stall::Recorder, queue_ms: f64, switch_ms: f64, prep_ms: f64, ttft_ms: f64 }
 impl Talk {
-    fn new(mut job: Job, tk: &Tokenizer, cached: usize, swapped: bool, read_ms: f64) -> Talk {
+    #[allow(clippy::too_many_arguments)]
+    fn new(mut job: Job, tk: &Tokenizer, cached: usize, swapped: bool, read_ms: f64, queue_ms: f64, switch_ms: f64, prep_ms: f64) -> Talk {
         let (stops, tools, schemas) = (std::mem::take(&mut job.stops), std::mem::take(&mut job.tools), std::mem::take(&mut job.schemas));
         let a = match tk.family {
             Family::Qwen => Answer::qwen(&job.start, stops, job.one_call, tools, schemas, job.begun.contains(&tk.c.think) && !job.begun.contains(&tk.c.think_end)),
@@ -395,29 +433,34 @@ impl Talk {
             Family::DeepSeek => Answer::deepseek(&job.start, stops, job.one_call, tools, schemas, job.ids.last() == Some(&tk.c.think)),
             Family::Tekken => Answer::new(&job.start, stops, job.one_call, tools),
         };
-        Talk { a, muse: tk.family == Family::Muse, slot: None, cached, swapped, pictures: job.seen, read_ms, n: 0, over: false, first: Instant::now(), thinking: within_thought(&job.ids, &job.begun, tk), thought: 0, out: vec![], wrote: std::mem::take(&mut job.begun), said: Default::default(), job }
+        Talk { a, muse: tk.family == Family::Muse, slot: None, cached, swapped, pictures: job.seen, read_ms, n: 0, over: false, first: Instant::now(), thinking: within_thought(&job.ids, &job.begun, tk), thought: 0, out: vec![], wrote: std::mem::take(&mut job.begun), said: Default::default(), rec: stall::Recorder::new(), queue_ms, switch_ms, prep_ms, ttft_ms: 0.0, job }
     }
     /// Takes the next token. Whether the answer goes on.
     fn token(&mut self, id: u32, tk: &Tokenizer, sh: &Shared) -> bool {
-        if self.n == 0 { self.first = Instant::now(); }
+        let at = Instant::now();
+        if self.n == 0 { self.first = at; self.ttft_ms = (at - self.job.enqueued).as_secs_f64() * 1000.0; }
         self.n += 1;
         if let Some(s) = self.slot { sh.lanes[s].written.store(self.n, Relaxed); }
         if self.muse {} else if id == tk.c.think { self.thinking = true; } else if id == tk.c.think_end { self.thinking = false; } else if self.thinking { self.thought += 1; }
         sh.tokens.fetch_add(1, Relaxed);
         self.over = !self.a.token(id, tk.bytes(id), tk.is_special(id), &mut self.out);
+        let slow_gap = self.rec.token(at, self.a.kind());
         if id != tk.c.eos { self.wrote.push(id); }
         if self.muse { match self.out.last() { Some(Piece::Think(_)) => self.thinking = true, Some(_) => self.thinking = false, None => {} } if self.thinking { self.thought += 1; } } // it has no marks around its thoughts
         for p in &self.out { match p { Piece::Think(t) => self.said.0 += t, Piece::Text(t) => self.said.1 += t, Piece::Call { name, args } => self.said.2.push((name.clone(), args.clone())) } }
         for p in self.out.drain(..) { if self.job.to.send(Event::Piece(p)).is_err() { self.job.cancel.store(true, SeqCst); } }
+        if let Some(gap) = slow_gap { stall::log_gap(&self.job.id, self.slot.unwrap_or(0), gap, (at - self.job.enqueued).as_secs_f64() * 1000.0); }
         !self.over && !self.job.cancel.load(Relaxed)
     }
     /// The last pieces, the numbers, and a line for the window.
-    fn end(mut self, told: Told, rules: Option<&Rules>, sh: &Shared, experts: bool) {
+    fn end(mut self, told: Told, rules: Option<&Rules>, sh: &Shared, experts: bool, cache: CacheDiag) {
         let (n, job) = (self.n, &self.job);
         if !self.over { self.a.finish(&mut self.out); for p in self.out.drain(..) { let _ = job.to.send(Event::Piece(p)); } }
         if self.a.ended && job.start == prompt::Start::Text { sh.memory.lock().unwrap().add(prompt::meaning(&self.said.0, &self.said.1, self.said.2.iter().map(|c| (c.0.as_str(), c.1.clone()))), self.wrote); }
         let finish = if !self.over { "length" } else if self.a.calls > 0 { "tool_calls" } else { "stop" };
-        let r = Report { finish, prompt: job.ids.len(), cached: self.cached, written: n, thought: self.thought, drafted: told.guesses as usize, accepted: told.right as usize, read_ms: self.read_ms, write_ms: self.first.elapsed().as_secs_f64() * 1000.0 };
+        let write_ms = self.first.elapsed().as_secs_f64() * 1000.0;
+        let ttft_ms = if n > 0 { self.ttft_ms } else { ttft_ms_now(job.enqueued) };
+        let r = Report { finish, prompt: job.ids.len(), cached: self.cached, written: n, thought: self.thought, drafted: told.guesses as usize, accepted: told.right as usize, read_ms: self.read_ms, write_ms, queue_ms: self.queue_ms, ttft_ms, switch_ms: self.switch_ms, prep_ms: self.prep_ms, slot: self.slot.unwrap_or(0), cache };
         *sh.last.lock().unwrap() = r.timings();
         sh.pp_tokens.fetch_add((r.prompt - r.cached) as u64, Relaxed);
         sh.pp_us.fetch_add((r.read_ms * 1000.0) as u64, Relaxed);
@@ -426,6 +469,17 @@ impl Talk {
         sh.cached.fetch_add(r.cached as u64, Relaxed);
         sh.last_prompt.store((r.prompt - r.cached) as u64, Relaxed);
         sh.last_gen.store(r.written as u64, Relaxed);
+        let lookups = told.lookups;
+        let cold = told.cold;
+        let passes = told.passes;
+        let engine = format!("{{\"hit_pct\":{:.1},\"cold\":{cold},\"lookups\":{lookups},\"passes\":{passes},\"tokens_per_pass\":{:.2}}}", 100.0 * (1.0 - cold as f64 / lookups.max(1) as f64), n as f64 / passes.max(1) as f64);
+        let gaps = self.rec.summary(r.write_ms);
+        let host = Host::capture().json();
+        let fresh = r.prompt.saturating_sub(r.cached);
+        let summary = format!("{{\"stall\":\"summary\",\"request\":{},\"slot\":{},\"finish\":{},\"prompt_tokens\":{},\"cached_tokens\":{},\"fresh_tokens\":{fresh},\"output_tokens\":{},\"queue_ms\":{:.3},\"switch_ms\":{:.3},\"prepare_ms\":{:.3},\"prefill_ms\":{:.3},\"ttft_ms\":{:.3},\"decode_ms\":{:.3},\"gaps\":{},\"engine\":{engine},\"host\":{host}}}",
+            q(&job.id), self.slot.unwrap_or(0), q(finish), r.prompt, r.cached, r.written, r.queue_ms, r.switch_ms, r.prep_ms, r.cache.prefill_ms, r.ttft_ms, r.write_ms, gaps.json());
+        stall::log_summary(summary.clone());
+        *sh.last_stall.lock().unwrap() = summary;
         println!("{} {}read {} of {} tokens in {:.2} s{} | wrote {n} at {:.1} tok/s, {:.2} per pass{}{}{} | {}", clock(), self.slot.map_or(String::new(), |s| format!("[{s}] ")), r.prompt - r.cached, r.prompt, r.read_ms / 1000.0,
             if self.swapped { " (conversation restored)" } else { "" }, n.saturating_sub(1) as f64 / (r.write_ms / 1000.0).max(1e-9), n as f64 / told.passes.max(1) as f64,
             if experts { format!(", {:.0}% of experts in VRAM", 100.0 * (1.0 - told.cold as f64 / told.lookups.max(1) as f64)) } else { String::new() },
@@ -439,6 +493,7 @@ fn within_thought(ids: &[u32], begun: &[u32], tk: &Tokenizer) -> bool {
     tk.family != Family::Muse && (ids.last() == Some(&tk.c.think) || begun.contains(&tk.c.think) && !begun.contains(&tk.c.think_end))
 }
 
+fn ttft_ms_now(enqueued: Instant) -> f64 { enqueued.elapsed().as_secs_f64() * 1000.0 }
 fn now() -> f64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()) }
 fn clock() -> String { let s = now() as u64; format!("{:02}:{:02}:{:02}Z", s / 3600 % 24, s / 60 % 60, s % 60) }
 
@@ -549,7 +604,7 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
             }
             ("GET", "/stats") => {
                 let r = *sh.read.lock().unwrap();
-                let b = format!("{{\"active\":{},\"decoding\":{},\"slots\":{},\"queued\":{},\"agents\":[{}],\"prompt\":{},\"tokens_total\":{},\"read\":[{},{:.1}],\"last\":{},\"learnt\":{},\"now\":{:.3}}}", sh.active.load(SeqCst), sh.decoding.load(SeqCst), sh.slots.load(SeqCst), sh.queued(), sh.agents(), sh.prompt(), sh.tokens.load(SeqCst), r.0, r.1, sh.last.lock().unwrap(), Some(crate::habit::SHOWN.lock().unwrap().as_str()).filter(|x| !x.is_empty()).unwrap_or("null"), now());
+                let b = format!("{{\"active\":{},\"decoding\":{},\"slots\":{},\"queued\":{},\"agents\":[{}],\"prompt\":{},\"tokens_total\":{},\"read\":[{},{:.1}],\"last\":{},\"learnt\":{},\"stall\":{},\"now\":{:.3}}}", sh.active.load(SeqCst), sh.decoding.load(SeqCst), sh.slots.load(SeqCst), sh.queued(), sh.agents(), sh.prompt(), sh.tokens.load(SeqCst), r.0, r.1, sh.last.lock().unwrap(), Some(crate::habit::SHOWN.lock().unwrap().as_str()).filter(|x| !x.is_empty()).unwrap_or("null"), sh.last_stall.lock().unwrap(), now());
                 reply(&mut s, Some(&rq), 200, &b)?
             }
             ("GET", "/status") => {
@@ -702,8 +757,9 @@ fn chat(s: &mut TcpStream, rq: &Request, sh: &Shared, jobs: &Sender<Job>, respon
     let cancel = Arc::new(AtomicBool::new(false));
     let (to, events) = channel();
     let stream = b.get("stream").is_some_and(|x| x.is_true());
+    let enqueued = Instant::now();
     let return_progress = !responses && stream && b.get("return_progress").is_some_and(|x| x.is_true());
-    if jobs.send(Job { seen: p.pictures.len(), begun: p.begun, schemas: p.schemas, ids: p.ids, base: p.base, start: p.start, stops, one_call, tools: p.tools, max, sp, rules, pictures: p.pictures, to, cancel: cancel.clone(), return_progress }).is_err() { reply(s, Some(rq), 500, &fail("engine_error", "the engine has stopped"))?; return Ok(false); }
+    if jobs.send(Job { seen: p.pictures.len(), begun: p.begun, schemas: p.schemas, ids: p.ids, base: p.base, stable: p.stable, shared: p.shared, start: p.start, stops, one_call, tools: p.tools, max, sp, rules, pictures: p.pictures, to, cancel: cancel.clone(), id: id.clone(), enqueued, return_progress }).is_err() { reply(s, Some(rq), 500, &fail("engine_error", "the engine has stopped"))?; return Ok(false); }
     let r = if responses { answer(s, rq, &events, &mut crate::responses::Writer::new(stream, id.rsplit("pyro").next().unwrap_or(&id), made, &model)) }
         else if stream { streamed(s, rq, &b, &events, &id, made, &model) } else { whole(s, rq, &events, &id, made, &model) };
     if !matches!(r, Ok(Some(_))) { cancel.store(true, SeqCst); } // the client left or cannot be written to
@@ -841,6 +897,7 @@ fn whole(s: &mut TcpStream, rq: &Request, ev: &Receiver<Event>, id: &str, made: 
 #[cfg(test)]
 mod tests {
     use super::{progress_advances, progress_callback, progress_chunk, welcome, Event, Progress, Report, Shared};
+    use crate::run::CacheDiag;
     use std::sync::{mpsc::channel, Arc};
     use std::time::Instant;
 
@@ -882,7 +939,7 @@ mod tests {
 
     #[test]
     fn timings_carries_draft_tokens() {
-        let r = Report { finish: "stop", prompt: 100, cached: 40, written: 30, thought: 0, drafted: 12, accepted: 7, read_ms: 50.0, write_ms: 200.0 };
+        let r = Report { finish: "stop", prompt: 100, cached: 40, written: 30, thought: 0, drafted: 12, accepted: 7, read_ms: 50.0, write_ms: 200.0, queue_ms: 0.0, ttft_ms: 0.0, switch_ms: 0.0, prep_ms: 0.0, slot: 0, cache: CacheDiag::default() };
         let t = r.timings();
         assert!(t.contains("\"draft_n\":12"), "{t}");
         assert!(t.contains("\"draft_n_accepted\":7"), "{t}");

@@ -177,6 +177,9 @@ check("an answer sent back with other spaces is not read again", changed and w["
 rules = {"role": "system", "content": "You are a test. Rules:\n" + "".join(f"Rule {i}: never say {i * 31 % 997}.\n" for i in range(300))}
 n1 = stream({"messages": [rules, u("Say hi.")], "max_tokens": 30}); stream({"messages": [u("Something else entirely?")], "max_tokens": 10}); n2 = stream({"messages": [rules, u("Name a colour.")], "max_tokens": 30})
 check("a new chat does not read the same instructions again", unread(n1) > 2000 and unread(n2) < 40, f"read {unread(n1)}, then {unread(n2)} tokens")
+long_note = "".join(f"Note {i}: the value is {i * 7919 % 10007}.\n" for i in range(500))
+n3 = stream({"messages": [rules, u(long_note)], "max_tokens": 10}); n4 = stream({"messages": [rules, u("Name a colour.")], "max_tokens": 30})
+check("a new chat after a long chat does not read the same instructions again", unread(n3) > 2000 and unread(n4) < 40, f"read {unread(n3)}, then {unread(n4)} tokens")
 s = stream({"messages": [u("Write a Python file fizz.py with a fizzbuzz function, 3 unit tests, and a docstring containing \"quotes\" and a backslash \\.")], "tools": T, "temperature": 0.7, "seed": 1})
 a = json.loads(s["calls"][0]["function"]["arguments"]) if s["calls"] else {}
 why = ""

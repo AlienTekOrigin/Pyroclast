@@ -127,6 +127,7 @@ impl Store {
     pub fn has(&self, e: usize) -> bool { self.place[e].load(Acquire) < COMING }
     /// On its way from the SSD.
     pub fn coming(&self, e: usize) -> bool { (COMING..NONE).contains(&self.place[e].load(Acquire)) }
+    pub fn state(&self, e: usize) -> (bool, bool) { let p = self.place[e].load(Acquire); (p < COMING, (COMING..NONE).contains(&p)) }
     /// The bytes of `e` will come from the SSD into this place: `load_to` leads there, and after the last part `has` says so.
     pub fn begin(&self, e: usize, place: u32, pieces: u8) { self.left[e].store(pieces, Release); self.place[e].store(place | COMING, Release); }
     /// Spare places of a class that are not free.

@@ -2708,7 +2708,17 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                 self.flush();
                 if !calculated { calculated = true; self.cpu_share(t, lay, &cold, &start, &tasks); }
                 let t = Instant::now();
-                while part.iter().any(|&e| !self.m.store.has(lay + e)) { ssd.pump(c, &self.m.store, &svc.fetch, lay); self.drive(t); }
+                while part.iter().any(|&e| !self.m.store.has(lay + e)) {
+                    // An expert classified at the start of the layer may have lost its place since (making room evicts RAM experts):
+                    // it is then in no list pump() asks from, and nothing would ever fetch it. Put it back in wait.
+                    for &e in part.iter() {
+                        let e = lay + e;
+                        let (has, coming) = self.m.store.state(e);
+                        if !has && !coming && !ssd.wait.contains(&e) { ssd.wait.push_back(e); }
+                    }
+                    ssd.pump(c, &self.m.store, &svc.fetch, lay);
+                    self.drive(t);
+                }
             }
             for (j, &e) in part.iter().enumerate() { c.staged[h][j] = (lay + e) as i32; }
             if i >= sent {

@@ -324,13 +324,16 @@ KERNEL WG(256) void s_sum(SampleArgs a) {                  // red[g].z = sum of 
 // If the nucleus is larger than 2048 tokens it says so (overflow) and the host redraws from the full logits.
 KERNEL WG(256) void s_pick(SampleArgs a) {
     own_row(a);
-    LDS f32 v[CAND]; LDS u32 id[CAND];
+    LDS f32 v[CAND]; LDS u32 id[CAND]; LDS f32 sm;
     const int l = tid();
     u32 tok = 0, over = 0;
     f32 m = -3.4e38f, z = 0;
-    if (l == 0) for (int i = 0; i < 64; ++i) {
-        if (a.red[i * 4] > m) { m = a.red[i * 4]; tok = ((const u32*)a.red)[i * 4 + 1]; }
-        z += a.red[i * 4 + 2];
+    if (l == 0) {
+        for (int i = 0; i < 64; ++i) {
+            if (a.red[i * 4] > m) { m = a.red[i * 4]; tok = ((const u32*)a.red)[i * 4 + 1]; }
+            z += a.red[i * 4 + 2];
+        }
+        sm = m;
     }
     if (a.mode == 2 && l == 0) {
         f32 b = -3.4e38f;
@@ -351,13 +354,17 @@ KERNEL WG(256) void s_pick(SampleArgs a) {
                 }
                 barrier();
             }
+        // All exponentials in parallel, in place; the sums below keep the old serial order, so the tree is unchanged.
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { const int j = l + i * 256; v[j] = __ocml_exp_f32((v[j] - sm) * a.inv_temp); }
+        barrier();
         if (l == 0) {
             const int lim = a.top_k > 0 && a.top_k < CAND ? a.top_k : CAND;
             f32 cum = 0;
             int n = 0;
             bool cut = a.top_k > 0 && a.top_k <= CAND;
             while (n < lim) {
-                const f32 p = __ocml_exp_f32((v[n] - m) * a.inv_temp);
+                const f32 p = v[n];
                 if (p < a.min_p) { cut = true; break; }
                 cum += p; ++n;
                 if (cum >= a.top_p * z) { cut = true; break; }
@@ -365,7 +372,7 @@ KERNEL WG(256) void s_pick(SampleArgs a) {
             over = !cut;
             f32 r = a.u[0] * cum;
             int i = 0;
-            for (; i < n - 1; ++i) { r -= __ocml_exp_f32((v[i] - m) * a.inv_temp); if (r < 0) break; }
+            for (; i < n - 1; ++i) { r -= v[i]; if (r < 0) break; }
             tok = id[i];
         }
     }

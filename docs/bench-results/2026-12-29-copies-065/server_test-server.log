@@ -1,0 +1,56 @@
+Pyroclast 0.6.5 on AMD Radeon RX 7900 XTX (gfx1100, RDNA 3, 24 GiB), processor with 8 cores, AVX2 | other programs hold 1.8 GiB of VRAM, reserving 3.00
+  weights loaded after 32.5 s (15.90 GiB in VRAM)
+  ready after 33.3 s: context up to 262144, prompts in chunks of 1536, 19.65 GiB of VRAM in all
+listening on http://127.0.0.1:8083/v1
+12:42:22Z read 169 of 169 tokens in 0.20 s | wrote 2 at 34.8 tok/s, 1.00 per pass | stop
+12:42:23Z read 128 of 169 tokens in 0.12 s | wrote 177 at 123.2 tok/s, 3.69 per pass | stop
+12:42:25Z read 696 of 737 tokens in 0.50 s | wrote 337 at 193.7 tok/s, 5.81 per pass | tool_calls
+12:42:26Z read 49 of 1123 tokens in 0.10 s | wrote 112 at 209.7 tok/s, 6.22 per pass | stop
+12:42:31Z read 18 of 736 tokens in 0.08 s | wrote 906 at 191.3 tok/s, 5.81 per pass | tool_calls
+12:42:31Z read 22 of 1664 tokens in 0.07 s | wrote 36 at 285.0 tok/s, 7.20 per pass | stop
+12:42:33Z read 2821 of 2862 tokens in 1.84 s | wrote 30 at 355.0 tok/s, 7.50 per pass | length
+12:42:33Z read 156 of 156 tokens in 0.23 s | wrote 10 at 335.9 tok/s, 5.00 per pass | length
+12:42:34Z read 10 of 2863 tokens in 0.07 s (conversation restored) | wrote 30 at 525.7 tok/s, 10.00 per pass | length
+12:42:47Z read 754 of 754 tokens in 0.55 s | wrote 2182 at 175.4 tok/s, 5.30 per pass | tool_calls
+12:42:47Z read 748 of 748 tokens in 0.57 s | wrote 25 at 422.7 tok/s, 8.33 per pass | tool_calls
+12:42:48Z read 7 of 725 tokens in 0.07 s | wrote 104 at 220.3 tok/s, 6.12 per pass | JSON, 0 tokens redrawn | tool_calls
+12:42:48Z read 126 of 167 tokens in 0.13 s | wrote 23 at 364.9 tok/s, 7.67 per pass | stop
+12:42:48Z read 111 of 157 tokens in 0.13 s | wrote 20 at 316.6 tok/s, 6.67 per pass | length
+12:42:52Z read 134 of 180 tokens in 0.20 s | wrote 900 at 234.3 tok/s, 6.87 per pass | length
+12:42:53Z read 125 of 166 tokens in 0.13 s | wrote 55 at 303.9 tok/s, 7.86 per pass | stop
+12:42:54Z read 691 of 732 tokens in 0.50 s | wrote 84 at 256.6 tok/s, 7.00 per pass | tool_calls
+12:42:54Z read 26 of 842 tokens in 0.07 s | wrote 85 at 202.8 tok/s, 5.67 per pass | stop
+12:42:58Z read 136 of 177 tokens in 0.17 s | wrote 675 at 193.7 tok/s, 5.62 per pass | JSON, 0 tokens redrawn | stop
+12:42:58Z read 8 of 157 tokens in 0.05 s | wrote 20 at 178.1 tok/s, 4.00 per pass | length
+12:42:59Z read 210 of 251 tokens in 0.19 s | wrote 307 at 265.2 tok/s, 7.49 per pass | JSON, 0 tokens redrawn | stop
+12:43:00Z read 248 of 318 tokens in 0.20 s | wrote 49 at 118.6 tok/s, 3.50 per pass | JSON, 2 tokens redrawn | stop
+12:43:00Z read 1 of 318 tokens in 0.00 s | wrote 52 at 122.3 tok/s, 3.47 per pass | JSON, 0 tokens redrawn | stop
+12:43:02Z read 1 of 315 tokens in 0.00 s | wrote 215 at 184.0 tok/s, 5.38 per pass | JSON, 0 tokens redrawn | stop
+12:43:03Z read 2 of 318 tokens in 0.05 s | wrote 55 at 66.0 tok/s, 2.04 per pass | JSON, 5 tokens redrawn | stop
+12:43:04Z read 1 of 315 tokens in 0.00 s | wrote 173 at 160.1 tok/s, 4.68 per pass | JSON, 1 tokens redrawn | stop
+12:43:07Z read 118 of 159 tokens in 0.13 s | wrote 529 at 159.7 tok/s, 4.72 per pass | JSON, 1 tokens redrawn | stop
+12:43:10Z read 765 of 806 tokens in 0.51 s | wrote 397 at 201.9 tok/s, 5.93 per pass | JSON, 0 tokens redrawn | tool_calls
+12:43:12Z read 129 of 170 tokens in 0.13 s | wrote 200 at 89.5 tok/s, 2.13 per pass | length
+12:43:14Z read 1 of 170 tokens in 0.00 s | wrote 200 at 90.2 tok/s, 2.13 per pass | length
+12:43:15Z read 1 of 170 tokens in 0.00 s | wrote 73 at 111.0 tok/s, 3.17 per pass | stop
+12:43:17Z read 1 of 170 tokens in 0.00 s | wrote 179 at 91.8 tok/s, 2.16 per pass | stop
+12:43:17Z read 1 of 170 tokens in 0.00 s | wrote 22 at 356.2 tok/s, 7.33 per pass | stop
+12:43:17Z read 1 of 170 tokens in 0.00 s | wrote 22 at 354.8 tok/s, 7.33 per pass | stop
+12:43:24Z read 226 of 272 tokens in 5.39 s | wrote 299 at 181.8 tok/s, 5.34 per pass | 1 picture(s) | stop
+12:43:27Z read 19 of 590 tokens in 0.07 s | wrote 412 at 165.1 tok/s, 4.96 per pass | 1 picture(s) | stop
+12:43:29Z read 113 of 263 tokens in 0.32 s | wrote 351 at 170.1 tok/s, 5.01 per pass | 1 picture(s) | stop
+12:43:31Z read 230 of 379 tokens in 0.20 s | wrote 257 at 175.8 tok/s, 5.14 per pass | 2 picture(s) | stop
+12:43:32Z read 176 of 325 tokens in 0.18 s | wrote 169 at 188.3 tok/s, 5.45 per pass | 1 picture(s) | stop
+12:43:34Z read 9 of 158 tokens in 0.08 s | wrote 227 at 117.9 tok/s, 3.49 per pass | cancelled
+12:43:38Z request cancelled while reading (48653 tokens)
+12:44:20Z read 42376 of 48669 tokens in 34.41 s | wrote 1177 at 168.9 tok/s, 6.10 per pass | stop
+12:44:29Z read 3645 of 3645 tokens in 3.16 s | wrote 736 at 125.0 tok/s, 3.96 per pass | stop
+12:44:36Z read 8556 of 8556 tokens in 6.05 s | wrote 300 at 248.9 tok/s, 7.50 per pass | length
+12:44:37Z read 32 of 8887 tokens in 0.08 s | wrote 300 at 300.4 tok/s, 8.82 per pass | length
+12:44:44Z read 8556 of 8556 tokens in 6.03 s | wrote 300 at 239.2 tok/s, 7.32 per pass | length
+12:44:46Z read 1 of 8887 tokens in 0.31 s (conversation restored) | wrote 300 at 305.2 tok/s, 8.82 per pass | length
+12:44:47Z read 32 of 8887 tokens in 0.21 s (conversation restored) | wrote 300 at 246.5 tok/s, 7.32 per pass | length
+12:44:48Z read 163 of 163 tokens in 0.35 s | wrote 6 at 179.5 tok/s, 3.00 per pass | stop
+12:44:48Z read 9 of 163 tokens in 0.05 s | wrote 6 at 174.6 tok/s, 3.00 per pass | stop
+12:44:48Z read 9 of 163 tokens in 0.05 s | wrote 6 at 167.7 tok/s, 3.00 per pass | stop
+12:44:48Z read 9 of 163 tokens in 0.05 s | wrote 6 at 169.1 tok/s, 3.00 per pass | stop

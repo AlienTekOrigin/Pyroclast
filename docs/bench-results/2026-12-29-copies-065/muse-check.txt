@@ -1,0 +1,10 @@
+Pyroclast 0.6.5 on AMD Radeon RX 7900 XTX (gfx1100, RDNA 3, 24 GiB), processor with 8 cores, AVX2 | other programs hold 1.7 GiB of VRAM, reserving 3.00
+  weights loaded after 32.6 s (15.90 GiB in VRAM)
+  ready after 33.4 s: context up to 16384, prompts in chunks of 1536, 16.60 GiB of VRAM in all
+position      1: mean KL 0.000001, worst 0.000001, same best token 1/1
+  identical to the last bit, by tokens per pass: 2: yes, 3: yes, 4: yes, 5: yes, 6: yes, 7: yes, 8: yes, 9: yes, 10: yes, 11: yes, 12: yes, 13: yes, 14: yes, 15: yes, 16: yes
+  indexer: too early for a test of branches
+drawing: the kernels of the other engines
+a chat to a file and back: 16383 tokens with 3 checkpoints, 567.5 MiB: every bit is the same
+Warning: Resource leak detected by SharedSignalPool, 13406 Signals leaked.
+EXIT=0

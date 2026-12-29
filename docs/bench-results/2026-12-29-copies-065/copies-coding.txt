@@ -1,0 +1,8 @@
+small edit           191 tokens  323.5 tok/s | calls: edit | tool_calls | 3.0 s
+several edits       1155 tokens  279.0 tok/s | calls: edit, edit, edit, edit, edit, edit, edit | tool_calls | 6.6 s
+rewrite a file      1656 tokens  347.4 tok/s | calls: write | tool_calls | 6.6 s
+full code in chat   2630 tokens  395.6 tok/s | calls: - | stop | 9.4 s
+new tests            102 tokens  296.9 tok/s | calls: read, read | tool_calls | 3.6 s
+explain              628 tokens  108.6 tok/s | calls: - | stop | 7.7 s
+all                 6362 tokens  285.7 tok/s
+CODING_EXIT=0

@@ -51,6 +51,7 @@ const FLAT: f32 = 0.7; // the draft model is surer than it is right: its scores 
 const DSLOT: usize = DKEYS * 2;
 const DHELD: usize = (WINDOW + 32) * 2 * DSLOT * TAPS.len();
 const SPLIT: usize = 12; // DSPLIT in kernels/dflash.h
+const COPIES: usize = 8; // checkpoint copies in flight at once; the copy stream waits for the main stream through events
 
 // Streamed full-context KV: 4096-position blocks, a power-of-two window in VRAM, older blocks in page-locked RAM.
 const KV_POS: usize = 4096;
@@ -142,10 +143,20 @@ impl Pace {
 fn unit(pos: usize) -> usize { ((pos + 1).next_power_of_two() / UNITS).max(128) }
 /// Tokens that fit into a pass that begins at `pos`: it must not go past a length where the unit changes.
 fn room_to_step(pos: usize) -> usize { let next = (pos + 1).next_power_of_two(); if unit(next) == unit(pos) { usize::MAX } else { next - pos } }
+fn reaches(from: usize, end: usize, ring: usize, start: usize, n: usize) -> bool {
+    if ring == 0 || end <= from || n == 0 { return false; }
+    let (len, span) = (end - from, n);
+    if len >= ring || span >= ring { return true; }
+    let (a, b, r) = ((from % ring) as i64, (start % ring) as i64, ring as i64);
+    let fits = |shift: i64| { let s = b + shift; a < s + span as i64 && s < a + len as i64 };
+    fits(0) || fits(-r) || fits(r)
+}
 
 /// Buffers for one pass.
 struct Scratch { h: Ptr, x: Ptr, y: Ptr, mid: Ptr, q: Ptr, att: Ptr, part: Ptr, dots: Ptr, sx: Ptr, sums: Ptr, logits: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr, list: Ptr, red: Ptr, token: Ptr, turns: Ptr }
 struct Checkpoint { pos: usize, buf: *mut u8, base: bool, seen: usize } // base: where other conversations are likely to branch off
+/// A checkpoint copy on the copy stream; it still reads ring positions `from .. end`.
+struct Copying { slot: usize, buf: *mut u8, from: usize, end: usize }
 
 /// A conversation set aside in RAM: the keys and values of the blocks that see everything, and its newest checkpoints, the last one
 /// at its end. All of it page-locked, so that it comes back at the speed of the bus.
@@ -172,6 +183,12 @@ pub struct Engine {
     k: Kernels,
     _module: Module,
     main: Stream,
+    copy: Stream, // checkpoint copies to RAM, beside the main stream
+    cp_go: [Event; COPIES],
+    cp_tail: [Event; COPIES],
+    cp_done: [Event; COPIES],
+    cp_busy: [bool; COPIES],
+    copies: Vec<Copying>,
     sc: Scratch,
     kv: Vec<(Ptr, Ptr)>, // keys and values of every block
     ctx: usize,
@@ -354,6 +371,7 @@ impl Engine {
             eprintln!("  KV streaming (--kv {}): window of {} blocks ({:.2} MiB of VRAM, {:.2} MiB blocks), spill of {} blocks ({:.2} GiB of page-locked RAM)", opt.kv.name(), win, mib(window_bytes), mib(block), spill_blocks, gib(spill_bytes));
         }
         let main = Stream::new();
+        let copy = Stream::new();
         let spill_copy = if win > 0 { Stream::new() } else { Stream::nowhere() }; // one more stream would share a queue with the others
         let (mut kept, mut kept_less) = (vec![], vec![]);
         let own_keys = kv.iter().enumerate().filter(|x| opt.kv == Kv::F16 || !full(x.0)).map(|(i, &x)| (x, if full(i) { if win > 0 { win * KV_POS } else { ctx } } else { ring }, KEYS));
@@ -376,7 +394,7 @@ impl Engine {
         let mut e = Engine {
             chats: (0..slots).map(|_| Chat::new(if slots == 1 { ctx } else { 0 })).collect(), cur: 0, joint: JointKernels::new(&module), pays: std::array::from_fn(Pays::new), pause: None, after: 0, pool,
             flash,
-            k, main, sc, kv, ctx, ring, win, win_mask, first: 0, spill_host, spill_blocks, spill_per_layer, spill_copy, spill_src: Relay::new(), spill_dst: Relay::new(), stage_bufs, stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], stage_parity: 0, stage_prefetched: NO_PREFETCH, tree: LINE, kept: (kept_at, home.list.len() as u32), kept_less: (less_at, home.list_less.len() as u32), home, form, less: Less::new(&module, opt.kv), _module: module, held: (0, 0), tokens: vec![], marks: vec![], spare, parked: vec![], clock: 0, pictures: vec![], eyes: None, weights_copy: std::ptr::null_mut(), splits: vec![],
+            k, main, copy, cp_go: std::array::from_fn(|_| Event::new()), cp_tail: std::array::from_fn(|_| Event::new()), cp_done: std::array::from_fn(|_| Event::new()), cp_busy: [false; COPIES], copies: vec![], sc, kv, ctx, ring, win, win_mask, first: 0, spill_host, spill_blocks, spill_per_layer, spill_copy, spill_src: Relay::new(), spill_dst: Relay::new(), stage_bufs, stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], stage_parity: 0, stage_prefetched: NO_PREFETCH, tree: LINE, kept: (kept_at, home.list.len() as u32), kept_less: (less_at, home.list_less.len() as u32), home, form, less: Less::new(&module, opt.kv), _module: module, held: (0, 0), tokens: vec![], marks: vec![], spare, parked: vec![], clock: 0, pictures: vec![], eyes: None, weights_copy: std::ptr::null_mut(), splits: vec![],
             h_ids: hip::try_host_alloc((ctx + WIDEST) * 4, true)? as _, outs: hip::try_host_alloc(WIDEST * 64, true)? as _, h_adjust: std::ptr::null_mut(),
             step: 0, ev: std::array::from_fn(|_| Event::new()), look: Lookup::default(), pace: Pace::default(), usual: 0..VOCAB as u32, cancel: Arc::default(), progress: None, progress_cache: 0,
             opt: Options { chunk, park: opt.park.min(opt.ram.map_or(usize::MAX, |r| r / 2)), ..opt }, own: own.get(), m, stats: Stats::default(), times: [0.0; 6],
@@ -922,6 +940,7 @@ impl Engine {
     /// Does a token among branches get the same bits as in a row, and does the next one after its keys were moved?
     fn verify_tree(&mut self) -> Result<String, String> {
         let pos = self.tokens.len();
+        self.wait_copies();
         if pos < 8 { return Ok("too early for a test of branches".into()); }
         let line = self.tokens[pos - 7..].to_vec();
         const AT: [usize; 6] = [0, 2, 3, 7, 11, 15];
@@ -966,6 +985,7 @@ impl Engine {
     fn timeline(&mut self) {
         if self.win > 0 { println!("timeline: not available with --kv-spill"); return; }
         use crate::gguf::{Q4_K, Q8_0};
+        self.wait_copies();
         let bytes = |m: &Mat| if m.mix { super::mixed::size(m.ty, m.n * m.k) } else { m.n * m.k / 32 * if m.ty == Q8_0 { 34 } else if m.ty == Q4_K { 18 } else { 26 } + if m.ty == Q8_0 { 0 } else { m.n * m.k / 64 } };
         // sizes of a block's four products
         let sizes = |b: &Block| match &b.mats { Mats::Same { qkgv, out, pair, down } => [bytes(qkgv), bytes(out), bytes(pair), bytes(down)], Mats::Mixed { qkgv, v, out, pair, down } => [qkgv.iter().chain(v).map(bytes).sum(), bytes(out), pair.iter().map(bytes).sum(), bytes(down)] };
@@ -1077,6 +1097,7 @@ impl Engine {
         if self.win > 0 { self.advance_kv(pos + n); }
         let at = unsafe { self.h_ids.add(self.ctx) };
         for (i, &id) in ids.iter().enumerate() { unsafe { *at.add(i) = word(id) }; }
+        self.protect_ring(pos, n);
         self.graph(p(at), pos, n, false, false, None);
         self.stage_parity ^= 1;
         if logits || sample.is_some() { self.head_ready(self.sc.x, n); }
@@ -1231,13 +1252,14 @@ impl Engine {
     /// Drops everything after the first `same` tokens, and as much more as it must: to the newest checkpoint before them if the
     /// rings no longer reach back far enough.
     fn back_to(&mut self, same: usize) {
+        self.wait_copies();
         self.main.sync();
         if self.win > 0 { self.spill_copy.sync(); }
         while self.marks.last().is_some_and(|m| m.pos > same) { let m = self.marks.pop().unwrap(); self.spare.push(m.buf); }
         let mut pos = same;
         if same.saturating_sub(WINDOW) < self.held.0 {
             pos = self.marks.last().map_or(0, |m| m.pos);
-            if let Some(m) = self.marks.last() { self.window(m.pos, m.buf, true); self.main.sync(); }
+            if let Some(m) = self.marks.last() { let main = self.main; self.window(&main, m.pos, m.buf, true); self.main.sync(); }
             let seen = self.marks.last().map_or(0, |m| m.seen);
             if let Some(f) = &mut self.flash { f.seen = (seen, pos); f.top = pos; }
             self.held.0 = pos.saturating_sub(WINDOW);
@@ -1270,7 +1292,10 @@ impl Engine {
     fn weight(&self, p: &Parked) -> usize { p.size + p.marks.len() * self.held_bytes() }
     /// Buffers for checkpoints go back to the pile, or to the system if there are enough.
     fn recycle(&mut self, marks: Vec<Checkpoint>) {
-        for m in marks { if self.spare.len() + self.marks.len() + self.other_marks() < self.pool { self.spare.push(m.buf); } else { hip::host_free(m.buf); } }
+        for m in marks {
+            self.wait_copy(m.buf);
+            if self.spare.len() + self.marks.len() + self.other_marks() < self.pool { self.spare.push(m.buf); } else { hip::host_free(m.buf); }
+        }
     }
     fn forget(&mut self, p: Parked) { hip::host_free(p.kv); self.recycle(p.marks); }
     /// Copies the first `n` positions of the blocks without a window to `buf`, or `back` from there; `room`: positions `buf` is laid out for.
@@ -1283,9 +1308,11 @@ impl Engine {
     }
     /// `other`: bytes of a conversation that is about to come back and may stay in RAM as well.
     fn set_aside(&mut self, other: usize) {
+        self.wait_copies();
         self.mark(false); // its end
         let len = self.tokens.len();
         if self.marks.last().is_none_or(|m| m.pos != len) { return; }
+        self.wait_copies(); // the end mark is in RAM before the conversation is parked
         let last = self.marks.len().saturating_sub(3);
         let keeps = self.marks.iter().enumerate().filter(|(i, m)| m.base || *i >= last).count();
         let (room, each) = (len.next_multiple_of(16), self.held_bytes());
@@ -1317,13 +1344,15 @@ impl Engine {
     }
     /// Goes on from the first `keep` tokens of `p`, where it has a checkpoint. A copy stays in RAM if most of it lies beyond.
     fn bring_back(&mut self, mut p: Parked, keep: usize) {
+        self.wait_copies();
         self.main.sync();
         if self.win > 0 { self.spill_copy.sync(); }
         let old = std::mem::take(&mut self.marks);
         self.recycle(old);
         if self.win > 0 { self.restore_stream_full(&p, keep); } else { self.whole(keep.next_multiple_of(16), p.tokens.len().next_multiple_of(16), p.kv, true); }
         let i = p.marks.iter().position(|m| m.pos == keep).unwrap();
-        self.window(keep, p.marks[i].buf, true);
+        let main = self.main;
+        self.window(&main, keep, p.marks[i].buf, true);
         self.main.sync();
         self.tokens = p.tokens[..keep].to_vec();
         self.held = (keep.saturating_sub(WINDOW), keep);
@@ -1344,45 +1373,101 @@ impl Engine {
             self.parked.push(p);
         }
     }
-    /// Copies what the blocks with a window need to go on from `pos`: to `buf`, or `back` from there.
-    fn window(&self, pos: usize, buf: *mut u8, back: bool) {
-        let (from, to) = (pos.saturating_sub(WINDOW) / 16 * 16, pos.next_multiple_of(16));
+    /// Copies ring positions `[a, b)` of the windowed layers and the draft model between the ring and their place in `buf`,
+    /// which is laid out from `from` to `to` in steps of whole 16-position blocks (Muse values are stored that way).
+    #[allow(clippy::too_many_arguments)]
+    fn window_piece(&self, s: &Stream, from: usize, to: usize, a: usize, b: usize, buf: *mut u8, back: bool) {
+        if a >= b { return; }
         let mut at = buf;
         let drafts = self.flash.iter().flat_map(|f| f.kv.iter().map(|kv| (kv, DSLOT)));
         for (kv, size) in self.kv.iter().enumerate().filter(|x| !full(x.0)).map(|x| (x.1, SLOT)).chain(drafts) {
             for part in [kv.0, kv.1] {
-                let mut a = from;
-                while a < to { // in one piece, or two around the ring's end
-                    let slot = a % self.ring;
-                    let n = (to - a).min(self.ring - slot);
+                let base = unsafe { at.add((a - from) * size) };
+                let mut x = a;
+                while x < b { // in one piece, or two around the ring's end
+                    let slot = x % self.ring;
+                    let n = (b - x).min(self.ring - slot);
                     let gpu = part + (slot * size) as Ptr;
-                    if back { self.main.copy_h2d(gpu, at, n * size); } else { self.main.copy_d2h(at, gpu, n * size); }
-                    at = unsafe { at.add(n * size) };
-                    a += n;
+                    let dst = unsafe { base.add((x - a) * size) };
+                    if back { s.copy_h2d(gpu, dst, n * size); } else { s.copy_d2h(dst, gpu, n * size); }
+                    x += n;
                 }
+                at = unsafe { at.add((to - from) * size) };
             }
         }
-        debug_assert!(at as usize - buf as usize <= HELD + if self.flash.is_some() { DHELD } else { 0 });
     }
-    /// Keeps a checkpoint at the present position.
-    fn mark(&mut self, base: bool) {
-        let pos = self.tokens.len();
-        if pos < 256 || self.marks.last().is_some_and(|m| m.pos >= pos) || pos.saturating_sub(WINDOW) < self.held.0 { return; }
+    /// Copies what the blocks with a window need to go on from `pos`: to `buf`, or `back` from there.
+    fn window(&self, s: &Stream, pos: usize, buf: *mut u8, back: bool) {
+        let (from, to) = (pos.saturating_sub(WINDOW) / 16 * 16, pos.next_multiple_of(16));
+        self.window_piece(s, from, to, from, to, buf, back);
+        debug_assert!(to >= from && (to - from) * (SLOT * 2 * SLIDING + self.flash.as_ref().map_or(0, |f| f.kv.len() * DSLOT * 2)) <= self.held_bytes());
+    }
+    /// Forgets copies that have finished; their buffers and ring slots are safe again.
+    fn retire_copies(&mut self) {
+        let (done, busy) = (&self.cp_done, &mut self.cp_busy);
+        self.copies.retain(|c| {
+            if done[c.slot].done() { busy[c.slot] = false; false } else { true }
+        });
+    }
+    /// Waits for every checkpoint copy in flight.
+    fn wait_copies(&mut self) {
+        for c in self.copies.drain(..) {
+            if !self.cp_done[c.slot].done() { self.cp_done[c.slot].wait(); }
+            self.cp_busy[c.slot] = false;
+        }
+    }
+    /// Waits before a pass writes ring positions `[start, start + n)`, if a pending copy still reads them.
+    fn protect_ring(&mut self, start: usize, n: usize) {
+        self.retire_copies();
+        let hits = self.copies.iter().any(|c| reaches(c.from, c.end, self.ring, start, n));
+        if hits { self.wait_copies(); }
+    }
+    /// Waits for a pending copy into `buf` before that memory is written or freed.
+    fn wait_copy(&mut self, buf: *mut u8) {
+        self.retire_copies();
+        if self.copies.iter().any(|c| c.buf == buf) { self.wait_copies(); }
+    }
+    /// Keeps a checkpoint at `pos` (sorted into the list); returns whether it is there now.
+    fn checkpoint_at(&mut self, pos: usize, base: bool) -> bool {
+        if self.marks.iter().any(|m| m.pos == pos) { return true; }
+        if pos < 256 || pos.saturating_sub(WINDOW) < self.held.0 { return false; }
         if self.spare.is_empty() && self.marks.len() < 2 { self.borrow_mark(); }
         if self.spare.is_empty() {
-            if self.marks.len() < 2 { return; }
+            if self.marks.len() < 2 { return false; }
             // drop the one whose loss leaves the smallest gap
             if self.marks.iter().filter(|m| m.base).count() > 2 { self.marks.iter_mut().find(|m| m.base).unwrap().base = false; }
             let i = (0..self.marks.len() - 1).filter(|&i| !self.marks[i].base).min_by_key(|&i| self.marks[i + 1].pos - if i == 0 { 0 } else { self.marks[i - 1].pos }).unwrap_or(0);
             let m = self.marks.remove(i);
+            self.wait_copy(m.buf);
             self.spare.push(m.buf);
         }
         let buf = self.spare.pop().unwrap();
-        self.main.sync(); // a copy queued right after an event record can overtake the kernels before it
-        self.window(pos, buf, false);
-        self.main.sync();
+        self.retire_copies();
+        let slot = match (0..COPIES).find(|&i| !self.cp_busy[i]) { Some(i) => i, None => { self.wait_copies(); 0 } };
+        let (from, to) = (pos.saturating_sub(WINDOW) / 16 * 16, pos.next_multiple_of(16));
+        let tail = if pos % 16 == 0 { to } else { to - 16 };
+        self.main.record(self.cp_go[slot]); // the copy reads the ring only after the kernels before it have written it
+        self.copy.wait_event(self.cp_go[slot]);
+        let copy = self.copy;
+        if tail < to { // copy the last partial block first, so that the main stream may write its slots after it
+            self.window_piece(&copy, from, to, tail, to, buf, false);
+            self.copy.record(self.cp_tail[slot]);
+            self.main.wait_event(self.cp_tail[slot]);
+        }
+        self.window_piece(&copy, from, to, from, tail, buf, false);
+        self.copy.record(self.cp_done[slot]);
+        self.cp_busy[slot] = true;
+        self.copies.push(Copying { slot, buf, from, end: pos });
         let seen = self.flash.as_ref().map_or(0, |f| if f.seen.1 == pos { f.seen.0 } else { pos }); // the draft model may not have read this far
-        self.marks.push(Checkpoint { pos, buf, base, seen });
+        let at = self.marks.partition_point(|m| m.pos < pos);
+        self.marks.insert(at, Checkpoint { pos, buf, base, seen });
+        true
+    }
+    /// Keeps a checkpoint at the present position.
+    fn mark(&mut self, base: bool) {
+        let pos = self.tokens.len();
+        if self.marks.last().is_some_and(|m| m.pos >= pos) { return; }
+        self.checkpoint_at(pos, base);
     }
     /// Reads tokens in chunks; `logits` also gets the logits of every position from the given one on (for checks; slow).
     fn prefill(&mut self, ids: &[u32], mut logits: Option<(usize, &mut dyn FnMut(&[f32]))>) {
@@ -1393,6 +1478,7 @@ impl Engine {
             // a chunk also ends where a checkpoint is wanted
             let split = self.splits.iter().copied().filter(|&s| s >= now + 256 && s < end).min().map(|s| s - now);
             let t = (ids.len() - at).min(self.opt.chunk).min(split.unwrap_or(usize::MAX));
+            self.protect_ring(now, t);
             // what is reported is what the GPU is done with: all but the last chunk
             if sent >= 2 { self.ev[sent % 2].wait(); self.report_progress(last); } // at most two chunks ahead of the GPU, so that a cancelled prompt ends soon
             if self.win > 0 { self.advance_kv(now + t); }
@@ -1433,7 +1519,7 @@ impl crate::run::Engine for Engine {
     fn feed(&mut self, ids: &[u32], n: usize, logits: Option<&mut dyn FnMut(&[f32])>) { Engine::feed(self, ids, n, logits) }
     fn prefill(&mut self, ids: &[u32]) { Engine::prefill(self, ids, None) }
     fn prefill_logits(&mut self, ids: &[u32], from: usize, f: &mut dyn FnMut(&[f32])) { Engine::prefill(self, ids, Some((from, f))) }
-    fn reset(&mut self) { self.main.sync(); if self.win > 0 { self.spill_copy.sync(); self.first = 0; self.stage_parity = 0; self.stage_prefetched = NO_PREFETCH; } if let Some(f) = &mut self.flash { f.seen = (0, 0); f.top = 0; } self.tokens.clear(); self.held = (0, 0); while let Some(m) = self.marks.pop() { self.spare.push(m.buf); } }
+    fn reset(&mut self) { self.wait_copies(); self.main.sync(); if self.win > 0 { self.spill_copy.sync(); self.first = 0; self.stage_parity = 0; self.stage_prefetched = NO_PREFETCH; } if let Some(f) = &mut self.flash { f.seen = (0, 0); f.top = 0; } self.tokens.clear(); self.held = (0, 0); while let Some(m) = self.marks.pop() { self.spare.push(m.buf); } }
     fn switch_to(&mut self, ids: &[u32]) -> bool { Engine::switch_to(self, ids) }
     fn split_at(&mut self, pos: usize) { if pos >= 1024 { self.splits.push(pos); } }
     fn width(&self) -> usize { H }
@@ -1683,4 +1769,27 @@ pub fn kv_test() -> Result<(), String> {
     }
     println!("kv-test (Muse): PASS");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reaches;
+
+    #[test]
+    fn copy_overlap_matches_ring_slots() {
+        for r in 1..=10usize {
+            for f in 0..=2 * r {
+                for e in f..=f + r + 2 {
+                    for s in 0..=2 * r {
+                        for n in 0..=r + 2 {
+                            let want = (f..e).any(|x| (s..s + n).any(|y| x % r == y % r));
+                            assert_eq!(reaches(f, e, r, s, n), want, "reaches({f}, {e}, {r}, {s}, {n})");
+                        }
+                    }
+                }
+            }
+        }
+        // A partial checkpoint block at ring position 0 must stop a later pass at ring position 3616.
+        assert!(reaches(0, 2000, 3616, 3616, 1));
+    }
 }

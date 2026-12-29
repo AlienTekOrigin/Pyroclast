@@ -285,7 +285,8 @@ impl Engine {
         let (from, to) = (self.chats[j].base, self.chats[self.cur].base);
         let n = pos.next_multiple_of(16);
         for (part, size) in self.home.kv.iter().enumerate().filter(|x| full(x.0)).flat_map(|x| [(x.1.0, self.form.k), (x.1.1, self.form.v)]) { self.main.copy_d2d(part + (to * size) as Ptr, part + (from * size) as Ptr, n * size); }
-        self.window(pos, self.chats[j].marks[k].buf, true);
+        let main = self.main;
+        self.window(&main, pos, self.chats[j].marks[k].buf, true);
         self.main.sync();
         self.tokens = self.chats[j].tokens[..pos].to_vec();
         self.held = (pos.saturating_sub(WINDOW), pos);
@@ -297,6 +298,7 @@ impl Engine {
     pub(super) fn borrow_mark(&mut self) {
         let Some(c) = self.chats.iter_mut().filter(|c| c.marks.len() > 2).max_by_key(|c| c.marks.len()) else { return };
         let m = c.marks.remove(0);
+        self.wait_copy(m.buf);
         self.spare.push(m.buf);
     }
 
@@ -340,6 +342,7 @@ impl Engine {
         if len == 0 || self.marks.last().is_none_or(|m| m.pos != len) { return Err("this chat cannot be kept now".into()); }
         self.main.sync();
         if self.win > 0 { self.spill_copy.sync(); }
+        self.wait_copies();
         let last = self.marks.len().saturating_sub(3);
         let keep: Vec<&Checkpoint> = self.marks.iter().enumerate().filter(|(i, m)| m.base || *i >= last).map(|x| x.1).collect();
         let room = len.next_multiple_of(16);
@@ -542,6 +545,7 @@ impl Engine {
     fn pass_all(&mut self, parts: &[Part], ids: &[u32]) {
         let at = unsafe { self.h_ids.add(self.ctx) };
         for (i, &id) in ids.iter().enumerate() { unsafe { *at.add(i) = word(id) }; }
+        for p in parts { self.protect_ring(p.pos, p.n); }
         self.graph(p(at), 0, ids.len(), false, false, Some(parts));
         self.head_ready(self.sc.x, ids.len());
         self.step = self.step.wrapping_add(1).max(1);

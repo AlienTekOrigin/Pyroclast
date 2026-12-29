@@ -84,6 +84,23 @@ struct Cache {
     lone: std::ops::Range<usize>,
 }
 const PRIOR: f32 = 0.15;
+// Cold experts are sorted by increasing use. Visit the buffers ending in the busiest
+// parts first, two buffers at a time. Within each buffer keep the original FIFO order:
+// the cache expects the same last writers, even when the last part is short.
+fn paired_parts(n: usize, ring: usize) -> Vec<usize> {
+    let mut order = Vec::with_capacity(n);
+    let buffers = n.min(ring);
+    for pair in (0..buffers).step_by(2) {
+        for pass in (0..n).step_by(ring) {
+            for offset in pair..(pair + 2).min(buffers) {
+                let i = (n - 1 - offset) % ring + pass;
+                if i < n { order.push(i); }
+            }
+        }
+    }
+    order
+}
+
 /// Which expert of `n`, and which of its `parts` parts, is job `j` of the processor's threads? Even jobs are even parts: each of two caches
 /// keeps its half. In turns, neighbouring jobs belong to different experts.
 fn part_of(j: usize, n: usize, parts: usize) -> (usize, usize) { if TURNS && parts % 2 == 0 { (j / 2 % n, j / 2 / n * 2 + j % 2) } else { (j / parts, j % parts) } }
@@ -370,6 +387,7 @@ pub struct Engine {
     refill: VecDeque<(Event, Vec<(usize, usize)>)>, // the same for batches on their way since the end of a prompt
     refill_ev: Vec<Event>,
     eager: bool, // the GPU has nothing to do: hand it the next pass in pieces
+    paired_staging: bool,
     part_ready: Vec<Relay>,
     from_ssd: FromSsd,
     early: Vec<(usize, Vec<usize>)>, // slots with classes: parts of the ring that were queued before the layer asked, and their experts
@@ -666,7 +684,11 @@ impl Engine {
             cache: Mutex::new((cache, Stats::default())),
         });
         let kv_top = arena + arena_len as Ptr;
+        let paired_staging = (&m as &dyn std::any::Any).downcast_ref::<crate::nemochonk::model::Model>()
+            .is_some_and(|nano| !nano.any && !nano.iq) && hip::gpu().rdna2() && sizes.classes() == 1
+            && !m.store.on_ssd && std::env::var("PYROCLAST_OVERLAP").as_deref() == Ok("two");
         let mut e = Engine {
+            paired_staging,
             own, habit, fault: None, sizes, lent: 0, k, kt, sk, states, small: sc, look: Lookup::default(), pace: PACE, rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, kvkvb, kv_layer, kv_stage, kv_idxb, stage: 0, win_base: if plan.win > 0 { arena + arena_len as Ptr - (plan.win * kvkvb) as Ptr } else { 0 }, win: plan.win, win_mask: plan.win_mask, first: 0, spill_host, spill_dev, spill_blocks: plan.spill_blocks, spill_src: Relay::new(), spill_dst: Relay::new(), spill_copy: Stream::new(), stage_bufs: [0; 2], stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], passing: 0, chats: std::iter::once((0, Own::default())).chain(more).zip(shown).map(|((s, o), h)| Chat::new(s, o, kv_top, h)).collect(), cur: 0, ids_at: 0, pays: std::array::from_fn(Pays::new), pause: None, lead: None, splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)), progress: None, progress_cache: 0,
             svc, pool: Pool::new(opt.threads), mails: co((MOE + 1) * VT * MAIL) as _, share: None, replies: co((MOE + 1) * VT * XO * 4) as _, reply_flags: co((MOE + 1) * 64) as _, outs: co(8192) as _,
             step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS).map(|_| Relay::new()).collect(), belt: vec![], lanes: vec![], leaving: VecDeque::new(), refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS).map(|_| Relay::new()).collect(), early: vec![], turn: 0, from_ssd: FromSsd { read: vec![0; ALL], ..Default::default() }, coming: vec![], ahead_ready: Relay::new(), ahead_done: Relay::new(), back: Stream::new(), lat_ready: Event::new(), lat_copied: Event::new(),
@@ -921,6 +943,12 @@ impl Engine {
     /// Queues the copy of an expert from RAM into VRAM.
     fn bring(&self, e: usize, to: Ptr) {
         if self.m.store.is_locked(e) { self.copy.copy_h2d(to, self.m.expert(e), self.m.size(e)); } else { self.ferry.copy_h2d(&self.copy, to, self.m.expert(e), self.m.size(e)); }
+    }
+
+    fn copy_part(&self, c: &Cache, lay: usize, h: usize, part: &[usize]) {
+        self.copy.wait_event(self.part_done[h].last());
+        for (j, &e) in part.iter().enumerate() { self.bring(lay + e, self.slot(c.stage[h][j] as usize)); }
+        self.part_ready[h].record(&self.copy);
     }
 
     /// VRAM the KV region takes for `blocks` blocks: the fixed window ring plus the indexer stack when streaming.
@@ -2806,12 +2834,20 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             n_cpu += 1;
         }
         let stream = cold.split_off(n_cpu);
+        // Only confirmed transfers from locked RAM, with no copies already in flight for this layer.
+        let ring = c.stage.len();
+        let order = (self.paired_staging && !stream.is_empty() && early.is_empty() && coming.is_empty()
+            && self.turn == 0 && stream.iter().all(|&e| self.m.store.is_locked(lay + e)))
+            .then(|| paired_parts(stream.len().div_ceil(STAGE), ring));
+        if let Some(order) = &order {
+            let i = order[0];
+            self.copy_part(c, lay, i % ring, stream.chunks(STAGE).nth(i).unwrap());
+        }
         let on = unsafe { std::slice::from_raw_parts_mut(self.h_on, t * KX) };
         on.fill(1);
 
         let shape = self.expert_shape(t);
         // GPU work lists: resident experts first, then the streamed ones part by part.
-        let ring = c.stage.len();
         hot.sort_by_key(|&e| c.table[lay + e]);
         let mut w = Lists { hg: self.h_groups, ht: self.h_tasks, ng: 0, nt: 0, g0: 0, t0: 0, cap: TASKS, per: shape.0, mark: self.m.mark(), batches: vec![] };
         let of = |e: usize| &tasks[start[e] as usize..start[e + 1] as usize];
@@ -2829,7 +2865,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             for (j, &e) in part.iter().enumerate() { w.add(of(e), self.slot(c.stage[*h][j] as usize), e, Some(i)); }
             w.close(Some(i));
         }
-        let (k, main, copy) = (self.k, self.main, self.copy);
+        let (k, main) = (self.k, self.main);
         #[repr(C)] #[derive(Clone, Copy)] struct Cp { dst: Ptr, src: Ptr }
         main.launch(k.d_copy, (groups(w.ng * 16, 4096), 1), 256, &Cp { dst: self.sc.groups, src: p(self.h_groups) });
         main.launch(k.d_copy, (groups(w.nt * 4, 4096), 1), 256, &Cp { dst: self.sc.tasks, src: p(self.h_tasks) });
@@ -2847,7 +2883,9 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         }
         self.stamp("experts fetched ahead");
         let mut calculated = false;
-        for (i, (h, part)) in parts.iter().enumerate() {
+        for pos in 0..parts.len() {
+            let i = order.as_ref().map_or(pos, |o| o[pos]);
+            let (h, part) = &parts[i];
             let h = *h;
             if i >= near {
                 self.flush();
@@ -2866,11 +2904,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                 }
             }
             for (j, &e) in part.iter().enumerate() { c.staged[h][j] = (lay + e) as i32; }
-            if i >= sent {
-                copy.wait_event(self.part_done[h].last());
-                for (j, &e) in part.iter().enumerate() { self.bring(lay + e, self.slot(c.stage[h][j] as usize)); }
-                self.part_ready[h].record(&copy);
-            }
+            if i >= sent && (pos != 0 || order.is_none()) { self.copy_part(c, lay, h, part); }
             main.wait_event(self.part_ready[h].last());
             self.stamp("waiting for experts from RAM or the SSD");
             for b in w.batches.iter().filter(|b| b.part == Some(i)) { self.run_experts(mi, b, shape); }
@@ -3287,6 +3321,18 @@ impl Lookup {
 mod tests {
     use super::*;
     fn lists(r: &Repeats) -> Vec<[u32; 2]> { let mut v = vec![[0; 2]; 100]; let n = r.list(&mut v); v.truncate(n); v.sort(); v }
+    #[test] fn paired_parts_keep_each_buffer_in_order() {
+        assert_eq!(paired_parts(8, 3), [1, 0, 4, 3, 7, 6, 2, 5]);
+        for ring in PARTS..=MAX_PARTS {
+            for n in 0..=EXPERTS.div_ceil(STAGE) {
+                let order = paired_parts(n, ring);
+                assert_eq!(order.len(), n);
+                for h in 0..ring {
+                    assert!(order.iter().copied().filter(|i| i % ring == h).eq((h..n).step_by(ring)));
+                }
+            }
+        }
+    }
     #[test] fn every_part_is_calculated_once() {
         for n in 1..=12 { for parts in [maths::PARTS, maths::PIECES] {
             let mut seen = vec![0; n * parts];

@@ -1,0 +1,27 @@
+recurrence, 2048 tokens: token by token 2.498 ms, output off by 2.08e-4, state by 4.07e-7 | matrix units 0.375 + 0.458 ms, 2.08e-4, 4.21e-7
+recurrence, 37 tokens: token by token 0.132 ms, output off by 2.06e-4, state by 2.44e-7 | matrix units 0.078 + 0.044 ms, 2.06e-4, 3.73e-7
+position scores, 128 tokens x 32768: one by one 0.670 ms, off by 6.53e-8 | matrix units 0.210 ms, 8.12e-8
+queries x keys, chosen positions: one by one 0.486 ms, off by 7.42e-8 | matrix units 0.155 ms, 9.32e-8
+queries x keys, first positions: one by one 0.286 ms, off by 7.41e-8 | matrix units 0.113 ms, 9.33e-8
+search in 262144, 128 tokens, every 16th: scores 0.994 + best 2048 0.850 ms | sifted 0.923 ms (0.090 few, 0.030 floor, 0.681 sift, 0.171 best), the same lists
+search in 262144, 128 tokens, every 8th: scores 0.636 + best 2048 0.775 ms | sifted 0.963 ms (0.161 few, 0.041 floor, 0.700 sift, 0.157 best), the same lists
+search in 262144, 64 tokens, every 16th: scores 0.354 + best 2048 0.338 ms | sifted 0.573 ms (0.064 few, 0.026 floor, 0.379 sift, 0.132 best), the same lists
+search in 262144, 64 tokens, every 16th, split: scores 0.338 + best 2048 0.329 ms | sifted 0.567 ms (0.064 few, 0.025 floor, 0.378 sift, 0.130 best), the same lists
+search in 262144, 32 tokens, every 16th, split: scores 0.197 + best 2048 0.273 ms | sifted 0.365 ms (0.048 few, 0.022 floor, 0.234 sift, 0.105 best), the same lists
+search in 261144, 37 tokens, every 16th: scores 0.232 + best 2048 0.250 ms | sifted 0.479 ms (0.053 few, 0.022 floor, 0.320 sift, 0.111 best), the same lists
+search in 261144, 29 tokens, every 16th, split: scores 0.190 + best 2048 0.250 ms | sifted 0.368 ms (0.049 few, 0.022 floor, 0.214 sift, 0.110 best), the same lists
+search in 262144, 9 tokens, every 16th, split: scores 0.102 + best 2048 0.251 ms | sifted 0.335 ms (0.041 few, 0.024 floor, 0.194 sift, 0.107 best), the same lists
+search in 131072, 128 tokens, every 16th: scores 0.328 + best 2048 0.319 ms | sifted 0.502 ms (0.048 few, 0.022 floor, 0.364 sift, 0.127 best), the same lists
+search in 131072, 128 tokens, every 8th: scores 0.332 + best 2048 0.304 ms | sifted 0.507 ms (0.078 few, 0.028 floor, 0.348 sift, 0.095 best), the same lists
+search in 70001, 128 tokens, every 8th: scores 0.184 + best 2048 0.125 ms | sifted 0.317 ms (0.051 few, 0.024 floor, 0.197 sift, 0.079 best), the same lists
+search in 70001, 1 tokens, every 4th: scores 0.032 + best 2048 0.089 ms | sifted 0.109 ms (0.026 few, 0.023 floor, 0.059 sift, 0.038 best), the same lists
+best 2048 of 2049, 128 rows: eight launches 0.048 ms | one 0.021 ms, the same lists
+best 2048 of 4096, 128 rows: eight launches 0.067 ms | one 0.028 ms, the same lists
+best 2048 of 32768, 128 rows: eight launches 0.420 ms | one 0.154 ms, the same lists
+best 2048 of 32768, 1 rows: eight launches 0.106 ms | one 0.078 ms, the same lists
+best 2048 of 131072, 64 rows: eight launches 0.614 ms | one 0.261 ms, the same lists
+best 2048 of 131072, 1 rows: eight launches 0.082 ms | one 0.188 ms, the same lists
+best 2048 of 262144, 32 rows: eight launches 0.608 ms | one 0.378 ms, the same lists
+tiles-test: PASS
+Warning: Resource leak detected by SharedSignalPool, 1592 Signals leaked.
+EXIT=0

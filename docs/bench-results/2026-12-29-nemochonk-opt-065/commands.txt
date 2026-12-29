@@ -1,0 +1,28 @@
+BASE=/home/nicky/Desktop/LocalAI/Pyroclast-065/target/release/pyroclast sha=c61ed3946760bf71a114f7594013caca8999e0612b6a50e888efb6842ffeb7ab
+BRANCH=/home/nicky/Desktop/LocalAI/Pyroclast-nemochonk-065/target/release/pyroclast
+BRANCH_GPU_EVIDENCE_SHA=1eca66179c7dafb32aa418ddc7448f48555c7eff061959b9d22d47f3d6a61d94
+BRANCH_FINAL_SHA=3413b6dda117fe3d2e7078e5c1736325a7306e0a9d524a0ef0341509ab1e2df3
+MODEL=/home/nicky/Desktop/LocalAI/models/NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE/NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE-00001-of-00002.gguf
+DRAFT=/home/nicky/Desktop/LocalAI/models/NemoChonk-MTP/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
+TEXT=docs/bench-results/2026-12-29-nemochonk-opt-065/long-text.txt sha=f3a65652db4defa0a225751583ca1c7f39da6ab47fdddd953b75d00a2df7c053
+
+build: PYROCLAST_ROCM=/tmp/rocm-compat PYROCLAST_CHIPS=gfx1100 cargo build --release --offline
+unit tests: PYROCLAST_ROCM=/tmp/rocm-compat PYROCLAST_CHIPS=gfx1100 cargo test --release --offline
+probe (final build): ./target/release/pyroclast probe
+spill-test: $BRANCH spill-test
+tiles-test base: $BASE tiles-test
+tiles-test branch: $BRANCH tiles-test
+kv-test: $BRANCH kv-test
+check branch: $BRANCH check --model $MODEL --draft $DRAFT --ctx 524288 --reserve 4
+check base: $BASE check --model $MODEL --draft $DRAFT --ctx 524288 --reserve 4
+check fixed text base: $BASE check --model $MODEL --draft $DRAFT --ctx 524288 --reserve 4 --text $TEXT --at 5000 --n 12 --park 0
+check fixed text branch: $BRANCH check --model $MODEL --draft $DRAFT --ctx 524288 --reserve 4 --text $TEXT --at 5000 --n 12 --park 0
+check long: $BRANCH check --model $MODEL --draft $DRAFT --ctx 524288 --reserve 4 --at 40000 --n 8 --park 0
+check exact: PYROCLAST_PROMPT=exact $BRANCH check --model $MODEL --draft $DRAFT --ctx 524288 --reserve 4 --at 300 --n 4 --park 0
+same: $BRANCH same --model $MODEL --draft $DRAFT --ctx 524288 --reserve 4 --at 900,5000 --n 200 --park 0
+bench base: $BASE bench --model $MODEL --draft $DRAFT --ctx 524288 --reserve 4 --text $TEXT --pp 131072 --tg 256 --rounds 2 --temp 0 --seed 1
+bench branch: $BRANCH bench --model $MODEL --draft $DRAFT --ctx 524288 --reserve 4 --text $TEXT --pp 131072 --tg 256 --rounds 2 --temp 0 --seed 1
+server: serve --model $MODEL --draft $DRAFT --ctx 524288 --reserve 4 --park 8
+server test: python3 tools/server_test.py
+run order: bench-base -> bench-opt -> bench-opt-2 -> bench-base-2 -> check-fixed-base -> check-fixed-opt -> check-base (default) -> probe
+note: engine test and benchmark logs were recorded with BRANCH_GPU_EVIDENCE_SHA; after the probe.rs-only fix, build, cargo test, probe and the server health check were run on BRANCH_FINAL_SHA.

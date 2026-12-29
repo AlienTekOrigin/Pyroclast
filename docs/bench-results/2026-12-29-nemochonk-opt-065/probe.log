@@ -1,0 +1,26 @@
+GPU            AMD Radeon RX 7900 XTX (gfx1100, RDNA 3) | 23.8 of 24.0 GiB free by HIP's count
+matrix units   data order as assumed
+tiny numbers   f16 numbers below 0.00006 count in products
+largest block  17 GiB in one allocation
+1000 launches  0.85 us each to queue, 4.82 us each end to end
+mailbox trip   6.68 us for GPU -> CPU -> GPU plus the next launch, 500 in one submission
+Q8 GEMV        794 GB/s with 4 rows per wave
+Q8 GEMV        782 GB/s with 8 rows per wave
+Q8 GEMV        723 GB/s with 16 rows per wave
+d_gemv_768_t1  753 GB/s
+d_gemv_768_t4  734 GB/s
+d_gemv_1536_t1 774 GB/s
+d_gemv_1536_t4 751 GB/s
+d_gemv_3072_t1 792 GB/s
+d_gemv_3072_t4 765 GB/s
+d_gemv_4096_t1 812 GB/s
+d_gemv_4096_t4 779 GB/s
+d_gemv_12288_t1 806 GB/s
+d_gemv_12288_t4 773 GB/s
+x_mx1          619 GB/s
+x_mx2          723 GB/s
+p_gemm               K  3072 N 18432  46.4 T mult-adds/s
+p_gemm               K  4096 N  3072  42.0 T mult-adds/s
+PCIe to GPU    28.4 GB/s
+Warning: Resource leak detected by SharedSignalPool, 258 Signals leaked.
+EXIT=0

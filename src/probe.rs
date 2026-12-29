@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU32, Ordering::*};
 use std::time::Instant;
 
 /// kernel, threads, tokens per group, rows per group, columns, rows
-static GEMMS: &[(&str, u32, usize, usize, i32, i32)] = &[("p_gemm", 128, 128, 128, 3072, 18432), ("p_gemm", 128, 128, 128, 4096, 3072)];
+static GEMMS: &[(&str, u32, usize, usize, i32, i32)] = &[("p_gemm", 256, 256, 128, 3072, 18432), ("p_gemm", 256, 256, 128, 4096, 3072)];
 
 /// Do the matrix units lay out their operands and results the way the kernels assume (see `mmul` in kernels/prelude.h)?
 /// On RDNA 2, which has none: does the code in their place do so? Checked with inputs that have a single 1: A[r][k] * B[c][k] must land at result [r][c] and nowhere else.
@@ -167,8 +167,8 @@ pub fn run(card: Option<usize>) -> Result<(), String> {
         for _ in 0..4 {
             s.sync();
             let t = Instant::now();
-            #[repr(C)] #[derive(Clone, Copy)] struct A(Ptr, Ptr, Ptr, Ptr, i32, i32, i32);
-            s.launch(f, ((2048 / t_per) as u32, (*n as usize).div_ceil(*n_per) as u32), *th, &A(w, w + (n * k) as Ptr, xs, ys, 2048, *k, *n));
+            #[repr(C)] #[derive(Clone, Copy)] struct A(Ptr, Ptr, Ptr, Ptr, i32, i32, i32, i32);
+            s.launch(f, ((2048 / t_per) as u32, (*n as usize).div_ceil(*n_per) as u32), *th, &A(w, w + (n * k) as Ptr, xs, ys, 2048, *k, *n, 0));
             s.record(ev);
             s.sync();
             best = best.min(t.elapsed().as_secs_f64());

@@ -138,6 +138,53 @@ DEV u32 before(u32& sum) {                                 // the sum over the l
     o = swap16(sum); if (lane & 16) pre += o; sum += o;
     return pre;
 }
+// Count and emit with per-thread bitmasks in registers: the last read of v is the count pass.
+// W is the number of 32-bit words that cover this thread's contiguous run.
+#define TOP_MASKS(W) { \
+    u32 gm[W], em[W]; \
+    u32 gt = 0, eq = 0; \
+    _Pragma("unroll") \
+    for (int w = 0; w < W; ++w) { \
+        u32 g = 0, e = 0; \
+        _Pragma("unroll") \
+        for (int c = 0; c < 2; ++c) { \
+            u32 kk[16]; \
+            _Pragma("unroll") \
+            for (int j = 0; j < 16; ++j) { \
+                const int at = i0 + w * 32 + c * 16 + j; \
+                kk[j] = okey(v[at < i1 ? at : i1 - 1]); \
+            } \
+            _Pragma("unroll") \
+            for (int j = 0; j < 16; ++j) { \
+                const int at = i0 + w * 32 + c * 16 + j; \
+                if (at < i1) { if (kk[j] > pre) g |= 1u << (c * 16 + j); else if (kk[j] == pre) e |= 1u << (c * 16 + j); } \
+            } \
+        } \
+        gm[w] = g; em[w] = e; \
+        gt += __builtin_popcount(g); eq += __builtin_popcount(e); \
+    } \
+    u32 gw = gt, ew = eq; \
+    const u32 gp = before(gw), ep = before(ew); \
+    if ((l & 31) == 0) { c[l >> 5][0] = gw; c[l >> 5][1] = ew; } \
+    barrier(); \
+    u32 g = gp, e = ep; \
+    _Pragma("unroll") \
+    for (int w = 0; w < 8; ++w) if (w < l >> 5) { g += c[w][0]; e += c[w][1]; } \
+    if (gt | eq) { \
+        _Pragma("unroll") \
+        for (int w = 0; w < W; ++w) { \
+            u32 m = gm[w] | em[w]; \
+            while (m) { \
+                const int b = __builtin_ctz(m); \
+                const int at = i0 + w * 32 + b; \
+                if (gm[w] >> b & 1) { out[g + (e < rem ? e : rem)] = at; ++g; } \
+                else { if (e < rem) out[g + e] = at; ++e; } \
+                m &= m - 1; \
+            } \
+        } \
+    } \
+    return; \
+}
 template <int N> DEV void top_row(const f32* v, i32* out, int n) {
     LDS u32 hb[2048];
     LDS u32 sel[2];
@@ -146,22 +193,8 @@ template <int N> DEV void top_row(const f32* v, i32* out, int n) {
     if (n <= N) { for (int i = l; i < n; i += 256) out[i] = i; return; }
     const int run = ((n + 255) / 256 + 15) & ~15, i0 = l * run, i1 = i0 + run < n ? i0 + run : n;   // this thread's values, a contiguous run
     u32 pre = 0, rem = N;
-#pragma unroll 1
-    for (int level = 0; level < 3; ++level) {
-#pragma unroll
-        for (int i = l; i < 2048; i += 256) hb[i] = 0;
-        barrier();
+    auto choose = [&](int level) {
         const int sh = lshift(level);
-        const u32 mask = level == 0 ? 0u : ~0u << lshift(level - 1), dm = level == 2 ? 1023 : 2047;
-#pragma unroll 1
-        for (int i = i0; i < i1; i += 16) {
-            u32 k[16];
-#pragma unroll
-            for (int j = 0; j < 16; ++j) k[j] = okey(v[i + j < n ? i + j : n - 1]);
-#pragma unroll
-            for (int j = 0; j < 16; ++j) if (i + j < n && (k[j] & mask) == pre) __atomic_fetch_add(&hb[(k[j] >> sh) & dm], 1u, __ATOMIC_RELAXED);
-        }
-        barrier();
         if (l < 32) {                                      // the 64 bins, from the top, that hold the Nth largest value
             u32 s = 0;
 #pragma unroll
@@ -183,8 +216,52 @@ template <int N> DEV void top_row(const f32* v, i32* out, int n) {
         barrier();
         pre |= sel[0] << sh; rem = sel[1];
         barrier();
+    };
+    auto zero = [&]() {
+#pragma unroll
+        for (int i = l; i < 2048; i += 256) hb[i] = 0;
+    };
+    zero(); barrier();
+#pragma unroll 1
+    for (int i = i0; i < i1; i += 16) {
+        u32 k[16];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) k[j] = okey(v[i + j < n ? i + j : n - 1]);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) if (i + j < n) __atomic_fetch_add(&hb[(k[j] >> 21) & 2047], 1u, __ATOMIC_RELAXED);
     }
+    barrier();
+    choose(0);
+    const u32 mask1 = ~0u << 21;
+    zero(); barrier();
+#pragma unroll 1
+    for (int i = i0; i < i1; i += 16) {
+        u32 k[16];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) k[j] = okey(v[i + j < n ? i + j : n - 1]);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) if (i + j < n && (k[j] & mask1) == pre) __atomic_fetch_add(&hb[(k[j] >> 10) & 2047], 1u, __ATOMIC_RELAXED);
+    }
+    barrier();
+    choose(1);
+    const u32 mask2 = ~0u << 10;
+    zero(); barrier();
+#pragma unroll 1
+    for (int i = i0; i < i1; i += 16) {
+        u32 k[16];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) k[j] = okey(v[i + j < n ? i + j : n - 1]);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) if (i + j < n && (k[j] & mask2) == pre) __atomic_fetch_add(&hb[k[j] & 1023], 1u, __ATOMIC_RELAXED);
+    }
+    barrier();
+    choose(2);
     // pre = the Nth largest value, rem = how many equal to it are kept
+    if (run <= 32) { TOP_MASKS(1) }
+    if (run <= 64) { TOP_MASKS(2) }
+    if (run <= 128) { TOP_MASKS(4) }
+    if (run <= 256) { TOP_MASKS(8) }
+    if (run <= 512) { TOP_MASKS(16) }
     u32 gt = 0, eq = 0;
 #pragma unroll 1
     for (int i = i0; i < i1; i += 16) {
@@ -214,6 +291,7 @@ template <int N> DEV void top_row(const f32* v, i32* out, int n) {
             }
         }
 }
+#undef TOP_MASKS
 KERNEL WG(256) void t_row(TopArgs a) { top_row<2048>(a.v + (i64)gid() * a.stride, a.out + (i64)gid() * 2048, a.n0 + (int)gid() * a.inc); }
 
 #define TOP(p, N, DIV)                                                     \

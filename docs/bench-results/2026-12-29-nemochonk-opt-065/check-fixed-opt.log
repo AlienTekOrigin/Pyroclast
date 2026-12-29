@@ -1,0 +1,12 @@
+Pyroclast 0.6.5 on AMD Radeon RX 7900 XTX (gfx1100, RDNA 3, 24 GiB), processor with 8 cores, AVX2 | other programs hold 1.2 GiB of VRAM, reserving 4.00
+  page-locked 0.8 GiB of RAM in 0.3 s
+  weights loaded after 11.7 s (4.50 GiB in VRAM)
+  page-locked 46.2 GiB of RAM in 19.2 s
+  ready after 121.0 s: 4309 of 14336 experts in VRAM, context up to 524288, prompts in chunks of 16384, 128 us per expert over PCIe
+  reading prompts: this processor takes 2.2 times as long as a Ryzen 9 9950X3D to fetch an expert from RAM, 7.6 times to calculate, and gets less to do
+position   5000: mean KL 0.000030, worst 0.000214, same best token 12/12
+  identical to the last bit, by tokens per pass: 2: yes, 3: yes, 4: yes, 5: yes, 6: yes, 7: yes, 8: yes
+  indexer: the 2048 chosen of 5012 positions match a plain sort exactly (from 0 to 5011); scores recomputed on the CPU differ by at most 7.2e-6 (best score 5.40)
+drawing: nucleus: same (193 different tokens), 3 tokens 198 us instead of 580; top 40: same (150 different tokens), 3 tokens 96 us instead of 268; greedy: same (8 different tokens), 3 tokens 15 us instead of 35; all: same (197 different tokens), 3 tokens 34 us instead of 73
+Warning: Resource leak detected by SharedSignalPool, 20752 Signals leaked.
+EXIT=0

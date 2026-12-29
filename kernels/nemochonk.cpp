@@ -518,7 +518,7 @@ DEV void gdp_chats(const GdpArgs& g, const Chats& c) {
 }
 KERNEL WG(256) void c_gdp(GdpChatsArgs a) { gdp_chats(a.g, a.c); }
 
-// 128 tokens x 128 rows per group; shape picked by measurement
+// Q8_0 uses 256 tokens x 128 rows per group so two pairs of waves share one unpacked weight tile; the other formats keep their measured shapes.
 #ifdef ANY
 KERNEL WG(128) void p_gemm(GemmArgs a) { dense_any<false, 2, 2, 4, 4, 32>(a); }
 KERNEL WG(128) void p_gemm_act(GemmArgs a) { dense_any<true, 2, 2, 4, 4, 32>(a); }
@@ -526,8 +526,11 @@ KERNEL WG(128) void p_gemm_act(GemmArgs a) { dense_any<true, 2, 2, 4, 4, 32>(a);
 KERNEL WG(256) void p_gemm(GemmArgs a) { dense_iq<false>(a); }
 KERNEL WG(256) void p_gemm_act(GemmArgs a) { dense_iq<true>(a); }
 #else
-KERNEL WG(128) void p_gemm(GemmArgs a) { dense_gemm<Q8, false, 2, 2, 4, 4, 32>(a); }
-KERNEL WG(128) void p_gemm_act(GemmArgs a) { dense_gemm<Q8, true, 2, 2, 4, 4, 32>(a); }
+KERNEL WG(256) void p_gemm(GemmArgs a) { dense_gemm<Q8, false, 4, 2, 4, 4, 32>(a); }
+KERNEL WG(256) void p_gemm_act(GemmArgs a) { dense_gemm<Q8, true, 4, 2, 4, 4, 32>(a); }
+// The earlier 128-token tile, kept as the byte-exact reference in spill-test.
+KERNEL WG(128) void p_gemm_ref(GemmArgs a) { dense_gemm<Q8, false, 2, 2, 4, 4, 32>(a); }
+KERNEL WG(128) void p_gemm_ref_act(GemmArgs a) { dense_gemm<Q8, true, 2, 2, 4, 4, 32>(a); }
 #endif
 
 struct GateArgs { const f16* gate; const f16* x; f32* y; i32 T; };
@@ -1239,7 +1242,6 @@ template <class F> DEV void attn_sum(const AttnArgs& a) {
 KERNEL WG(256) void d_attn_sum(AttnArgs a) { attn_sum<f32>(a); }
 KERNEL WG(256) void c_attn_sum(AttnChatsArgs a) { attn_sum<f32>(of_row(a, gidy())); }
 KERNEL WG(256) void p_attn_sum(AttnArgs a) { attn_sum<f16>(a); }
-
 // The same for the attention of a prompt. One group per head and token.
 KERNEL WG(256) void p_attn_exact(AttnArgs a) {
     LDS double w[TOPN];

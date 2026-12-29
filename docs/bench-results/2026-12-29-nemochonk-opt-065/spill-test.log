@@ -1,0 +1,8 @@
+spill-test (NemoChonk): PASS
+spill-test (Qwen4 f16): PASS
+spill-test (Qwen4 nvfp4): PASS
+spill-test (Qwen4 q4_0): PASS
+spill-test (Qwen4 int8): PASS
+spill-test (Muse): PASS
+Warning: Resource leak detected by SharedSignalPool, 962 Signals leaked.
+EXIT=0

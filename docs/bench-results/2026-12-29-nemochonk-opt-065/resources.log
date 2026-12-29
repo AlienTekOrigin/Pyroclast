@@ -1,0 +1,75 @@
+AMD Radeon RX 7900 XTX (24 GiB, gfx1100, RDNA 3), 8-core AVX2; Pyroclast v0.6.5 + NemoChonk opt; build: PYROCLAST_ROCM=/tmp/rocm-compat PYROCLAST_CHIPS=gfx1100 cargo build --release --offline
+Extracted with /usr/bin/llvm-readelf --notes from target/release/build/pyroclast/c7e9ed4db32da07c/out/*-gfx1100.co (standard, ANY and IQ NemoChonk builds; shared top-row kernels in other model variants). p_attn_val is not present: 0.6.5's four-group a_val replaces it.
+
+[deepseek-gfx1100.co]
+t_row: VGPR 99, SGPR 22, VGPR spills 0, SGPR spills 0, private segment 0
+
+[deepseekm-gfx1100.co]
+t_row: VGPR 99, SGPR 22, VGPR spills 0, SGPR spills 0, private segment 0
+
+[muse-gfx1100.co]
+t_row: VGPR 99, SGPR 22, VGPR spills 0, SGPR spills 0, private segment 0
+
+[nemochonk-gfx1100.co]
+a_val: VGPR 43, SGPR 34, VGPR spills 0, SGPR spills 0, private segment 0
+p_gemm: VGPR 227, SGPR 26, VGPR spills 0, SGPR spills 0, private segment 0
+p_gemm_act: VGPR 227, SGPR 26, VGPR spills 0, SGPR spills 0, private segment 0
+p_gemm_ref: VGPR 232, SGPR 28, VGPR spills 0, SGPR spills 0, private segment 0
+p_gemm_ref_act: VGPR 232, SGPR 28, VGPR spills 0, SGPR spills 0, private segment 0
+p_idx_tiles: VGPR 230, SGPR 24, VGPR spills 0, SGPR spills 0, private segment 0
+p_idx_tiles_l: VGPR 230, SGPR 25, VGPR spills 0, SGPR spills 0, private segment 0
+t_row: VGPR 99, SGPR 22, VGPR spills 0, SGPR spills 0, private segment 0
+
+[nemochonka-gfx1100.co]
+a_val: VGPR 43, SGPR 34, VGPR spills 0, SGPR spills 0, private segment 0
+p_gemm: VGPR 207, SGPR 67, VGPR spills 0, SGPR spills 0, private segment 0
+p_gemm_act: VGPR 207, SGPR 67, VGPR spills 0, SGPR spills 0, private segment 0
+p_idx_tiles: VGPR 230, SGPR 24, VGPR spills 0, SGPR spills 0, private segment 0
+p_idx_tiles_l: VGPR 230, SGPR 25, VGPR spills 0, SGPR spills 0, private segment 0
+t_row: VGPR 99, SGPR 22, VGPR spills 0, SGPR spills 0, private segment 0
+
+[nemochonki-gfx1100.co]
+a_val: VGPR 43, SGPR 34, VGPR spills 0, SGPR spills 0, private segment 0
+p_gemm: VGPR 256, SGPR 43, VGPR spills 6, SGPR spills 0, private segment 16
+p_gemm_act: VGPR 256, SGPR 43, VGPR spills 6, SGPR spills 0, private segment 16
+p_idx_tiles: VGPR 230, SGPR 24, VGPR spills 0, SGPR spills 0, private segment 0
+p_idx_tiles_l: VGPR 230, SGPR 25, VGPR spills 0, SGPR spills 0, private segment 0
+t_row: VGPR 99, SGPR 22, VGPR spills 0, SGPR spills 0, private segment 0
+
+[nemochonkm-gfx1100.co]
+a_val: VGPR 43, SGPR 34, VGPR spills 0, SGPR spills 0, private segment 0
+p_gemm: VGPR 256, SGPR 43, VGPR spills 6, SGPR spills 0, private segment 16
+p_gemm_act: VGPR 256, SGPR 43, VGPR spills 6, SGPR spills 0, private segment 16
+p_idx_tiles: VGPR 230, SGPR 24, VGPR spills 0, SGPR spills 0, private segment 0
+p_idx_tiles_l: VGPR 230, SGPR 25, VGPR spills 0, SGPR spills 0, private segment 0
+t_row: VGPR 99, SGPR 22, VGPR spills 0, SGPR spills 0, private segment 0
+
+[probe-gfx1100.co]
+t_row: not found
+
+[qwen4-gfx1100.co]
+t_row: VGPR 99, SGPR 22, VGPR spills 0, SGPR spills 0, private segment 0
+
+[qwen4a-gfx1100.co]
+t_row: VGPR 99, SGPR 22, VGPR spills 0, SGPR spills 0, private segment 0
+
+[qwen4f-gfx1100.co]
+t_row: VGPR 99, SGPR 22, VGPR spills 0, SGPR spills 0, private segment 0
+
+[qwen4g-gfx1100.co]
+t_row: VGPR 99, SGPR 22, VGPR spills 0, SGPR spills 0, private segment 0
+
+[qwen4i-gfx1100.co]
+t_row: VGPR 99, SGPR 22, VGPR spills 0, SGPR spills 0, private segment 0
+
+[qwen4k-gfx1100.co]
+t_row: VGPR 99, SGPR 22, VGPR spills 0, SGPR spills 0, private segment 0
+
+[qwen4k3-gfx1100.co]
+t_row: VGPR 99, SGPR 22, VGPR spills 0, SGPR spills 0, private segment 0
+
+[qwen4km-gfx1100.co]
+t_row: VGPR 99, SGPR 22, VGPR spills 0, SGPR spills 0, private segment 0
+
+[qwen4n-gfx1100.co]
+t_row: VGPR 99, SGPR 22, VGPR spills 0, SGPR spills 0, private segment 0

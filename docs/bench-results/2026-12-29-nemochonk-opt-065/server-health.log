@@ -1,0 +1,8 @@
+ready=1
+HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: 278
+Connection: keep-alive
+
+
+{"status":"ok","engine":"pyroclast","version":"0.6.5","model":"NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE","arch":"nemochonk","shim":"nemochonk-tools","tools":true,"vision":false,"max_ctx":524288,"vram_experts":4309,"total_experts":14336,"lan":false,"lan_control":true}

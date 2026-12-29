@@ -56,13 +56,27 @@ def health():
     except (ValueError, AttributeError): return None
 
 
+def over(pid):
+    """Whether no thread of a process is left. One that ends loses its exe at once, but closes its port only after it has given back its memory."""
+    try: threads = os.listdir(f"/proc/{pid}/task")
+    except OSError: return True
+    for t in threads:
+        try:
+            with open(f"/proc/{pid}/task/{t}/stat") as f: state = f.read().rpartition(") ")[2][:1]
+        except OSError: continue
+        if state not in ("Z", "X"): return False
+    return True
+
+
 def stop():
+    old = set()
     for how, tries in ((signal.SIGTERM, 60), (signal.SIGKILL, 20)):
         for pid in servers():
+            old.add(pid)
             try: os.kill(pid, how)
             except ProcessLookupError: pass
         for _ in range(tries):
-            if not servers(): return True
+            if all(map(over, old)): return True
             time.sleep(.5)
     return False
 

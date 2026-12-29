@@ -189,11 +189,17 @@ mod imp {
         let bare = |p: PathBuf| p.to_string_lossy().trim_end_matches(" (deleted)").to_string();
         std::fs::read_link(format!("/proc/{pid}/exe")).ok().zip(std::env::current_exe().ok()).is_some_and(|(a, b)| bare(a) == bare(b))
     }
+    /// Whether no thread of a process is left. One that ends loses its `exe` at once, but closes its port only after it has given back its
+    /// memory, which takes seconds for a large model.
+    pub fn over(pid: u32) -> bool {
+        let ended = |t: PathBuf| std::fs::read_to_string(t.join("stat")).map_or(true, |s| s.rsplit_once(") ").is_some_and(|(_, s)| s.starts_with(['Z', 'X'])));
+        std::fs::read_dir(format!("/proc/{pid}/task")).map_or(true, |d| d.flatten().all(|t| ended(t.path())))
+    }
     pub fn end(pid: u32) -> Result<(), String> {
         for signal in [15, 9] { // SIGTERM, SIGKILL
             for i in 0..80 {
-                if !is_us(pid) { return Ok(()); }
-                if i == 0 { unsafe { kill(pid as i32, signal); } }
+                if over(pid) { return Ok(()); }
+                if i == 0 && is_us(pid) { unsafe { kill(pid as i32, signal); } }
                 std::thread::sleep(std::time::Duration::from_millis(250));
             }
         }
@@ -363,5 +369,16 @@ mod tests {
         for ip in ips {
             assert!(!ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local(), "{ip}");
         }
+    }
+    #[cfg(not(windows))]
+    #[test] fn knows_when_a_process_is_over() {
+        assert!(!super::imp::over(std::process::id()));
+        let mut c = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        assert!(!super::imp::over(c.id()));
+        c.kill().unwrap();
+        let t = std::time::Instant::now();
+        while !super::imp::over(c.id()) { assert!(t.elapsed().as_secs() < 10); std::thread::sleep(std::time::Duration::from_millis(10)); }
+        c.wait().unwrap(); // until here it was a zombie
+        assert!(super::imp::over(c.id()));
     }
 }

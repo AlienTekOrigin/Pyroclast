@@ -1,0 +1,347 @@
+   Compiling pyroclast v0.6.6 (/home/nicky/Desktop/LocalAI/Pyroclast-nemochonk-066)
+warning: field `0` is never read
+   --> src/nemochonk/any.rs:172:55
+    |
+172 |     #[repr(align(4096))] #[derive(Clone)] struct Page([u8; 4096]);
+    |                                                  ---- ^^^^^^^^^^
+    |                                                  |
+    |                                                  field in this struct
+    |
+    = help: consider removing this field
+    = note: `Page` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `0` is never read
+   --> src/nemochonk/experts.rs:104:54
+    |
+104 |         #[repr(align(64))] #[derive(Clone)] struct A([u8; 64]);
+    |                                                    - ^^^^^^^^
+    |                                                    |
+    |                                                    field in this struct
+    |
+    = help: consider removing this field
+    = note: `A` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
+
+warning: field `0` is never read
+   --> src/nemochonk/experts.rs:121:54
+    |
+121 |         #[repr(align(64))] #[derive(Clone)] struct A([u8; 64]);
+    |                                                    - ^^^^^^^^
+    |                                                    |
+    |                                                    field in this struct
+    |
+    = help: consider removing this field
+    = note: `A` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
+
+warning: associated function `new` is never used
+   --> src/store.rs:116:12
+    |
+110 | impl Store {
+    | ---------- associated function in this implementation
+...
+116 |     pub fn new(slot: usize, places: usize, group: usize, parts: u8, direct: Vec<Ptr>, on_ssd: bool) -> Result<Store, String> {
+    |            ^^^
+
+warning: field `first` is never read
+   --> src/ui/hub.rs:144:112
+    |
+144 | pub struct Plan { pub title: String, pub kind: Kind, pub items: Vec<Item>, roles: Vec<Role>, repo: String, pub first: PathBuf, verd...
+    |            ---- field in this struct                                                                           ^^^^^
+    |
+    = note: `Plan` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
+
+warning: `pyroclast` (bin "pyroclast" test) generated 5 warnings
+    Finished `release` profile [optimized + debuginfo] target(s) in 27.81s
+     Running unittests src/main.rs (target/release/build/pyroclast/aed338f41358886a/out/pyroclast-aed338f41358886a)
+
+running 287 tests
+test cpu::tests::speed ... ignored
+test cpu::tests::halves_and_sums ... ok
+test cpu::tests::lists_of_threads ... ok
+test deepseek::engine::tests::every_part_is_calculated_once ... ok
+test deepseek::engine::tests::explicit_chunk_overrides_ssd_cap ... ok
+test deepseek::chat::tests::calls_become_json ... ok
+test deepseek::engine::tests::forbidden_tokens_are_never_picked ... ok
+test deepseek::engine::tests::kv_plan_sizes_format_blocks ... ok
+test deepseek::engine::tests::experts_change_places_within_their_class ... ok
+test deepseek::engine::tests::draft_experts_give_way_last ... ok
+test deepseek::engine::tests::copies_from_prepared_text ... ok
+test deepseek::engine::tests::no_finite_score_does_not_panic ... ok
+test deepseek::engine::tests::penalties_follow_the_text ... ok
+test deepseek::engine::tests::parked_branch_keeps_the_last_full_blocks ... ok
+test deepseek::engine::tests::parked_branch_keeps_the_first_streamed_blocks ... ok
+test deepseek::experts::tests::speed ... ignored
+test deepseek::engine::tests::the_lowest_come_first ... ok
+test deepseek::plain::tests::few_bits ... ok
+test deepseek::plain::tests::turning_back ... ok
+test deepseek::raw::tests::accuracy ... ok
+test deepseek::raw::tests::both_kinds_of_code_agree ... ok
+test cpu::tests::finds_the_cores ... ok
+test deepseek::raw::tests::speed ... ignored
+test deepseek::table::tests::a_table_with_gaps_is_refused ... ok
+test fetch::a_refused_read_is_tried_again ... ok
+test fetch::only_a_drive_that_delivers_nothing_is_stuck ... ok
+test flash::any::tests::kinds ... ok
+test flash::any::tests::two_bits_fit_in_four ... ok
+test flash::engine::layout_tests::streamed_layout_sums_to_full_block ... ok
+test flash::engine::tests::copies_from_prepared_text ... ok
+test flash::engine::tests::every_part_is_calculated_once ... ok
+test flash::engine::tests::experts_change_places_within_their_class ... ok
+test flash::engine::tests::explicit_chunk_overrides_ssd_cap ... ok
+test flash::engine::tests::forbidden_tokens_are_never_picked ... ok
+test flash::engine::tests::kv_plan_sizes_format_blocks ... ok
+test flash::engine::tests::draft_experts_give_way_last ... ok
+test flash::engine::tests::no_finite_score_does_not_panic ... ok
+test flash::engine::tests::parked_branch_keeps_the_first_streamed_blocks ... ok
+test flash::engine::tests::parked_branch_keeps_the_last_full_blocks ... ok
+test flash::engine::tests::penalties_follow_the_text ... ok
+test flash::experts::tests::both_kinds_of_kernels_agree ... ok
+test flash::engine::tests::the_lowest_come_first ... ok
+test flash::kq::tests::pace_of_the_formats ... ignored
+test flash::kq::tests::real_files ... ignored
+test flash::model::tests::ple_types_by_build ... ok
+test flash::model::tests::survey ... ignored
+test flash::any::tests::seats_of_a_block ... ok
+test gguf::tests::missing_path_does_not_select_its_neighbours ... ok
+test flash::kq::tests::rounding ... ok
+test gguf::tests::numbered_parts_match_the_model_and_the_total ... ok
+test deepseek::table::tests::rows_as_deepseek_finds_them ... ok
+test deepseek::table::tests::a_picture_ends_the_text ... ok
+test flash::model::tests::ple_table_bytes ... ok
+test gguf::tests::only_a_numbered_suffix_selects_other_files ... ok
+test grammar::tests::any_object ... ok
+test gguf::tests::ones_at_the_end_of_a_size_mean_nothing ... ok
+test grammar::tests::arrays ... ok
+test grammar::tests::forgetting_changes_nothing ... ok
+test gguf::tests::numbered_shards_unchanged ... ok
+test flash::kq::tests::sixteen_numbers ... ok
+test grammar::tests::limited_thoughts ... ignored
+test grammar::tests::joined_and_recursive ... ok
+test grammar::tests::objects ... ok
+test grammar::tests::real_words ... ignored
+test flash::kq::tests::scales_of_all_formats ... ok
+test habit::tests::a_start_knows_what_was_noted ... ok
+test habit::tests::counts_change_the_order_but_not_too_much ... ok
+test habit::tests::damaged_files_count_as_empty ... ok
+test grammar::tests::strings ... ok
+test habit::tests::older_counts_fade ... ok
+test habit::tests::the_fire_grows_with_what_is_used ... ok
+test hip::finds_rdna2_alone ... ok
+test hip::tests::picks_the_right_card ... ok
+test json::tests::quoted_tool_results ... ok
+test gguf::tests::single_file_open_and_adopt ... ok
+test keep::tests::a_chat_goes_on_from_its_end_or_a_mark ... ok
+test json::tests::string_boundaries ... ok
+test gguf::tests::shards_skip_ple_only_files ... ok
+test deepseek::plain::tests::mixing_keeps_sums ... ok
+test gguf::tests::folder_without_companions ... ok
+test flash::eyes::tests::learned_places ... ok
+test keep::tests::a_sum_does_not_depend_on_the_pieces ... ok
+test keep::tests::heads_are_read_as_written ... ok
+test keep::tests::saves_what_is_long_and_new ... ok
+test muse::chat::tests::budgets_choose_the_strength ... ok
+test keep::tests::files_that_are_no_chats ... ok
+test muse::chat::tests::namespaced_tools_map_to_declared ... ok
+test muse::chat::tests::recipients ... ok
+test keep::tests::only_plain_names ... ok
+test muse::eyes::tests::cut_into_squares ... ok
+test muse::chat::tests::calls_become_json ... ok
+test muse::kvq::sizes ... ok
+test muse::kvq::turning_twice_changes_nothing ... ok
+test muse::mixed::fast_tests::pace_of_mixed ... ignored
+test muse::mixed::tests::sizes_are_close_to_the_files ... ok
+test muse::mixed::tests::formats_agree ... ok
+test nemochonk::any::tests::pace_of_any ... ignored
+test nemochonk::any::tests::speed ... ignored
+test nemochonk::avx2::mx4_matches_both_nibbles ... ok
+test muse::eyes::tests::learned_places ... ok
+test nemochonk::engine::layout_tests::rare_words_are_heard_once_in_every_chat ... ok
+test nemochonk::engine::layout_tests::streamed_layout_sums_to_full_block ... ok
+test nemochonk::engine::tests::copies_from_prepared_text ... ok
+test nemochonk::engine::tests::draft_experts_give_way_last ... ok
+test nemochonk::engine::layout_tests::rare_words_are_learned_and_make_room ... ok
+test nemochonk::engine::tests::every_part_is_calculated_once ... ok
+test nemochonk::engine::tests::experts_change_places_within_their_class ... ok
+test nemochonk::engine::tests::explicit_chunk_overrides_ssd_cap ... ok
+test nemochonk::engine::tests::forbidden_tokens_are_never_picked ... ok
+test muse::model::tests::every_row_has_one_place ... ok
+test nemochonk::engine::tests::kv_plan_sizes_format_blocks ... ok
+test nemochonk::engine::tests::parked_branch_keeps_the_first_streamed_blocks ... ok
+test nemochonk::engine::tests::parked_branch_keeps_the_last_full_blocks ... ok
+test nemochonk::engine::tests::penalties_follow_the_text ... ok
+test nemochonk::engine::tests::no_finite_score_does_not_panic ... ok
+test nemochonk::experts::tests::both_kinds_of_kernels_agree ... ok
+test nemochonk::engine::tests::the_lowest_come_first ... ok
+test nemochonk::iq::tests::expert_at_an_unaligned_address ... ok
+test nemochonk::iq::tests::ram_speed ... ignored
+test nemochonk::engine::layout_tests::the_rows_of_a_search_fit_in_the_scratch ... ok
+test nemochonk::iq::tests::speed ... ignored
+test nemochonk::model::files::survey ... ignored
+test nemochonk::model::tests::dense_weights_become_q8_0_however_they_are_stored ... ok
+test nemochonk::model::tests::f32_becomes_q8_0_blocks ... ok
+test nemochonk::model::tests::weights_in_four_bits ... ok
+test picture::tests::base64_text ... ok
+test grammar::tests::numbers ... ok
+test picture::tests::muse_sizes ... ok
+test picture::tests::deep_sizes ... ok
+test flash::kq::tests::fast_and_slow_are_the_same ... ok
+test muse::mixed::fast_tests::fast_and_slow_are_the_same ... ok
+test picture::tests::qwen_sizes ... ok
+test picture::tests::sizes ... ok
+test picture::tests::qwen_places ... ok
+test pins::tests::a_failed_start_makes_the_next_one_smaller ... ok
+test pins::tests::notes_are_read_as_written ... ok
+test pins::tests::only_a_restart_of_the_pc_counts ... ok
+test prompt::tests::calls_and_thoughts ... ok
+test grammar::tests::random_texts_parse ... ok
+test picture::tests::stand_ins ... ok
+test prompt::tests::cut_off_call_is_dropped ... ok
+test prompt::tests::deepseek_answers ... ok
+test prompt::tests::muse_answers ... ok
+test prompt::tests::json_round_trip ... ok
+test prompt::tests::older_call_form ... ok
+test prompt::tests::qwen_answers ... ok
+test prompt::tests::same_meaning ... ok
+test prompt::tests::split_characters ... ok
+test prompt::tests::stop_strings ... ok
+test prompt::tests::thoughts_before_the_name ... ok
+test qwen4::any::tests::kinds ... ok
+test qwen4::any::tests::two_bits_fit_in_four ... ok
+test qwen4::chat::tests::calls_become_json ... ok
+test qwen4::engine::layout_tests::streamed_layout_sums_to_full_block ... ok
+test qwen4::engine::tests::copies_from_prepared_text ... ok
+test qwen4::engine::tests::draft_experts_give_way_last ... ok
+test qwen4::engine::tests::every_part_is_calculated_once ... ok
+test qwen4::any::tests::seats_of_a_block ... ok
+test qwen4::engine::tests::experts_change_places_within_their_class ... ok
+test qwen4::engine::tests::explicit_chunk_overrides_ssd_cap ... ok
+test qwen4::engine::tests::forbidden_tokens_are_never_picked ... ok
+test qwen4::engine::tests::kv_plan_sizes_format_blocks ... ok
+test qwen4::engine::tests::no_finite_score_does_not_panic ... ok
+test qwen4::engine::tests::parked_branch_keeps_the_first_streamed_blocks ... ok
+test qwen4::engine::tests::parked_branch_keeps_the_last_full_blocks ... ok
+test qwen4::engine::tests::penalties_follow_the_text ... ok
+test qwen4::experts::tests::both_kinds_of_kernels_agree ... ok
+test qwen4::engine::tests::the_lowest_come_first ... ok
+test qwen4::eyes::tests::learned_places ... ok
+test qwen4::iq::tests::both_kinds_of_kernels_agree ... ok
+test nemochonk::experts::tests::second_layer_by_columns ... ok
+test qwen4::iq::tests::real_files ... ignored
+test picture::tests::resizing ... ok
+test qwen4::iq::tests::rounding ... ok
+test grammar::tests::random_schemas_hold ... ok
+test deepseek::raw::tests::rows_as_the_file_describes_them ... ok
+test qwen4::kq::tests::pace_of_the_formats ... ignored
+test qwen4::kq::tests::real_files ... ignored
+test qwen4::kq::tests::rounding ... ok
+test qwen4::iq::tests::weights_as_in_the_file ... ok
+test qwen4::kq::tests::scales_of_all_formats ... ok
+test qwen4::kq::tests::sixteen_numbers ... ok
+test qwen4::kvq::tests::every_scale_has_its_code ... ok
+test qwen4::kvq::tests::keys_and_values_lie_where_the_kernels_look ... ok
+test qwen4::model::tests::ple_table_bytes ... ok
+test qwen4::model::tests::ple_types_by_build ... ok
+test qwen4::model::tests::survey ... ignored
+test qwen4::nv::tests::both_kinds_of_kernels_agree ... ok
+test qwen4::kvq::tests::every_element_is_near_what_it_was ... ok
+test qwen4::nv::tests::rounding_finds_what_was_there ... ok
+test qwen4::nv::tests::weights_as_in_the_file ... ok
+test qwen4::kq::tests::fast_and_slow_are_the_same ... ok
+test responses::tests::refused_inputs ... ok
+test responses::tests::streamed_events ... ok
+test responses::tests::text_input ... ok
+test responses::tests::whole_and_cut_off ... ok
+test rows::tests::drive ... ignored
+test responses::tests::history_with_calls ... ok
+test run::prefill_cost_limits ... ok
+test server::tests::idle_stream_comments_restart_after_each_write ... ok
+test server::tests::no_comments_for_json_and_failed_writes_do_not_reset_the_timer ... ok
+test server::tests::only_this_pc_and_trusted_names ... ok
+test qwen4::experts::tests::one_token_or_many ... ok
+test flash::experts::tests::one_token_or_many ... ok
+test server::tests::progress_is_a_top_level_sse_field ... ok
+test server::tests::progress_is_strictly_increasing ... ok
+test server::tests::tailscale_https_origin ... ok
+test server::tests::the_network_port_exists_only_while_it_is_on ... ok
+test server::tests::timings_carries_draft_tokens ... ok
+test server::tests::turns_share_the_time ... ok
+test source::tests::numbers_of_lines_go ... ok
+test store::tests::an_expert_from_the_ssd_counts_only_when_it_is_whole ... ok
+test store::tests::classes_have_their_share_everywhere ... ok
+test store::tests::enough_ram_means_nobody_is_alone ... ok
+test store::tests::half_loaded_experts_find_a_spare_place ... ok
+test store::tests::places_are_never_shared ... ok
+test store::tests::the_draft_heads_experts_all_fit_into_short_ram ... ok
+test tailscale_discovery ... ok
+test qwen4::nv::tests::one_token_or_many ... ok
+test tok::tests::number_groups ... ok
+test ui::chats::tests::keeps_chats ... ok
+test ui::connect::tests::a_file_with_a_mistake_is_left_alone ... ok
+test ui::connect::tests::every_place_stays_where_it_was ... ok
+test ui::connect::tests::finds_models_that_are_listed_already ... ok
+test ui::connect::tests::only_our_section_changes ... ok
+test ui::connect::tests::short_names ... ok
+test ui::connect::tests::what_is_written_by_hand_stays ... ok
+test ui::fetch::tests::explains ... ok
+test ui::fetch::tests::remembers_pieces ... ok
+test rows::tests::reads_the_bytes_of_the_file ... ok
+test ui::hub::tests::families_of_projects ... ok
+test ui::hub::tests::fits_the_pc ... ok
+test ui::hub::tests::names_of_projects ... ok
+test ui::hub::tests::offers_are_the_known_models ... ok
+test ui::hub::tests::only_plain_paths ... ok
+test ui::hub::tests::patterns ... ok
+test ui::hub::tests::projects_of_a_search ... ok
+test ui::hub::tests::reads_lists ... ok
+test ui::hub::tests::word_tables_are_no_models ... ok
+test tok::tests::deepseek_pieces ... ok
+test ui::insight::tests::follows_a_log ... ok
+test ui::insight::tests::judges_what_limits_the_speed ... ok
+test ui::jobs::tests::keeps_what_is_not_done ... ok
+test ui::insight::tests::reads_the_log ... ok
+test ui::keeper::tests::finds_the_reason ... ok
+test ui::models::tests::reads_names ... ok
+test ui::pc::tests::knows_the_cards ... ok
+test ui::models::tests::finds_models_and_says_what_is_wrong ... ok
+test ui::pc::tests::looks_at_this_pc ... ok
+test ui::pc::tests::network_addresses_are_usable_ipv4 ... ok
+test ui::remove::tests::all_or_nothing ... ok
+test ui::remove::tests::leaves_what_others_need ... ok
+test ui::remove::tests::takes_all_that_belongs_to_the_last_one ... ok
+test ui::remove::tests::the_folder_of_all_models_is_nobodys ... ok
+test ui::fetch::tests::sums ... ok
+test ui::settings::tests::checks_what_the_page_sends ... ok
+test ui::settings::tests::keeps_the_other_models ... ok
+test ui::settings::tests::lan_is_kept_for_one_model ... ok
+test ui::settings::tests::only_known_and_plain_options_start ... ok
+test ui::settings::tests::the_start_scripts_pass_them_on ... ok
+test ui::tests::only_the_own_page ... ok
+test ui::tests::starts_only_what_was_found ... ok
+test ui::watch::tests::only_a_real_fire_is_shown ... ok
+test ui::watch::tests::reads_what_the_server_says ... ok
+test ui::web::tests::only_plain_addresses ... ok
+test ui::web::tests::only_the_internet ... ok
+test ui::web::tests::reads_answers ... ok
+test ui::web::tests::reads_links ... ok
+test ui::web::tests::reads_pages ... ok
+test ui::web::tests::reads_results ... ok
+test validate_prefill_cost ... ok
+test win::tests::finds_the_card ... ok
+test ui::pc::tests::knows_when_a_process_is_over ... ok
+test server::tests::progress_callback_accumulates_processing_time ... ok
+test server::tests::progress_callback_keeps_the_original_cache ... ok
+test picture::tests::opens_a_bitmap ... ok
+test muse::eyes::tests::every_picture_fits ... ok
+test flash::kq::tests::experts_of_all_kinds ... ok
+test ui::sensors::tests::sees_this_process ... ok
+test qwen4::iq::tests::one_token_or_many ... ok
+test qwen4::kq::tests::experts_of_all_kinds ... ok
+test nemochonk::any::tests::experts_of_any_kind ... ok
+test nemochonk::iq::tests::second_matrices ... ok
+test qwen4::any::tests::experts_of_any_kind ... ok
+test flash::any::tests::experts_of_any_kind ... ok
+test nemochonk::iq::tests::i_quants_against_the_formula ... ok
+test deepseek::experts::tests::an_expert_against_the_formula ... ok
+
+test result: ok. 268 passed; 0 failed; 19 ignored; 0 measured; 0 filtered out; finished in 3.58s
+

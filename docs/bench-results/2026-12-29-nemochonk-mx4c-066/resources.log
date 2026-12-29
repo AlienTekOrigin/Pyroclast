@@ -1,0 +1,19 @@
+AMD Radeon RX 7900 XTX (24 GiB, gfx1100, RDNA 3), 8-core AVX2; Pyroclast v0.6.6 base and v0.6.6 + MX4C split
+Extracted with /usr/bin/llvm-readelf --notes from target/release/build/pyroclast/2fb63233be6a284e/out/*-gfx1100.co
+Fields: VGPR, SGPR, VGPR spills, SGPR spills, private segment fixed size
+
+[nemochonk-gfx1100.co]
+base {'p_expert1': (239, 22, 0, 0, 0), 'p_expert2': (256, 26, 219, 0, 336), 'p_expert1_wide': (238, 23, 0, 0, 0), 'p_expert2_wide': (256, 26, 244, 0, 340)}
+opt {'p_expert1': (239, 22, 0, 0, 0), 'p_expert2': (256, 30, 223, 0, 352), 'p_expert1_wide': (238, 23, 0, 0, 0), 'p_expert2_wide': (256, 26, 211, 0, 368)}
+
+[nemochonka-gfx1100.co]
+base {'p_expert1': (244, 41, 0, 0, 0), 'p_expert2': (256, 39, 17, 0, 72), 'p_expert1_wide': (256, 40, 12, 0, 48), 'p_expert2_wide': (256, 39, 28, 0, 96)}
+opt {'p_expert1': (244, 41, 0, 0, 0), 'p_expert2': (256, 40, 17, 0, 72), 'p_expert1_wide': (256, 40, 12, 0, 48), 'p_expert2_wide': (256, 39, 21, 0, 84)}
+
+[nemochonki-gfx1100.co]
+base {'p_expert1': (256, 38, 9, 0, 40), 'p_expert2': (219, 44, 0, 0, 0), 'p_expert1_wide': (256, 38, 35, 0, 36), 'p_expert2_wide': (208, 40, 0, 0, 0)}
+opt {'p_expert1': (256, 38, 9, 0, 40), 'p_expert2': (219, 44, 0, 0, 0), 'p_expert1_wide': (256, 38, 35, 0, 36), 'p_expert2_wide': (208, 40, 0, 0, 0)}
+
+[nemochonkm-gfx1100.co]
+base {'p_expert1': (245, 38, 0, 0, 0), 'p_expert2': (247, 48, 0, 0, 0), 'p_expert1_wide': (256, 38, 82, 0, 32), 'p_expert2_wide': (248, 44, 0, 0, 0)}
+opt {'p_expert1': (245, 38, 0, 0, 0), 'p_expert2': (218, 48, 0, 0, 0), 'p_expert1_wide': (256, 38, 82, 0, 32), 'p_expert2_wide': (210, 44, 0, 0, 0)}

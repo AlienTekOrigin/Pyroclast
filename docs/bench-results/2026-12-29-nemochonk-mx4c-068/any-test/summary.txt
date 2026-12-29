@@ -1,0 +1,9 @@
+first1               base_med=   23.9 opt_med=   23.6 delta=  -1.3% base_range=23.6-24.6 opt_range=23.5-24.6
+first4               base_med=   73.6 opt_med=   73.5 delta=  -0.1% base_range=72.0-74.5 opt_range=72.2-73.8
+second1              base_med=   15.5 opt_med=   15.7 delta=  +1.3% base_range=15.5-15.7 opt_range=15.6-16.0
+second4              base_med=   41.9 opt_med=   42.0 delta=  +0.2% base_range=41.0-42.7 opt_range=41.2-42.2
+prompt_first         base_med=  110.3 opt_med=  110.9 delta=  +0.5% base_range=109.7-111.2 opt_range=110.0-111.7
+prompt_second        base_med=  283.4 opt_med=  257.7 delta=  -9.1% base_range=282.5-284.8 opt_range=256.8-260.0
+prompt_wide_first    base_med=  179.7 opt_med=  179.7 delta=  +0.0% base_range=178.5-180.9 opt_range=178.8-179.9
+prompt_wide_second   base_med=  344.8 opt_med=  296.2 delta= -14.1% base_range=343.4-345.6 opt_range=294.3-297.0
+all error/verification lines identical: True

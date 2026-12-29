@@ -1,0 +1,702 @@
+type 12
+  type 12, 768 columns: writing, 1 tokens                    off by 7.5e-8
+  type 12, 768 columns: writing, 3 tokens                    off by 7.8e-8
+  type 12, 768 columns: writing, 5 tokens                    off by 6.8e-8
+  type 12, 768 columns: writing, 6 tokens                    off by 6.9e-8
+  type 12, 768 columns: writing, 8 tokens                    off by 6.8e-8
+  type 12, 768 columns: reading                              off by 3.0e-4
+  type 12, 1536 columns: writing, 1 tokens                   off by 6.7e-8
+  type 12, 1536 columns: writing, 3 tokens                   off by 5.9e-8
+  type 12, 1536 columns: writing, 5 tokens                   off by 5.9e-8
+  type 12, 1536 columns: writing, 6 tokens                   off by 6.1e-8
+  type 12, 1536 columns: writing, 8 tokens                   off by 6.3e-8
+  type 12, 1536 columns: reading                             off by 2.9e-4
+  type 12, 3072 columns: writing, 1 tokens                   off by 6.7e-8
+  type 12, 3072 columns: writing, 3 tokens                   off by 7.4e-8
+  type 12, 3072 columns: writing, 5 tokens                   off by 7.6e-8
+  type 12, 3072 columns: writing, 6 tokens                   off by 7.6e-8
+  type 12, 3072 columns: writing, 8 tokens                   off by 7.8e-8
+  type 12, 3072 columns: reading                             off by 2.8e-4
+  type 12, 3072 columns: reading, activated                  off by 3.0e-4
+  type 12, 4096 columns: writing, 1 tokens                   off by 6.9e-8
+  type 12, 4096 columns: writing, 3 tokens                   off by 8.2e-8
+  type 12, 4096 columns: writing, 5 tokens                   off by 8.2e-8
+  type 12, 4096 columns: writing, 6 tokens                   off by 8.4e-8
+  type 12, 4096 columns: writing, 8 tokens                   off by 8.1e-8
+  type 12, 4096 columns: reading                             off by 3.0e-4
+  type 12, 6144 columns: writing, 1 tokens                   off by 1.1e-7
+  type 12, 6144 columns: writing, 3 tokens                   off by 9.9e-8
+  type 12, 6144 columns: writing, 5 tokens                   off by 9.0e-8
+  type 12, 6144 columns: writing, 6 tokens                   off by 8.5e-8
+  type 12, 6144 columns: writing, 8 tokens                   off by 8.6e-8
+  type 12, 6144 columns: reading                             off by 2.9e-4
+  type 12, 12288 columns: writing, 1 tokens                  off by 8.9e-8
+  type 12, 12288 columns: writing, 3 tokens                  off by 1.0e-7
+  type 12, 12288 columns: writing, 5 tokens                  off by 1.1e-7
+  type 12, 12288 columns: writing, 6 tokens                  off by 1.1e-7
+  type 12, 12288 columns: writing, 8 tokens                  off by 1.1e-7
+  type 12, 12288 columns: reading                            off by 3.0e-4
+type 13
+  type 13, 768 columns: writing, 1 tokens                    off by 7.5e-8
+  type 13, 768 columns: writing, 3 tokens                    off by 7.9e-8
+  type 13, 768 columns: writing, 5 tokens                    off by 6.5e-8
+  type 13, 768 columns: writing, 6 tokens                    off by 6.7e-8
+  type 13, 768 columns: writing, 8 tokens                    off by 6.6e-8
+  type 13, 768 columns: reading                              off by 3.0e-4
+  type 13, 1536 columns: writing, 1 tokens                   off by 7.9e-8
+  type 13, 1536 columns: writing, 3 tokens                   off by 6.4e-8
+  type 13, 1536 columns: writing, 5 tokens                   off by 6.5e-8
+  type 13, 1536 columns: writing, 6 tokens                   off by 6.7e-8
+  type 13, 1536 columns: writing, 8 tokens                   off by 6.9e-8
+  type 13, 1536 columns: reading                             off by 2.9e-4
+  type 13, 3072 columns: writing, 1 tokens                   off by 5.8e-8
+  type 13, 3072 columns: writing, 3 tokens                   off by 6.9e-8
+  type 13, 3072 columns: writing, 5 tokens                   off by 6.9e-8
+  type 13, 3072 columns: writing, 6 tokens                   off by 7.0e-8
+  type 13, 3072 columns: writing, 8 tokens                   off by 7.2e-8
+  type 13, 3072 columns: reading                             off by 2.8e-4
+  type 13, 3072 columns: reading, activated                  off by 2.9e-4
+  type 13, 4096 columns: writing, 1 tokens                   off by 6.6e-8
+  type 13, 4096 columns: writing, 3 tokens                   off by 7.9e-8
+  type 13, 4096 columns: writing, 5 tokens                   off by 8.1e-8
+  type 13, 4096 columns: writing, 6 tokens                   off by 8.5e-8
+  type 13, 4096 columns: writing, 8 tokens                   off by 7.9e-8
+  type 13, 4096 columns: reading                             off by 2.9e-4
+  type 13, 6144 columns: writing, 1 tokens                   off by 9.5e-8
+  type 13, 6144 columns: writing, 3 tokens                   off by 9.2e-8
+  type 13, 6144 columns: writing, 5 tokens                   off by 8.8e-8
+  type 13, 6144 columns: writing, 6 tokens                   off by 8.0e-8
+  type 13, 6144 columns: writing, 8 tokens                   off by 8.2e-8
+  type 13, 6144 columns: reading                             off by 2.8e-4
+  type 13, 12288 columns: writing, 1 tokens                  off by 9.4e-8
+  type 13, 12288 columns: writing, 3 tokens                  off by 1.1e-7
+  type 13, 12288 columns: writing, 5 tokens                  off by 1.1e-7
+  type 13, 12288 columns: writing, 6 tokens                  off by 1.1e-7
+  type 13, 12288 columns: writing, 8 tokens                  off by 1.1e-7
+  type 13, 12288 columns: reading                            off by 3.0e-4
+type 14
+  type 14, 768 columns: writing, 1 tokens                    off by 7.1e-8
+  type 14, 768 columns: writing, 3 tokens                    off by 7.0e-8
+  type 14, 768 columns: writing, 5 tokens                    off by 6.8e-8
+  type 14, 768 columns: writing, 6 tokens                    off by 6.6e-8
+  type 14, 768 columns: writing, 8 tokens                    off by 6.7e-8
+  type 14, 768 columns: reading                              off by 2.9e-4
+  type 14, 1536 columns: writing, 1 tokens                   off by 8.4e-8
+  type 14, 1536 columns: writing, 3 tokens                   off by 7.7e-8
+  type 14, 1536 columns: writing, 5 tokens                   off by 7.9e-8
+  type 14, 1536 columns: writing, 6 tokens                   off by 8.2e-8
+  type 14, 1536 columns: writing, 8 tokens                   off by 8.0e-8
+  type 14, 1536 columns: reading                             off by 3.0e-4
+  type 14, 3072 columns: writing, 1 tokens                   off by 8.3e-8
+  type 14, 3072 columns: writing, 3 tokens                   off by 8.3e-8
+  type 14, 3072 columns: writing, 5 tokens                   off by 8.4e-8
+  type 14, 3072 columns: writing, 6 tokens                   off by 8.4e-8
+  type 14, 3072 columns: writing, 8 tokens                   off by 8.2e-8
+  type 14, 3072 columns: reading                             off by 3.0e-4
+  type 14, 3072 columns: reading, activated                  off by 3.2e-4
+  type 14, 4096 columns: writing, 1 tokens                   off by 8.3e-8
+  type 14, 4096 columns: writing, 3 tokens                   off by 8.1e-8
+  type 14, 4096 columns: writing, 5 tokens                   off by 7.8e-8
+  type 14, 4096 columns: writing, 6 tokens                   off by 7.9e-8
+  type 14, 4096 columns: writing, 8 tokens                   off by 7.9e-8
+  type 14, 4096 columns: reading                             off by 2.9e-4
+  type 14, 6144 columns: writing, 1 tokens                   off by 9.1e-8
+  type 14, 6144 columns: writing, 3 tokens                   off by 8.9e-8
+  type 14, 6144 columns: writing, 5 tokens                   off by 8.8e-8
+  type 14, 6144 columns: writing, 6 tokens                   off by 8.6e-8
+  type 14, 6144 columns: writing, 8 tokens                   off by 8.7e-8
+  type 14, 6144 columns: reading                             off by 3.0e-4
+  type 14, 12288 columns: writing, 1 tokens                  off by 9.6e-8
+  type 14, 12288 columns: writing, 3 tokens                  off by 9.8e-8
+  type 14, 12288 columns: writing, 5 tokens                  off by 9.8e-8
+  type 14, 12288 columns: writing, 6 tokens                  off by 9.7e-8
+  type 14, 12288 columns: writing, 8 tokens                  off by 9.9e-8
+  type 14, 12288 columns: reading                            off by 2.9e-4
+type 8
+  type 8, 768 columns: writing, 1 tokens                     off by 7.7e-8
+  type 8, 768 columns: writing, 3 tokens                     off by 7.2e-8
+  type 8, 768 columns: writing, 5 tokens                     off by 6.9e-8
+  type 8, 768 columns: writing, 6 tokens                     off by 6.9e-8
+  type 8, 768 columns: writing, 8 tokens                     off by 7.1e-8
+  type 8, 768 columns: reading                               off by 2.9e-4
+  type 8, 1536 columns: writing, 1 tokens                    off by 7.9e-8
+  type 8, 1536 columns: writing, 3 tokens                    off by 7.4e-8
+  type 8, 1536 columns: writing, 5 tokens                    off by 7.1e-8
+  type 8, 1536 columns: writing, 6 tokens                    off by 7.2e-8
+  type 8, 1536 columns: writing, 8 tokens                    off by 7.1e-8
+  type 8, 1536 columns: reading                              off by 3.0e-4
+  type 8, 3072 columns: writing, 1 tokens                    off by 8.2e-8
+  type 8, 3072 columns: writing, 3 tokens                    off by 7.7e-8
+  type 8, 3072 columns: writing, 5 tokens                    off by 8.3e-8
+  type 8, 3072 columns: writing, 6 tokens                    off by 8.2e-8
+  type 8, 3072 columns: writing, 8 tokens                    off by 8.0e-8
+  type 8, 3072 columns: reading                              off by 2.9e-4
+  type 8, 3072 columns: reading, activated                   off by 3.1e-4
+  type 8, 4096 columns: writing, 1 tokens                    off by 7.6e-8
+  type 8, 4096 columns: writing, 3 tokens                    off by 7.7e-8
+  type 8, 4096 columns: writing, 5 tokens                    off by 7.6e-8
+  type 8, 4096 columns: writing, 6 tokens                    off by 7.6e-8
+  type 8, 4096 columns: writing, 8 tokens                    off by 7.6e-8
+  type 8, 4096 columns: reading                              off by 2.9e-4
+  type 8, 6144 columns: writing, 1 tokens                    off by 8.8e-8
+  type 8, 6144 columns: writing, 3 tokens                    off by 8.9e-8
+  type 8, 6144 columns: writing, 5 tokens                    off by 8.7e-8
+  type 8, 6144 columns: writing, 6 tokens                    off by 8.7e-8
+  type 8, 6144 columns: writing, 8 tokens                    off by 8.9e-8
+  type 8, 6144 columns: reading                              off by 3.0e-4
+  type 8, 12288 columns: writing, 1 tokens                   off by 1.0e-7
+  type 8, 12288 columns: writing, 3 tokens                   off by 9.9e-8
+  type 8, 12288 columns: writing, 5 tokens                   off by 9.8e-8
+  type 8, 12288 columns: writing, 6 tokens                   off by 9.6e-8
+  type 8, 12288 columns: writing, 8 tokens                   off by 9.5e-8
+  type 8, 12288 columns: reading                             off by 2.9e-4
+type 2
+  type 2, 768 columns: writing, 1 tokens                     off by 7.8e-8
+  type 2, 768 columns: writing, 3 tokens                     off by 8.4e-8
+  type 2, 768 columns: writing, 5 tokens                     off by 8.1e-8
+  type 2, 768 columns: writing, 6 tokens                     off by 7.9e-8
+  type 2, 768 columns: writing, 8 tokens                     off by 8.0e-8
+  type 2, 768 columns: reading                               off by 2.8e-4
+  type 2, 1536 columns: writing, 1 tokens                    off by 8.1e-8
+  type 2, 1536 columns: writing, 3 tokens                    off by 8.1e-8
+  type 2, 1536 columns: writing, 5 tokens                    off by 8.1e-8
+  type 2, 1536 columns: writing, 6 tokens                    off by 8.2e-8
+  type 2, 1536 columns: writing, 8 tokens                    off by 8.3e-8
+  type 2, 1536 columns: reading                              off by 2.8e-4
+  type 2, 3072 columns: writing, 1 tokens                    off by 1.0e-7
+  type 2, 3072 columns: writing, 3 tokens                    off by 8.5e-8
+  type 2, 3072 columns: writing, 5 tokens                    off by 8.6e-8
+  type 2, 3072 columns: writing, 6 tokens                    off by 8.6e-8
+  type 2, 3072 columns: writing, 8 tokens                    off by 8.8e-8
+  type 2, 3072 columns: reading                              off by 2.8e-4
+  type 2, 3072 columns: reading, activated                   off by 3.0e-4
+  type 2, 4096 columns: writing, 1 tokens                    off by 8.7e-8
+  type 2, 4096 columns: writing, 3 tokens                    off by 9.1e-8
+  type 2, 4096 columns: writing, 5 tokens                    off by 9.2e-8
+  type 2, 4096 columns: writing, 6 tokens                    off by 9.0e-8
+  type 2, 4096 columns: writing, 8 tokens                    off by 9.2e-8
+  type 2, 4096 columns: reading                              off by 2.8e-4
+  type 2, 6144 columns: writing, 1 tokens                    off by 1.1e-7
+  type 2, 6144 columns: writing, 3 tokens                    off by 9.8e-8
+  type 2, 6144 columns: writing, 5 tokens                    off by 1.0e-7
+  type 2, 6144 columns: writing, 6 tokens                    off by 1.0e-7
+  type 2, 6144 columns: writing, 8 tokens                    off by 9.9e-8
+  type 2, 6144 columns: reading                              off by 2.8e-4
+  type 2, 12288 columns: writing, 1 tokens                   off by 1.0e-7
+  type 2, 12288 columns: writing, 3 tokens                   off by 1.1e-7
+  type 2, 12288 columns: writing, 5 tokens                   off by 1.0e-7
+  type 2, 12288 columns: writing, 6 tokens                   off by 1.0e-7
+  type 2, 12288 columns: writing, 8 tokens                   off by 1.0e-7
+  type 2, 12288 columns: reading                             off by 2.7e-4
+type 23
+  type 23, 768 columns: writing, 1 tokens                    off by 8.9e-8
+  type 23, 768 columns: writing, 3 tokens                    off by 9.8e-8
+  type 23, 768 columns: writing, 5 tokens                    off by 1.0e-7
+  type 23, 768 columns: writing, 6 tokens                    off by 1.0e-7
+  type 23, 768 columns: writing, 8 tokens                    off by 1.0e-7
+  type 23, 768 columns: reading                              off by 2.9e-4
+  type 23, 1536 columns: writing, 1 tokens                   off by 9.9e-8
+  type 23, 1536 columns: writing, 3 tokens                   off by 1.1e-7
+  type 23, 1536 columns: writing, 5 tokens                   off by 1.1e-7
+  type 23, 1536 columns: writing, 6 tokens                   off by 1.1e-7
+  type 23, 1536 columns: writing, 8 tokens                   off by 1.1e-7
+  type 23, 1536 columns: reading                             off by 2.9e-4
+  type 23, 3072 columns: writing, 1 tokens                   off by 1.1e-7
+  type 23, 3072 columns: writing, 3 tokens                   off by 1.1e-7
+  type 23, 3072 columns: writing, 5 tokens                   off by 1.1e-7
+  type 23, 3072 columns: writing, 6 tokens                   off by 1.1e-7
+  type 23, 3072 columns: writing, 8 tokens                   off by 1.1e-7
+  type 23, 3072 columns: reading                             off by 2.9e-4
+  type 23, 3072 columns: reading, activated                  off by 3.1e-4
+  type 23, 4096 columns: writing, 1 tokens                   off by 1.0e-7
+  type 23, 4096 columns: writing, 3 tokens                   off by 1.0e-7
+  type 23, 4096 columns: writing, 5 tokens                   off by 1.1e-7
+  type 23, 4096 columns: writing, 6 tokens                   off by 1.1e-7
+  type 23, 4096 columns: writing, 8 tokens                   off by 1.1e-7
+  type 23, 4096 columns: reading                             off by 2.9e-4
+  type 23, 6144 columns: writing, 1 tokens                   off by 1.3e-7
+  type 23, 6144 columns: writing, 3 tokens                   off by 1.2e-7
+  type 23, 6144 columns: writing, 5 tokens                   off by 1.2e-7
+  type 23, 6144 columns: writing, 6 tokens                   off by 1.2e-7
+  type 23, 6144 columns: writing, 8 tokens                   off by 1.2e-7
+  type 23, 6144 columns: reading                             off by 2.9e-4
+  type 23, 12288 columns: writing, 1 tokens                  off by 1.3e-7
+  type 23, 12288 columns: writing, 3 tokens                  off by 1.2e-7
+  type 23, 12288 columns: writing, 5 tokens                  off by 1.2e-7
+  type 23, 12288 columns: writing, 6 tokens                  off by 1.2e-7
+  type 23, 12288 columns: writing, 8 tokens                  off by 1.2e-7
+  type 23, 12288 columns: reading                            off by 3.0e-4
+type 21
+  type 21, 768 columns: writing, 1 tokens                    off by 8.2e-8
+  type 21, 768 columns: writing, 3 tokens                    off by 8.8e-8
+  type 21, 768 columns: writing, 5 tokens                    off by 8.6e-8
+  type 21, 768 columns: writing, 6 tokens                    off by 8.7e-8
+  type 21, 768 columns: writing, 8 tokens                    off by 8.7e-8
+  type 21, 768 columns: reading                              off by 2.9e-4
+  type 21, 1536 columns: writing, 1 tokens                   off by 9.9e-8
+  type 21, 1536 columns: writing, 3 tokens                   off by 9.2e-8
+  type 21, 1536 columns: writing, 5 tokens                   off by 9.0e-8
+  type 21, 1536 columns: writing, 6 tokens                   off by 8.9e-8
+  type 21, 1536 columns: writing, 8 tokens                   off by 8.9e-8
+  type 21, 1536 columns: reading                             off by 2.9e-4
+  type 21, 3072 columns: writing, 1 tokens                   off by 9.7e-8
+  type 21, 3072 columns: writing, 3 tokens                   off by 8.9e-8
+  type 21, 3072 columns: writing, 5 tokens                   off by 9.2e-8
+  type 21, 3072 columns: writing, 6 tokens                   off by 9.2e-8
+  type 21, 3072 columns: writing, 8 tokens                   off by 9.4e-8
+  type 21, 3072 columns: reading                             off by 3.0e-4
+  type 21, 3072 columns: reading, activated                  off by 3.2e-4
+  type 21, 4096 columns: writing, 1 tokens                   off by 1.1e-7
+  type 21, 4096 columns: writing, 3 tokens                   off by 1.0e-7
+  type 21, 4096 columns: writing, 5 tokens                   off by 9.8e-8
+  type 21, 4096 columns: writing, 6 tokens                   off by 9.8e-8
+  type 21, 4096 columns: writing, 8 tokens                   off by 9.6e-8
+  type 21, 4096 columns: reading                             off by 2.9e-4
+  type 21, 6144 columns: writing, 1 tokens                   off by 9.2e-8
+  type 21, 6144 columns: writing, 3 tokens                   off by 9.8e-8
+  type 21, 6144 columns: writing, 5 tokens                   off by 9.7e-8
+  type 21, 6144 columns: writing, 6 tokens                   off by 9.8e-8
+  type 21, 6144 columns: writing, 8 tokens                   off by 9.9e-8
+  type 21, 6144 columns: reading                             off by 2.9e-4
+  type 21, 12288 columns: writing, 1 tokens                  off by 9.8e-8
+  type 21, 12288 columns: writing, 3 tokens                  off by 9.8e-8
+  type 21, 12288 columns: writing, 5 tokens                  off by 1.0e-7
+  type 21, 12288 columns: writing, 6 tokens                  off by 1.0e-7
+  type 21, 12288 columns: writing, 8 tokens                  off by 1.1e-7
+  type 21, 12288 columns: reading                            off by 3.0e-4
+type 11
+  type 11, 768 columns: writing, 1 tokens                    off by 6.9e-8
+  type 11, 768 columns: writing, 3 tokens                    off by 6.8e-8
+  type 11, 768 columns: writing, 5 tokens                    off by 7.0e-8
+  type 11, 768 columns: writing, 6 tokens                    off by 6.8e-8
+  type 11, 768 columns: writing, 8 tokens                    off by 6.9e-8
+  type 11, 768 columns: reading                              off by 2.9e-4
+  type 11, 1536 columns: writing, 1 tokens                   off by 7.4e-8
+  type 11, 1536 columns: writing, 3 tokens                   off by 7.4e-8
+  type 11, 1536 columns: writing, 5 tokens                   off by 7.3e-8
+  type 11, 1536 columns: writing, 6 tokens                   off by 7.3e-8
+  type 11, 1536 columns: writing, 8 tokens                   off by 7.3e-8
+  type 11, 1536 columns: reading                             off by 2.9e-4
+  type 11, 3072 columns: writing, 1 tokens                   off by 7.6e-8
+  type 11, 3072 columns: writing, 3 tokens                   off by 7.5e-8
+  type 11, 3072 columns: writing, 5 tokens                   off by 7.6e-8
+  type 11, 3072 columns: writing, 6 tokens                   off by 7.6e-8
+  type 11, 3072 columns: writing, 8 tokens                   off by 7.6e-8
+  type 11, 3072 columns: reading                             off by 3.0e-4
+  type 11, 3072 columns: reading, activated                  off by 3.1e-4
+  type 11, 4096 columns: writing, 1 tokens                   off by 7.7e-8
+  type 11, 4096 columns: writing, 3 tokens                   off by 8.0e-8
+  type 11, 4096 columns: writing, 5 tokens                   off by 8.4e-8
+  type 11, 4096 columns: writing, 6 tokens                   off by 8.2e-8
+  type 11, 4096 columns: writing, 8 tokens                   off by 7.9e-8
+  type 11, 4096 columns: reading                             off by 2.9e-4
+  type 11, 6144 columns: writing, 1 tokens                   off by 9.1e-8
+  type 11, 6144 columns: writing, 3 tokens                   off by 8.1e-8
+  type 11, 6144 columns: writing, 5 tokens                   off by 8.3e-8
+  type 11, 6144 columns: writing, 6 tokens                   off by 8.7e-8
+  type 11, 6144 columns: writing, 8 tokens                   off by 8.7e-8
+  type 11, 6144 columns: reading                             off by 2.9e-4
+  type 11, 12288 columns: writing, 1 tokens                  off by 9.6e-8
+  type 11, 12288 columns: writing, 3 tokens                  off by 1.0e-7
+  type 11, 12288 columns: writing, 5 tokens                  off by 9.8e-8
+  type 11, 12288 columns: writing, 6 tokens                  off by 9.8e-8
+  type 11, 12288 columns: writing, 8 tokens                  off by 9.9e-8
+  type 11, 12288 columns: reading                            off by 2.9e-4
+type 10
+  type 10, 768 columns: writing, 1 tokens                    off by 7.3e-8
+  type 10, 768 columns: writing, 3 tokens                    off by 7.8e-8
+  type 10, 768 columns: writing, 5 tokens                    off by 7.5e-8
+  type 10, 768 columns: writing, 6 tokens                    off by 7.7e-8
+  type 10, 768 columns: writing, 8 tokens                    off by 7.7e-8
+  type 10, 768 columns: reading                              off by 2.9e-4
+  type 10, 1536 columns: writing, 1 tokens                   off by 9.4e-8
+  type 10, 1536 columns: writing, 3 tokens                   off by 8.5e-8
+  type 10, 1536 columns: writing, 5 tokens                   off by 8.3e-8
+  type 10, 1536 columns: writing, 6 tokens                   off by 8.4e-8
+  type 10, 1536 columns: writing, 8 tokens                   off by 8.4e-8
+  type 10, 1536 columns: reading                             off by 2.9e-4
+  type 10, 3072 columns: writing, 1 tokens                   off by 7.5e-8
+  type 10, 3072 columns: writing, 3 tokens                   off by 7.8e-8
+  type 10, 3072 columns: writing, 5 tokens                   off by 8.3e-8
+  type 10, 3072 columns: writing, 6 tokens                   off by 8.3e-8
+  type 10, 3072 columns: writing, 8 tokens                   off by 8.5e-8
+  type 10, 3072 columns: reading                             off by 2.9e-4
+  type 10, 3072 columns: reading, activated                  off by 3.3e-4
+  type 10, 4096 columns: writing, 1 tokens                   off by 8.6e-8
+  type 10, 4096 columns: writing, 3 tokens                   off by 9.6e-8
+  type 10, 4096 columns: writing, 5 tokens                   off by 9.5e-8
+  type 10, 4096 columns: writing, 6 tokens                   off by 9.6e-8
+  type 10, 4096 columns: writing, 8 tokens                   off by 9.3e-8
+  type 10, 4096 columns: reading                             off by 3.0e-4
+  type 10, 6144 columns: writing, 1 tokens                   off by 9.6e-8
+  type 10, 6144 columns: writing, 3 tokens                   off by 9.1e-8
+  type 10, 6144 columns: writing, 5 tokens                   off by 9.2e-8
+  type 10, 6144 columns: writing, 6 tokens                   off by 9.1e-8
+  type 10, 6144 columns: writing, 8 tokens                   off by 9.1e-8
+  type 10, 6144 columns: reading                             off by 2.9e-4
+  type 10, 12288 columns: writing, 1 tokens                  off by 9.2e-8
+  type 10, 12288 columns: writing, 3 tokens                  off by 9.4e-8
+  type 10, 12288 columns: writing, 5 tokens                  off by 1.0e-7
+  type 10, 12288 columns: writing, 6 tokens                  off by 1.1e-7
+  type 10, 12288 columns: writing, 8 tokens                  off by 1.1e-7
+  type 10, 12288 columns: reading                            off by 2.9e-4
+type 6
+  type 6, 768 columns: writing, 1 tokens                     off by 8.0e-8
+  type 6, 768 columns: writing, 3 tokens                     off by 8.4e-8
+  type 6, 768 columns: writing, 5 tokens                     off by 8.5e-8
+  type 6, 768 columns: writing, 6 tokens                     off by 8.5e-8
+  type 6, 768 columns: writing, 8 tokens                     off by 8.4e-8
+  type 6, 768 columns: reading                               off by 2.9e-4
+  type 6, 1536 columns: writing, 1 tokens                    off by 7.2e-8
+  type 6, 1536 columns: writing, 3 tokens                    off by 7.4e-8
+  type 6, 1536 columns: writing, 5 tokens                    off by 7.9e-8
+  type 6, 1536 columns: writing, 6 tokens                    off by 8.2e-8
+  type 6, 1536 columns: writing, 8 tokens                    off by 8.2e-8
+  type 6, 1536 columns: reading                              off by 2.9e-4
+  type 6, 3072 columns: writing, 1 tokens                    off by 8.9e-8
+  type 6, 3072 columns: writing, 3 tokens                    off by 8.8e-8
+  type 6, 3072 columns: writing, 5 tokens                    off by 8.7e-8
+  type 6, 3072 columns: writing, 6 tokens                    off by 8.7e-8
+  type 6, 3072 columns: writing, 8 tokens                    off by 8.8e-8
+  type 6, 3072 columns: reading                              off by 2.9e-4
+  type 6, 3072 columns: reading, activated                   off by 3.1e-4
+  type 6, 4096 columns: writing, 1 tokens                    off by 9.9e-8
+  type 6, 4096 columns: writing, 3 tokens                    off by 9.5e-8
+  type 6, 4096 columns: writing, 5 tokens                    off by 9.0e-8
+  type 6, 4096 columns: writing, 6 tokens                    off by 9.2e-8
+  type 6, 4096 columns: writing, 8 tokens                    off by 9.1e-8
+  type 6, 4096 columns: reading                              off by 2.9e-4
+  type 6, 6144 columns: writing, 1 tokens                    off by 8.8e-8
+  type 6, 6144 columns: writing, 3 tokens                    off by 9.7e-8
+  type 6, 6144 columns: writing, 5 tokens                    off by 9.7e-8
+  type 6, 6144 columns: writing, 6 tokens                    off by 9.7e-8
+  type 6, 6144 columns: writing, 8 tokens                    off by 1.0e-7
+  type 6, 6144 columns: reading                              off by 2.9e-4
+  type 6, 12288 columns: writing, 1 tokens                   off by 1.1e-7
+  type 6, 12288 columns: writing, 3 tokens                   off by 1.1e-7
+  type 6, 12288 columns: writing, 5 tokens                   off by 1.1e-7
+  type 6, 12288 columns: writing, 6 tokens                   off by 1.1e-7
+  type 6, 12288 columns: writing, 8 tokens                   off by 1.1e-7
+  type 6, 12288 columns: reading                             off by 2.9e-4
+type 1
+  type 1, 768 columns: writing, 1 tokens                     off by 1.0e-7
+  type 1, 768 columns: writing, 3 tokens                     off by 1.1e-7
+  type 1, 768 columns: writing, 5 tokens                     off by 1.1e-7
+  type 1, 768 columns: writing, 6 tokens                     off by 1.1e-7
+  type 1, 768 columns: writing, 8 tokens                     off by 1.1e-7
+  type 1, 768 columns: reading                               off by 2.1e-4
+  type 1, 1536 columns: writing, 1 tokens                    off by 1.1e-7
+  type 1, 1536 columns: writing, 3 tokens                    off by 1.1e-7
+  type 1, 1536 columns: writing, 5 tokens                    off by 1.1e-7
+  type 1, 1536 columns: writing, 6 tokens                    off by 1.1e-7
+  type 1, 1536 columns: writing, 8 tokens                    off by 1.1e-7
+  type 1, 1536 columns: reading                              off by 2.1e-4
+  type 1, 3072 columns: writing, 1 tokens                    off by 1.1e-7
+  type 1, 3072 columns: writing, 3 tokens                    off by 1.1e-7
+  type 1, 3072 columns: writing, 5 tokens                    off by 1.1e-7
+  type 1, 3072 columns: writing, 6 tokens                    off by 1.1e-7
+  type 1, 3072 columns: writing, 8 tokens                    off by 1.1e-7
+  type 1, 3072 columns: reading                              off by 2.1e-4
+  type 1, 3072 columns: reading, activated                   off by 2.1e-4
+  type 1, 4096 columns: writing, 1 tokens                    off by 1.2e-7
+  type 1, 4096 columns: writing, 3 tokens                    off by 1.1e-7
+  type 1, 4096 columns: writing, 5 tokens                    off by 1.1e-7
+  type 1, 4096 columns: writing, 6 tokens                    off by 1.1e-7
+  type 1, 4096 columns: writing, 8 tokens                    off by 1.1e-7
+  type 1, 4096 columns: reading                              off by 2.1e-4
+  type 1, 6144 columns: writing, 1 tokens                    off by 1.3e-7
+  type 1, 6144 columns: writing, 3 tokens                    off by 1.1e-7
+  type 1, 6144 columns: writing, 5 tokens                    off by 1.2e-7
+  type 1, 6144 columns: writing, 6 tokens                    off by 1.2e-7
+  type 1, 6144 columns: writing, 8 tokens                    off by 1.2e-7
+  type 1, 6144 columns: reading                              off by 2.1e-4
+  type 1, 12288 columns: writing, 1 tokens                   off by 1.4e-7
+  type 1, 12288 columns: writing, 3 tokens                   off by 1.3e-7
+  type 1, 12288 columns: writing, 5 tokens                   off by 1.3e-7
+  type 1, 12288 columns: writing, 6 tokens                   off by 1.3e-7
+  type 1, 12288 columns: writing, 8 tokens                   off by 1.3e-7
+  type 1, 12288 columns: reading                             off by 2.1e-4
+type 30
+  type 30, 768 columns: writing, 1 tokens                    off by 8.2e-8
+  type 30, 768 columns: writing, 3 tokens                    off by 8.1e-8
+  type 30, 768 columns: writing, 5 tokens                    off by 8.1e-8
+  type 30, 768 columns: writing, 6 tokens                    off by 8.2e-8
+  type 30, 768 columns: writing, 8 tokens                    off by 8.2e-8
+  type 30, 768 columns: reading                              off by 2.1e-4
+  type 30, 1536 columns: writing, 1 tokens                   off by 8.0e-8
+  type 30, 1536 columns: writing, 3 tokens                   off by 8.3e-8
+  type 30, 1536 columns: writing, 5 tokens                   off by 8.4e-8
+  type 30, 1536 columns: writing, 6 tokens                   off by 8.5e-8
+  type 30, 1536 columns: writing, 8 tokens                   off by 8.4e-8
+  type 30, 1536 columns: reading                             off by 2.1e-4
+  type 30, 3072 columns: writing, 1 tokens                   off by 8.0e-8
+  type 30, 3072 columns: writing, 3 tokens                   off by 8.7e-8
+  type 30, 3072 columns: writing, 5 tokens                   off by 8.9e-8
+  type 30, 3072 columns: writing, 6 tokens                   off by 8.9e-8
+  type 30, 3072 columns: writing, 8 tokens                   off by 8.9e-8
+  type 30, 3072 columns: reading                             off by 2.1e-4
+  type 30, 3072 columns: reading, activated                  off by 2.0e-4
+  type 30, 4096 columns: writing, 1 tokens                   off by 8.1e-8
+  type 30, 4096 columns: writing, 3 tokens                   off by 8.7e-8
+  type 30, 4096 columns: writing, 5 tokens                   off by 9.0e-8
+  type 30, 4096 columns: writing, 6 tokens                   off by 9.0e-8
+  type 30, 4096 columns: writing, 8 tokens                   off by 9.1e-8
+  type 30, 4096 columns: reading                             off by 2.1e-4
+  type 30, 6144 columns: writing, 1 tokens                   off by 8.8e-8
+  type 30, 6144 columns: writing, 3 tokens                   off by 9.8e-8
+  type 30, 6144 columns: writing, 5 tokens                   off by 9.4e-8
+  type 30, 6144 columns: writing, 6 tokens                   off by 9.5e-8
+  type 30, 6144 columns: writing, 8 tokens                   off by 9.7e-8
+  type 30, 6144 columns: reading                             off by 2.1e-4
+  type 30, 12288 columns: writing, 1 tokens                  off by 9.3e-8
+  type 30, 12288 columns: writing, 3 tokens                  off by 9.9e-8
+  type 30, 12288 columns: writing, 5 tokens                  off by 1.0e-7
+  type 30, 12288 columns: writing, 6 tokens                  off by 1.0e-7
+  type 30, 12288 columns: writing, 8 tokens                  off by 1.0e-7
+  type 30, 12288 columns: reading                            off by 2.1e-4
+several formats in one matrix
+  mix 1: writing, 1 tokens                                   off by 8.6e-8
+  mix 1: writing, 3 tokens                                   off by 8.0e-8
+  mix 1: writing, 5 tokens                                   off by 8.2e-8
+  mix 1: writing, 6 tokens                                   off by 8.2e-8
+  mix 1: writing, 8 tokens                                   off by 8.3e-8
+  mix 1: reading                                             off by 2.9e-4
+  mix 1: reading, activated                                  off by 3.2e-4
+  mix 2: writing, 1 tokens                                   off by 6.2e-8
+  mix 2: writing, 3 tokens                                   off by 7.1e-8
+  mix 2: writing, 5 tokens                                   off by 7.4e-8
+  mix 2: writing, 6 tokens                                   off by 7.5e-8
+  mix 2: writing, 8 tokens                                   off by 7.6e-8
+  mix 2: reading                                             off by 2.9e-4
+  mix 2: reading, activated                                  off by 3.1e-4
+  mix 3: writing, 1 tokens                                   off by 1.2e-7
+  mix 3: writing, 3 tokens                                   off by 1.2e-7
+  mix 3: writing, 5 tokens                                   off by 1.2e-7
+  mix 3: writing, 6 tokens                                   off by 1.2e-7
+  mix 3: writing, 8 tokens                                   off by 1.2e-7
+  mix 3: reading                                             off by 2.9e-4
+  mix 3: reading, activated                                  off by 3.0e-4
+  mix 4: writing, 1 tokens                                   off by 5.8e-8
+  mix 4: writing, 3 tokens                                   off by 6.8e-8
+  mix 4: writing, 5 tokens                                   off by 7.0e-8
+  mix 4: writing, 6 tokens                                   off by 7.0e-8
+  mix 4: writing, 8 tokens                                   off by 7.3e-8
+  mix 4: reading                                             off by 2.8e-4
+  mix 4: reading, activated                                  off by 3.0e-4
+  mix 5: writing, 1 tokens                                   off by 8.1e-8
+  mix 5: writing, 3 tokens                                   off by 7.8e-8
+  mix 5: writing, 5 tokens                                   off by 7.8e-8
+  mix 5: writing, 6 tokens                                   off by 7.7e-8
+  mix 5: writing, 8 tokens                                   off by 7.8e-8
+  mix 5: reading                                             off by 3.0e-4
+  mix 5: reading, activated                                  off by 3.1e-4
+  mix 6: writing, 1 tokens                                   off by 7.0e-8
+  mix 6: writing, 3 tokens                                   off by 7.7e-8
+  mix 6: writing, 5 tokens                                   off by 7.7e-8
+  mix 6: writing, 6 tokens                                   off by 7.7e-8
+  mix 6: writing, 8 tokens                                   off by 7.7e-8
+  mix 6: reading                                             off by 2.9e-4
+  mix 6: reading, activated                                  off by 3.2e-4
+  mix 7: writing, 1 tokens                                   off by 8.3e-8
+  mix 7: writing, 3 tokens                                   off by 7.9e-8
+  mix 7: writing, 5 tokens                                   off by 8.0e-8
+  mix 7: writing, 6 tokens                                   off by 8.0e-8
+  mix 7: writing, 8 tokens                                   off by 8.0e-8
+  mix 7: reading                                             off by 2.8e-4
+  mix 7: reading, activated                                  off by 3.1e-4
+words
+  words of type 12, stream 0                                 off by 0.0e0
+  words of type 12, stream 2                                 off by 0.0e0
+  words of type 13, stream 0                                 off by 0.0e0
+  words of type 13, stream 2                                 off by 0.0e0
+  words of type 14, stream 0                                 off by 0.0e0
+  words of type 14, stream 2                                 off by 0.0e0
+  words of type 8, stream 0                                  off by 0.0e0
+  words of type 8, stream 2                                  off by 0.0e0
+  words of type 2, stream 0                                  off by 0.0e0
+  words of type 2, stream 2                                  off by 0.0e0
+  words of type 23, stream 0                                 off by 0.0e0
+  words of type 23, stream 2                                 off by 0.0e0
+  words of type 21, stream 0                                 off by 0.0e0
+  words of type 21, stream 2                                 off by 0.0e0
+  words of type 11, stream 0                                 off by 0.0e0
+  words of type 11, stream 2                                 off by 0.0e0
+  words of type 10, stream 0                                 off by 0.0e0
+  words of type 10, stream 2                                 off by 0.0e0
+  words of type 6, stream 0                                  off by 0.0e0
+  words of type 6, stream 2                                  off by 0.0e0
+  words of type 1, stream 0                                  off by 0.0e0
+  words of type 1, stream 2                                  off by 0.0e0
+  words of type 30, stream 0                                 off by 0.0e0
+  words of type 30, stream 2                                 off by 0.0e0
+experts of types 12 and 2
+  writing, 1 tokens: first matrix                            off by 1.3e-7
+  writing, 1 tokens: second matrix                           off by 2.1e-7
+  writing, 3 tokens: first matrix                            off by 1.4e-7
+  writing, 3 tokens: second matrix                           off by 2.1e-7
+  writing, 4 tokens: first matrix                            off by 1.4e-7
+  writing, 4 tokens: second matrix                           off by 2.1e-7
+  writing, 8 tokens: first matrix                            off by 1.4e-7
+  writing, 8 tokens: second matrix                           off by 2.1e-7
+  reading: first matrix                                      off by 4.0e-4
+  reading: second matrix                                     off by 1.5e-4
+  reading, wide: first matrix                                off by 4.0e-4
+  reading, wide: second matrix                               off by 1.5e-4
+experts of types 13 and 23
+  writing, 1 tokens: first matrix                            off by 1.3e-7
+  writing, 1 tokens: second matrix                           off by 4.4e-7
+  writing, 3 tokens: first matrix                            off by 1.4e-7
+  writing, 3 tokens: second matrix                           off by 4.2e-7
+  writing, 4 tokens: first matrix                            off by 1.4e-7
+  writing, 4 tokens: second matrix                           off by 4.2e-7
+  writing, 8 tokens: first matrix                            off by 1.4e-7
+  writing, 8 tokens: second matrix                           off by 4.3e-7
+  reading: first matrix                                      off by 4.1e-4
+  reading: second matrix                                     off by 4.6e-4
+  reading, wide: first matrix                                off by 4.1e-4
+  reading, wide: second matrix                               off by 4.6e-4
+experts of types 14 and 21
+  writing, 1 tokens: first matrix                            off by 1.3e-7
+  writing, 1 tokens: second matrix                           off by 4.1e-7
+  writing, 3 tokens: first matrix                            off by 1.3e-7
+  writing, 3 tokens: second matrix                           off by 4.3e-7
+  writing, 4 tokens: first matrix                            off by 1.4e-7
+  writing, 4 tokens: second matrix                           off by 4.3e-7
+  writing, 8 tokens: first matrix                            off by 1.4e-7
+  writing, 8 tokens: second matrix                           off by 4.3e-7
+  reading: first matrix                                      off by 3.2e-4
+  reading: second matrix                                     off by 3.8e-4
+  reading, wide: first matrix                                off by 3.2e-4
+  reading, wide: second matrix                               off by 3.8e-4
+experts of types 8 and 11
+  writing, 1 tokens: first matrix                            off by 1.3e-7
+  writing, 1 tokens: second matrix                           off by 4.0e-7
+  writing, 3 tokens: first matrix                            off by 1.3e-7
+  writing, 3 tokens: second matrix                           off by 4.0e-7
+  writing, 4 tokens: first matrix                            off by 1.3e-7
+  writing, 4 tokens: second matrix                           off by 4.0e-7
+  writing, 8 tokens: first matrix                            off by 1.3e-7
+  writing, 8 tokens: second matrix                           off by 4.0e-7
+  reading: first matrix                                      off by 3.2e-4
+  reading: second matrix                                     off by 3.7e-4
+  reading, wide: first matrix                                off by 3.2e-4
+  reading, wide: second matrix                               off by 3.7e-4
+experts of types 2 and 10
+  writing, 1 tokens: first matrix                            off by 1.4e-7
+  writing, 1 tokens: second matrix                           off by 4.5e-7
+  writing, 3 tokens: first matrix                            off by 1.4e-7
+  writing, 3 tokens: second matrix                           off by 4.5e-7
+  writing, 4 tokens: first matrix                            off by 1.4e-7
+  writing, 4 tokens: second matrix                           off by 4.5e-7
+  writing, 8 tokens: first matrix                            off by 1.4e-7
+  writing, 8 tokens: second matrix                           off by 4.5e-7
+  reading: first matrix                                      off by 3.0e-4
+  reading: second matrix                                     off by 5.6e-5
+  reading, wide: first matrix                                off by 3.0e-4
+  reading, wide: second matrix                               off by 5.6e-5
+experts of types 23 and 6
+  writing, 1 tokens: first matrix                            off by 1.6e-7
+  writing, 1 tokens: second matrix                           off by 2.9e-7
+  writing, 3 tokens: first matrix                            off by 1.6e-7
+  writing, 3 tokens: second matrix                           off by 2.8e-7
+  writing, 4 tokens: first matrix                            off by 1.6e-7
+  writing, 4 tokens: second matrix                           off by 2.9e-7
+  writing, 8 tokens: first matrix                            off by 1.6e-7
+  writing, 8 tokens: second matrix                           off by 2.9e-7
+  reading: first matrix                                      off by 3.2e-4
+  reading: second matrix                                     off by 2.2e-4
+  reading, wide: first matrix                                off by 3.2e-4
+  reading, wide: second matrix                               off by 2.2e-4
+experts of types 21 and 39
+  writing, 1 tokens: first matrix                            off by 1.4e-7
+  writing, 1 tokens: second matrix                           off by 4.1e-7
+  writing, 3 tokens: first matrix                            off by 1.4e-7
+  writing, 3 tokens: second matrix                           off by 4.1e-7
+  writing, 4 tokens: first matrix                            off by 1.4e-7
+  writing, 4 tokens: second matrix                           off by 4.1e-7
+  writing, 8 tokens: first matrix                            off by 1.4e-7
+  writing, 8 tokens: second matrix                           off by 4.1e-7
+  reading: first matrix                                      off by 3.2e-4
+  reading: second matrix                                     off by 3.2e-4
+  reading, wide: first matrix                                off by 3.2e-4
+  reading, wide: second matrix                               off by 3.2e-4
+experts of types 11 and 12
+  writing, 1 tokens: first matrix                            off by 1.3e-7
+  writing, 1 tokens: second matrix                           off by 2.0e-7
+  writing, 3 tokens: first matrix                            off by 1.3e-7
+  writing, 3 tokens: second matrix                           off by 2.0e-7
+  writing, 4 tokens: first matrix                            off by 1.3e-7
+  writing, 4 tokens: second matrix                           off by 2.0e-7
+  writing, 8 tokens: first matrix                            off by 1.4e-7
+  writing, 8 tokens: second matrix                           off by 2.0e-7
+  reading: first matrix                                      off by 3.2e-4
+  reading: second matrix                                     off by 2.9e-5
+  reading, wide: first matrix                                off by 3.2e-4
+  reading, wide: second matrix                               off by 2.9e-5
+experts of types 10 and 13
+  writing, 1 tokens: first matrix                            off by 1.4e-7
+  writing, 1 tokens: second matrix                           off by 2.0e-7
+  writing, 3 tokens: first matrix                            off by 1.4e-7
+  writing, 3 tokens: second matrix                           off by 2.0e-7
+  writing, 4 tokens: first matrix                            off by 1.4e-7
+  writing, 4 tokens: second matrix                           off by 2.0e-7
+  writing, 8 tokens: first matrix                            off by 1.4e-7
+  writing, 8 tokens: second matrix                           off by 2.0e-7
+  reading: first matrix                                      off by 3.3e-4
+  reading: second matrix                                     off by 2.4e-5
+  reading, wide: first matrix                                off by 3.3e-4
+  reading, wide: second matrix                               off by 2.4e-5
+experts of types 6 and 14
+  writing, 1 tokens: first matrix                            off by 1.4e-7
+  writing, 1 tokens: second matrix                           off by 4.2e-7
+  writing, 3 tokens: first matrix                            off by 1.4e-7
+  writing, 3 tokens: second matrix                           off by 4.3e-7
+  writing, 4 tokens: first matrix                            off by 1.4e-7
+  writing, 4 tokens: second matrix                           off by 4.3e-7
+  writing, 8 tokens: first matrix                            off by 1.4e-7
+  writing, 8 tokens: second matrix                           off by 4.2e-7
+  reading: first matrix                                      off by 3.1e-4
+  reading: second matrix                                     off by 3.8e-4
+  reading, wide: first matrix                                off by 3.1e-4
+  reading, wide: second matrix                               off by 3.8e-4
+experts of types 39 and 8
+  writing, 1 tokens: first matrix                            off by 1.1e-7
+  writing, 1 tokens: second matrix                           off by 4.2e-7
+  writing, 3 tokens: first matrix                            off by 1.1e-7
+  writing, 3 tokens: second matrix                           off by 4.1e-7
+  writing, 4 tokens: first matrix                            off by 1.0e-7
+  writing, 4 tokens: second matrix                           off by 4.1e-7
+  writing, 8 tokens: first matrix                            off by 1.1e-7
+  writing, 8 tokens: second matrix                           off by 4.1e-7
+  reading: first matrix                                      off by 2.1e-4
+  reading: second matrix                                     off by 2.9e-4
+  reading, wide: first matrix                                off by 2.1e-4
+  reading, wide: second matrix                               off by 2.9e-4
+any-test: PASS
+microseconds: output head, mixer (1 token and 4), mixer of six parts
+  Q8_0 kernels          1476.2    75.4    78.6
+  type 12                531.8    42.9    52.2    43.6
+  type 13                648.6    50.8    56.3    51.7
+  type 14                753.5    58.3    61.7    59.3
+  type 8                 959.5    75.9    78.4    76.1
+  type 2                 516.1    41.7    49.9    42.4
+  type 23                529.0    43.1    55.1    44.0
+  type 21                528.8    43.1    54.1    43.8
+  type 11                530.9    43.0    55.3    43.6
+  type 10                528.9    43.2    56.7    44.0
+  type 6                 634.1    49.9    56.6    50.8
+  type 1                1771.7   132.5   134.9   133.0
+  type 30               1767.9   132.5   135.1   133.0
+microseconds: first matrices (1 token, 4), second (1, 4), 16 groups of a prompt (first, second; the wide ones)
+  MXFP4 kernels      23.9   73.8   15.7   41.9  110.1  257.8  179.9  295.6
+  types 39, 39       24.7   73.5   17.3   45.3  142.8  171.8  210.1  195.1
+  types 8, 8         43.0  150.1   37.0   95.4  140.9  219.5  229.5  246.6
+  types 14, 14       38.2  119.1   38.4  100.6  135.7  248.4  233.0  284.5
+  types 12, 14       26.1   88.6   38.8  101.0  134.6  262.3  229.5  293.1
+  types 12, 12       26.1   83.1   24.4   56.8  138.6  220.7  228.3  258.5
+  types 23, 23       29.3   87.1   27.2   69.9  132.5  217.6  231.9  260.5
+  types 21, 21       27.0   82.1   25.1   64.2  138.7  213.6  227.2  256.4
+  types 11, 11       23.2   85.4   28.2   77.8  132.9  215.2  224.4  255.0
+  types 11, 12       24.6   83.8   24.2   56.5  135.0  220.8  226.3  258.2
+Warning: Resource leak detected by SharedSignalPool, 3246 Signals leaked.
+EXIT=0

@@ -321,28 +321,28 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
 #pragma unroll
                 for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
             }
-        } else if constexpr (FMT == MX4C) {                // a lane turns 8 columns x 16 rows; whole tiles of 128 rows only
+        } else if constexpr (FMT == MX4C) {                // whole tiles of 128 rows only; a lane turns 8 columns x 8 rows
 #pragma unroll
-            for (int q = l; q < NN / 16 * (KS / 8); q += NT) {
-                const int cg = q % (KS / 8), bg = q / (KS / 8), piece = row0 / 128 + (bg >> 3), at = (bg & 7) * 8, c0 = k0 + cg * 8;
+            for (int q = l; q < NN / 16 * (KS / 8) * 2; q += NT) {
+                const int hw = q & 1, qq = q >> 1;
+                const int cg = qq % (KS / 8), bg = qq / (KS / 8), piece = row0 / 128 + (bg >> 3), at = (bg & 7) * 8, c0 = k0 + cg * 8;
                 const u32x4 sv = *(const u32x4*)(s + (i64)piece * (K / 32 * 128) + (c0 >> 5) * 128 + at * 2);
-                u32x2 v[8];
+                f16x8 e[8];
 #pragma unroll
-                for (int c = 0; c < 8; ++c) v[c] = *(const u32x2*)(w + (i64)piece * (K * 64) + (c0 + c) * 64 + at);
-                f16x8 e[16];
+                for (int c = 0; c < 8; ++c) {
+                    const u32 v = *(const u32*)(w + (i64)piece * (K * 64) + (c0 + c) * 64 + at + hw * 4);
+                    const u32 lo = mx_hi(v, v << 4), hi = mx_hi(v >> 4, v);
+                    const f16x2 p0 = pair_lo(lo), p1 = pair_hi(lo), p2 = pair_lo(hi), p3 = pair_hi(hi);
+                    e[0][c] = p0.x; e[1][c] = p0.y; e[2][c] = p1.x; e[3][c] = p1.y;
+                    e[4][c] = p2.x; e[5][c] = p2.y; e[6][c] = p3.x; e[7][c] = p3.y;
+                }
 #pragma unroll
-                for (int c = 0; c < 8; ++c)
-#pragma unroll
-                    for (int h = 0; h < 2; ++h) {
-                        const u32 lo = mx_hi(v[c][h], v[c][h] << 4), hi = mx_hi(v[c][h] >> 4, v[c][h]);
-                        const f16x2 p0 = pair_lo(lo), p1 = pair_hi(lo), p2 = pair_lo(hi), p3 = pair_hi(hi);
-                        e[h * 4][c] = p0.x; e[h * 4 + 1][c] = p0.y; e[h * 4 + 2][c] = p1.x; e[h * 4 + 3][c] = p1.y;
-                        e[8 + h * 4][c] = p2.x; e[9 + h * 4][c] = p2.y; e[10 + h * 4][c] = p3.x; e[11 + h * 4][c] = p3.y;
-                    }
-#pragma unroll
-                for (int i = 0; i < 16; ++i) {
-                    const f16 sc = (f16)(0.5f * e8m0((u8)(sv[(i & 7) >> 1] >> ((i & 1) * 8 + (i >> 3) * 16))));
-                    m.w[cg][(bg >> 3) * 128 + at + (i & 7) + (i >> 3) * 64] = e[i] * sc;
+                for (int j = 0; j < 4; ++j) {
+                    const u32 byte = sv[hw * 2 + (j >> 1)] >> ((j & 1) * 8);
+                    const f16 sc0 = (f16)(0.5f * e8m0((u8)byte));
+                    const f16 sc1 = (f16)(0.5f * e8m0((u8)(byte >> 16)));
+                    m.w[cg][(bg >> 3) * 128 + at + hw * 4 + j] = e[j] * sc0;
+                    m.w[cg][(bg >> 3) * 128 + at + hw * 4 + j + 64] = e[j + 4] * sc1;
                 }
             }
         } else {

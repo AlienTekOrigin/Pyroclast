@@ -1,0 +1,17 @@
+kv-test (NemoChonk), int8: keys off by 0.0094, values by 0.0094 of their size; the result differs from f64 by at most: writing 0.00000, prompt 0.00042, exact 0.00039, writing, blocks in RAM 0.00000, prompt, blocks in RAM 0.00042, exact, blocks in RAM 0.00039, writing, short 0.00000, prompt, short 0.00080, exact, short 0.00040
+kv-test (NemoChonk), k6v4: keys off by 0.0207, values by 0.0817 of their size; the result differs from f64 by at most: writing 0.00000, prompt 0.00043, exact 0.00038, writing, blocks in RAM 0.00000, prompt, blocks in RAM 0.00043, exact, blocks in RAM 0.00038, writing, short 0.00000, prompt, short 0.00103, exact, short 0.00043
+kv-test (NemoChonk), q4_0: keys off by 0.0817, values by 0.0817 of their size; the result differs from f64 by at most: writing 0.00000, prompt 0.00044, exact 0.00042, writing, blocks in RAM 0.00000, prompt, blocks in RAM 0.00044, exact, blocks in RAM 0.00042, writing, short 0.00000, prompt, short 0.00080, exact, short 0.00044
+kv-test (NemoChonk): PASS
+kv-test (Muse), int8: keys off by 0.0092, values by 0.0089 of their size; the result differs from f64 by at most: writing 0.00040, prompt 0.00040, writing, blocks in RAM 0.00040, prompt, blocks in RAM 0.00040
+kv-test (Muse), k6v4: keys off by 0.0205, values by 0.0782 of their size; the result differs from f64 by at most: writing 0.00045, prompt 0.00045, writing, blocks in RAM 0.00045, prompt, blocks in RAM 0.00045
+kv-test (Muse), q4_0: keys off by 0.0807, values by 0.0782 of their size; the result differs from f64 by at most: writing 0.00040, prompt 0.00041, writing, blocks in RAM 0.00040, prompt, blocks in RAM 0.00041
+kv-test (Muse): PASS
+  decode, int8: 0 of 5636096 bytes differ from kvq.rs; on these numbers keys are off by 1.1 %, values by 1.5 % of their size
+  decode, nvfp4: 0 of 3670016 bytes differ from kvq.rs; on these numbers keys are off by 9.4 %, values by 9.7 % of their size
+  decode, q4_0: 0 of 3670016 bytes differ from kvq.rs; on these numbers keys are off by 13.0 %, values by 18.5 % of their size
+  prompts, int8: 0 of 5636096 bytes differ from kvq.rs; on these numbers keys are off by 1.1 %, values by 1.5 % of their size
+  prompts, nvfp4: 0 of 3670016 bytes differ from kvq.rs; on these numbers keys are off by 9.4 %, values by 9.7 % of their size
+  prompts, q4_0: 0 of 3670016 bytes differ from kvq.rs; on these numbers keys are off by 13.0 %, values by 18.5 % of their size
+kv-test: PASS
+Warning: Resource leak detected by SharedSignalPool, 486 Signals leaked.
+EXIT=0

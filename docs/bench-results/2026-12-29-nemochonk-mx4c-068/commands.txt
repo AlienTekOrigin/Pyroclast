@@ -1,0 +1,23 @@
+BASE=/home/nicky/Desktop/LocalAI/Pyroclast-068/target/release/pyroclast sha=88a597f1c2701844690da042e542245e4f61704a85a6cbbf27bfcac9923da6bf (clean v0.6.8 b49d6d9)
+BRANCH=/home/nicky/Desktop/LocalAI/Pyroclast-nemochonk-066/target/release/pyroclast sha=858b318ec13755ca29db99bb6ec2b8de9e491ebf4daaa9567f2c56c2e54b3648 (v0.6.8 + kernels/gemm.h MX4C split)
+MODEL=/home/nicky/Desktop/LocalAI/models/NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE/NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE-00001-of-00002.gguf
+DRAFT=/home/nicky/Desktop/LocalAI/models/NemoChonk-MTP/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
+TEXT=docs/bench-results/2026-12-29-nemochonk-mx4c-066/long-text.txt sha=f3a65652db4defa0a225751583ca1c7f39da6ab47fdddd953b75d00a2df7c053
+
+build base: PYROCLAST_ROCM=/tmp/rocm-compat PYROCLAST_CHIPS=gfx1100 cargo build --release --offline (in clean v0.6.8 worktree /home/nicky/Desktop/LocalAI/Pyroclast-068)
+build branch: PYROCLAST_ROCM=/tmp/rocm-compat PYROCLAST_CHIPS=gfx1100 cargo build --release --offline (in /home/nicky/Desktop/LocalAI/Pyroclast-nemochonk-066)
+unit tests: PYROCLAST_ROCM=/tmp/rocm-compat PYROCLAST_CHIPS=gfx1100 cargo test --release --offline
+any-test: $BASE any-test and $BRANCH any-test, alternating base/opt pairs x5
+tiles-test: $BRANCH tiles-test
+spill-test: $BRANCH spill-test
+iq-test: $BRANCH iq-test
+kv-test: $BRANCH kv-test
+check fixed text base: $BASE check --model $MODEL --draft $DRAFT --ctx 524288 --reserve 4 --text $TEXT --at 5000 --n 12 --park 0
+check fixed text branch: $BRANCH check --model $MODEL --draft $DRAFT --ctx 524288 --reserve 4 --text $TEXT --at 5000 --n 12 --park 0
+same: $BRANCH same --model $MODEL --draft $DRAFT --ctx 524288 --reserve 4 --at 900,5000 --n 200 --park 0
+bench base-1: $BASE bench --model $MODEL --draft $DRAFT --ctx 524288 --reserve 4 --text $TEXT --pp 131072 --tg 256 --rounds 2 --temp 0 --seed 1
+bench opt-1: $BRANCH bench --model $MODEL --draft $DRAFT --ctx 524288 --reserve 4 --text $TEXT --pp 131072 --tg 256 --rounds 2 --temp 0 --seed 1
+bench opt-2: $BRANCH bench --model $MODEL --draft $DRAFT --ctx 524288 --reserve 4 --text $TEXT --pp 131072 --tg 256 --rounds 2 --temp 0 --seed 1
+bench base-2: $BASE bench --model $MODEL --draft $DRAFT --ctx 524288 --reserve 4 --text $TEXT --pp 131072 --tg 256 --rounds 2 --temp 0 --seed 1
+run order: any-test base-0,opt-0..base-4,opt-4 -> tiles-test, spill-test, iq-test, kv-test -> cargo test -> check base, branch -> same -> bench base-1, opt-1, opt-2, base-2
+note: only kernels/gemm.h on top of v0.6.8 (b49d6d9); the earlier 0.6.6 measurements are kept in ../2026-12-29-nemochonk-mx4c-066/.

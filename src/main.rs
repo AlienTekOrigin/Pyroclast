@@ -989,12 +989,18 @@ fn serve(a: &Args) -> Result<(), String> {
     let s = server::Server::open(&ports, { model_dir(a)?; family_guess(a) }, served_name(a)?, hosts, tailscale_host(a.str("tailscale"))?, a.str("bind").unwrap_or("127.0.0.1"))?;
     // Without the engine nothing can be answered: if one of its threads fails, the whole program ends and says why.
     let old = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |i| { old(i); if !std::thread::current().name().is_some_and(|n| n.starts_with("http")) { std::process::exit(3); } }));
+    std::panic::set_hook(Box::new(move |i| { old(i); if !std::thread::current().name().is_some_and(|n| n.starts_with("http")) { end_at_once(3); } }));
     let (e, tk) = load(a)?;
     println!("listening on http://127.0.0.1:{}/v1", ports[0]);
     let eyes = eyes_file(a).filter(|f| match picture::usable(f, picture::Kind::for_model(tk.family), e.width()) { Ok(()) => true, Err(x) => { eprintln!("  no pictures: {x}"); false } });
     s.run(e, tk, eyes);
     Ok(())
+}
+
+/// Ends the program without the clean-up of its libraries: HIP's waits for the GPUs, for ever if one of them waits for a card that failed.
+fn end_at_once(code: i32) -> ! {
+    #[cfg(unix)] { extern "C" { fn _exit(code: i32) -> !; } unsafe { _exit(code) } }
+    #[cfg(not(unix))] std::process::exit(code)
 }
 
 fn main() {

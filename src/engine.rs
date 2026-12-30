@@ -292,7 +292,7 @@ pub struct Ep {
 #[allow(dead_code)]
 impl Ep {
     /// Shared sequence for MoE and dense collectives; slot is `seq % 2`.
-    fn next(&self) -> u32 { self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 }
+    fn next(&self) -> u32 { crate::dist::ep_beat(); self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 }
     fn peer(&self) -> (Ptr, Ptr) {
         let mut g = self.peer.lock().unwrap();
         if let Some(x) = *g { return x; }
@@ -2365,6 +2365,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             return;
         }
         self.eyes.as_ref().expect("open_eyes comes first").read(p, at, self.main, self.copy, &self.ferry);
+        crate::dist::ep_beat();
         if std::env::var("PYROCLAST_INBOX_CHECK").as_deref() == Ok("1") {
             let v = p.seen().unwrap();
             eprintln!("picture: {} tokens, {:016x}", p.tokens(), crate::dist::print_of(unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }));

@@ -38,9 +38,10 @@ use crate::run::{Engine as EngineTrait, Kv, Options, Pen, Sampling, Stats, Told}
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// Everything a rank worker needs, as plain data: `Options` is not shared and holds the engine's live
 /// state, so each worker builds its own from this. Follows the ep-smoke recipe exactly: no profile
@@ -263,8 +264,26 @@ fn worker(rank: usize, device: i32, cfg: Config, dir: PathBuf, usual: Range<u32>
     // ending anyway; the engine and its VRAM leave with it.
 }
 
+/// So long may both ranks stand still before the process gives up. Between two signs of progress lies at most a chunk of a prompt, a
+/// picture, or a conversation on its way from or to RAM: seconds.
+const PATIENCE: Duration = Duration::from_secs(120);
+
+/// A rank's answer. After a GPU fault HIP may never return, and the peer then waits for ever, in a kernel or for a picture. Neither can
+/// be called back, so the process ends with a message instead of hanging without one.
 fn recv<T>(rank: usize, what: &str, rx: &Receiver<T>) -> T {
-    rx.recv().unwrap_or_else(|_| panic!("rank {rank}'s worker died while {what}"))
+    answer(rx, PATIENCE, crate::dist::ep_progress).unwrap_or_else(|e| match e {
+        RecvTimeoutError::Disconnected => panic!("rank {rank}'s worker died while {what}"),
+        RecvTimeoutError::Timeout => panic!("the two ranks have stood still for {} s while {what} (waiting for rank {rank}): did a GPU fault? The kernel log (dmesg) tells", PATIENCE.as_secs()),
+    })
+}
+/// Waits as long as `progress` keeps changing, and `patience` longer.
+fn answer<T, P: PartialEq>(rx: &Receiver<T>, patience: Duration, progress: impl Fn() -> P) -> Result<T, RecvTimeoutError> {
+    let (mut last, mut since) = (None, Instant::now());
+    loop {
+        match rx.recv_timeout(patience / 60) { Err(RecvTimeoutError::Timeout) => {} r => return r }
+        let now = Some(progress());
+        if now != last { (last, since) = (now, Instant::now()); } else if since.elapsed() >= patience { return Err(RecvTimeoutError::Timeout); }
+    }
 }
 
 pub struct RankedEngine {
@@ -626,4 +645,28 @@ pub fn load(a: &crate::Args) -> Result<(RankedEngine, crate::tok::Tokenizer), St
     eprintln!("  ready after {:.1} s: two ranks on devices {} and {}, {} of {} target experts in VRAM, context up to {}, prompts in chunks of {}",
         t0.elapsed().as_secs_f32(), gpus[0], gpus[1], e.vram_experts(), e.all_experts(), e.max_ctx(), e.opt().chunk);
     Ok((e, tk))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const SHORT: Duration = Duration::from_millis(300);
+
+    #[test] fn a_wait_without_progress_ends() {
+        let (_tx, rx) = channel::<()>();
+        let t = Instant::now();
+        assert_eq!(answer(&rx, SHORT, || 0), Err(RecvTimeoutError::Timeout));
+        assert!(t.elapsed() >= SHORT);
+    }
+    #[test] fn a_wait_with_progress_goes_on() {
+        let (tx, rx) = channel();
+        let t = Instant::now();
+        std::thread::spawn(move || { std::thread::sleep(SHORT * 4); let _ = tx.send(7); });
+        assert_eq!(answer(&rx, SHORT, || t.elapsed().as_millis() / 20), Ok(7));
+    }
+    #[test] fn a_dead_worker_is_told_apart() {
+        let (tx, rx) = channel::<()>();
+        drop(tx);
+        assert_eq!(answer(&rx, SHORT, || 0), Err(RecvTimeoutError::Disconnected));
+    }
 }

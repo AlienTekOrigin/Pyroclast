@@ -76,6 +76,16 @@ pub fn ep_peer(rank: usize) -> (*mut u8, *mut u8) {
     }
 }
 
+/// Counts what the ranks get done on the CPU's side: exchanges they queue and pictures they read. See `ep_progress`.
+static BEATS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub fn ep_beat() { BEATS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+/// Changes as long as the ranks get on: the beats, and the flags that both GPUs post after every exchange.
+pub fn ep_progress() -> (u64, [u32; EP_RANKS]) {
+    let m = EP_MAILBOX.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
+    let flags = m.map(|x| x.map_or(0, |(_, flag)| unsafe { std::ptr::read_volatile(flag as *const u32) }));
+    (BEATS.load(std::sync::atomic::Ordering::Relaxed), flags)
+}
+
 /// Where each rank's half of the output head lies in its VRAM (weights, scales), for the other rank's `d_learn`.
 static HEADS: std::sync::Mutex<[Option<(crate::hip::Ptr, crate::hip::Ptr)>; EP_RANKS]> = std::sync::Mutex::new([None; EP_RANKS]);
 /// Posts this rank's half and waits (bounded) for the peer's; returns both, by rank.

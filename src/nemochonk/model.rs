@@ -57,7 +57,7 @@ pub struct Gdp { pub proj: Mat, pub out: Mat, pub conv: Ptr, pub a: Ptr, pub dt:
 #[derive(Clone, Copy, Default)]
 pub struct Attn { pub layer: usize, pub proj: Mat, pub qb: Mat, pub out: Mat, pub kw: Ptr, pub kb: Ptr, pub qw: Ptr, pub qb_b: Ptr }
 #[derive(Clone, Copy, Default)]
-pub struct Moe { pub mi: usize, pub gate: Ptr, pub bias: Ptr, pub down: Mat, pub up: Mat, pub s1: Mat, pub s2: Mat, pub norm: Ptr, pub read: ReadOp }
+pub struct Moe { pub mi: usize, pub gate: Ptr, pub unit: f32, pub bias: Ptr, pub down: Mat, pub up: Mat, pub s1: Mat, pub s2: Mat, pub norm: Ptr, pub read: ReadOp }
 
 pub enum Mixer { Gdp(Gdp), Attn(Attn) }
 pub enum Ffn { None, Dense(Mat, Mat), Moe(Moe) }
@@ -288,8 +288,15 @@ impl Loader<'_> {
         let n = |s: &str| format!("blk.{b}.{s}.weight");
         // gate = hi + lo / 4096 with both halves f16: the FP32 router weights to ~23 bits, usable by the matrix units
         let gate = self.numbers(&n("ffn_gate_inp"))?;
-        let mut hl = vec![0u16; gate.len() * 2];
+        // Files made from a bf16 model have weights that are f16 numbers times one power of two, to the last bit: then `unit` is that power and
+        // one matrix is enough. PYROCLAST_GATE_PAIR=1 keeps the two halves.
+        let most = gate.iter().fold(0f32, |m, w| m.max(w.abs()));
+        let up = if most > 0.0 && most.is_finite() { (32768.0 / most).log2().floor().clamp(-20.0, 60.0).exp2() } else { 1.0 };
+        let one = std::env::var_os("PYROCLAST_GATE_PAIR").is_none() && gate.iter().all(|&w| gguf::f16_to_f32(f32_to_f16(w * up)) == w * up);
+        let unit = if one { 1.0 / up } else { 0.0 };
+        let mut hl = vec![0u16; if one { gate.len() } else { gate.len() * 2 }];
         for (i, &w) in gate.iter().enumerate() {
+            if one { hl[i] = f32_to_f16(w * up); continue; }
             hl[i] = f32_to_f16(w);
             hl[gate.len() + i] = f32_to_f16((w - gguf::f16_to_f32(hl[i])) * 4096.0);
         }
@@ -297,7 +304,7 @@ impl Loader<'_> {
         let bias = if self.g.tensors.contains_key(&n("exp_probs_b")) { n("exp_probs_b") } else { format!("blk.{b}.exp_probs_b.bias") };
         let read = if streams { self.read(&n("hc_moe_read"), &n("ffn_pre_exp_norm"))? } else { ReadOp { r: [0.0; 3], norm: self.floats(&n("ffn_pre_exp_norm"))? } };
         Ok(Moe {
-            mi, gate, bias: self.floats(&bias)?, down: self.mat(&[(n("ffn_latent_down"), 768)], H)?, up: self.mat(&[(n("ffn_latent_up"), H)], 768)?,
+            mi, gate, unit, bias: self.floats(&bias)?, down: self.mat(&[(n("ffn_latent_down"), 768)], H)?, up: self.mat(&[(n("ffn_latent_up"), H)], 768)?,
             s1: self.mat(&[(n("ffn_up_shexp"), 4096)], H)?, s2: self.mat(&[(n("ffn_down_shexp"), H)], 4096)?,
             norm: self.floats(&n("ffn_routed_norm"))?, read,
         })

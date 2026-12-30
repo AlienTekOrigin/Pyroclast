@@ -92,11 +92,11 @@ const WORDS: usize = 1024;
 const CHAINS: [Ptr; 4] = [256, 384, 512, 640];
 #[repr(C)] #[derive(Clone, Copy)] struct Chain { at: Ptr, of: u32, seq: u32 }
 /// Which small steps of a pass on two cards share a launch: 1 = router and choice of experts, 2 = the experts' sum and the word to the peer
-/// that it is there, 4 = the ranks' sums and the projection behind them, 8 = the peer's heads and the output projection. PYROCLAST_CHAINS says
-/// otherwise, for measuring.
+/// that it is there, 4 = the ranks' sums and the projection behind them, 8 = the peer's heads and the output projection, 16 = with 1,
+/// also the mixer's first projection, which runs beside the choice of experts. PYROCLAST_CHAINS says otherwise, for measuring.
 fn chains() -> u32 {
     static S: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *S.get_or_init(|| std::env::var("PYROCLAST_CHAINS").ok().and_then(|v| v.parse().ok()).unwrap_or(15))
+    *S.get_or_init(|| std::env::var("PYROCLAST_CHAINS").ok().and_then(|v| v.parse().ok()).unwrap_or(31))
 }
 const CONV: usize = 16896 * 3 * 4;
 const SSM: usize = 24 * 64 * 128 * 4;
@@ -115,7 +115,7 @@ pub fn rows_sizes(c: usize) -> ([usize; 5], usize) {
 #[repr(C)] #[derive(Clone, Copy)] struct Gemv { w: Ptr, s: Ptr, x: Ptr, y: Ptr, rows: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Wide { st: Ptr, u1: Ptr, u2: Ptr, n1: Ptr, o1: Ptr, n2: Ptr, o2: Ptr, wr: [f32; 3], rt: [f32; 3], r1: [f32; 3], r2: [f32; 3], eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Embed { table: Ptr, ids: Ptr, st: Ptr }
-#[repr(C)] #[derive(Clone, Copy)] struct Router { gate: Ptr, dw: Ptr, ds: Ptr, x: Ptr, logits: Ptr, lat: Ptr }
+#[repr(C)] #[derive(Clone, Copy)] struct Router { gate: Ptr, dw: Ptr, ds: Ptr, x: Ptr, logits: Ptr, lat: Ptr, unit: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct RouteA { logits: Ptr, bias: Ptr, lat: Ptr, table: Ptr, route: Ptr, mail: Ptr, seq: u32, batch: u32, rank: u32, np: u32 }
 #[repr(C)] #[derive(Clone, Copy)] struct FfnA { sw: Ptr, ss: Ptr, sx: Ptr, sy: Ptr, arena: Ptr, route: Ptr, ex: Ptr, ey: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct Merge { route: Ptr, part: Ptr, flag: Ptr, cpu: Ptr, norm: Ptr, out: Ptr, seq: u32, eps: f32 }
@@ -127,6 +127,8 @@ pub fn rows_sizes(c: usize) -> ([usize; 5], usize) {
 #[repr(C)] #[derive(Clone, Copy)] struct EpAhead { e: EpA, a: Ahead }
 #[repr(C)] #[derive(Clone, Copy)] struct EpShare { e: EpA, a: Ahead, theirs: Ptr, sum: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct Pick { r: Router, e: RouteA, c: Chain }
+#[repr(C)] #[derive(Clone, Copy)] struct ProjHalf { p: Gemv, rank: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PickProj { k: Pick, j: ProjHalf }
 #[repr(C)] #[derive(Clone, Copy)] struct EpSumFlag { e: EpA, a: Ahead, count: Ptr, flag: Ptr, v: u32 }
 #[repr(C)] #[derive(Clone, Copy)] struct FinUp { s: EpShare, up: Gemv, c: Chain }
 #[repr(C)] #[derive(Clone, Copy)] struct Take { inbox: Ptr, out: Ptr, flag: Ptr, seq: u32, rank: u32 }
@@ -158,7 +160,7 @@ fn share_halves() -> bool {
 #[repr(C)] #[derive(Clone, Copy)] struct AttnChats { a: AttnA, kv: [Ptr; VT], pos: [i32; VT] }
 #[repr(C)] #[derive(Clone, Copy)] struct PrepBesideChats { a: AttnChats, f: FfnA }
 #[repr(C)] #[derive(Clone, Copy)] struct Gemm { w: Ptr, s: Ptr, x: Ptr, y: Ptr, t: i32, k: i32, n: i32, rows: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct Gate { gate: Ptr, x: Ptr, y: Ptr, t: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct Gate { gate: Ptr, x: Ptr, y: Ptr, t: i32, unit: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PRoute { logits: Ptr, bias: Ptr, ids: Ptr, wts: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct ExpertA { groups: Ptr, tasks: Ptr, lat: Ptr, inter: Ptr, part: Ptr, /// only for `Model::any`
     kind: i32 }
@@ -247,7 +249,7 @@ kernels! {
 }
 
 // Decode kernels that exist once per number of tokens in the pass; index with T - 1.
-batch_kernels! { d_head_tile d_dense_send d_gdp_proj_half d_gdp_half_beside d_gemv_768 d_gemv_1536 d_gemv_3072 d_gemv_3072_act d_gemv_4096 d_gemv_6144 d_gemv_12288 d_router d_ffn1 d_ffn2 d_share_up d_share_down d_pick d_fin_up d_take_out d_idx_score d_gdp_beside d_prep_beside c_gdp_beside c_prep_beside }
+batch_kernels! { d_head_tile d_dense_send d_gdp_proj_half d_gdp_half_beside d_gemv_768 d_gemv_1536 d_gemv_3072 d_gemv_3072_act d_gemv_4096 d_gemv_6144 d_gemv_12288 d_router d_ffn1 d_ffn2 d_share_up d_share_down d_pick d_pick_proj d_fin_up d_take_out d_idx_score d_gdp_beside d_prep_beside c_gdp_beside c_prep_beside }
 
 /// How prompts are read: PYROCLAST_PROMPT = fp32 (token by token, without the matrix units) or exact (the recurrence and the
 /// attention in f64, slow), both for measuring; otherwise the matrix units.
@@ -1689,14 +1691,16 @@ impl Engine {
         for (b, blk) in m.blocks.iter().enumerate() {
             self.hand_over(b);
             let moe = matches!(blk.ffn, Ffn::Moe(_));
+            let mut pick = None; // the router, if it waits for the launch of the mixer's first projection
             if let Ffn::Moe(q) = &blk.ffn {
                 beside.arena = self.arena_of(q.mi);
-                let r = Router { gate: q.gate, dw: q.down.w, ds: q.down.s, x: sc.xr, logits: sc.logits, lat: sc.lat };
+                let r = Router { gate: q.gate, dw: q.down.w, ds: q.down.s, x: sc.xr, logits: sc.logits, lat: sc.lat, unit: q.unit };
                 let e = RouteA {
                     logits: sc.logits, bias: q.bias, lat: sc.lat, table: self.table + (q.mi * EXPERTS * 4) as Ptr, route: sc.route,
                     mail: p(self.mails) + (q.mi * VT * 4096) as Ptr, seq: seq_of(step, q.mi), batch: tn, rank, np,
                 };
-                if chain & 1 != 0 { s.launch(kt.d_pick[i], (320 + tn, 1), 96, &Pick { r, e, c: self.chain(0, 320, b) }); } else {
+                let both = Pick { r, e, c: self.chain(0, 320, b) }; // d_pick_proj_t6 would need more registers than there are
+                if chain & 17 == 17 && n != 6 { pick = Some(both); } else if chain & 1 != 0 { s.launch(kt.d_pick[i], (320 + tn, 1), 96, &both); } else {
                     s.launch(kt.d_router[i], (128 + 192, 1), 96, &r);
                     self.decode_stamp("router");
                     s.launch(k.d_route, (tn, 1), 32, &e);
@@ -1706,7 +1710,10 @@ impl Engine {
             match &blk.mixer {
                 Mixer::Gdp(g) => {
                     let split = if chats.is_some() { None } else { self.gdp_split() }; // the halves are made for the rows of one chat
-                    if let Some((_, r)) = split {
+                    if let Some(k) = pick {
+                        let (rank, rows) = split.map_or((-1, groups(g.proj.n, 4)), |(_, r)| (r as i32, 9312 / 4));
+                        s.launch(kt.d_pick_proj[i], (320 + tn + rows, 1), 96, &PickProj { k, j: ProjHalf { p: Gemv { w: g.proj.w, s: g.proj.s, x: sc.xa, y: sc.proj, rows: g.proj.n as i32 }, rank } });
+                    } else if let Some((_, r)) = split {
                         #[repr(C)] #[derive(Clone, Copy)] struct Half { p: Gemv, rank: u32 }
                         s.launch(kt.d_gdp_proj_half[i], (9312 / 4, 1), 96, &Half { p: Gemv { w: g.proj.w, s: g.proj.s, x: sc.xa, y: sc.proj, rows: g.proj.n as i32 }, rank: r as u32 });
                     } else { self.gemv(&g.proj, sc.xa, sc.proj, n); }
@@ -1734,7 +1741,9 @@ impl Engine {
                     gi += 1;
                 }
                 Mixer::Attn(a) => {
-                    self.gemv(&a.proj, sc.xa, sc.proj, n);
+                    if let Some(k) = pick {
+                        s.launch(kt.d_pick_proj[i], (320 + tn + groups(a.proj.n, 4), 1), 96, &PickProj { k, j: ProjHalf { p: Gemv { w: a.proj.w, s: a.proj.s, x: sc.xa, y: sc.proj, rows: a.proj.n as i32 }, rank: -1 } });
+                    } else { self.gemv(&a.proj, sc.xa, sc.proj, n); }
                     self.decode_stamp("attention projection");
                     let end = rows.map_or(pos + n, |r| r.end());
                     let mut t = AttnA { x: sc.proj, kv: self.kv_end, q: sc.aq, iw: sc.aiw, nw: a.kw, nb: a.kb, y: sc.o, score: sc.score, list: 0, dots: sc.dots, part: sc.apart, layer: a.layer as i32, pos: pos as i32, t: n as i32, chunk: 32, stride: end as i32, eps: 1e-6 };
@@ -1990,7 +1999,7 @@ impl Engine {
         s.launch(k.d_attn_sum, (16, 1), 256, &a);
         self.gemv(&d.attn.out, sc.o, sc.um, 1);
         let q = &d.moe;
-        s.launch(self.kt.d_router[0], (128 + 192, 1), 96, &Router { gate: q.gate, dw: q.down.w, ds: q.down.s, x: row(sc.nb, H), logits: sc.logits, lat: sc.lat });
+        s.launch(self.kt.d_router[0], (128 + 192, 1), 96, &Router { gate: q.gate, dw: q.down.w, ds: q.down.s, x: row(sc.nb, H), logits: sc.logits, lat: sc.lat, unit: q.unit });
         s.launch(k.d_route, (1, 1), 32, &RouteA { logits: sc.logits, bias: q.bias, lat: sc.lat, table: self.table + (MOE * EXPERTS * 4) as Ptr, route: sc.route, mail, seq: 0, batch: 1, rank: 0, np: 1 });
         let nm = Norm { x: row(sc.res, H), u1: sc.um, u2: 0, n1: d.ffn_norm, o1: sc.na, n2: 0, o2: 0, xs: H as i32, os: H as i32, eps };
         s.launch(k.m_norm, (1, 1), 256, &nm);
@@ -2077,7 +2086,7 @@ impl Engine {
         let half = (maths::W_NIB + maths::W_SCL) * KX;
         let at = AttnA { x: sc.proj, kv: self.kv_end, q: sc.aq, iw: sc.aiw, nw: a.kw, nb: a.kb, y: sc.o, score: sc.score, list: 0, dots: sc.dots, part: sc.apart, layer: 0, pos: 4095, t: 1, chunk: 32, stride: 4096, eps: 1e-6 };
         t("wide", 69, 0, &|| self.wide(k.d_wide, 1, Some((sc.um, 0, &gb.awrite)), Some((sc.xa, &gb.aread)), Some((sc.xr, &gb.aread))));
-        t("router (gate + down)", 28, q.down.bytes() + 512 * H * 4, &|| s.launch(self.kt.d_router[0], (128 + 192, 1), 96, &Router { gate: q.gate, dw: q.down.w, ds: q.down.s, x: sc.xr, logits: sc.logits, lat: sc.lat }));
+        t("router (gate + down)", 28, q.down.bytes() + 512 * H * if q.unit == 0.0 { 4 } else { 2 }, &|| s.launch(self.kt.d_router[0], (128 + 192, 1), 96, &Router { gate: q.gate, dw: q.down.w, ds: q.down.s, x: sc.xr, logits: sc.logits, lat: sc.lat, unit: q.unit }));
         t("route + mail", 28, 0, &|| s.launch(k.d_route, (1, 1), 32, &RouteA { logits: sc.logits, bias: q.bias, lat: sc.lat, table: self.table, route: sc.route + 1024, mail: p(self.mails) + (MOE * VT * 4096 - 4096) as Ptr, seq: 0, batch: 1, rank: 0, np: 1 }));
         t("GDP projection", 32, g.proj.bytes(), &|| self.gemv(&g.proj, sc.xa, sc.proj, 1));
         t("GDP recurrence", 32, 0, &|| s.launch(k.d_gdp, (24, 1), 256, &GdpA { x: sc.proj, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, out: sc.o, st: self.state, c: 0, s: (32 * CONV) as Ptr, ring: 0, t: 1, eps }));
@@ -2122,7 +2131,7 @@ impl Engine {
         };
         let mac = |m: &Mat| (m.k * m.n * n) as f64;
         t("wide", 69 * 2, 0.0, &|| self.wide(k.p_wide, n, Some((sc.um, 0, &gb.awrite)), Some((sc.xa, &gb.aread)), Some((sc.xr, &gb.aread))));
-        t("gate", 56, (n * 512 * H * 2) as f64, &|| s.launch(k.p_gate, (4, groups(n, 128)), 256, &Gate { gate: q.gate, x: sc.xr, y: sc.logits, t: n as i32 }));
+        t("gate", 56, (n * 512 * H * 2) as f64, &|| s.launch(k.p_gate, (4, groups(n, 128)), 256, &Gate { gate: q.gate, x: sc.xr, y: sc.logits, t: n as i32, unit: q.unit }));
         t("latent down", 56, mac(&q.down), &|| self.gemm(&q.down, sc.xr, sc.lat, n, false));
         t("route", 56, 0.0, &|| s.launch(k.p_route, (n as u32, 1), 32, &PRoute { logits: sc.logits, bias: q.bias, ids: p(self.h_route), wts: p(self.h_wts) }));
         t("GDP projection", 64, mac(&g.proj), &|| self.gemm(&g.proj, sc.xa, sc.proj, n, false));
@@ -2400,7 +2409,7 @@ impl Engine {
             if let Ffn::Moe(q) = &blk.ffn {
                 let sc = &self.sc;
                 let xr = at(sc.xr, own.start, H * 2);
-                s.launch(k.p_gate, (4, groups(n_own, 128)), 256, &Gate { gate: q.gate, x: xr, y: sc.logits, t: n_own as i32 });
+                s.launch(k.p_gate, (4, groups(n_own, 128)), 256, &Gate { gate: q.gate, x: xr, y: sc.logits, t: n_own as i32, unit: q.unit });
                 self.stamp("gate");
                 self.gemm(&q.down, xr, at(sc.lat, own.start, L * 2), n_own, false);
                 self.stamp("squeeze for the experts");
@@ -2650,7 +2659,7 @@ impl Engine {
             let mut seq = 0;
             if let Ffn::Moe(q) = &blk.ffn {
                 let sc = &self.sc;
-                s.launch(k.p_gate, (4, groups(t, 128)), 256, &Gate { gate: q.gate, x: sc.xr, y: sc.logits, t: t as i32 });
+                s.launch(k.p_gate, (4, groups(t, 128)), 256, &Gate { gate: q.gate, x: sc.xr, y: sc.logits, t: t as i32, unit: q.unit });
                 self.stamp("gate");
                 self.gemm(&q.down, sc.xr, sc.lat, t, false);
                 self.stamp("squeeze for the experts");

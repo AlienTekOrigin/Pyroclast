@@ -238,6 +238,17 @@ DEV void gemvt(const u8* w, const u8* s, const f32* x, int group, int rows, Stor
             }
 #pragma unroll
             for (int t = 0; t < B; ++t) acc[t] *= sc;
+        } else if constexpr (FMT == RAW0) {                // router gate whose weights are f16 numbers times a power of two, see RouterArgs
+            const f16x8* hp = (const f16x8*)(w + at * 64);
+            f16x8 u[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) u[i] = hp[i];
+#pragma unroll
+            for (int t = 0; t < B; ++t) {
+                acc[t] = 0;
+#pragma unroll
+                for (int i = 0; i < 32; ++i) acc[t] += (f32)u[i >> 3][i & 7] * xr[t][i];
+            }
         } else {                                           // router gate: f16 high parts, then f16 low parts * 2^12
             const f16x8* hp = (const f16x8*)(w + at * 64);
             const f16x8* lp = (const f16x8*)(w + (at + (i64)rows * (K / 32)) * 64);

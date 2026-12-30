@@ -223,10 +223,14 @@ DEV void chain_wait(const Chain& c) {
 
 // ================================================================ router
 // Gate (FP32 split into f16 hi + f16 lo * 2^12, exact to ~23 bits) and latent down-projection in one launch.
-struct RouterArgs { const f16* gate; const u8* dw; const u8* ds; const f32* x; f32* logits; f32* lat; };
+// unit: 0: the gate is two f16 matrices, see `Model::moe`. Otherwise one, and its weights are these numbers times `unit`: half the memory to read.
+struct RouterArgs { const f16* gate; const u8* dw; const u8* ds; const f32* x; f32* logits; f32* lat; f32 unit; };
 template <int T> DEV void router(const RouterArgs& a) {
     const int g = gid();
-    if (g < 128) gemvt<F16P, T, 32, 4, 3, false>((const u8*)a.gate, 0, a.x, g, EXPERTS, [&](int t, int r, f32 v) { a.logits[t * EXPERTS + r] = v; });
+    if (g < 128) {
+        if (a.unit != 0) gemvt<RAW0, T, 32, 4, 3, false>((const u8*)a.gate, 0, a.x, g, EXPERTS, [&](int t, int r, f32 v) { a.logits[t * EXPERTS + r] = v * a.unit; });
+        else gemvt<F16P, T, 32, 4, 3, false>((const u8*)a.gate, 0, a.x, g, EXPERTS, [&](int t, int r, f32 v) { a.logits[t * EXPERTS + r] = v; });
+    }
     else DENSE(T, 32, 4, 3, false, a.dw, a.ds, a.x, g - 128, L, [&](int t, int r, f32 v) { a.lat[t * L + r] = v; });
 }
 #define ROUTER(T) KERNEL WG(96) void d_router_t##T(RouterArgs a) { router<T>(a); }
@@ -702,6 +706,17 @@ struct GdpProjHalf { GemvArgs p; int rank; };
         DENSE(T, 32, 4, 3, false, a.p.w, a.p.s, a.p.x, r0 / 4, GDIM, [&](int t, int r, f32 v) { a.p.y[(i64)t * GDIM + r] = v; }); \
     }
 PER_T(GDP_PROJ_HALF)
+// d_pick and the mixer's first projection in one launch. The projection needs nothing from the router. The choice of experts is long work for
+// one wave per token, and the card would otherwise stand still for it. rank < 0: every row of the projection, else the half of d_gdp_proj_half.
+struct PickProj { PickArgs k; GdpProjHalf j; };
+#define PICK_PROJ(T) KERNEL WG(96) void d_pick_proj_t##T(PickProj a) {                                                 \
+        const int g = gid();                                                                                           \
+        if (g < 320) { router<T>(a.k.r); chain_done(a.k.c); return; }                                                  \
+        if (g < 320 + T) { chain_wait(a.k.c); if (tid() < 32) route_one(a.k.e, g - 320); return; }                     \
+        const int i = (g - 320 - T) * 4, r0 = a.j.rank < 0 ? i : i >= 9216 ? GALPHA + i - 9216 : gdp_channel(i, a.j.rank); \
+        DENSE(T, 32, 4, 3, false, a.j.p.w, a.j.p.s, a.j.p.x, r0 / 4, a.j.p.rows, [&](int t, int r, f32 v) { a.j.p.y[(i64)t * a.j.p.rows + r] = v; }); \
+    }
+PER_T(PICK_PROJ)
 
 // The same as d_merge, d_ep_sum and d_ep_fin, and while they wait (for the CPU, or for the other card), `groups` more groups read the weights
 // of the next block's first projection (w, s), from the first row on. What they get done comes out of the Infinity Cache afterwards instead of
@@ -933,7 +948,7 @@ KERNEL WG(256) void d_dense_sum(DenseSumArgs a) {
     else ((f32*)a.out)[i] = sum;
 }
 
-struct GateArgs { const f16* gate; const f16* x; f32* y; i32 T; };
+struct GateArgs { const f16* gate; const f16* x; f32* y; i32 T; f32 unit; }; // unit: as in RouterArgs
 // Eight waves with 4 x 2 blocks each: two sums of 4 x 4 would not fit into a wave's registers, and what the compiler then keeps in memory
 // made this take four times as long.
 template <bool AHEAD> DEV void gate_rows(GateArgs a) {
@@ -944,15 +959,15 @@ template <bool AHEAD> DEV void gate_rows(GateArgs a) {
     const u8 *w = (const u8*)a.gate, *w2 = (const u8*)(a.gate + EXPERTS * H);
     if constexpr (AHEAD) {
         gemm_ahead<F16P, 2, 4, 4, 2, 32, true>(m, w, 0, H, r0, EXPERTS, a.T - t0, xr, hi);
-        gemm_ahead<F16P, 2, 4, 4, 2, 32, true>(m, w2, 0, H, r0, EXPERTS, a.T - t0, xr, lo);
+        if (a.unit == 0) gemm_ahead<F16P, 2, 4, 4, 2, 32, true>(m, w2, 0, H, r0, EXPERTS, a.T - t0, xr, lo);
     } else {
         gemm<F16P, 2, 4, 4, 2, 32>(m, w, 0, H, r0, EXPERTS, a.T - t0, xr, hi);
-        gemm<F16P, 2, 4, 4, 2, 32>(m, w2, 0, H, r0, EXPERTS, a.T - t0, xr, lo);
+        if (a.unit == 0) gemm<F16P, 2, 4, 4, 2, 32>(m, w2, 0, H, r0, EXPERTS, a.T - t0, xr, lo);
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j)
 #pragma unroll
-        for (int i = 0; i < 2; ++i) hi.c[j][i] += lo.c[j][i] * (1.0f / 4096.0f);
+        for (int i = 0; i < 2; ++i) hi.c[j][i] = a.unit == 0 ? hi.c[j][i] + lo.c[j][i] * (1.0f / 4096.0f) : hi.c[j][i] * a.unit;
     gemm_out<2>(hi, [&](int t, int r, f32 v) { if (t0 + t < a.T) a.y[(i64)(t0 + t) * EXPERTS + r0 + r] = v; });
 }
 KERNEL WG(256) void p_gate(GateArgs a) { gate_rows<false>(a); }

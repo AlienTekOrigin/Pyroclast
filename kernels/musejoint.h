@@ -33,7 +33,7 @@ KERNEL WG(128) void j_prep(JointArgs j) {
 }
 // a_flash
 KERNEL WG(64) void j_flash(JointArgs j) {
-    LDS f32 ex[2][2][32][8];
+    LDS f32 ex[2][2][8][32];
     const int t = gidy();
     const i64 from = (i64)j.first[t] * KEYH * HD;          // `first` is a multiple of 4: the values lie as far on as the keys
     one_token<2, false, KV_F16, 1>(j.a, gid(), t, ex, j.pos[t], from);

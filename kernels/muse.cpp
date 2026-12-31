@@ -662,7 +662,7 @@ template <int KV, int N> DEV void keys_of(const u8* rec, int d0, int half, Opera
 DEV int far_units(const AttnArgs& a) { return a.pos / a.window; }
 DEV int all_units(const AttnArgs& a) { return (a.pos + a.T - 1) / a.window + 1; }
 // WHO: a kernel that calls it with a number of its own gets a copy of its own, so that the others keep their instructions.
-template <int FA_W, bool NEAR, int KV = KV_F16, int WHO = 0> DEV void one_token(const AttnArgs& a, int group, int t, f32 (&ex)[2][FA_W][32][8], i32 pos0 = -1, i64 kv_off = 0) {
+template <int FA_W, bool NEAR, int KV = KV_F16, int WHO = 0> DEV void one_token(const AttnArgs& a, int group, int t, f32 (&ex)[2][FA_W][8][32], i32 pos0 = -1, i64 kv_off = 0) {
     constexpr int FA_S = HD / FA_W / 16;
     const int g = group & 3, sp = group >> 2, l = tid(), w = l >> 5, n = l & 31, r = n & 15, half = n >> 4;
     const bool tree = a.tree.on;
@@ -683,10 +683,10 @@ template <int FA_W, bool NEAR, int KV = KV_F16, int WHO = 0> DEV void one_token(
 #if RDNA4
     big = __builtin_fmaxf(big, as_f32(swap16(as_u32(big))));
 #endif
-    ex[0][w][n][0] = big;                                  // one exponent for the whole head: its waves' sums are added as they are
+    ex[0][w][0][n] = big;                                  // one exponent for the whole head: its waves' sums are added as they are
     barrier();
 #pragma unroll
-    for (int v = 0; v < FA_W; ++v) big = __builtin_fmaxf(big, ex[0][v][n][0]);
+    for (int v = 0; v < FA_W; ++v) big = __builtin_fmaxf(big, ex[0][v][0][n]);
     barrier();
     const int ex2 = (int)((as_u32(big) >> 23) & 255) - 126;
     int e = big > 0 ? 15 - ex2 : 0;
@@ -775,16 +775,15 @@ template <int FA_W, bool NEAR, int KV = KV_F16, int WHO = 0> DEV void one_token(
 #pragma unroll
                     for (int s2 = 0; s2 < FA_S; ++s2) if constexpr (KV == KV_F16) v4[s2][q4][k] = one[s2 * 16 * 4]; else v4[s2][q4][k] = kq_values<KV>(qv_rec<KV>(av, z, g >> 1), d0 + r + s2 * 16)[z & 3];
                 }
-        f32* mine = ex[st & 1][w][n];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) mine[i] = sc[i];
+        for (int i = 0; i < 8; ++i) ex[st & 1][w][i][n] = sc[i];
         barrier();
         f32 s[8], mx = -3.4e38f;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            f32 h = ex[st & 1][0][n][i];
+            f32 h = ex[st & 1][0][i][n];
 #pragma unroll
-            for (int v = 1; v < FA_W; ++v) h += ex[st & 1][v][n][i];
+            for (int v = 1; v < FA_W; ++v) h += ex[st & 1][v][i][n];
             s[i] = whole_score(h + as_f32(xmask<8>(as_u32(h))), down);
         }
         const bool tail = i0 + 16 > nk;
@@ -880,7 +879,7 @@ template <int FA_W, bool NEAR, int KV = KV_F16, int WHO = 0> DEV void one_token(
 #endif
     }
 }
-KERNEL WG(64) void a_flash(AttnArgs a) { LDS f32 ex[2][2][32][8]; one_token<2, false>(a, gid(), gidy(), ex); }
+KERNEL WG(64) void a_flash(AttnArgs a) { LDS f32 ex[2][2][8][32]; one_token<2, false>(a, gid(), gidy(), ex); }
 // The eighths weighed by their maxima, divided by the sum, times the gate. One workgroup per head and token.
 template <bool BACK = false> DEV __attribute__((always_inline)) void join(const AttnArgs& a, const int PARTS) {  // BACK: turns the result back, see kvq.h
     const int h = gid(), t = gidy(), d = tid();

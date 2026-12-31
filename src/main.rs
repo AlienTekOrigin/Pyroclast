@@ -68,6 +68,7 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B, Muse Glimmer
 Common: --model nemochonk|qwen4|muse|gemma-31b-qat|gemma-26b-qat|DIR  --ple FILE (Qwen4: n-gram table from a separate GGUF)  --parts DIR (where parts of a split model lie that are not beside the others; several folders as in PATH)  --lora FILE (Muse: GGUF LoRA adapter)  --lora-scale F (default 1; 0 = off)  --ctx N (longest chat in tokens; without it what the model was made for, if it fits)  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16 (8-bit Qwen4: 32)  --guess N (most tokens guessed per pass: 5 for Qwen, 15 for Gemma 31B, otherwise 3; 0 = off)  --draft DIR|off (draft head or draft model)
         --gpu N (which graphics card, if there are several)  --card GIB (use no more VRAM than a card of this size has)  --ram GIB (use no more RAM than this)
         --ssd auto|on|off (whether the rarest experts may stay on the SSD: if they fit nowhere else, for a longer context too, or never)
+        --repack auto|off (Flash-Next: whether SSD experts are repacked once into a cache in ~/.cache/pyroclast, so a fetch is a read not a conversion; off: the default; auto: whenever experts are on the SSD)
         --table auto|ram|disk (Qwen4: whether its word table for the layers lies in RAM or stays on the SSD)
         --eyes-memory auto|ram|file (picture reader in RAM by default; file streams it from the GGUF when RAM is short)
         --threads N (default: the processor's cores, at most 16; more only if there are more cores)  --simd avx2|avx512 (default: the best the processor has)
@@ -377,17 +378,18 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let kv_spill_gib = a.num("kv-spill", 0.0f64)?;
     if !kv_spill_gib.is_finite() || kv_spill_gib < 0.0 { return Err("--kv-spill must be non-negative and finite".into()); }
     let ssd = match a.str("ssd").unwrap_or("auto") { "auto" => None, "on" => Some(true), "off" => Some(false), x => return Err(format!("--ssd {x}: it is auto, on or off")) };
+    let repack = match a.str("repack").unwrap_or("off") { "auto" => true, "off" => false, x => return Err(format!("--repack {x}: it is auto or off")) };
     let alone = matches!(m, Loaded::G(..) | Loaded::X(_));
     let asked = a.str("threads").map(|_| a.num("threads", 16usize)).transpose()?;
     let threads = threads_for(cpu::cores().len(), asked);
     if let Some(n) = asked.filter(|&n| n > threads) { eprintln!("  --threads {n} is more than this processor can use: it gets {threads}"); }
-    let opt = Options { ssd, ram, eyes_memory, cpu_pace, cpu_times: None, prefill_cpu_cost, prefill_cpu_cost_1k,
+    let opt = Options { ssd, repack, ram, eyes_memory, cpu_pace, cpu_times: None, prefill_cpu_cost, prefill_cpu_cost_1k,
         chunk: a.num("chunk", 16384usize)?.clamp(256, if alone { 16384 } else { 32768 }).next_multiple_of(128), chunk_asked: a.str("chunk").is_some(), reserve, card: (card * (1u64 << 30) as f64) as usize, threads, ctx: a.num("ctx", LONGEST)?, ctx_asked: a.str("ctx").is_some() || deepseek /* its context is small: a million tokens cost 0.5% of the places for experts */,
         swaps: a.num("swaps", busy)?, belt: a.str("belt").map(|_| a.num("belt", 1)).transpose()?, guess: a.num("guess", if deepseek { deepseek::args::GT } else if matches!(m, Loaded::Q(_) | Loaded::F(_)) { 5 } else if matches!(m, Loaded::G(..)) { gemma::draft::MOST } else { 3 })?, copy: a.num("copy", if dense { 15 } else { 7 })?, bar: a.num("bar", if deepseek || matches!(m, Loaded::F(_)) { 0.45 } else { 0.35 })?, memory: a.num("memory", 160.0)?, checkpoints: a.num("checkpoints", 16)?, park: (a.num("park", 8.0f64)? * (1u64 << 30) as f64) as usize, kv: a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?, profile: Some(g.dir.join(if qwen { "qwen4.eprof" } else if deepseek { "deepseek.eprof" } else { "nemochonk.eprof" })),
         slots: a.num("slots", 1usize)?.clamp(1, server::MOST_SLOTS), kv_spill: (kv_spill_gib * (1u64 << 30) as f64) as usize, kv_window: a.num("kv-window", 0usize)?,
     };
     let chunk = opt.chunk;
-    let mut e: Box<dyn Engine> = match m { Loaded::N(m) => Box::new(nemochonk::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::Q(m) => Box::new(qwen4::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::F(m) => Box::new(flash::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::M(m, d) => {
+    let mut e: Box<dyn Engine> = match m { Loaded::N(m) => Box::new(nemochonk::engine::Engine::new(m, opt, &|m, n, d, k, _r| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::Q(m) => Box::new(qwen4::engine::Engine::new(m, opt, &|m, n, d, k, r| m.load_experts(&g, dg.as_ref(), threads, n, d, k, r))?), Loaded::F(m) => Box::new(flash::engine::Engine::new(m, opt, &|m, n, d, k, r| m.load_experts(&g, dg.as_ref(), threads, n, d, k, r))?), Loaded::M(m, d) => {
         let lora = match (&lora_file, lora_prepared) {
             (Some(file), Some(p)) => {
                 let l = muse::lora::Lora::upload(p)?;
@@ -402,9 +404,9 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         };
         Box::new(muse::engine::Engine::new(m, d, opt, lora)?)
     }
-    Loaded::D(m) => Box::new(deepseek::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, 16, n, d, k))?),
+    Loaded::D(m) => Box::new(deepseek::engine::Engine::new(m, opt, &|m, n, d, k, _r| m.load_experts(&g, 16, n, d, k))?),
     Loaded::G(m, d) => Box::new(gemma::dense::engine::Engine::new(m, d, opt)?),
-    Loaded::X(m) => Box::new(gemma::moe::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, 16, n, d, k))?) };
+    Loaded::X(m) => Box::new(gemma::moe::engine::Engine::new(m, opt, &|m, n, d, k, _r| m.load_experts(&g, 16, n, d, k))?) };
     pins::ready();
     e.set_usual(tk.usual());
     show("with the engine", e.vram_bytes());

@@ -19,6 +19,32 @@ pub fn open_raw(p: &Path) -> std::io::Result<File> { OpenOptions::new().read(tru
 /// 0x4000 = O_DIRECT, Linux's unbuffered flag; the page cache takes over on filesystems that refuse it.
 #[cfg(not(windows))]
 pub fn open_raw(p: &Path) -> std::io::Result<File> { OpenOptions::new().read(true).custom_flags(0x4000).open(p).or_else(|_| File::open(p)) }
+/// Bytes free and total on the file system that holds `p`. `None` where it cannot be told (32-bit systems, where the C
+/// layout of `statvfs` may differ) or the call fails; callers must not read `None` as "no room".
+#[cfg(all(not(windows), target_pointer_width = "64"))]
+pub fn disk_space(p: &Path) -> Option<(u64, u64)> {
+    // The first five fields are the same in glibc's, musl's and the BSDs' 64-bit `struct statvfs` (Linux's is 112 bytes).
+    // The trailing room is deliberately larger than Linux's: `statvfs` writes only its own fields, and a libc whose struct
+    // is bigger than this would be the unsafe direction. Other ABIs are not claimed to match.
+    #[repr(C)]
+    struct StatVfs { f_bsize: u64, f_frsize: u64, f_blocks: u64, f_bfree: u64, f_bavail: u64, rest: [u64; 11] }
+    extern "C" { fn statvfs(path: *const std::ffi::c_char, buf: *mut StatVfs) -> i32; }
+    let c = std::ffi::CString::new(p.to_string_lossy().as_bytes()).ok()?;
+    let mut s = StatVfs { f_bsize: 0, f_frsize: 0, f_blocks: 0, f_bfree: 0, f_bavail: 0, rest: [0; 11] };
+    if unsafe { statvfs(c.as_ptr(), &mut s) } != 0 { return None; }
+    Some((s.f_bavail.saturating_mul(s.f_frsize), s.f_blocks.saturating_mul(s.f_frsize)))
+}
+/// The C layout of `statvfs` differs on 32-bit systems; there the space is unknown.
+#[cfg(all(not(windows), not(target_pointer_width = "64")))]
+pub fn disk_space(_: &Path) -> Option<(u64, u64)> { None }
+#[cfg(windows)]
+pub fn disk_space(p: &Path) -> Option<(u64, u64)> {
+    #[link(name = "kernel32")]
+    extern "system" { fn GetDiskFreeSpaceExW(dir: *const u16, mine: *mut u64, total: *mut u64, free: *mut u64) -> i32; }
+    let w: Vec<u16> = { use std::os::windows::ffi::OsStrExt; p.as_os_str().encode_wide().chain([0]).collect() };
+    let (mut mine, mut total, mut free) = (0u64, 0u64, 0u64);
+    (unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut mine, &mut total, &mut free) } != 0).then_some((mine, total))
+}
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)] // float lists are read past, never used
@@ -675,5 +701,14 @@ mod tests {
         assert!(g.tensor("a.weight").is_ok() && g.tensor("b.weight").is_ok());
         assert!(g.tensor("per_layer_token_embd.weight").is_err());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn disk_space_is_plausible() {
+        let dir = std::env::temp_dir();
+        let got = disk_space(&dir);
+        #[cfg(all(not(windows), target_pointer_width = "64"))]
+        assert!(got.is_some(), "64-bit Unix should tell the room of {}", dir.display());
+        if let Some((free, total)) = got { assert!(total > 0 && free <= total, "free {free} of {total} in {}", dir.display()); }
     }
 }

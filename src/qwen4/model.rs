@@ -71,6 +71,258 @@ pub struct Ple { pub kv: Mat, /// the value's rows, if they are not the last one
     pub table: Ptr, /// what an FP8 table's values are multiplied by; `Sort::Any`: the bits are the number of the table's format
     pub scale: f32, pub kind: PleKind }
 
+/// A pre-repacked copy of the experts that stay on the SSD, in the layout of their places in RAM: a fetch is then a read, not a
+/// conversion (repacking Q4_K/Q5_1 into a slot costs a thread some 0.5 ms per expert).
+pub struct Sidecar { pub offs: Vec<std::sync::atomic::AtomicU64>, // offs[e]: 0, or file offset + 1; 0 again after a read of it failed
+    /// Reads are positional on both systems: `read_at` and `seek_read` do not move the file position. On Windows each reader
+    /// still takes a handle of its own, so concurrent reads never share a file object.
+    #[cfg(not(windows))] file: std::fs::File, #[cfg(windows)] path: std::path::PathBuf, #[cfg(windows)] handles: Mutex<Vec<std::fs::File>> }
+impl Sidecar {
+    fn new(_path: &std::path::Path, offs: Vec<u64>, file: std::fs::File) -> Sidecar {
+        let offs = offs.into_iter().map(std::sync::atomic::AtomicU64::new).collect();
+        #[cfg(not(windows))] { Sidecar { offs, file } }
+        #[cfg(windows)] { Sidecar { offs, path: _path.to_path_buf(), handles: Mutex::new(vec![file]) } }
+    }
+    /// Reads at `off` into `buf`, from any thread at once.
+    fn read(&self, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
+        #[cfg(not(windows))]
+        { read_at(&self.file, buf, off) }
+        #[cfg(windows)]
+        {
+            let f = match self.handles.lock().unwrap().pop() { Some(f) => f, None => open_sidecar(&self.path)? };
+            let r = read_at(&f, buf, off);
+            self.handles.lock().unwrap().push(f);
+            r
+        }
+    }
+}
+/// Reads at `off`; `read_at` and `seek_read` are positional and do not move the file's position.
+fn read_at(f: &std::fs::File, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
+    #[cfg(not(windows))] { use std::os::unix::fs::FileExt; f.read_at(buf, off) }
+    #[cfg(windows)] { use std::os::windows::fs::FileExt; f.seek_read(buf, off) }
+}
+/// Writes at `off`; `write_at` and `seek_write` are positional and do not move the file's position.
+fn write_at(f: &std::fs::File, buf: &[u8], off: u64) -> std::io::Result<usize> {
+    #[cfg(not(windows))] { use std::os::unix::fs::FileExt; f.write_at(buf, off) }
+    #[cfg(windows)] { use std::os::windows::fs::FileExt; f.seek_write(buf, off) }
+}
+/// Opens the cache for writing, unbuffered where the system has such a flag (`O_DIRECT`, `FILE_FLAG_NO_BUFFERING`).
+fn open_cache(p: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let plain = || std::fs::OpenOptions::new().read(true).write(true).create(true).open(p);
+    #[cfg(not(windows))]
+    { use std::os::unix::fs::OpenOptionsExt; std::fs::OpenOptions::new().read(true).write(true).create(true).custom_flags(0x4000).open(p).or_else(|_| plain()) }
+    #[cfg(windows)]
+    { use std::os::windows::fs::OpenOptionsExt; std::fs::OpenOptions::new().read(true).write(true).create(true).custom_flags(0x2000_0000).open(p).or_else(|_| plain()) }
+}
+/// Opens the cache for reading, buffered if the system refuses the unbuffered flag (`open_raw` has no such fallback on Windows).
+fn open_sidecar(p: &std::path::Path) -> std::io::Result<std::fs::File> {
+    crate::gguf::open_raw(p).or_else(|_| std::fs::File::open(p))
+}
+/// Bump this whenever the index layout changes: an older index is then ignored and the cache rebuilt in place.
+const CACHE_MAGIC: &[u8; 8] = b"PRQ4RPK3";
+/// Bump this whenever a repacked expert's bytes change what they mean or their order while keeping their size, kind and
+/// model files: the key of every cache folder carries it, so the cache of an older layout is ignored rather than read as
+/// the new one. (A change to a kind's size or to the kinds of a file already changes the key through those fields.)
+const BLOB_LAYOUT: u64 = 1;
+/// Which bytes of a page-rounded blob of `padded` bytes part `which` of `total` holds: what one fetch reads.
+fn part_span(padded: usize, which: usize, total: usize) -> (usize, usize) {
+    let pages = padded / 4096;
+    let (a, b) = (which * pages / total, (which + 1) * pages / total);
+    (a * 4096, (b - a) * 4096)
+}
+/// Reads part `which` of expert `id`'s entry, which lies at `o` (file offset + 1), into `dst`: true if all its bytes came.
+/// A short read or a read error drops the whole entry for the rest of the run (the fetch then repacks it from the model file).
+fn read_sidecar_part(sc: &Sidecar, id: usize, o: u64, blob: usize, total: usize, which: usize, dst: &mut [u8]) -> bool {
+    if o == 0 || which >= total { return false; }
+    let (bo, n) = part_span(blob, which, total);
+    if n > dst.len() { return false; }
+    let dst = &mut dst[..n];
+    let mut got = 0;
+    // Positional reads of whole pages (O_DIRECT, FILE_FLAG_NO_BUFFERING): a short read leaves `got` off a page boundary, so
+    // the next read would fail; that too ends in a dropped entry and a fetch from the model file, which is safe.
+    while got < n {
+        match sc.read(&mut dst[got..], (o - 1) + (bo + got) as u64) {
+            Ok(0) | Err(_) => {
+                if sc.offs.get(id).is_some_and(|x| x.swap(0, Relaxed) != 0) {
+                    eprintln!("  repack cache: expert {id} part {which} cannot be read; fetching it from the model file");
+                }
+                return false;
+            }
+            Ok(r) => got += r,
+        }
+    }
+    true
+}
+/// Reads the cache's index of version `CACHE_MAGIC`; leaves `offs` zero if absent or of another version.
+fn read_cache_index(ipath: &std::path::Path, n: usize, offs: &mut [u64]) {
+    offs.fill(0);
+    let Ok(ix) = std::fs::read(ipath) else { return };
+    if ix.len() != 16 + n * 8 || &ix[..8] != CACHE_MAGIC || u64::from_le_bytes(ix[8..16].try_into().unwrap()) != n as u64 { return; }
+    for i in 0..n {
+        let at = 16 + i * 8;
+        offs[i] = u64::from_le_bytes(ix[at..at + 8].try_into().unwrap());
+    }
+}
+/// Drops entries that are not page-aligned or run past `data_len`; returns the end of the last valid one.
+/// `blob(e)`: bytes of expert `e`'s copy.
+fn validate_cache(blob: impl Fn(usize) -> u64, offs: &mut [u64], data_len: u64) -> u64 {
+    let mut max_end = 0u64;
+    for e in 0..offs.len() {
+        let o = offs[e];
+        if o == 0 { continue; }
+        let at = o - 1;
+        let b = blob(e);
+        if at % 4096 != 0 || at.saturating_add(b) > data_len { offs[e] = 0; } else { max_end = max_end.max(at + b); }
+    }
+    max_end
+}
+/// Publishes the index atomically. The data it names must already be synced: the tmp file is synced before the rename, and
+/// on Unix the folder too afterwards (best effort), so neither a crash nor another process sees a half-written index.
+fn save_index(ipath: &std::path::Path, offs: &[u64]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut ix = Vec::with_capacity(16 + offs.len() * 8);
+    ix.extend_from_slice(CACHE_MAGIC);
+    ix.extend_from_slice(&(offs.len() as u64).to_le_bytes());
+    for o in offs { ix.extend_from_slice(&o.to_le_bytes()); }
+    let tmp = ipath.with_extension("tmp");
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(&ix)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, ipath)?;
+    #[cfg(not(windows))]
+    { let _ = std::fs::File::open(ipath.parent().unwrap_or(std::path::Path::new("."))).and_then(|d| d.sync_all()); }
+    Ok(())
+}
+/// The experts of `missing` whose blobs fit in `budget` bytes, in order; stops at the first that does not fit.
+fn plan_todo(missing: &[usize], blob: impl Fn(usize) -> u64, mut budget: u64) -> Vec<usize> {
+    let mut todo = Vec::with_capacity(missing.len());
+    for &e in missing {
+        let b = blob(e);
+        if b > budget { break; }
+        budget -= b;
+        todo.push(e);
+    }
+    todo
+}
+/// The bytes the cache key holds for a model file's path: absolute, with symlinks resolved, and lower case on Windows,
+/// where `D:\Models` and `d:\models` name one file. Every field of the key is fed with its length in front, so no two
+/// different paths or lists of paths read the same.
+fn key_path(p: &std::path::Path) -> Vec<u8> {
+    let c = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    #[cfg(windows)]
+    { c.to_string_lossy().to_lowercase().into_bytes() }
+    #[cfg(not(windows))]
+    { use std::os::unix::ffi::OsStrExt; c.as_os_str().as_bytes().to_vec() }
+}
+/// Feeds `feed` with one page of `f` at `off`, framed by where it lies and how many bytes came, so that a short read or
+/// an absent page reads differently from zeros.
+fn feed_page(feed: &mut impl FnMut(&[u8]), f: &std::fs::File, off: u64, buf: &mut [u8]) {
+    let mut got = 0;
+    while got < buf.len() {
+        match read_at(f, &mut buf[got..], off + got as u64) {
+            Ok(0) | Err(_) => break,
+            Ok(r) => got += r,
+        }
+    }
+    feed(&off.to_le_bytes());
+    feed(&(got as u64).to_le_bytes());
+    feed(&buf[..got]);
+}
+/// Feeds the cache key with what tells one model file's bytes from another's without reading all of it: the path, its
+/// length, its modification time, and its first, last and 16 pages spread over it. A file replaced in place with the same
+/// length, and even with the same modification time (a copy that keeps it, another finetune of one size), still lands on
+/// pages that differ, and gets a cache of its own rather than stale experts.
+fn feed_model(feed: &mut impl FnMut(&[u8]), p: &std::path::Path) {
+    const SAMPLE: usize = 16; // pages spread over the file, besides its first and last
+    let key = key_path(p);
+    feed(&(key.len() as u64).to_le_bytes());
+    feed(&key);
+    let m = std::fs::metadata(p).ok();
+    feed(&m.as_ref().map_or(0, |m| m.len()).to_le_bytes());
+    let (secs, nanos) = m.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+    feed(&secs.to_le_bytes());
+    feed(&nanos.to_le_bytes());
+    let Ok(f) = std::fs::File::open(p) else { feed(&0u64.to_le_bytes()); return };
+    let len = f.metadata().map_or(0, |m| m.len());
+    let mut buf = [0u8; 4096];
+    feed_page(feed, &f, 0, &mut buf);
+    if len > 4096 { feed_page(feed, &f, len - 4096, &mut buf); } else { feed(&0u64.to_le_bytes()); feed(&0u64.to_le_bytes()); }
+    let pages = len / 4096;
+    let mut last = u64::MAX;
+    for i in 1..=SAMPLE {
+        let off = (pages as u128 * i as u128 / (SAMPLE + 1) as u128) as u64 * 4096;
+        // only pages the two ends do not already cover, each read once
+        if off == 0 || off + 4096 > len.saturating_sub(4096) || off == last { continue; }
+        last = off;
+        feed_page(feed, &f, off, &mut buf);
+    }
+}
+/// The hash that names a model's cache folder: the model files, how many experts there are and how a blob is split into
+/// parts, the blob layout, and each kind of expert with the bytes its copy takes. A build that changes a kind's size or
+/// the layout therefore gets a cache of its own instead of reading the bytes of the old one as the new one.
+fn sidecar_key(paths: &[std::path::PathBuf], kinds: &[u16], total: usize, layout: u64, blob: impl Fn(usize) -> u64) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut feed = |b: &[u8]| for &x in b { h ^= x as u64; h = h.wrapping_mul(0x100000001b3); };
+    feed(&layout.to_le_bytes());
+    for p in paths { feed_model(&mut feed, p); }
+    feed(&((MOE * EXPERTS) as u64).to_le_bytes());
+    // how a blob is split into fetch parts is part of the key too
+    feed(&(total as u64).to_le_bytes());
+    // only the model's kinds: the draft head's experts are never cached, and hashing its kind would build a second cache
+    // for the same model file whenever the draft head is switched on or off
+    for &k in &kinds[..MOE.min(kinds.len())] { feed(&k.to_le_bytes()); feed(&blob(k as usize).to_le_bytes()); }
+    h
+}
+/// An exclusive lock for the mutable part of a cache folder, released when dropped (or if the process ends).
+struct CacheLock(std::fs::File);
+#[cfg(not(windows))]
+fn lock_file(f: &std::fs::File, wait: bool) -> std::io::Result<()> {
+    extern "C" { fn flock(fd: i32, op: i32) -> i32; }
+    use std::os::unix::io::AsRawFd;
+    let op = 2 | if wait { 0 } else { 4 }; // LOCK_EX, LOCK_NB
+    if unsafe { flock(f.as_raw_fd(), op) } == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+#[cfg(windows)]
+#[repr(C)]
+#[allow(dead_code)]
+struct Overlapped { internal: usize, internal_high: usize, offset: u32, offset_high: u32, event: *mut std::ffi::c_void }
+#[cfg(windows)]
+fn lock_file(f: &std::fs::File, wait: bool) -> std::io::Result<()> {
+    #[link(name = "kernel32")]
+    extern "system" { fn LockFileEx(h: *mut std::ffi::c_void, flags: u32, reserved: u32, low: u32, high: u32, ov: *mut Overlapped) -> i32; }
+    use std::os::windows::io::AsRawHandle;
+    let mut ov = Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: std::ptr::null_mut() };
+    let flags = 2 | if wait { 0 } else { 1 }; // LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY
+    if unsafe { LockFileEx(f.as_raw_handle(), flags, 0, 1, 0, &mut ov) } != 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+impl Drop for CacheLock {
+    fn drop(&mut self) {
+        #[cfg(not(windows))]
+        { use std::os::unix::io::AsRawFd; extern "C" { fn flock(fd: i32, op: i32) -> i32; } unsafe { flock(self.0.as_raw_fd(), 8); } }
+        #[cfg(windows)]
+        {
+            #[link(name = "kernel32")]
+            extern "system" { fn UnlockFileEx(h: *mut std::ffi::c_void, reserved: u32, low: u32, high: u32, ov: *mut Overlapped) -> i32; }
+            use std::os::windows::io::AsRawHandle;
+            let mut ov = Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: std::ptr::null_mut() };
+            unsafe { UnlockFileEx(self.0.as_raw_handle(), 0, 1, 0, &mut ov); }
+        }
+    }
+}
+/// Takes the cache folder's exclusive lock; says so and waits if another process is repacking it.
+fn acquire_cache_lock(dir: &std::path::Path) -> std::io::Result<CacheLock> {
+    let f = std::fs::OpenOptions::new().read(true).write(true).create(true).open(dir.join("lock"))?;
+    if let Err(e) = lock_file(&f, false) {
+        let busy = e.kind() == std::io::ErrorKind::WouldBlock || matches!(e.raw_os_error(), Some(11 | 33 | 35));
+        if !busy { return Err(e); }
+        eprintln!("  repack cache: another Pyroclast is repacking {}; waiting", dir.display());
+        lock_file(&f, true)?;
+    }
+    Ok(CacheLock(f))
+}
+fn free_bytes(p: &std::path::Path) -> Option<u64> { crate::gguf::disk_space(p).map(|(free, _)| free) }
 pub struct Model {
     pub blocks: Vec<Block>,
     pub ple: Ple,
@@ -95,6 +347,7 @@ pub struct Model {
     pub vram: usize,
     pub draft: Option<Draft>,
     pub rows: Option<Rows>,   // the n-gram table, if it stays on the SSD
+    pub sidecar: Option<Sidecar>, // repacked copies of the SSD experts, if there is a cache file
 }
 /// The draft head ("MTP"): one more attention + MoE block that guesses the next token from the model's four residual streams.
 pub struct Draft { pub ne: Ptr, pub nh: Ptr, pub join: Mat, pub amix: Mix, pub attn: Attn, pub fmix: Mix, pub moe: Moe, pub head_mix: Mix }
@@ -103,6 +356,9 @@ unsafe impl Sync for Model {}
 impl Model {
     pub fn code(&self) -> &'static [u8] { code(self.four, self.sort, self.nv, self.iq) }
     pub fn mixed(&self) -> bool { self.four && self.sort == Sort::Mixed }
+    /// Whether SSD experts are repacked into a sidecar cache: only Flash-Next 4-bit files, whose layouts `repack_matrix`
+    /// reproduces and whose build carries the cache code (`NEXT`).
+    pub fn repacks(&self) -> bool { NEXT && self.four }
     /// See `Lists`: with mixed experts the kernels must know which expert a slot has.
     pub fn mark(&self) -> u32 { (self.mixed() as u32) << 16 }
     /// Whether the kernels count slots in pages, because the experts of the layers differ in size.
@@ -119,6 +375,10 @@ impl Model {
     pub fn timed(&self) -> Option<(f64, f64)> { if self.nv || self.iq { None } else if self.four { Some(kq::TIMED) } else { Some(experts::TIMED) } }
     /// Bytes of expert `id`, at most a slot.
     pub fn size(&self, id: usize) -> usize { if self.sort == Sort::Any { any::used(self.kinds[id / EXPERTS] as usize) } else if self.four { kq::used(self.kinds[id / EXPERTS] as usize) } else { self.slot() } }
+    /// Bytes an expert of `kind` takes in its slot: `any.rs` for files of mixed formats, `kq.rs` otherwise.
+    fn expert_bytes(&self, kind: usize) -> usize { if self.sort == Sort::Any { any::used(kind) } else { kq::used(kind) } }
+    /// Bytes of such an expert's copy in the sidecar: its slot's bytes, rounded up to a page.
+    fn blob_bytes(&self, kind: usize) -> usize { self.expert_bytes(kind).next_multiple_of(4096) }
     pub fn expert(&self, id: usize) -> *const u8 { self.store.at(id) }
     /// In how many pieces the second matrices of a layer's experts are calculated while writing.
     pub fn pieces(&self, _: usize) -> usize { maths::PIECES }
@@ -722,7 +982,7 @@ impl Model {
         let apart: usize = if mixed { kinds.iter().map(|&k| EXPERTS * kq::apart(k as usize)).sum() } else { 0 };
         let classes = if all { Sizes::of(&kinds.iter().map(|&k| any::used(k as usize)).collect::<Vec<_>>()) } else if NEXT { Sizes::of(&kinds.iter().map(|&k| kq::used(k as usize)).collect::<Vec<_>>()) } else { (vec![0; BLOCKS + 1], Sizes::one(slot(four, sort, nv, iq))) };
         let eps = match g.meta.get("qwen4exp.attention.layer_norm_rms_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-6 };
-        Ok(Model { blocks, ple, head_mix, head, rot, store: Store::none(), classes, names: vec![], source: None, later, host: n + table + apart, four, s: l.s, sort, nv, iq, kinds, embed_dev, eps, ctx: (g.int("qwen4exp.context_length").unwrap_or(1 << 20) as usize).min(1 << 20), vram, draft, rows })
+        Ok(Model { blocks, ple, head_mix, head, rot, store: Store::none(), classes, names: vec![], source: None, later, host: n + table + apart, four, s: l.s, sort, nv, iq, kinds, embed_dev, eps, ctx: (g.int("qwen4exp.context_length").unwrap_or(1 << 20) as usize).min(1 << 20), vram, draft, rows, sidecar: None })
     }
     /// Where everything goes that is not an expert or a table, and what has to be read for it. Fails if the kernels of `l` cannot take
     /// what the file has.
@@ -787,8 +1047,9 @@ impl Model {
     }
     /// Loads the experts into `places` places in RAM; the ones with an address in `direct` end up there, in VRAM, and only there.
     /// Those in `skip` stay on the SSD.
-    pub fn load_experts(&mut self, g: &Gguf, draft: Option<&Gguf>, threads: usize, (sizes, places): (Sizes, usize), direct: Vec<Ptr>, skip: &[bool]) -> Result<(), String> {
+    pub fn load_experts(&mut self, g: &Gguf, draft: Option<&Gguf>, threads: usize, (sizes, places): (Sizes, usize), direct: Vec<Ptr>, skip: &[bool], repack: Option<std::path::PathBuf>) -> Result<(), String> {
         let (t, all) = (std::time::Instant::now(), direct.len());
+        if skip.get(MOE * EXPERTS..).is_some_and(|s| s.contains(&true)) { return Err("the draft head's experts cannot stay on the SSD".into()); }
         let class = if self.paged() { (0..all).map(|e| self.class(e)).collect() } else { vec![] };
         let group = if self.paged() { sizes.group() * if places < all { 1 } else { 8 } } else if places < all { 64 } else { EXPERTS };
         self.store = Store::sized(sizes, class, places, group, 3, direct, skip.contains(&true))?;
@@ -838,12 +1099,258 @@ impl Model {
         let s = self.s;
         let moes = self.blocks.iter().map(|b| &b.moe).chain(self.draft.iter().map(|d| &d.moe));
         for (q, &(p, each)) in moes.zip(&self.store.apart) { if each > 0 { s.copy_h2d(q.s2.w + (H * M / 32 * 34) as Ptr, p, each * EXPERTS); s.sync(); } }
+        if NEXT && self.four && self.store.on_ssd {
+            if let Some(dir) = repack { self.setup_sidecar(g, skip, threads, &dir); }
+        }
         Ok(())
     }
-    /// Loads part `which` of expert `id` into its place in RAM, by itself.
+    /// Loads part `which` of expert `id` into its place in RAM, by itself. When the expert has a copy in the sidecar (already
+    /// repacked), its pages are read straight into the place: no conversion.
     pub fn load_part(&self, g: &Gguf, id: usize, which: usize, buf: &mut Aligned, s: &Stream) -> Result<(), String> {
-        let j = Job::Experts { name: self.names[id / EXPERTS * 3 + which].clone(), b: id / EXPERTS, e0: id % EXPERTS, e1: id % EXPERTS + 1, which };
+        if NEXT && self.four {
+            if let Some(sc) = &self.sidecar {
+                let total = self.store.pieces[0] as usize;
+                let idx = id;
+                let (b, e) = (id / EXPERTS, id % EXPERTS);
+                let kind = self.kinds[b] as usize;
+                let blob = self.blob_bytes(kind);
+                let o = sc.offs.get(idx).map_or(0, |x| x.load(Relaxed));
+                if o != 0 && which < total && blob <= self.store.sizes.of_class(self.store.class(idx)) {
+                    let (bo, n) = part_span(blob, which, total);
+                    let place = self.store.load_to(idx);
+                    let dst = unsafe { std::slice::from_raw_parts_mut(place.add(bo), n) };
+                    if read_sidecar_part(sc, idx, o, blob, total, which, dst) {
+                        self.store.loaded(idx, self.expert_bytes(kind), std::ptr::null_mut(), s);
+                        return Ok(());
+                    }
+                    // The entry proved unreadable (read_sidecar_part dropped it for the rest of the run): write
+                    // this part from the model file instead.
+                    let mut whole = Aligned::new();
+                    whole.reserve(blob);
+                    let apart = if self.mixed() { kq::apart(kind) } else { 0 };
+                    let mut more = Aligned::new();
+                    if apart > 0 { more.reserve(apart); }
+                    let more_ptr = if apart > 0 { more.slice().as_mut_ptr() } else { std::ptr::null_mut() };
+                    for w in 0..3 { self.repack_matrix(g, b, e, w, whole.slice().as_mut_ptr(), more_ptr, buf, 0..(H * M / 256))?; }
+                    dst.copy_from_slice(&whole.slice()[bo..bo + n]);
+                    self.store.loaded(idx, self.expert_bytes(kind), std::ptr::null_mut(), s);
+                    return Ok(());
+                }
+            }
+        }
+        let name = match self.names.get(id / EXPERTS * 3 + which) {
+            Some(n) if !n.is_empty() => n.clone(),
+            _ => return Err(format!("expert {id} part {which}: only the model's experts can come from the SSD")),
+        };
+        let j = Job::Experts { name, b: id / EXPERTS, e0: id % EXPERTS, e1: id % EXPERTS + 1, which };
         run(g, &j, buf, std::ptr::null_mut(), s, &self.store, [0; 3], &Mutex::new(vec![]), (self.four, self.nv, self.iq), &self.kinds)
+    }
+    /// Repacks blocks `blocks` (of 256 weights each) of matrix `which` (0 gate, 1 up, 2 down) of expert `b * EXPERTS + e` into `base`,
+    /// the start of its slot (in RAM or in a sidecar buffer): the same bytes `Job::Experts` puts into a place. `more`: scratch of
+    /// `kq::apart(kind)` bytes for the upper bits that mixed-format kinds hold apart, or null when `kind` has none. Those
+    /// upper bits do not belong to `base`'s `kq::used(kind)` bytes (they live in `store.apart`, copied to VRAM at load), so a
+    /// sidecar worker must not write them into the live apart buffer.
+    fn repack_matrix(&self, g: &Gguf, b: usize, e: usize, which: usize, base: *mut u8, more: *mut u8, buf: &mut Aligned, blocks: std::ops::Range<usize>) -> Result<(), String> {
+        let name = &self.names[b * 3 + which];
+        let t = g.tensor(name)?;
+        let n = H * M;
+        let (b0, b1) = (blocks.start, blocks.end);
+        let d = g.read(t, e * n + b0 * 256, (b1 - b0) * 256, buf)?;
+        let kind = self.kinds[b] as usize;
+        if self.sort == Sort::Any {
+            let ty = any::types(kind)[which];
+            for (j, x) in d.chunks_exact(t.bytes_of(256)).enumerate() {
+                let wi = (b0 + j) * 256;
+                let at = any::seats(which, wi);
+                let to = any::parts_of(base, kind, which);
+                // the same as `run`: an expert's own format as it is held (Flash-Next's IQ2_S in IQ2_T), or rounded
+                unsafe { if any::expert_own(t.ty) == ty { kq::put(t.ty, ty, x, to, wi / 256, |q| at[q]) } else { kq::store(ty, &kq::round(ty, numbers(t, x)[..].try_into().unwrap()), to, wi / 256, |q| at[q]) } };
+            }
+            return Ok(());
+        }
+        let ty = if which < 2 { kq::KINDS[kind].0 } else { kq::KINDS[kind].1 };
+        let to = kq::parts_of(base, more, kind, which == 2);
+        for (j, x) in d.chunks_exact(t.bytes_of(256)).enumerate() {
+            let wi = (b0 + j) * 256;
+            let block = if t.ty == ty { kq::read(ty, x) } else {
+                // the draft head as other files have it: rounded, its guesses are all checked (as in `run`)
+                kq::round(ty, numbers(t, x)[..].try_into().unwrap())
+            };
+            unsafe { kq::store(ty, &block, to, kq::pair(which, wi), |q| kq::seat(which, wi + q * 32)) };
+        }
+        Ok(())
+    }
+    /// Builds (or extends) the sidecar of repacked SSD experts: a cache in `dir`, keyed by the model files, its expert
+    /// kinds and the blob layout (`sidecar_key`).
+    /// Never fails the load: what does not fit or cannot be written is simply fetched as before. Several processes may
+    /// share a cache folder: entries are append-only, the index is published atomically, and only the writer holds a lock
+    /// while it extends the cache; readers need none.
+    fn setup_sidecar(&mut self, g: &Gguf, skip: &[bool], threads: usize, dir: &std::path::Path) {
+        let n = MOE * EXPERTS;
+        let total = self.store.pieces[0] as usize;
+        if total == 0 { eprintln!("  repack cache: not used ({} pieces per expert)", total); return; }
+        let h = sidecar_key(&g.paths, &self.kinds, total, BLOB_LAYOUT, |k| self.blob_bytes(k) as u64);
+        let dir = dir.join(format!("{h:016x}"));
+        if let Err(e) = std::fs::create_dir_all(&dir) { eprintln!("  repack cache: cannot make {}: {e}; fetching by repacking each time", dir.display()); return; }
+        let (ipath, dpath) = (dir.join("index.bin"), dir.join("data.bin"));
+        let ssd_n = (0..n).filter(|&e| skip.get(e).copied().unwrap_or(false)).count();
+        let covered = |offs: &[u64]| (0..n).filter(|&e| skip.get(e).copied().unwrap_or(false) && offs[e] != 0).count();
+        let file_len = || std::fs::metadata(&dpath).map(|m| m.len()).unwrap_or(0);
+        let mut offs = vec![0u64; n];
+        read_cache_index(&ipath, n, &mut offs);
+        validate_cache(|e| self.blob_bytes(self.kinds[e / EXPERTS] as usize) as u64, &mut offs, file_len());
+        // A complete cache is used as it is, without a lock or any write: this also works in a folder that cannot be written.
+        if ssd_n > 0 && covered(&offs) == ssd_n {
+            match open_sidecar(&dpath) {
+                Ok(file) => {
+                    eprintln!("  repack cache: all {ssd_n} SSD experts have a copy in {}", dpath.display());
+                    self.sidecar = Some(Sidecar::new(&dpath, offs, file));
+                }
+                Err(e) => eprintln!("  repack cache: cannot read {}: {e}; fetching by repacking each time", dpath.display()),
+            }
+            return;
+        }
+        // Something is missing: one process at a time extends the cache.
+        let lock = match acquire_cache_lock(&dir) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("  repack cache: cannot lock {}: {e}; using the {} of {ssd_n} experts that have a copy", dir.display(), covered(&offs));
+                self.use_existing(&dpath, &offs);
+                return;
+            }
+        };
+        // Another process may have filled the cache while we waited.
+        read_cache_index(&ipath, n, &mut offs);
+        let mut data_len = file_len();
+        let max_end = validate_cache(|e| self.blob_bytes(self.kinds[e / EXPERTS] as usize) as u64, &mut offs, data_len);
+        let missing: Vec<usize> = (0..n).filter(|&e| skip.get(e).copied().unwrap_or(false) && offs[e] == 0).collect();
+        if missing.is_empty() {
+            eprintln!("  repack cache: all {ssd_n} SSD experts have a copy in {}", dpath.display());
+            drop(lock);
+            match open_sidecar(&dpath) {
+                Ok(file) => self.sidecar = Some(Sidecar::new(&dpath, offs, file)),
+                Err(e) => eprintln!("  repack cache: cannot read {}: {e}; fetching by repacking each time", dpath.display()),
+            }
+            return;
+        }
+        let file = match open_cache(&dpath) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("  repack cache: cannot open {}: {e}; using the {} of {ssd_n} experts that have a copy", dpath.display(), covered(&offs));
+                drop(lock);
+                self.use_existing(&dpath, &offs);
+                return;
+            }
+        };
+        if data_len > max_end { let _ = file.set_len(max_end); data_len = max_end; }
+        let Some(avail) = free_bytes(&dir) else {
+            eprintln!("  repack cache: cannot tell how much room {} has; using the {} of {ssd_n} experts that have a copy", dir.display(), covered(&offs));
+            drop(lock);
+            self.use_existing(&dpath, &offs);
+            return;
+        };
+        let budget = avail.saturating_sub(8 << 30);
+        let todo = plan_todo(&missing, |e| self.blob_bytes(self.kinds[e / EXPERTS] as usize) as u64, budget);
+        if todo.len() < missing.len() { // the drive had no room for every missing expert
+            if todo.is_empty() { eprintln!("  repack cache: no room for it (free {:.1} GiB); fetching by repacking each time", avail as f64 / (1u64 << 30) as f64); }
+            else { eprintln!("  repack cache: room for {} of the {} missing experts only (free {:.1} GiB); the rest is repacked on each fetch", todo.len(), missing.len(), avail as f64 / (1u64 << 30) as f64); }
+        }
+        if !todo.is_empty() {
+            let count = todo.len();
+            let t0 = std::time::Instant::now();
+            let workers = threads.max(1);
+            let (next, err) = (std::sync::atomic::AtomicUsize::new(0), std::sync::Mutex::new(None::<String>));
+            let (done, end_off) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicU64::new(data_len));
+            let more = todo.iter().map(|&e| self.blob_bytes(self.kinds[e / EXPERTS] as usize) as u64).sum::<u64>();
+            let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+            eprintln!("  repacking {count} SSD experts into {} (once; {:.1} GiB more, cache {:.1} GiB): a fetch is then a read, not a conversion", dpath.display(), gib(more), gib(data_len + more));
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Aligned, usize)>(workers * 2);
+            let me = &*self;
+            std::thread::scope(|sc| {
+                for _ in 0..workers {
+                    let tx = tx.clone();
+                    let (next_r, todo_r, err_r) = (&next, &todo, &err);
+                    sc.spawn(move || {
+                        let work = || -> Result<(), String> {
+                            let (g, mut rd, mut blob, mut more) = (g.twin()?, Aligned::new(), Aligned::new(), Aligned::new());
+                            loop {
+                                let i = next_r.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(&e) = todo_r.get(i) else { break; };
+                                let b = e / EXPERTS;
+                                let kind = me.kinds[b] as usize;
+                                let pus = me.expert_bytes(kind);
+                                let padded = me.blob_bytes(kind);
+                                let apart = if me.mixed() { kq::apart(kind) } else { 0 };
+                                if apart > 0 { more.reserve(apart); }
+                                let more_ptr = if apart > 0 { more.slice().as_mut_ptr() } else { std::ptr::null_mut() };
+                                blob.reserve(padded);
+                                let base = blob.slice().as_mut_ptr();
+                                for which in 0..3 { me.repack_matrix(&g, b, e % EXPERTS, which, base, more_ptr, &mut rd, 0..(H * M / 256))?; }
+                                blob.slice()[pus..padded].fill(0);
+                                tx.send((e, blob, padded)).map_err(|_| "repack cache: writer gone".to_string())?;
+                                blob = Aligned::new();
+                            }
+                            Ok(())
+                        };
+                        if let Err(e) = work() { let mut er = err_r.lock().unwrap(); if er.is_none() { *er = Some(e); } }
+                    });
+                }
+                drop(tx);
+                let (offs_w, err_w, done_w, end_w) = (&mut offs, &err, &done, &end_off);
+                let fw = &file;
+                sc.spawn(move || {
+                    let mut off = data_len;
+                    for (e, mut blob, padded) in rx {
+                        let data = &mut blob.slice()[..padded];
+                        let mut pos = 0usize;
+                        let mut r = Ok(());
+                        while pos < padded {
+                            match write_at(fw, &data[pos..], off + pos as u64) {
+                                Ok(0) => { r = Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "short write")); break; }
+                                Ok(n) => pos += n,
+                                Err(er) => { r = Err(er); break; }
+                            }
+                        }
+                        if let Err(er) = r { let mut e = err_w.lock().unwrap(); if e.is_none() { *e = Some(format!("repack cache write: {er}")); } break; }
+                        offs_w[e] = off + 1;
+                        off += padded as u64;
+                        let d = done_w.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        if d % 2048 == 0 { eprintln!("  repack cache: {d}/{count} experts, {:.1} s", t0.elapsed().as_secs_f64()); }
+                    }
+                    end_w.store(off, std::sync::atomic::Ordering::Relaxed);
+                });
+            });
+            let end = end_off.load(std::sync::atomic::Ordering::Relaxed);
+            let done = done.load(std::sync::atomic::Ordering::Relaxed);
+            if let Some(e) = err.into_inner().unwrap() {
+                eprintln!("  repack cache: stopped after {done} of {count}: {e}; the rest is repacked on each fetch");
+            }
+            if let Err(e) = file.set_len(end) { eprintln!("  repack cache: cannot set the length of {}: {e}", dpath.display()); }
+            if let Err(e) = file.sync_all() { eprintln!("  repack cache: cannot sync {}: {e}", dpath.display()); }
+            // The data is synced before the index that names it is published. A lost rename only leaves the old index
+            // behind: the next run then treats what was appended here as unused tail and repacks it.
+            if let Err(e) = save_index(&ipath, &offs) {
+                eprintln!("  repack cache: cannot save {}: {e}; the next run will repack what this one added", ipath.display());
+            }
+            eprintln!("  repack cache: {done} experts repacked in {:.1} s; {} of {ssd_n} SSD experts have a copy", t0.elapsed().as_secs_f64(), covered(&offs));
+        } else {
+            eprintln!("  repack cache: {} of {ssd_n} SSD experts have a copy in {}", covered(&offs), dpath.display());
+        }
+        drop(lock);
+        if offs.iter().any(|&o| o != 0) {
+            match open_sidecar(&dpath) {
+                Ok(file) => self.sidecar = Some(Sidecar::new(&dpath, offs, file)),
+                Err(e) => eprintln!("  repack cache: cannot read {}: {e}; fetching by repacking each time", dpath.display()),
+            }
+        }
+    }
+    /// Uses the cache entries that are already there, read-only and without a lock; missing ones are fetched from the file.
+    fn use_existing(&mut self, dpath: &std::path::Path, offs: &[u64]) {
+        if !offs.iter().any(|&o| o != 0) { return; }
+        match open_sidecar(dpath) {
+            Ok(file) => self.sidecar = Some(Sidecar::new(dpath, offs.to_vec(), file)),
+            Err(e) => eprintln!("  repack cache: cannot read {}: {e}; fetching by repacking each time", dpath.display()),
+        }
     }
     /// How many experts there are, the draft head's included.
     pub fn all(&self) -> usize { (MOE + self.draft.is_some() as usize) * EXPERTS }
@@ -1017,6 +1524,151 @@ mod tests {
         assert_eq!((row(gguf::F8), row(gguf::IQ4_NL), row(gguf::Q8_0), row(gguf::BF16)), (128, 72, 136, 256));
         let total = |ty| { let t = t(ty); t.bytes_of(t.count()) };
         assert_eq!((total(gguf::F8), total(gguf::IQ4_NL), total(gguf::Q8_0), total(gguf::BF16)), (20_480_395_008, 11_520_222_192, 21_760_419_696, 40_960_790_016));
+    }
+    #[test]
+    fn sidecar_parts_cover_a_blob_once() {
+        for blob in [4096usize, 4 * 4096, 5 * 4096, 225 * 4096] {
+            let mut seen = vec![false; blob];
+            for w in 0..3 {
+                let (bo, n) = part_span(blob, w, 3);
+                assert!(bo % 4096 == 0 && n % 4096 == 0);
+                for x in &mut seen[bo..bo + n] { assert!(!*x); *x = true; }
+            }
+            assert!(seen.into_iter().all(|x| x));
+        }
+    }
+    #[test]
+    fn sidecar_index_round_trip() {
+        let tag = if NEXT { "flash" } else { "qwen4" };
+        let d = std::env::temp_dir().join(format!("pyroclast-sidecar-idx-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("index.bin");
+        let n = 3;
+        let mut ix = Vec::new();
+        ix.extend_from_slice(CACHE_MAGIC);
+        ix.extend_from_slice(&(n as u64).to_le_bytes());
+        for e in 0..n { ix.extend_from_slice(&(e as u64 * 4096 + 1).to_le_bytes()); }
+        std::fs::write(&p, &ix).unwrap();
+        let mut offs = vec![9u64; n];
+        read_cache_index(&p, n, &mut offs);
+        assert_eq!(offs, vec![1, 4097, 8193]);
+        assert_eq!(ix.len(), 16 + n * 8);
+        let mut bad = ix; bad[0] = b'X';
+        std::fs::write(&p, &bad).unwrap();
+        read_cache_index(&p, n, &mut offs);
+        assert_eq!(offs, vec![0; n]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn sidecar_cache_lock_excludes_a_second_writer() {
+        let tag = if NEXT { "flash" } else { "qwen4" };
+        let d = std::env::temp_dir().join(format!("pyroclast-sidecar-lock-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+        let l = acquire_cache_lock(&d).unwrap();
+        let f = std::fs::OpenOptions::new().read(true).write(true).open(d.join("lock")).unwrap();
+        assert!(lock_file(&f, false).is_err());
+        drop(l);
+        assert!(lock_file(&f, false).is_ok());
+        drop(f);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn sidecar_validation_drops_bad_entries_and_ends_at_the_last_good_one() {
+        let blob = 8192u64;
+        // expert 0 at 0 (good), 1 at 100 (unaligned), 2 at 8192 (good), 3 at 16384 (runs past the 20480-byte file), 4 none
+        let mut offs = vec![1, 101, 8192 + 1, 16384 + 1, 0];
+        let end = validate_cache(|_| blob, &mut offs, 20480);
+        assert_eq!(offs, vec![1, 0, 8192 + 1, 0, 0]);
+        assert_eq!(end, 16384);
+        // nothing valid: the caller may truncate the data to 0 and start over
+        let mut offs = vec![4096 + 1];
+        assert_eq!(validate_cache(|_| blob, &mut offs, 4096), 0);
+    }
+    #[test]
+    fn sidecar_todo_fills_the_budget_in_order() {
+        let missing = [1, 2, 3];
+        let blob = |e: usize| e as u64 * 100;
+        assert_eq!(plan_todo(&missing, blob, 300), vec![1, 2]); // 100 + 200: the third does not fit
+        assert_eq!(plan_todo(&missing, blob, 1000), vec![1, 2, 3]);
+        assert_eq!(plan_todo(&missing, blob, 0), Vec::<usize>::new());
+        assert_eq!(plan_todo(&[2, 1], blob, 150), Vec::<usize>::new()); // stops at the first that does not fit
+    }
+    #[test]
+    fn sidecar_part_read_drops_an_unreadable_entry() {
+        let tag = if NEXT { "flash" } else { "qwen4" };
+        let d = std::env::temp_dir().join(format!("pyroclast-sidecar-part-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("data.bin");
+        let blob = 8 * 4096;
+        let a: Vec<u8> = (0..blob).map(|i| (i % 251) as u8).collect();
+        let f = std::fs::OpenOptions::new().read(true).write(true).create(true).open(&p).unwrap();
+        write_at(&f, &a, 0).unwrap();
+        // entry 0 is intact; entry 1 points past the end of the file
+        let offs = vec![1u64, 2 * blob as u64 + 1];
+        let file = std::fs::File::open(&p).unwrap();
+        let sc = Sidecar::new(&p, offs, file);
+        let (bo, n) = part_span(blob, 1, 3);
+        let mut dst = vec![0u8; n];
+        assert!(read_sidecar_part(&sc, 0, 1, blob, 3, 1, &mut dst));
+        assert_eq!(dst, &a[bo..bo + n]);
+        let mut bad = vec![0u8; n];
+        assert!(!read_sidecar_part(&sc, 1, 2 * blob as u64 + 1, blob, 3, 0, &mut bad), "a part past the end of the file must fail");
+        let o = sc.offs[1].load(Relaxed);
+        assert_eq!(o, 0, "the unreadable entry is dropped for the run");
+        assert!(!read_sidecar_part(&sc, 1, o, blob, 3, 1, &mut vec![0u8; n]), "a dropped entry reads nothing more");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn sidecar_key_tells_same_length_files_apart() {
+        let tag = if NEXT { "flash" } else { "qwen4" };
+        let d = std::env::temp_dir().join(format!("pyroclast-sidecar-key-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+        let kinds = vec![0u16; MOE];
+        let key = |p: &std::path::Path| sidecar_key(&[p.to_path_buf()], &kinds, 3, BLOB_LAYOUT, |_| 8192);
+        let (p1, p2) = (d.join("a.gguf"), d.join("b.gguf"));
+        std::fs::write(&p1, vec![0x11u8; 8192]).unwrap();
+        std::fs::write(&p2, vec![0x11u8; 8192]).unwrap();
+        let first = key(&p1);
+        assert_eq!(first, key(&p1), "the same file gives the same key");
+        assert_ne!(first, key(&p2), "the same bytes under another name are another cache");
+        std::fs::write(&p1, vec![0x22u8; 8192]).unwrap(); // same length, other bytes
+        assert_ne!(first, key(&p1), "a file replaced with the same length must not reuse the cache");
+        // Same length, same first and last page, same time: only a page in the middle differs (another finetune of one
+        // size, say). The key still tells them apart.
+        let n = 128 * 4096;
+        let mut a = vec![0x33u8; n];
+        std::fs::write(&p1, &a).unwrap();
+        a[60 * 4096] = 0x44; // one byte in a middle page (one the sampling reads)
+        std::fs::write(&p2, &a).unwrap();
+        let (x, y) = (std::fs::read(&p1).unwrap(), std::fs::read(&p2).unwrap());
+        assert_eq!((&x[..4096], &x[n - 4096..]), (&y[..4096], &y[n - 4096..]), "the test needs the same ends");
+        let when = std::fs::metadata(&p1).unwrap().modified().unwrap();
+        std::fs::OpenOptions::new().write(true).open(&p2).unwrap().set_modified(when).unwrap();
+        assert_ne!(key(&p1), key(&p2), "a difference in the middle must give another cache even with the same ends and time");
+        // The blob layout and the bytes of a copy are part of the key too: a build that changes either makes another cache.
+        let k = |layout: u64, blob: u64| sidecar_key(&[p1.clone()], &kinds, 3, layout, |_| blob);
+        assert_ne!(k(BLOB_LAYOUT, 8192), k(BLOB_LAYOUT + 1, 8192), "another layout must give another cache");
+        assert_ne!(k(BLOB_LAYOUT, 8192), k(BLOB_LAYOUT, 12288), "another copy size must give another cache");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn sidecar_second_writer_waits_for_the_lock() {
+        let tag = if NEXT { "flash" } else { "qwen4" };
+        let d = std::env::temp_dir().join(format!("pyroclast-sidecar-wait-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+        let lock = acquire_cache_lock(&d).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let d2 = d.clone();
+        let t = std::thread::spawn(move || {
+            let l = acquire_cache_lock(&d2).unwrap();
+            tx.send(()).unwrap();
+            drop(l);
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "the second writer got the lock while the first held it");
+        drop(lock);
+        rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the second writer got the lock after it was released");
+        t.join().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
     }
     /// SURVEY: a text file with the tensors of many files. Says for each which way it would be loaded, or why not.
     #[test] #[ignore] fn survey() {

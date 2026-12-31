@@ -195,6 +195,8 @@ impl Model {
         expert(g, b, which % 3, e, e + 1, self.blocks[b].kind, buf, &self.store, std::ptr::null_mut(), s)
     }
     pub fn all(&self) -> usize { MOE * EXPERTS }
+    /// SSD experts are not repacked into a sidecar cache for this model.
+    pub fn repacks(&self) -> bool { false }
     pub fn moe_blocks(&self) -> Vec<usize> { (0..BLOCKS).collect() }
     pub fn code(&self) -> &'static [u8] { hip::gpu().gemmax() }
     pub fn places(&self) -> crate::store::Sizes { self.classes.1.clone() }

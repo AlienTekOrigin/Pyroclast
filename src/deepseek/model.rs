@@ -542,6 +542,8 @@ impl Model {
         Ok(())
     }
     pub fn all(&self) -> usize { MOE * EXPERTS }
+    /// SSD experts are not repacked into a sidecar cache for this model.
+    pub fn repacks(&self) -> bool { false }
     pub fn moe_blocks(&self) -> Vec<usize> { (0..BLOCKS).collect() }
     /// The first files there were have kernels made for their formats alone.
     pub fn code(&self) -> &'static [u8] { if self.more { hip::gpu().deepseekm() } else { hip::gpu().deepseek() } }

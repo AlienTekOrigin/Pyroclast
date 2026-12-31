@@ -15,8 +15,6 @@ import textwrap
 import threading
 import time
 import urllib.parse
-import urllib.request
-import webbrowser
 import zlib
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -138,9 +136,6 @@ def comb(count, width, height):
         columns += 1
 
 
-PAGE = "http://127.0.0.1:8090"
-
-
 def switch_tip(view, x, y):
     """What the hover card says: (title, explanation, [(option, effect, current)], footer), or None."""
     low = view.m.LOW
@@ -185,36 +180,6 @@ def tip_card(title, why, rows, footer):
     card.add(label(footer, AMBER))
     card.show_all()
     return card
-
-
-def web_page(m):
-    """Opens the page in the browser that comes with the engine; starts it first if it does not run. Closing this window leaves it open."""
-    def there():
-        try:
-            with urllib.request.urlopen(PAGE + "/api/state", timeout=2) as r:
-                return json.loads(r.read()).get("ui") == "pyroclast"
-        except (OSError, ValueError, AttributeError):
-            return False
-    try:
-        if not there():
-            exe = os.path.join(m.LOW.ROOT, "target", "release", "pyroclast")
-            env = {k: v for k, v in os.environ.items() if not k.startswith("PYROCLAST_") or k == "PYROCLAST_ROCM"}
-            line = m.LOW.engine()[1]  # a restart from the page keeps the address the server listens on
-            if "--bind" in line[:-1]:
-                env["PYROCLAST_BIND"] = line[line.index("--bind") + 1]
-            # --aside: it ends by itself when no model runs and nobody has had it open for ten minutes
-            subprocess.Popen([exe, "ui", "--aside", "on", "--browser", "off", "--engine-port", str(m.PORT)], cwd=m.LOW.ROOT, env=env, start_new_session=True,
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            for _ in range(40):
-                time.sleep(.25)
-                if there():
-                    break
-            else:
-                return m.LOW.say(m.BAD, "The web page did not start. Port 8090 may be used by another program.")
-        if not webbrowser.open(PAGE):
-            m.LOW.say(m.WARN, f"No browser could be opened. The page is at {PAGE}")
-    except OSError as error:
-        m.LOW.say(m.BAD, f"The web page did not start: {error}")
 
 
 def available():
@@ -719,7 +684,7 @@ class Dashboard:
         c.fill()
 
     def controls(self, y):
-        """The low RAM switch and the button of the web page, with their text on the line y."""
+        """The low RAM switch and the address of the server, with their text on the line y."""
         low, right = self.m.LOW, self.size[0] - MARGIN
         on, usable = low.on(), low.usable()
         if self.web:
@@ -728,7 +693,7 @@ class Dashboard:
             self.text(right, y, "View only", 13, DIM, True, mono=False)
             return
         # The switch turns the mode on or off. While it is on, the button beside it opens the list of amounts.
-        switch, change, web = (24, y-21, 222, 30), (252, y-18, 72, 26), (right-84, y-18, 84, 26)
+        switch, change = (24, y-21, 222, 30), (252, y-18, 72, 26)
         if getattr(low, "missing", False):
             self.text(MARGIN, y, "Low RAM mode: experimental engine only", 13, DIM, mono=False)
         else:
@@ -742,10 +707,7 @@ class Dashboard:
                 self.text(261, y, "Change", 14, INK if usable else DIM, mono=False)
             self.pill(MARGIN, y-15, 38, 20, (ORANGE if usable else "8b4e2e") if on else "3a4246" if lit else LINE)
             self.pill(MARGIN + (20 if on else 2), y-13, 16, 16, INK if usable else DIM)
-        self.buttons.append((web, lambda: threading.Thread(target=web_page, args=(self.m,), daemon=True).start()))
-        self.rect(*web, "3a4246" if self.over(web) else LINE)
-        self.text(web[0]+18, y, "Web UI", 14, INK, mono=False)
-        self.text(web[0]-16, y, f"localhost:{self.m.PORT}", 13, DIM, True)
+        self.text(right, y, f"localhost:{self.m.PORT}", 13, DIM, True)
 
     def low_ram_dialog(self):
         low = self.m.LOW

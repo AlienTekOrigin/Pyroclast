@@ -35,7 +35,7 @@ PORT="${PYROCLAST_PORT:-7878}"
 BIND="${PYROCLAST_BIND:-0.0.0.0}"
 GPU="${PYROCLAST_GPU:-0}"
 TP_GPUS="${PYROCLAST_TP_GPUS:-0,1}"
-RESERVE="${PYROCLAST_RESERVE:-2}"
+RESERVE="${PYROCLAST_RESERVE:-1.4}"
 TP="${PYROCLAST_TP:-1}"
 if [[ "$TP" == "1" ]]; then CTX="${PYROCLAST_CTX:-262144}"; else CTX="${PYROCLAST_CTX:-131072}"; fi
 # Enable dense-layer tensor parallelism by default; PYROCLAST_DENSE_TP=0 disables it.

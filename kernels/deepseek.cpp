@@ -1625,7 +1625,7 @@ KERNEL WG(256) void p_expert1(ExpertArgs a) {
     LDS u32 token[128];
     if (tid() < g.cnt) token[tid()] = a.tasks[g.off + tid()] / KX;
     barrier();
-    raw_pick(a.kind % FORMS, [&](auto f) { gemm<decltype(f)::FMT, 2, 4, 4, 4, 64>(m, g.expert, 0, H, y * 128, 2 * XM, g.cnt, [&](int t) { return a.x + (i64)token[t] * H; }, c, 0, GateUp{}); });
+    raw_pick(a.kind % FORMS, [&](auto f) { gemm<decltype(f)::FMT, 2, 4, 4, 4, 64, true>(m, g.expert, 0, H, y * 128, 2 * XM, g.cnt, [&](int t) { return a.x + (i64)token[t] * H; }, c, 0, GateUp{}); });
     meet_out(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * XM + y * 128 + r] = (f16)v; });
 }
 KERNEL WG(256) void p_expert2(ExpertArgs a) {

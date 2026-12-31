@@ -617,7 +617,7 @@ impl Engine {
         let module = Module::load_on(m.code(opt.kv), dev)?;
         let (k, kt) = (Kernels::new(&module), Batched::new(&module));
         let stream = || match dev { Some(d) => Stream::new_on(d), None => Stream::new() };
-        let (main, copy) = (stream(), stream());
+        let (main, copy) = (stream().with_lists(m.code(opt.kv)), stream());
         let mut v = match dev { Some(d) => Vram::new_on(d), None => Vram::new() };
         let zero = Scratch::fixed(&mut v);
         let sc = zero.sized(&mut |n| v.get(n), VT, opt.ctx.min(m.ctx));
@@ -1381,6 +1381,7 @@ impl Engine {
     fn pass(&mut self, ids: Ptr, pos: usize, n: usize, sample: Option<(&Sampling, &[f32])>, want_logits: bool) {
         let (s, sc, step) = (self.main, &self.sc, self.step);
         let host0 = Instant::now();
+        s.lists(true);
         let stamped = self.begin_decode_stamps();
         if stamped { self.decode_stamp(""); }
         self.svc.target.store(seq_of(self.step + 1, 0), Release); // the GPU may start before all is queued, and then needs answers
@@ -1399,6 +1400,7 @@ impl Engine {
         (self.last_h, self.last_n) = (self.for_draft(), n);
         self.step += 1;
         s.record(self.ev[(step % 8) as usize]); // hands the pass to the GPU
+        s.lists(false);
         self.near_over();
         if stamped {
             s.sync();
@@ -2205,6 +2207,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             let step = self.step;
             self.svc.target.store(seq_of(step + 1, 0), Release);
             self.eager = true;
+            self.main.lists(true);
             self.graph(p(self.h_ids) + 32, 0, rows.n, Some(&rows));
             self.eager = false;
             let lg = self.logits_at(step, rows.n, 0);
@@ -2220,6 +2223,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             }
             self.step += 1;
             self.main.record(self.ev[(step % 8) as usize]);
+            self.main.lists(false);
             sent += 1;
             let before = self.stats();
             self.swap_in(sent, seen, true);

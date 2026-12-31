@@ -8,6 +8,7 @@ mod gguf;
 mod grammar;
 mod hip;
 mod json;
+mod lists;
 mod mem;
 mod muse;
 mod nemochonk;

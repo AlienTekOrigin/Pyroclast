@@ -1687,7 +1687,7 @@ impl Engine {
         // the routed experts' first layers run in the mixer's launches, see `beside` in nemochonk.cpp
         let mut beside = FfnA { sw: 0, ss: 0, sx: 0, sy: 0, arena: self.arena, route: sc.route, ex: sc.lat, ey: sc.hid + (VT * I * 4) as Ptr };
         let chats = rows.map(|r| ChatsA { first: std::array::from_fn(|i| r.first.get(i).copied().unwrap_or(n) as i32), chats: r.chats() as i32, from: std::array::from_fn(|i| r.from.get(i).copied().unwrap_or(0)), to: r.to });
-        let chain = if self.ep.is_some() { chains() } else { 0 };
+        let chain = if self.ep.is_some() { chains() } else { chains() & 17 }; // the others are about the exchange
         for (b, blk) in m.blocks.iter().enumerate() {
             self.hand_over(b);
             let moe = matches!(blk.ffn, Ffn::Moe(_));
@@ -2028,6 +2028,7 @@ impl Engine {
     /// Guesses up to `most` tokens after `input`, going on while the chance that all of them are right is good enough.
     /// Returns where the pass finds [input, guesses], and the guesses with the draft head's own confidence.
     fn draft(&mut self, input: u32, most: usize, _: (f32, [f32; ROWS])) -> (Ptr, Vec<(u32, f32)>) {
+        self.main.lists(true);
         if most > 0 { self.hear(); }
         let m = self.m.clone();
         let d = m.draft.as_ref().unwrap();
@@ -2048,6 +2049,7 @@ impl Engine {
             out.push((tok, prob));
             if all < self.opt.bar * 1.6 { break; } // the next one would hardly pass
         }
+        self.main.lists(false);
         self.pairs += c;
         (gid, out)
     }
@@ -2055,7 +2057,9 @@ impl Engine {
     fn draft_catch_up(&mut self, input: u32) {
         if self.last_n == 0 { return; }
         let (m, c) = (self.m.clone(), self.new_pairs(input));
+        self.main.lists(true);
         self.draft_in(m.draft.as_ref().unwrap(), self.pair_ids(), self.last_h, c, self.pairs);
+        self.main.lists(false);
         self.pairs += c;
     }
     /// Times every decode kernel: many launches back to back, so launch and barrier overhead is included once each.

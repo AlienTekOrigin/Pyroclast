@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::OnceLock;
 
+use crate::lists::{self, Lane};
 pub type Ptr = u64; // a device address (HIP on one GPU: plain 64-bit pointers, host-pinned memory included)
 type H = *mut c_void;
 
@@ -460,7 +461,7 @@ impl Ferry {
 }
 
 #[derive(Clone, Copy)]
-pub struct Stream(H, Option<i32>);
+pub struct Stream(H, Option<i32>, Option<&'static Lane>);
 unsafe impl Send for Stream {}
 unsafe impl Sync for Stream {}
 #[derive(Clone, Copy)]
@@ -505,7 +506,7 @@ impl Relay {
 
 impl Stream {
     /// For code that takes a stream and will not use it.
-    pub fn nowhere() -> Stream { Stream(std::ptr::null_mut(), None) }
+    pub fn nowhere() -> Stream { Stream(std::ptr::null_mut(), None, None) }
     pub fn new() -> Stream { Self::with_device(None) }
     /// A stream that binds its owning device before every HIP operation.
     pub fn new_on(device: i32) -> Stream { Self::with_device(Some(device)) }
@@ -515,16 +516,31 @@ impl Stream {
         }
         let mut s = null_mut();
         ck(unsafe { (api().hipStreamCreateWithFlags)(&mut s, 1) }, "hipStreamCreate");
-        Stream(s, device)
+        Stream(s, device, None)
     }
+    /// This stream can launch the kernels of `code` through command lists, see lists.rs. `lists` switches between
+    /// them and HIP. For a stream that one thread uses.
+    pub fn with_lists(self, code: &'static [u8]) -> Stream {
+        if !lists::wanted(code.as_ptr() == gpu().nemochonk().as_ptr()) || !gpu().chip.starts_with("gfx1100") { return self; }
+        match Lane::new(&pci_of(self.1.unwrap_or(gpu().index)), code) {
+            Ok(l) => Stream(self.0, self.1, Some(Box::leak(Box::new(l)))),
+            Err(e) => { eprintln!("  No command lists: {e}"); self }
+        }
+    }
+    pub fn lists(&self, on: bool) { if let Some(l) = self.2 { l.on.set(on); } }
+    /// Before anything goes into HIP's queue: the lists are over.
+    fn to_hip(&self) { if let Some(l) = self.2 { if l.busy.get() { l.finish(); } l.hip.set(true); } }
     fn bind(&self) {
         if let Some(device) = self.1 {
             if let Err(e) = bind_device(device) { panic!("{e}"); }
         }
     }
-    pub fn sync(&self) { self.bind(); ck(unsafe { (api().hipStreamSynchronize)(self.0) }, "hipStreamSynchronize"); }
+    pub fn sync(&self) { self.to_hip(); self.bind(); ck(unsafe { (api().hipStreamSynchronize)(self.0) }, "hipStreamSynchronize"); if let Some(l) = self.2 { l.hip.set(false); } }
     /// Records `e`; on Windows this is also what hands the queued work to the GPU.
+    /// While lists are on it only hands them over: nobody waits for the events of a decode pass.
     pub fn record(&self, e: Event) {
+        if let Some(l) = self.2.filter(|l| l.on.get()) { l.hand_over(); return; }
+        self.to_hip();
         self.bind();
         // HIP 7.1 leaves re-recording a pending event undefined. Synchronizing a
         // newly created event returns immediately.
@@ -535,6 +551,7 @@ impl Stream {
     /// Hands the queued work to the GPU, by recording an event nobody waits for: `e` on Windows. On Linux one of 32 markers, so that the
     /// wait in `record` is for the marker of 32 calls ago and not for the one just queued.
     pub fn hand_over(&self, e: Event) {
+        if let Some(l) = self.2.filter(|l| l.on.get()) { l.flush(); return; }
         self.bind();
         #[cfg(not(any(target_os = "linux", feature = "as-linux")))]
         self.record(e);
@@ -556,18 +573,26 @@ impl Stream {
             self.record(ev);
         }
     }
-    pub fn wait_event(&self, e: Event) { self.bind(); ck(unsafe { (api().hipStreamWaitEvent)(self.0, e.0, 0) }, "hipStreamWaitEvent"); }
-    pub fn copy_h2d(&self, dst: Ptr, src: *const u8, n: usize) { self.bind(); ck(unsafe { (api().hipMemcpyAsync)(dst as H, src as H, n, 1, self.0) }, "copy to GPU"); }
-    pub fn copy_d2h(&self, dst: *mut u8, src: Ptr, n: usize) { self.bind(); ck(unsafe { (api().hipMemcpyAsync)(dst as H, src as H, n, 2, self.0) }, "copy from GPU"); }
-    pub fn copy_d2d(&self, dst: Ptr, src: Ptr, n: usize) { self.bind(); ck(unsafe { (api().hipMemcpyAsync)(dst as H, src as H, n, 3, self.0) }, "copy on GPU"); }
+    pub fn wait_event(&self, e: Event) { self.to_hip(); self.bind(); ck(unsafe { (api().hipStreamWaitEvent)(self.0, e.0, 0) }, "hipStreamWaitEvent"); }
+    pub fn copy_h2d(&self, dst: Ptr, src: *const u8, n: usize) { self.to_hip(); self.bind(); ck(unsafe { (api().hipMemcpyAsync)(dst as H, src as H, n, 1, self.0) }, "copy to GPU"); }
+    pub fn copy_d2h(&self, dst: *mut u8, src: Ptr, n: usize) { self.to_hip(); self.bind(); ck(unsafe { (api().hipMemcpyAsync)(dst as H, src as H, n, 2, self.0) }, "copy from GPU"); }
+    pub fn copy_d2d(&self, dst: Ptr, src: Ptr, n: usize) { self.to_hip(); self.bind(); ck(unsafe { (api().hipMemcpyAsync)(dst as H, src as H, n, 3, self.0) }, "copy on GPU"); }
     pub fn zero(&self, dst: Ptr, n: usize) { self.fill(dst, 0, n); }
-    pub fn fill(&self, dst: Ptr, byte: u8, n: usize) { self.bind(); ck(unsafe { (api().hipMemsetAsync)(dst as H, byte as i32, n, self.0) }, "hipMemset"); }
+    pub fn fill(&self, dst: Ptr, byte: u8, n: usize) { self.to_hip(); self.bind(); ck(unsafe { (api().hipMemsetAsync)(dst as H, byte as i32, n, self.0) }, "hipMemset"); }
 
     /// Launches `groups` workgroups of `local` threads. `args` is a #[repr(C)] struct laid out like the kernel's parameters.
     pub fn launch<A: Copy>(&self, k: Kernel, groups: (u32, u32), local: u32, args: &A) {
         if groups.0 == 0 || groups.1 == 0 { return; }
-        self.bind();
         let mut size = std::mem::size_of::<A>();
+        if let Some(l) = self.2 {
+            if l.on.get() && l.takes(k.0, size) {
+                if l.hip.get() { self.sync(); } // clears l.hip
+                l.launch(k.0, groups, local, args as *const A as *const u8, size);
+                return;
+            }
+            self.to_hip();
+        }
+        self.bind();
         // HIP_LAUNCH_PARAM_BUFFER_POINTER, ..._SIZE, END
         let mut extra: [*mut c_void; 5] = [1 as _, args as *const A as _, 2 as _, &mut size as *mut usize as _, 3 as _];
         ck(unsafe {
@@ -594,11 +619,12 @@ impl Module {
         // A prompt's kernel may have a twin that gives the same numbers sooner (`gemm_ahead` in kernels/gemm.h). PYROCLAST_AHEAD=0 leaves it out.
         if name.starts_with("p_") && std::env::var("PYROCLAST_AHEAD").as_deref() != Ok("0") {
             let c = CString::new(format!("{name}_ahead")).unwrap();
-            if unsafe { (api().hipModuleGetFunction)(&mut f, self.0, c.as_ptr()) } == 0 && !f.is_null() { return Kernel(f); }
+            if unsafe { (api().hipModuleGetFunction)(&mut f, self.0, c.as_ptr()) } == 0 && !f.is_null() { lists::named(f, &format!("{name}_ahead")); return Kernel(f); }
             f = null_mut();
         }
         let c = CString::new(name).unwrap();
         ck(unsafe { (api().hipModuleGetFunction)(&mut f, self.0, c.as_ptr()) }, name);
+        lists::named(f, name);
         Kernel(f)
     }
 }

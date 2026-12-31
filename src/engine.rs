@@ -15,7 +15,7 @@ use crate::grammar::Rules;
 use crate::hip::{self, Event, Ferry, Kernel, Module, Ptr, Relay, Stream};
 use super::eyes::Eyes;
 use crate::picture::{Picture, Reader};
-use crate::run::{Head, Kv, Options, Part as Piece, Pen, Penalty, ProgressCallback, Sampling, Stats};
+use crate::run::{cache_root, Head, Kv, Options, Part as Piece, Pen, Penalty, ProgressCallback, Sampling, Stats};
 use crate::habit::{Habit, Notes};
 use crate::store::Sizes;
 use std::collections::{HashMap, VecDeque};
@@ -519,7 +519,7 @@ pub fn besides(c: usize, marks: usize) -> usize { c * (KX * 17 + XI * 6 + XO * 4
 
 impl Engine {
     /// `load` loads the experts, see `Model::load_experts`.
-    pub fn new(mut m: Model, mut opt: Options, load: &dyn Fn(&mut Model, (Sizes, usize), Vec<Ptr>, &[bool]) -> Result<(), String>) -> Result<Engine, String> {
+    pub fn new(mut m: Model, mut opt: Options, load: &dyn Fn(&mut Model, (Sizes, usize), Vec<Ptr>, &[bool], Option<std::path::PathBuf>) -> Result<(), String>) -> Result<Engine, String> {
         if hip::gpu().rdna4() || hip::gpu().rdna2() { crate::probe::matrix_units()?; } // rather no answer than a wrong one
         let module = Module::load(m.code())?;
         let (k, kt) = (Kernels::new(&module), Batched::new(&module));
@@ -673,9 +673,20 @@ impl Engine {
         held = m.all() - skip.iter().filter(|&&s| s).count();
         for &(e, s) in &first { direct[e] = arena + sizes.at(s) as Ptr; }
         let taken = seats.at(places);
-        load(&mut m, (seats, places), direct, &skip)?;
         if held < m.all() { eprintln!("  the {} rarest of {} experts stay on the SSD", m.all() - held, m.all()); }
         if alone > 0 { eprintln!("  RAM is short: {alone} experts stay in VRAM only, {} others take {:.1} GiB of RAM", held - alone, taken as f64 / g); }
+        // Only a model that repacks its SSD experts (`Model::repacks`) and a run that keeps some on the SSD asks for the cache.
+        let repack = if opt.repack && skip.contains(&true) {
+            if m.repacks() {
+                let root = cache_root();
+                if root.is_none() { eprintln!("  repack cache: no HOME or USERPROFILE; fetching by repacking each time"); }
+                root
+            } else {
+                eprintln!("  repack cache: not used for this model (only Flash-Next 4-bit files are repacked)");
+                None
+            }
+        } else { None };
+        load(&mut m, (seats, places), direct, &skip, repack)?;
         let mut cache = Cache { table: vec![-1; ALL], slots: vec![-1; n_slots], heat: vec![0.0; ALL], prior, counted: habit.as_ref().map(|_| Habit::new(ALL)), last: vec![0; ALL], pass: 1, stage: vec![vec![]; PARTS], staged: vec![vec![-1; STAGE]; PARTS], ahead: vec![], idle: vec![], lone: lone.clone() };
         for &(e, s) in &first { cache.slots[s] = e as i32; cache.table[e] = s as i32; }
         for i in 0..PARTS * STAGE { cache.slots[i] = -2; cache.stage[i / STAGE].push(i as u32); }

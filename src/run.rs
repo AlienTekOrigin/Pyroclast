@@ -1,7 +1,7 @@
 // What the programs around an engine see of it, whichever model it runs.
 use crate::grammar::Rules;
 use crate::picture::{EyesMemory, Picture};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicBool, Arc};
 
 /// Live prefill progress: (cached prefix, processed tokens).
@@ -35,10 +35,12 @@ impl Kv {
 }
 /// `ram`: bytes of RAM the engine may still take, if known.
 /// `ssd`: whether the rarest experts may stay on the SSD: only if there is no other way (None), rather than a short context, or never.
+/// `repack`: whether SSD experts (Flash-Next 4-bit files) are repacked once into a cache in `~/.cache/pyroclast`, so a fetch is
+/// a read, not a conversion; off (the default) skips the cache, auto uses it whenever there are experts on the SSD.
 /// `cpu_pace`: how much longer than on the PC of the estimates (`COST`) the processor takes to read an expert, and to calculate with it;
 /// None: the engine measures it. `cpu_times`: what it measured, microseconds per expert with 1 token and with 32 tokens;
 /// None: use `COST` scaled by `cpu_pace` (fixed `--prefill-cpu-cost*` or no reference times).
-pub struct Options { pub ssd: Option<bool>, pub cpu_pace: Option<(f64, f64)>, pub cpu_times: Option<(f64, f64)>, pub prefill_cpu_cost: f64, pub prefill_cpu_cost_1k: Option<f64>, pub ram: Option<usize>, pub eyes_memory: EyesMemory, pub chunk: usize, /// whether --chunk was given
+pub struct Options { pub ssd: Option<bool>, pub repack: bool, pub cpu_pace: Option<(f64, f64)>, pub cpu_times: Option<(f64, f64)>, pub prefill_cpu_cost: f64, pub prefill_cpu_cost_1k: Option<f64>, pub ram: Option<usize>, pub eyes_memory: EyesMemory, pub chunk: usize, /// whether --chunk was given
     pub chunk_asked: bool, pub reserve: f64, pub card: usize, pub threads: usize, pub ctx: usize, /// whether --ctx was given
     pub ctx_asked: bool, pub swaps: usize, pub belt: Option<usize>, pub checkpoints: usize, pub park: usize, pub kv: Kv, pub guess: usize, pub copy: usize, pub bar: f32, pub memory: f32, pub profile: Option<std::path::PathBuf>, pub kv_spill: usize, pub kv_window: usize, /// chats at once
     pub slots: usize }
@@ -50,6 +52,35 @@ pub fn prefill_cost(fixed: f64, per_1k: Option<f64>, tokens: usize) -> f64 {
         Some(cost) => fixed.min(cost * (tokens.max(1024) as f64 / 1024.0)),
         None => fixed,
     }
+}
+
+/// The folder for caches that outlast a run: `~/.cache/pyroclast` on Unix (`$XDG_CACHE_HOME/pyroclast` when that is set to
+/// an absolute path), and `%USERPROFILE%\.cache\pyroclast` on Windows (which has no `HOME`; `HOME` is the fallback there,
+/// for shells that set it).
+pub fn cache_root() -> Option<PathBuf> { cache_root_in(cfg!(windows), |k| std::env::var_os(k)) }
+fn cache_root_in(windows: bool, var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let get = |k: &str| var(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if windows { return get("USERPROFILE").or_else(|| get("HOME")).map(|h| h.join(".cache").join("pyroclast")); }
+    // The XDG base directory spec: only an absolute path counts; anything else is ignored.
+    if let Some(x) = get("XDG_CACHE_HOME").filter(|p| p.is_absolute()) { return Some(x.join("pyroclast")); }
+    get("HOME").map(|h| h.join(".cache").join("pyroclast"))
+}
+
+#[test]
+fn cache_root_finds_home_on_both_systems() {
+    use std::ffi::OsString;
+    let env = |pairs: &[(&str, &str)]| { let pairs: Vec<(String, String)> = pairs.iter().map(|&(k, v)| (k.into(), v.into())).collect(); move |k: &str| pairs.iter().find(|(n, _)| n == k).map(|(_, v)| OsString::from(v)) };
+    assert_eq!(cache_root_in(false, env(&[("HOME", "/home/u")])), Some(PathBuf::from("/home/u/.cache/pyroclast")));
+    assert_eq!(cache_root_in(false, env(&[])), None);
+    // XDG_CACHE_HOME wins on Unix if it is absolute; relative or empty values are ignored
+    assert_eq!(cache_root_in(false, env(&[("XDG_CACHE_HOME", "/var/cache/u"), ("HOME", "/home/u")])), Some(PathBuf::from("/var/cache/u/pyroclast")));
+    assert_eq!(cache_root_in(false, env(&[("XDG_CACHE_HOME", "rel/cache"), ("HOME", "/home/u")])), Some(PathBuf::from("/home/u/.cache/pyroclast")));
+    assert_eq!(cache_root_in(false, env(&[("XDG_CACHE_HOME", ""), ("HOME", "/home/u")])), Some(PathBuf::from("/home/u/.cache/pyroclast")));
+    // Windows: USERPROFILE is the home; HOME is only a fallback, and XDG_CACHE_HOME is not consulted
+    assert_eq!(cache_root_in(true, env(&[("USERPROFILE", "C:/Users/u")])), Some(PathBuf::from("C:/Users/u/.cache/pyroclast")));
+    assert_eq!(cache_root_in(true, env(&[("USERPROFILE", ""), ("HOME", "C:/Users/u")])), Some(PathBuf::from("C:/Users/u/.cache/pyroclast")));
+    assert_eq!(cache_root_in(true, env(&[("XDG_CACHE_HOME", "C:/xdg")])), None);
+    assert_eq!(cache_root_in(true, env(&[])), None);
 }
 
 #[test]

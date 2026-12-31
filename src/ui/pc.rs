@@ -21,7 +21,6 @@ mod imp {
     extern "system" { fn ShellExecuteW(w: H, verb: *const u16, file: *const u16, args: *const u16, dir: *const u16, show: i32) -> isize; }
     #[link(name = "kernel32")]
     extern "system" {
-        fn GetDiskFreeSpaceExW(dir: *const u16, mine: *mut u64, total: *mut u64, free: *mut u64) -> i32;
         fn GlobalMemoryStatusEx(s: *mut Status) -> i32;
         fn CreateJobObjectW(sec: H, name: *const u16) -> H;
         fn SetInformationJobObject(job: H, what: i32, info: *const u64, size: u32) -> i32;
@@ -87,10 +86,7 @@ mod imp {
         (unsafe { GlobalMemoryStatusEx(&mut s) } != 0).then_some(s.total as usize)
     }
     /// Bytes free for us on the drive with `dir`, and the size of the drive.
-    pub fn room(dir: &Path) -> Option<(u64, u64)> {
-        let (mut mine, mut total, mut free) = (0, 0, 0);
-        (unsafe { GetDiskFreeSpaceExW(wide(dir).as_ptr(), &mut mine, &mut total, &mut free) } != 0).then_some((mine, total))
-    }
+    pub fn room(dir: &Path) -> Option<(u64, u64)> { crate::gguf::disk_space(dir) }
     pub fn prepare(c: &mut Command) { c.creation_flags(0x0800_0000); } // CREATE_NO_WINDOW
     /// Windows ends the child when this program ends, however that happens: the last handle to the job closes with it.
     pub fn leash(c: &Child) {
@@ -135,12 +131,11 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use super::*;
-    use std::os::unix::{ffi::OsStrExt, process::CommandExt};
+    use std::os::unix::process::CommandExt;
     extern "C" {
         fn prctl(what: i32, a: usize, b: usize, c: usize, d: usize) -> i32;
         fn getppid() -> i32;
         fn kill(pid: i32, signal: i32) -> i32;
-        fn statvfs(path: *const std::ffi::c_char, to: *mut [u64; 32]) -> i32;
     }
     fn read(p: PathBuf) -> String { std::fs::read_to_string(p).map_or(String::new(), |s| s.trim().to_string()) }
     /// Marketing names by device and revision, from libdrm's list: "744C,	C8,	AMD Radeon RX 7900 XTX".
@@ -173,11 +168,8 @@ mod imp {
         all
     }
     pub fn total_ram() -> Option<usize> { read("/proc/meminfo".into()).lines().find_map(|l| l.strip_prefix("MemTotal:"))?.trim().trim_end_matches(" kB").parse::<usize>().ok().map(|k| k * 1024) }
-    pub fn room(dir: &Path) -> Option<(u64, u64)> {
-        let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
-        let mut s = [0u64; 32]; // f_bsize, f_frsize, f_blocks, f_bfree, f_bavail
-        (unsafe { statvfs(c.as_ptr(), &mut s) } == 0).then_some((s[4] * s[1], s[2] * s[1]))
-    }
+    /// Bytes free for us on the drive with `dir`, and the size of the drive.
+    pub fn room(dir: &Path) -> Option<(u64, u64)> { crate::gguf::disk_space(dir) }
     /// The child gets a signal when the thread that started it ends: that thread lives as long as this program.
     pub fn prepare(c: &mut Command) {
         let me = std::process::id() as i32;

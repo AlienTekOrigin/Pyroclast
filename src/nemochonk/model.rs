@@ -500,6 +500,8 @@ impl Model {
     }
     /// How many experts there are, the draft head's included.
     pub fn all(&self) -> usize { (MOE + self.draft.is_some() as usize) * EXPERTS }
+    /// SSD experts are not repacked into a sidecar cache for this model.
+    pub fn repacks(&self) -> bool { false }
     pub fn moe_blocks(&self) -> Vec<usize> { self.blocks.iter().enumerate().filter(|b| matches!(b.1.ffn, Ffn::Moe(_))).map(|b| b.0).collect() }
     pub fn code(&self) -> &'static [u8] { let g = crate::hip::gpu(); if self.iq && self.more { g.nemochonkm() } else if self.iq { g.nemochonki() } else if self.any { g.nemochonka() } else { g.nemochonk() } }
     /// Bytes of the largest expert's place.

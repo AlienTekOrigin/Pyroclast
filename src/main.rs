@@ -88,9 +88,13 @@ impl Args {
         let mut it = it.peekable();
         while let Some(a) = it.next() {
             match a.strip_prefix("--") {
-                // the one option that may stand alone
-                Some("ui") => { let v = it.next_if(|v| v == "on" || v == "off"); opt.insert("ui".into(), v.unwrap_or("on".into())); }
-                Some(k) => { let v = it.next().ok_or_else(|| format!("--{k} needs a value"))?; opt.insert(k.to_string(), v); }
+                Some(k) => {
+                    if let Some((k, v)) = k.split_once('=') { opt.insert(k.to_string(), v.to_string()); }
+                    // --ui is the one option that may stand alone. Keep that
+                    // upstream form while accepting --option=value everywhere.
+                    else if k == "ui" { let v = it.next_if(|v| v == "on" || v == "off"); opt.insert("ui".into(), v.unwrap_or("on".into())); }
+                    else { let v = it.next().ok_or_else(|| format!("--{k} needs a value"))?; opt.insert(k.to_string(), v); }
+                }
                 None => pos.push(a),
             }
         }
@@ -105,6 +109,11 @@ impl Args {
         Ok(Sampling { temp: self.num("temp", 0.7)?, top_p: self.num("top-p", 0.95)?, min_p: self.num("min-p", 0.005)?, top_k: self.num("top-k", 0)?, seed: self.num("seed", seed)?,
             penalty: Penalty { repeat: self.num("repeat", 1.0)?, window: self.num("window", 64)?, frequency: self.num("frequency", 0.0)?, presence: self.num("presence", 0.0)? } })
     }
+}
+
+fn api_key(a: &Args) -> Result<Option<String>, String> {
+    let key = a.str("api-key").map(str::to_owned).or_else(|| std::env::var("PYROCLAST_API_KEY").ok());
+    server::parse_api_key(key.as_deref())
 }
 
 fn model_dir(a: &Args) -> Result<PathBuf, String> {
@@ -213,6 +222,25 @@ fn threads_for(cores: usize, asked: Option<usize>) -> usize {
 #[test] fn more_threads_only_if_asked_for() {
     for (cores, asked, want) in [(8, None, 8), (32, None, 16), (0, None, 16), (32, Some(32), 32), (32, Some(64), 32), (24, Some(20), 20), (8, Some(12), 12), (8, Some(32), 16), (0, Some(32), 16), (32, Some(0), 1)] { assert_eq!(threads_for(cores, asked), want, "{cores} cores, {asked:?}"); }
 }
+#[test] fn inline_options_keep_their_values() {
+    let a = Args::parse(vec!["serve".into(), "--api-key=a=b".into(), "--port=9002".into(), "--model".into(), "nemochonk".into()].into_iter()).unwrap();
+    assert_eq!(a.pos, ["serve"]);
+    assert_eq!(a.str("api-key"), Some("a=b"));
+    assert_eq!(a.str("port"), Some("9002"));
+    assert_eq!(a.str("model"), Some("nemochonk"));
+    let empty = Args::parse(vec!["--api-key=".into()].into_iter()).unwrap();
+    assert_eq!(empty.str("api-key"), Some(""));
+    let repeated = Args::parse(vec!["--api-key=one".into(), "--api-key".into(), "two".into()].into_iter()).unwrap();
+    assert_eq!(repeated.str("api-key"), Some("two"));
+}
+
+#[test] fn api_key_options_allow_an_empty_override() {
+    let empty = Args::parse(vec!["serve".into(), "--api-key=".into()].into_iter()).unwrap();
+    assert_eq!(api_key(&empty).unwrap(), None);
+    let key = Args::parse(vec!["serve".into(), "--api-key=a=b".into()].into_iter()).unwrap();
+    assert_eq!(api_key(&key).unwrap().as_deref(), Some("a=b"));
+}
+
 /// Whether a file with Qwen4's architecture is the wider Qwen3.8-Flash-Next.
 fn is_next(g: &gguf::Gguf) -> bool { g.int("qwen4exp.embedding_length") == Some(flash::model::H as i64) }
 /// The models whose old context cannot go to RAM. DeepSeek has no kernels for that. Flash-Next's have never been checked against the normal ones:
@@ -867,7 +895,9 @@ fn serve(a: &Args) -> Result<(), String> {
     let progress = progress_interval(a)?;
     let lan = match a.str("lan") { None | Some("off") => false, Some("on") => true, Some(x) => return Err(format!("--lan {x}: it is on or off")) };
     let way = server::Way::new(a.str("lan-bind").unwrap_or("0.0.0.0"), a.str("lan-port").map(|_| a.num("lan-port", 0.0f64)).transpose()?, ports[0])?;
-    let key = key::Key::of(a)?;
+    // Keep the string parser here: an explicitly empty key is an override
+    // that disables authentication, rather than an invalid Key.
+    let key = api_key(a)?.map(key::Key::new).transpose()?;
     if let Some(k) = key.as_ref().filter(|_| !server::behind()) { k.warn(); }
     if a.str("ui") == Some("on") { return ui::front(a, &ports, hosts, lan, way, key); }
     let s = server::Server::open(&ports, { model_dir(a)?; family_guess(a).0 }, served_name(a)?, hosts, tailscale_host(a.str("tailscale"))?, a.str("bind").unwrap_or("127.0.0.1"), lan, way, key, drawn(a)?)?;

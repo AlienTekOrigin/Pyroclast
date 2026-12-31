@@ -25,7 +25,7 @@ The image that runs is Ubuntu 24.04 with the HIP runtime, Pyroclast, and Python 
 
    Loading a big model can take minutes. `docker compose ps` shows `starting` until it is done, then `healthy`.
 
-The server answers at `http://127.0.0.1:8083/v1`.
+The server answers at `http://127.0.0.1:8083/v1`. To require a key, set `API_KEY=` (or `PYROCLAST_API_KEY=`) in `.env` before `docker compose up -d`; clients send `Authorization: Bearer KEY`. `/health` remains public.
 
 ## Good to know
 
@@ -61,7 +61,7 @@ Then run `docker compose up -d --build`. The picture reader needs up to its own 
 
 ## Network
 
-**Pyroclast has no encryption, and no password unless you set one.** Everyone who can reach its port can use the model. As it comes, only programs on your PC can. With `API_KEY=` and a long key in `.env`, programs have to send [that key](USAGE.md#a-key-for-page-and-api).
+**Pyroclast has no encryption, and no password unless you set one.** Everyone who can reach its port can use the model. As it comes, only programs on your PC can. With `API_KEY=` (or `PYROCLAST_API_KEY=`) and a long key in `.env`, programs have to send [that key](USAGE.md#a-key-for-page-and-api); the key does not encrypt traffic.
 
 To give the container a network of its own, for example so that other containers can reach it, add this to `.env` and run `docker compose up -d` again:
 

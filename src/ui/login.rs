@@ -2,7 +2,7 @@
 // that is worth nothing elsewhere. The words are only in memory: when this program ends, everybody has to log in again.
 use super::{reply, reply_with};
 use crate::json::{q, J};
-use crate::key::{same, Key};
+use crate::key::same;
 use crate::server::{Request, WRONG};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::net::TcpStream;
@@ -36,12 +36,12 @@ impl Login {
         format!("Set-Cookie: {}={word}; Path=/; Max-Age={seconds}; HttpOnly; SameSite=Lax{}\r\n", self.cookie, if https { "; Secure" } else { "" })
     }
     /// What comes before the page: true if the request has been answered here, false if whoever asks is logged in, or asks for what the login page is made of.
-    pub fn gate(&self, s: &mut TcpStream, rq: &Request, key: &Key) -> std::io::Result<bool> {
+    pub fn gate(&self, s: &mut TcpStream, rq: &Request, key: &str) -> std::io::Result<bool> {
         let json = "application/json";
         match (rq.method.as_str(), rq.path.as_str()) {
             ("POST", "/api/login") => {
                 let said = std::str::from_utf8(&rq.body).ok().and_then(|t| J::parse(t).ok()).and_then(|b| b.get("key").and_then(J::str).map(String::from)).unwrap_or_default();
-                if key.is(&said) { reply_with(s, 200, json, "{}", rq.keep, &self.header(&self.enter(), LASTS.as_secs(), rq))?; return Ok(true); }
+                if same(key, &said) { reply_with(s, 200, json, "{}", rq.keep, &self.header(&self.enter(), LASTS.as_secs(), rq))?; return Ok(true); }
                 std::thread::sleep(WRONG); // so that not many can be tried
                 reply(s, 401, json, &format!("{{\"error\":{}}}", q("This is not the key.")), rq.keep)?;
             }

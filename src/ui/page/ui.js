@@ -13,17 +13,40 @@ const size = b => gib(b) >= 1 ? `${gib(b).toFixed(1)} GiB` : `${Math.max(1, Math
 // Plain comma-separated facts without middot separators.
 const factLine = list => list.filter(x => x).join(", ");
 
+const AUTH_REQUIRED = "API key required";
+let uiApiKey = "";
+try { uiApiKey = sessionStorage.getItem("pyroclast-ui-api-key") || ""; } catch (e) { /* only for this tab, if storage is available */ }
+function setUiApiKey(key) {
+  uiApiKey = key;
+  try { sessionStorage.setItem("pyroclast-ui-api-key", key); } catch (e) { /* keep it in memory */ }
+}
+function apiKeyPrompt() {
+  const d = $("api-key-login");
+  if (!d) return;
+  put($("api-key-login-note"), "Enter the API key required by Pyroclast.");
+  if (!d.open) d.showModal();
+  $("api-key-login-input").focus();
+}
 const MONO = getComputedStyle(document.documentElement).getPropertyValue("--mono"), still = matchMedia("(prefers-reduced-motion: reduce)");
 let state = null, models = [], scanning = false, folders = [], options = null, network = null;
 
 // ---------------------------------------------------------------- questions to the program
 /// Every answer comes through here. 401: nobody is logged in any more, because Pyroclast was started anew or a month has passed. Then the login page comes.
 const heard = r => { if (r.status === 401 && state && state.served) location.reload(); return r; };
-async function get(path) { const r = heard(await fetch(path)); if (!r.ok) throw new Error(await r.text()); return r.json(); }
+async function apiFetch(path, options = {}) {
+  const headers = { ...(options.headers || {}) };
+  if (uiApiKey) headers.Authorization = `Bearer ${uiApiKey}`;
+  const r = heard(await fetch(path, { ...options, headers }));
+  // Served pages use the cookie login above; only standalone pages open the bearer-key dialog.
+  if (r.status === 401 && !(state && state.served)) { apiKeyPrompt(); throw new Error(AUTH_REQUIRED); }
+  return r;
+}
+async function get(path) { const r = await apiFetch(path); if (!r.ok) throw new Error(await r.text()); return r.json(); }
 async function post(path, body) {
-  const r = heard(await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) }));
+  const r = await apiFetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || `It did not work (${r.status}).`);
+  const why = (typeof j.error === "string" ? j.error : j.error && j.error.message) || `It did not work (${r.status}).`;
+  if (!r.ok) throw new Error(why);
   return j;
 }
 function complain(text) { put($("message").firstElementChild, text); show($("message"), !!text); }
@@ -85,7 +108,7 @@ function turn() {
   if (page === "models") loadModels();
   if (page === "get") loadModels().then(loadShop).then(watchJobs);
   if (page === "settings") loadModels().then(drawSettings);
-  if (page === "setup") { check(); drawLink(); loadModels().then(loadShop).then(watchJobs); }
+  if (page === "setup") { check(); drawLink(); loadApiKey(); loadModels().then(loadShop).then(watchJobs); }
   draw();
 }
 addEventListener("hashchange", turn);
@@ -538,7 +561,10 @@ function drawConnect(s) {
   $("lan-panel").classList.toggle("live", on);
   put($("lan-state"), on ? "On" : "Off");
   drawWay(m, ips, bind, port, canSwitch, on);
-  put($("api-about"), s.login ? "OpenAI-compatible API. Programs need the key that you logged in with." : "OpenAI-compatible API. No API key needed.");
+  show($("api-key-setup"), !s.served);
+  show($("api-about"), !!s.served);
+  show($("api-key-foot"), !s.served);
+  if (s.served) put($("api-about"), s.login ? "OpenAI-compatible API. Programs need the key that you logged in with." : "OpenAI-compatible API. No API key needed.");
   showAddresses(s.served && !s.lan_control ? [`${location.origin}/v1`] : on ? (bind === "0.0.0.0" ? ips : [bind]).map(ip => `http://${ip}:${port}/v1`) : [`http://127.0.0.1:${s.port}/v1`]);
   const off = on && can;
   $("lan-toggle").disabled = !canSwitch;
@@ -549,6 +575,7 @@ function drawConnect(s) {
     : loading ? "Wait for the model to finish loading." : on && live && !ips.length ? "This PC has no network address." : on ? "Other devices on your network can use the model." : live ? "Only this PC can use the model." : "Applied the next time the model starts.");
   if (s.served) put($("lan-about"), s.login ? "With LAN access, every device in your network can use the model and this page if it knows the key. Nothing is encrypted. Your firewall may ask once whether to allow it."
     : "With LAN access, every device in your network can use the model and this page, without password or encryption: it can also delete models and read your chats. To ask for a key first, start Pyroclast with --api-key. Your firewall may ask once whether to allow it.");
+  else put($("lan-about"), "With LAN access, network devices can use the model. Use an API key to restrict access; traffic is not encrypted. Your firewall may ask once whether to allow it.");
 }
 /// The address and the port for other devices. What is being chosen stays there until it is applied, or until another model is shown.
 let choosing = null;
@@ -648,7 +675,7 @@ async function look() {
     if (lost > 1) complain("");
     lost = 0;
     draw();
-  } catch (e) { if (++lost === 2) complain(lostIt()); }
+  } catch (e) { if (e.message !== AUTH_REQUIRED && ++lost === 2) complain(lostIt()); }
   looking = false;
 }
 
@@ -906,6 +933,45 @@ $("save").onclick = () => act($("save"), async () => {
   if (live) location.hash = "#status";
   else { const msg = isIt(chosen()) ? "Saved — applies the next time the model starts" : "Saved"; put($("saved"), msg); toast("Settings saved"); }
 });
+
+// ---------------------------------------------------------------- API key
+async function loadApiKey() {
+  if (state && state.served) return; // served pages use the cookie login, not the standalone key controls
+  try {
+    const k = await get("/api/api-key");
+    const required = (k.running && k.active) || k.ui_auth;
+    $("api-key").value = k.running && k.active ? (k.active_api_key || "") : (k.api_key || "");
+    $("api-key").placeholder = required ? "API key (required)" : "API key (optional)";
+    put($("api-key-qualifier"), required ? "(required)" : "(optional)");
+    put($("api-key-foot"), required ? "OpenAI-compatible API. API key required; send it as a Bearer token." : "OpenAI-compatible API. Optional API key; send it as a Bearer token.");
+    let note;
+    if (k.override) note = "The current key comes from a command-line or environment override; change it in the launcher.";
+    else if (k.running && k.active && k.restart) note = "Active now; the saved key differs and would require a restart.";
+    else if (k.restart) note = k.api_key ? "Saved; restart the engine to apply it." : "Clearing; restart the engine to apply it.";
+    else if (k.running && k.active) note = "Active now; no model restart needed.";
+    else if (k.running) note = "The running engine has no API key.";
+    else if (k.api_key) note = "Saved for the next engine start.";
+    else if (k.ui_auth) note = "The UI still requires the last engine key; clear it here to disable UI authentication.";
+    else note = "No API key required.";
+    put($("api-key-note"), note);
+  } catch (e) { /* the rest of Setup still works */ }
+}
+async function saveApiKey() {
+  const key = $("api-key").value;
+  const k = await post("/api/api-key", { api_key: key });
+  if (!k.override) setUiApiKey(key);
+  await loadApiKey();
+  toast(key ? "API key saved and applied" : "API key cleared");
+}
+$("api-key-save").onclick = () => act($("api-key-save"), saveApiKey);
+$("api-key-clear").onclick = () => act($("api-key-clear"), async () => { $("api-key").value = ""; await saveApiKey(); });
+$("api-key-login-form").onsubmit = e => {
+  e.preventDefault();
+  setUiApiKey($("api-key-login-input").value);
+  $("api-key-login").close();
+  location.reload();
+};
+$("api-key-login-cancel").onclick = () => $("api-key-login").close();
 
 // ---------------------------------------------------------------- setup check
 async function check() {

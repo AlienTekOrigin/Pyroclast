@@ -49,10 +49,15 @@ function StopAll {
   Say 'the old Pyroclast process has not ended after 30 s'
 }
 
-# The page in the browser, http://127.0.0.1:8090: opened once, however often this is called. PYROCLAST_PAGE=0 switches it off.
-function OpenPage {
+# The page in the browser: opened once, however often this is called. A served
+# UI is already in the server process; otherwise use the standalone page.
+function OpenPage([bool]$Served = $false) {
   if ($env:PYROCLAST_PAGE -eq '0') { return }
-  try { Start-Process -FilePath $EXE -ArgumentList 'ui --aside on' -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -ErrorAction Stop }
+  $served = Engines | Where-Object { $_.CommandLine -match '(^|\s)--ui(\s|$)' } | Select-Object -First 1
+  try {
+    if ($Served -or $null -ne $served) { Start-Process -FilePath 'http://127.0.0.1:8083' -ErrorAction Stop }
+    else { Start-Process -FilePath $EXE -ArgumentList 'ui --aside on' -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -ErrorAction Stop }
+  }
   catch { Say "the page could not be opened: $_" }
 }
 
@@ -67,10 +72,39 @@ $null = New-Item -ItemType Directory -Force $LOGS
 foreach ($f in 'server', 'engine') { if (Test-Path -LiteralPath "$LOGS\$f.log") { Move-Item -LiteralPath "$LOGS\$f.log" -Destination "$LOGS\$f.prev.log" -Force } }
 $opts = Chosen
 Say "starting Pyroclast ($LABEL) on http://127.0.0.1:8083/v1$(if ($opts) { ", settings:$opts" })"
-$p = Start-Process -FilePath $EXE -ArgumentList "serve --model $Model$opts" -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -PassThru `
+# serve --ui reads the Setup page's saved key itself when the environment does
+# not supply one. Keep the actual value for the launcher's process note only.
+$activeKey = $env:PYROCLAST_API_KEY
+if ($null -eq $activeKey) {
+  try {
+    $ui = Get-Content -LiteralPath "$PSScriptRoot\ui.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($ui.api_key) { $activeKey = [string]$ui.api_key }
+  } catch { }
+}
+if ($null -eq $activeKey) { $activeKey = '' }
+$p = Start-Process -FilePath $EXE -ArgumentList "serve --ui --model $Model$opts" -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -PassThru `
      -RedirectStandardOutput "$LOGS\server.log" -RedirectStandardError "$LOGS\engine.log"
+# The front end owns a child engine. Record that child, not the front-end PID,
+# so an already-open page can adopt the key of the process actually listening.
+$engine = $null
+for ($i = 0; $i -lt 50; $i++) {
+  $engine = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id)" -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -eq 'pyroclast.exe' } | Select-Object -First 1
+  if ($null -ne $engine) { break }
+  Start-Sleep -Milliseconds 100
+}
+$notePid = if ($null -ne $engine) { $engine.ProcessId } else { $p.Id }
+$note = @{ pid = $notePid; api_key = $activeKey }
+try {
+  # Process.StartTime is the same creation time GetProcessTimes returns.
+  $utc = (Get-Process -Id $notePid -ErrorAction Stop).StartTime.ToUniversalTime()
+  $ticks = [System.Numerics.BigInteger]$utc.Ticks + [System.Numerics.BigInteger]116444736000000000
+  $note["process_started"] = "windows:$ticks"
+} catch { }
+$note = $note | ConvertTo-Json -Compress
+[System.IO.File]::WriteAllText("$LOGS\start.json", $note)
 $null = $p.Handle
-OpenPage
+OpenPage -Served $true
 for ($i = 0; $i -lt 300; $i++) {
   Start-Sleep 1
   if ($p.HasExited) { Say "exited during start (code $($p.ExitCode)); see Pyroclast\logs\engine.log"; Get-Content "$LOGS\engine.log" -Tail 8; exit 1 }

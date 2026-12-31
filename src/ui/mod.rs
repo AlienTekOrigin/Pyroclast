@@ -57,7 +57,18 @@ fn files() -> u64 {
 }
 /// What the page remembers: a folder with models that the user named, and the model that ran last (id and name). In ui.json.
 #[derive(Default, Clone, PartialEq)]
-struct Kept { folder: String, last: (String, String) }
+struct Kept { folder: String, last: (String, String), api_key: String }
+/// The engine key and this page's authentication key, changed as one state.
+#[derive(Clone, Default)]
+struct ActiveKey {
+    pid: Option<u32>,
+    /// OS identity of the process, so a reused PID is a different engine.
+    process: Option<String>,
+    key: Option<String>,
+    /// Whether `key` describes a real engine, including an explicitly empty key.
+    known: bool,
+    ui_auth: Option<String>,
+}
 /// The models that were found, and where was looked.
 #[derive(Default)]
 struct Scan { busy: bool, folders: Vec<PathBuf>, list: Vec<models::Found> }
@@ -66,10 +77,10 @@ struct Scan { busy: bool, folders: Vec<PathBuf>, list: Vec<models::Found> }
 enum Door { Here(u16), Served(Served) }
 /// The page on the server's address: under an address, a name that the user trusts (--hosts) or the one from Tailscale. `lan`, `open`: as in the server
 /// itself, whose own doors stay shut here, or there would be a way past this program. `login`: only with --api-key.
-struct Served { hosts: Vec<String>, https: Option<String>, ports: Vec<u16>, open: AtomicBool, lan: Option<Mutex<server::Lan>>, login: Option<login::Login> }
+struct Served { hosts: Vec<String>, https: Option<String>, ports: Vec<u16>, open: AtomicBool, lan: Option<Mutex<server::Lan>>, login: login::Login }
 impl Served {
-    fn new(hosts: Vec<String>, https: Option<String>, ports: &[u16], open: bool, key: bool) -> Served {
-        Served { hosts, https, ports: ports.to_vec(), open: AtomicBool::new(open), lan: (!open).then(Mutex::default), login: key.then(|| login::Login::new(ports[0])) }
+    fn new(hosts: Vec<String>, https: Option<String>, ports: &[u16], open: bool, _key: bool) -> Served {
+        Served { hosts, https, ports: ports.to_vec(), open: AtomicBool::new(open), lan: (!open).then(Mutex::default), login: login::Login::new(ports[0]) }
     }
 }
 /// What others can do on this address.
@@ -84,8 +95,6 @@ pub struct Ui {
     engine: Vec<u16>,
     /// Where other programs on this PC find it: host and port.
     api: String,
-    /// --api-key: what the engine wants to see, and with `serve --ui` this program too.
-    key: Option<Key>,
     typed: Typed,
     /// The folder of pyroclast.ps1 and pyroclast.sh, with settings.json and logs.
     root: PathBuf,
@@ -99,6 +108,15 @@ pub struct Ui {
     seen: Mutex<watch::Seen>,
     scan: Mutex<Scan>,
     kept: Mutex<Kept>,
+    /// A command-line or environment key overrides the key saved on the Setup page.
+    api_key: Option<String>,
+    /// Whether that override was supplied, including an explicitly empty key.
+    api_key_override: bool,
+    /// The engine key, its process, and this UI's authentication key together.
+    /// A known key always has a PID; `key == None` means authentication is off.
+    active: Mutex<ActiveKey>,
+    /// Serializes compound saved/active key changes, including Setup saves.
+    key_operation: Mutex<()>,
     asked: Mutex<Option<Instant>>,
     connections: AtomicUsize,
     hub: hub::Hub,
@@ -110,6 +128,8 @@ pub struct Ui {
 pub fn run(a: &crate::Args) -> Result<(), String> {
     let port: u16 = a.num("port", PORT)?;
     let engine = match a.str("engine-port") { None => PORTS.to_vec(), Some(p) => p.split(',').map(|p| p.trim().parse().map_err(|_| format!("--engine-port: '{p}' is not a port"))).collect::<Result<_, _>>()? };
+    let api_key_override = a.str("api-key").is_some() || std::env::var_os("PYROCLAST_API_KEY").is_some();
+    let api_key = crate::api_key(a)?;
     let browser = match a.str("browser").unwrap_or("on") { "on" => true, "off" => false, x => return Err(format!("--browser {x}: it is on or off")) };
     // a script started an engine and wants it to be seen: no second page beside an open one, no window, and this program ends when it is not needed
     let aside = match a.str("aside").unwrap_or("off") { "on" => true, "off" => false, x => return Err(format!("--aside {x}: it is on or off")) };
@@ -127,7 +147,7 @@ pub fn run(a: &crate::Args) -> Result<(), String> {
         Err(e) => return Err(format!("port {port}: {e}\nAnother program uses it. Choose another one with --port N")),
     };
     let api = format!("127.0.0.1:{}", engine[0]);
-    let ui = begin(Door::Here(port), engine, api, Key::of(a)?, Typed::default(), extra, None)?;
+    let ui = begin(Door::Here(port), engine, api, Typed::default(), extra, None, api_key_override, api_key)?;
     if aside { let u = ui.clone(); go("aside", move || leave(&u))?; }
     println!("Pyroclast {}: {url}", crate::VERSION);
     if !aside { println!("This window belongs to the page. Closing it (or Ctrl+C) also stops the model that was started there."); }
@@ -164,8 +184,10 @@ pub fn front(a: &crate::Args, ports: &[u16], hosts: Vec<String>, lan: bool, way:
     let mut served = Served::new(hosts, https, ports, !ip.is_loopback(), key.is_some());
     if let Some(l) = &mut served.lan { l.get_mut().unwrap().way = way; }
     let door = Door::Served(served);
-    let ui = begin(door, vec![inner], api, key, typed, extra, beside)?;
-    println!("Pyroclast {}: the page http://{}, for other programs http://{1}/v1{}", crate::VERSION, ui.api, if ui.key.is_some() { ", both with your key" } else { "" });
+    let api_key_override = a.str("api-key").is_some() || std::env::var_os("PYROCLAST_API_KEY").is_some();
+    let api_key = key.as_ref().map(|k| k.text().to_owned());
+    let ui = begin(door, vec![inner], api, typed, extra, beside, api_key_override, api_key)?;
+    println!("Pyroclast {}: the page http://{}, for other programs http://{1}/v1{}", crate::VERSION, ui.api, if ui.api_key().is_some() { ", both with your key" } else { "" });
     match first { Some(s) => ui.tell(|t| Do::Start(Box::new(s), t))?, None => println!("No model was named with --model: choose one on the page.") }
     if lan { if let Err(why) = switch_lan(&ui, Some(way)) { eprintln!("  no LAN access: {why}"); } }
     let main = open.remove(0);
@@ -179,12 +201,19 @@ fn extra(a: &crate::Args) -> Result<Option<PathBuf>, String> { a.str("models").m
 fn go(name: &str, f: impl FnOnce() + Send + 'static) -> Result<(), String> { std::thread::Builder::new().name(name.into()).spawn(f).map(|_| ()).map_err(|e| e.to_string()) }
 
 /// Everything behind the page: who looks after the engine, who watches it, the downloads and the first look for models.
-fn begin(door: Door, engine: Vec<u16>, api: String, key: Option<Key>, typed: Typed, extra: Option<PathBuf>, beside: Option<PathBuf>) -> Result<Arc<Ui>, String> {
+fn begin(door: Door, engine: Vec<u16>, api: String, typed: Typed, extra: Option<PathBuf>, beside: Option<PathBuf>, api_key_override: bool, api_key: Option<String>) -> Result<Arc<Ui>, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let root = exe.ancestors().find(|d| d.join("pyroclast.ps1").is_file() || d.join("pyroclast.sh").is_file()).or(exe.parent()).unwrap_or(&exe).to_path_buf();
     let (kept, link) = (Kept::load(&root), connect::Link::load(&root));
+    let active_api_key = if api_key_override { api_key.clone() } else { (!kept.api_key.is_empty()).then(|| kept.api_key.clone()) };
+    let ui_auth_key = active_api_key.clone();
     let (tx, rx) = channel();
-    let ui = Arc::new(Ui { door, engine, api, key, typed, root, extra, beside, card: pc::card(), keeper: Mutex::new(tx), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::new(kept), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::new(link) });
+    let ui = Arc::new(Ui { door, engine, api, typed, root, extra, beside, card: pc::card(), keeper: Mutex::new(tx), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::new(kept), api_key, api_key_override, active: Mutex::new(ActiveKey { pid: None, process: None, key: active_api_key, known: false, ui_auth: ui_auth_key }), key_operation: Mutex::default(), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::new(link) });
+    // A script may have started the engine before this page. Adopt its key
+    // before the first request, rather than leaving the UI open until the watcher wakes.
+    if let Some(pid) = sensors::listener(ui.engine[0]) {
+        ui.adopt_api_key(pid, false);
+    }
     ui.jobs.load(&ui.root);
     let u = ui.clone(); go("keeper", move || keeper::run(&u, rx))?;
     let u = ui.clone(); go("watch", move || watch::run(&u))?;
@@ -209,7 +238,7 @@ fn meet(ui: &Arc<Ui>, s: TcpStream) {
 /// Opens the page and the API to this PC's network, or closes them again: --lan, and the switch on the page.
 fn switch_lan(ui: &Arc<Ui>, way: Option<server::Way>) -> Result<(), String> {
     let (Some(f), u) = (ui.front(), ui.clone()) else { return Err("this is not the server".into()) };
-    server::switch_ports(&f.lan, &f.open, &f.ports, way, lan_ips, &server::others(CAN, ui.key.is_some()), move |s| meet(&u, s))
+    server::switch_ports(&f.lan, &f.open, &f.ports, way, lan_ips, &server::others(CAN, ui.api_key().is_some()), move |s| meet(&u, s))
 }
 
 /// What our page on a port says, also one from before it knew /api/open.
@@ -229,20 +258,197 @@ impl Kept {
     fn load(root: &std::path::Path) -> Kept {
         let j = std::fs::read_to_string(root.join("ui.json")).ok().and_then(|t| J::parse(&t).ok()).unwrap_or(J::Null);
         let s = |k: &str| j.get(k).and_then(J::str).unwrap_or("").to_string();
-        Kept { folder: s("folder"), last: (s("last_id"), s("last_name")) }
+        Kept { folder: s("folder"), last: (s("last_id"), s("last_name")), api_key: s("api_key") }
     }
-    fn json(&self) -> String { format!("{{\n  \"folder\": {},\n  \"last_id\": {},\n  \"last_name\": {}\n}}", q(&self.folder), q(&self.last.0), q(&self.last.1)) }
+    fn json(&self) -> String { format!("{{\n  \"folder\": {},\n  \"last_id\": {},\n  \"last_name\": {},\n  \"api_key\": {}\n}}", q(&self.folder), q(&self.last.0), q(&self.last.1), q(&self.api_key)) }
 }
 impl Ui {
     fn front(&self) -> Option<&Served> { match &self.door { Door::Served(f) => Some(f), Door::Here(_) => None } }
     fn served(&self) -> bool { self.front().is_some() }
-    /// The line by which the engine knows us.
-    fn pass(&self) -> String { self.key.as_ref().map_or(String::new(), Key::line) }
+    /// The line by which the engine knows us. Read it for every request so a
+    /// live key change also changes the next request from this page.
+    fn pass(&self) -> String { self.api_key().map(|k| format!("Authorization: Bearer {k}\r\n")).unwrap_or_default() }
     fn remember(&self, change: impl FnOnce(&mut Kept)) {
         let mut k = self.kept.lock().unwrap();
         let before = k.clone();
         change(&mut k);
         if *k != before { let _ = settings::replace(&self.root.join("ui.json"), &k.json()); }
+    }
+    fn configured_api_key(&self) -> Option<String> {
+        if self.api_key_override { return self.api_key.clone(); }
+        let key = self.kept.lock().unwrap().api_key.clone();
+        (!key.is_empty()).then_some(key)
+    }
+    fn engine_running(&self) -> bool {
+        let own = self.own.lock().unwrap();
+        let seen = self.seen.lock().unwrap();
+        matches!(own.phase, Phase::Loading | Phase::Ready) || seen.up
+    }
+    fn engine_present(&self) -> bool {
+        let (pid, _, known) = self.active_key_snapshot();
+        self.engine_running() || known && pid.is_some() || sensors::listener(self.engine[0]).is_some()
+    }
+    /// One consistent view of the active process, key, and whether it is known.
+    fn active_key_snapshot(&self) -> (Option<u32>, Option<String>, bool) {
+        let active = self.active.lock().unwrap();
+        (active.pid, active.key.clone(), active.known)
+    }
+    /// One consistent view of the process identity and whether it is known.
+    fn active_process_snapshot(&self) -> (Option<u32>, Option<String>, bool) {
+        let active = self.active.lock().unwrap();
+        (active.pid, active.process.clone(), active.known)
+    }
+    fn active_api_key(&self) -> Option<String> { self.active.lock().unwrap().key.clone() }
+    /// The process currently serving the engine port, if it can be identified.
+    fn current_engine_pid(&self) -> Option<u32> {
+        let own = self.own.lock().unwrap();
+        if matches!(own.phase, Phase::Loading | Phase::Ready) { return Some(own.pid); }
+        drop(own);
+        if let Some(pid) = sensors::listener(self.engine[0]) { return Some(pid); }
+        let seen = self.seen.lock().unwrap();
+        if seen.up { if let Some(pid) = seen.process_id() { return Some(pid); } }
+        None
+    }
+    fn api_key(&self) -> Option<String> {
+        // A running engine keeps its key even if this page was launched with
+        // an environment override; the override governs the next start instead.
+        let running = self.engine_running();
+        let (pid, key, known) = self.active_key_snapshot();
+        if running || known && pid.is_some() { key } else { self.configured_api_key() }
+    }
+    fn ui_auth_key(&self) -> Option<String> { self.active.lock().unwrap().ui_auth.clone() }
+    fn set_active_api_key(&self, pid: u32, key: Option<String>) {
+        let _operation = self.key_operation.lock().unwrap();
+        self.set_active_api_key_inner(pid, key);
+    }
+    fn set_active_api_key_inner(&self, pid: u32, key: Option<String>) {
+        let mut active = self.active.lock().unwrap();
+        active.pid = Some(pid);
+        active.process = sensors::process_start(pid);
+        active.key = key.clone();
+        active.known = true;
+        active.ui_auth = key;
+    }
+    /// Change an owned engine to the configured key. Reading the saved value
+    /// and changing the active state are serialized with Setup saves.
+    fn set_configured_api_key(&self, pid: u32) {
+        let _operation = self.key_operation.lock().unwrap();
+        let key = self.configured_api_key();
+        self.set_active_api_key_inner(pid, key);
+    }
+    /// Read and adopt a foreign process's key without a Setup rotation between
+    /// the read and the write. The fallback covers a launcher that has not yet
+    /// written its record; `fallback` is false when already installed.
+    fn adopt_api_key(&self, pid: u32, fallback: bool) -> bool {
+        let _operation = self.key_operation.lock().unwrap();
+        if fallback {
+            let key = self.configured_api_key();
+            self.set_active_api_key_inner(pid, key);
+        }
+        let key = self.launched_api_key(pid).or_else(|| sensors::api_key(pid));
+        if let Some(key) = key {
+            self.set_active_api_key_inner(pid, key);
+            true
+        } else {
+            false
+        }
+    }
+    #[cfg(test)]
+    fn set_ui_api_key(&self, key: Option<String>) {
+        let _operation = self.key_operation.lock().unwrap();
+        self.set_ui_api_key_inner(key);
+    }
+    fn set_ui_api_key_inner(&self, key: Option<String>) { self.active.lock().unwrap().ui_auth = key; }
+    fn clear_active_api_key(&self) {
+        let _operation = self.key_operation.lock().unwrap();
+        self.clear_active_api_key_inner();
+    }
+    fn clear_active_api_key_inner(&self) {
+        let configured = self.configured_api_key();
+        let mut active = self.active.lock().unwrap();
+        active.pid = None;
+        active.process = None;
+        active.key = None;
+        active.known = false;
+        active.ui_auth = configured;
+    }
+    fn note_number(note: &J, key: &str) -> Option<u64> {
+        match note.get(key) { Some(J::Num(n)) | Some(J::Str(n)) => n.parse().ok(), _ => None }
+    }
+    fn process_start(pid: u32) -> Option<String> { sensors::process_start(pid) }
+    /// Read a key note only when it belongs to this exact process. The key is
+    /// accompanied by a rotation generation and an OS process identity.
+    fn key_note(path: &std::path::Path, pid: u32) -> Option<(Option<String>, u64)> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let note = J::parse(text.trim_start_matches('\u{feff}')).ok()?;
+        if note.get("pid").and_then(J::num).map(|n| n as u32) != Some(pid) { return None; }
+        let Some(recorded) = note.get("process_started").and_then(J::str) else { return None; };
+        if Self::process_start(pid).as_deref() != Some(recorded) { return None; }
+        let key = note.get("api_key")?.str()?;
+        let generation = Self::note_number(&note, "key_generation").unwrap_or(0);
+        Some(((!key.is_empty()).then(|| key.to_string()), generation))
+    }
+    /// The newest key record for this exact engine process. A launcher note
+    /// written after a live rotation has no generation, so the rotation wins.
+    fn launched_api_key(&self, pid: u32) -> Option<Option<String>> {
+        let start = Self::key_note(&self.root.join("logs/start.json"), pid);
+        let active = Self::key_note(&self.root.join("logs/active-key.json"), pid);
+        let (key, _) = match (start, active) {
+            (Some(start), Some(active)) if active.1 > start.1 => active,
+            (Some(start), Some(_)) => start,
+            (Some(start), None) => start,
+            (None, Some(active)) => active,
+            (None, None) => return None,
+        };
+        Some(key)
+    }
+    fn write_key_note(path: &std::path::Path, note: &J) {
+        let permissions = std::fs::metadata(path).ok().map(|m| m.permissions());
+        if settings::replace(path, &note.python()).is_err() { return; }
+        if let Some(permissions) = permissions { let _ = std::fs::set_permissions(path, permissions); }
+        else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    /// Keep the launcher's record of this process in step with a live key change.
+    /// Always write the per-process record too: an external launcher can write
+    /// start.json after this rotation, but cannot erase this newer generation.
+    fn record_api_key(&self, pid: u32, key: Option<&str>) {
+        let active_path = self.root.join("logs/active-key.json");
+        let previous = Self::key_note(&active_path, pid).map(|n| n.1).unwrap_or(0);
+        let now = std::time::SystemTime::now().duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .ok().and_then(|d| u64::try_from(d.as_nanos()).ok()).unwrap_or(0);
+        let generation = now.max(previous.saturating_add(1));
+        let started = Self::process_start(pid);
+        let mut fields = vec![
+            ("pid".into(), J::Num(pid.to_string())),
+            ("api_key".into(), J::Str(key.unwrap_or("").to_string())),
+            ("key_generation".into(), J::Num(generation.to_string())),
+        ];
+        if let Some(started) = &started { fields.push(("process_started".into(), J::Str(started.clone()))); }
+        if std::fs::create_dir_all(active_path.parent().unwrap()).is_ok() { Self::write_key_note(&active_path, &J::Obj(fields)); }
+
+        let path = self.root.join("logs/start.json");
+        let existing = std::fs::read_to_string(&path).ok().and_then(|text| J::parse(text.trim_start_matches('\u{feff}')).ok());
+        let Some(mut note) = existing else { return };
+        if note.get("pid").and_then(J::num).map(|n| n as u32) != Some(pid) { return; } // another process's note
+        let J::Obj(fields) = &mut note else { return };
+        let value = J::Str(key.unwrap_or("").to_string());
+        if let Some((_, old)) = fields.iter_mut().rev().find(|(k, _)| k == "api_key") { *old = value; }
+        else { fields.push(("api_key".into(), value)); }
+        let value = J::Num(generation.to_string());
+        if let Some((_, old)) = fields.iter_mut().rev().find(|(k, _)| k == "key_generation") { *old = value; }
+        else { fields.push(("key_generation".into(), value)); }
+        if let Some(started) = &started {
+            let value = J::Str(started.clone());
+            if let Some((_, old)) = fields.iter_mut().rev().find(|(k, _)| k == "process_started") { *old = value; }
+            else { fields.push(("process_started".into(), value)); }
+        }
+        Self::write_key_note(&path, &note);
     }
     fn folders(&self) -> Vec<PathBuf> {
         let picked = self.kept.lock().unwrap().folder.clone();
@@ -323,6 +529,11 @@ fn rescan(ui: &Arc<Ui>) {
     if std::thread::Builder::new().name("scan".into()).spawn(work).is_err() { ui.scan.lock().unwrap().busy = false; }
 }
 
+fn ui_api_allowed(ui: &Ui, q: &Request) -> bool {
+    let public = matches!(q.path.as_str(), "/api/open" | "/api/closed");
+    !q.path.starts_with("/api/") || public || crate::server::authorized(q, ui.ui_auth_key().as_deref())
+}
+
 // ---------------------------------------------------------------- the page and its questions
 /// Only this page may ask. A web page elsewhere sends its own Origin with every request that changes something; a name that was pointed at
 /// 127.0.0.1 (DNS rebinding) shows in Host. So Host must be this server's address, Origin the same if there is one, and without one
@@ -362,7 +573,8 @@ const NOBODY_ELSE: &str = "Content-Security-Policy: default-src 'none'; script-s
 fn reply(s: &mut TcpStream, code: u16, kind: &str, body: &str, keep: bool) -> std::io::Result<()> { reply_with(s, code, kind, body, keep, "") }
 /// `more`: further lines for the head.
 fn reply_with(s: &mut TcpStream, code: u16, kind: &str, body: &str, keep: bool, more: &str) -> std::io::Result<()> {
-    s.write_all(format!("HTTP/1.1 {code} {}\r\nContent-Type: {kind}; charset=utf-8\r\nContent-Length: {}\r\n{NOBODY_ELSE}{more}Connection: {}\r\n\r\n{body}", reason(code), body.len(), if keep { "keep-alive" } else { "close" }).as_bytes())
+    let challenge = if code == 401 { "WWW-Authenticate: Bearer\r\n" } else { "" };
+    s.write_all(format!("HTTP/1.1 {code} {}\r\nContent-Type: {kind}; charset=utf-8\r\nContent-Length: {}\r\n{NOBODY_ELSE}{challenge}{more}Connection: {}\r\n\r\n{body}", reason(code), body.len(), if keep { "keep-alive" } else { "close" }).as_bytes())
 }
 /// The engine inherits the connections that are open when it starts (on Windows), so closing ours would not end them: the page would wait
 /// for the end of an answer for ever. Hence the shutdown.
@@ -401,8 +613,13 @@ fn requests(mut s: TcpStream, ui: &Arc<Ui>) -> std::io::Result<()> {
             if file.is_none() && !rq.path.starts_with("/api/") { rq.keep = false; return forward(&mut s, &rq, ui, f); }
         }
         if let Err(why) = ui.door.allowed(&rq) { return reply(&mut s, 403, "text/plain", &why, false); }
-        if let Some((l, key)) = ui.front().and_then(|f| f.login.as_ref()).zip(ui.key.as_ref()) {
-            if l.gate(&mut s, &rq, key)? { if rq.keep { continue; } return Ok(()); }
+        if ui.front().is_none() && !ui_api_allowed(ui, &rq) {
+            return reply(&mut s, 401, "application/json", "{\"error\":\"API key required\"}", false);
+        }
+        if let Some(f) = ui.front() {
+            if let Some(key) = ui.api_key() {
+                if f.login.gate(&mut s, &rq, &key)? { if rq.keep { continue; } return Ok(()); }
+            }
         }
         if ui.served() && rq.path == "/api/lan" && !at_home(local, &rq) { return reply(&mut s, 400, "application/json", "{\"error\":\"This can only be switched on the PC that Pyroclast runs on.\"}", false); }
         match (rq.method.as_str(), file) {
@@ -415,6 +632,42 @@ fn requests(mut s: TcpStream, ui: &Arc<Ui>) -> std::io::Result<()> {
         }
         if !rq.keep { return Ok(()); }
     }
+}
+
+fn api_key_json(ui: &Ui) -> String {
+    let saved = ui.kept.lock().unwrap().api_key.clone();
+    let running = ui.engine_present();
+    let active = ui.active_api_key();
+    let configured = ui.configured_api_key();
+    let restart = running && !ui.api_key_override && configured != active;
+    let active_key = active.as_deref().unwrap_or("");
+    format!("{{\"api_key\":{},\"active_api_key\":{},\"override\":{},\"running\":{},\"active\":{},\"restart\":{},\"ui_auth\":{}}}", q(&saved), q(active_key), ui.api_key_override, running, running && active.is_some(), restart, ui.ui_auth_key().is_some())
+}
+
+/// Change the saved key and, when a model runs, its active key. A loopback
+/// request through `serve --ui` may rotate a running engine even when its
+/// launcher supplied the old key; Setup keeps the override rules.
+fn change_api_key(ui: &Ui, body: &[u8], through_proxy: bool) -> Result<(), String> {
+    let b = std::str::from_utf8(body).map_err(|e| e.to_string()).and_then(J::parse)?;
+    let _operation = ui.key_operation.lock().unwrap();
+    let key = b.get("api_key").and_then(J::str).ok_or("api_key must be text")?;
+    let key = crate::server::parse_api_key(Some(key))?;
+    if (through_proxy || !ui.api_key_override) && ui.engine_present() {
+        if let Some(pid) = ui.current_engine_pid() {
+            watch::set_api_key(ui, key.clone())?;
+            ui.set_active_api_key_inner(pid, key.clone());
+            ui.record_api_key(pid, key.as_deref());
+        } else {
+            ui.clear_active_api_key_inner();
+            ui.set_ui_api_key_inner(key.clone());
+        }
+    } else if !ui.api_key_override {
+        ui.clear_active_api_key_inner();
+        ui.set_ui_api_key_inner(key.clone());
+    }
+    ui.remember(|k| k.api_key = key.unwrap_or_default());
+    connect::sync(ui);
+    Ok(())
 }
 
 /// The answers in JSON. None: there is no such question.
@@ -448,6 +701,8 @@ fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<
         ("GET", "/api/opencode") => Ok(connect::state(ui)),
         ("POST", "/api/opencode") => done(sent().and_then(|b| connect::switch(ui, b.get("on").is_some_and(J::is_true)))),
         ("GET", "/api/network") => Ok(format!("{{\"ips\":[{}]}}", pc::lan_ips().iter().map(|ip| q(&ip.to_string())).collect::<Vec<_>>().join(","))),
+        ("GET", "/api/api-key") => Ok(api_key_json(ui)),
+        ("POST", "/api/api-key") => change_api_key(ui, body, false).map(|_| api_key_json(ui)),
         ("GET", "/api/log") => { let l = |n: &str| keeper::tail(&ui.root, n, 200).iter().map(|x| q(x)).collect::<Vec<_>>().join(","); Ok(format!("{{\"engine\":[{}],\"server\":[{}]}}", l("engine.log"), l("server.log"))) }
         ("POST", "/api/web/search") => sent().and_then(|b| web::search(&b)),
         ("POST", "/api/web/open") => sent().and_then(|b| web::open(&b)),
@@ -502,12 +757,41 @@ fn chat(s: &mut TcpStream, body: &[u8], ui: &Ui) -> std::io::Result<()> {
     let Some(e) = watch::connect(port) else { return reply(s, 503, "application/json", "{\"error\":\"No model is running.\"}", false) };
     relay(s, e, &format!("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{}", ui.pass()), body)
 }
+/// The engine's health describes its private listener. Answer with the public
+/// served-UI listener instead, including a custom LAN way when there is one.
+fn public_health(h: &str, f: &Served) -> (u16, String) {
+    let Ok(mut j) = J::parse(h) else { return (503, h.into()) };
+    let okay = j.get("status").and_then(J::str) == Some("ok");
+    let way = f.lan.as_ref().map_or_else(|| server::Way::default(), |l| l.lock().unwrap().way);
+    let port = way.port.unwrap_or(f.ports[0]);
+    if let J::Obj(fields) = &mut j {
+        for (key, value) in fields.iter_mut() {
+            match key.as_str() {
+                "lan" => *value = J::Bool(f.open.load(SeqCst)),
+                "lan_control" => *value = J::Bool(f.lan.is_some()),
+                "lan_bind" => *value = J::Str(way.ip.to_string()),
+                "lan_port" => *value = J::Num(port.to_string()),
+                _ => {}
+            }
+        }
+    }
+    (if okay { 200 } else { 503 }, j.python())
+}
 /// A request for the engine, as it came. While a model starts this waits until the engine takes requests, which then wait there, as without the page.
 fn forward(s: &mut TcpStream, q: &Request, ui: &Ui, f: &Served) -> std::io::Result<()> {
     // the engine refuses other web pages itself; what is answered here must not reach them either
     if let Err(why) = server::welcome(&q.host, q.origin.as_deref(), &f.hosts, f.https.as_deref()) { return server::reply(s, None, 403, &server::fail("forbidden", &why)); }
-    if !server::knows(s, q, ui.key.as_ref())? { return Ok(()); }
+    let expected = ui.api_key();
+    if !server::knows_text(s, q, expected.as_deref())? { return Ok(()); }
     let path = q.path.strip_prefix("/v1").unwrap_or(&q.path); // as the engine reads it
+    // A standalone page on this PC reaches the engine through this proxy.
+    // Rotate here too, so the served UI does not keep the old key.
+    if q.method == "POST" && path == "/_pyroclast/api-key" && server::at_home(server::local_peer(s), q) {
+        return match change_api_key(ui, &q.body, true) {
+            Ok(()) => server::reply(s, Some(q), 200, "{}"),
+            Err(why) => server::reply(s, Some(q), 400, &server::fail("invalid_request_error", &why)),
+        };
+    }
     // what is only for programs on this PC: to the engine everybody would seem to be one
     if path.starts_with("/_pyroclast/") { return server::reply(s, Some(q), 404, &server::fail("not_found", "not found")); }
     let e = loop {
@@ -519,7 +803,8 @@ fn forward(s: &mut TcpStream, q: &Request, ui: &Ui, f: &Served) -> std::io::Resu
     };
     // whether the network can reach us only we know
     if let Some(h) = (q.method == "GET" && path == "/health" && f.open.load(SeqCst)).then(|| watch::ask(ui.engine[0], "/health")).flatten().filter(|h| watch::ours(h).is_some()) {
-        return server::reply(s, Some(q), if h.starts_with("{\"status\":\"ok\"") { 200 } else { 503 }, &h.replace("\"lan\":false", "\"lan\":true"));
+        let (code, body) = public_health(&h, f);
+        return server::reply(s, Some(q), code, &body);
     }
     let origin = q.origin.as_ref().map_or(String::new(), |o| format!("Origin: {o}\r\n"));
     relay(s, e, &format!("{} {}{}{} HTTP/1.1\r\nHost: {}\r\n{origin}{}", q.method, q.path, if q.query.is_empty() { "" } else { "?" }, q.query, q.host, ui.pass()), &q.body)
@@ -546,6 +831,168 @@ mod tests {
     use super::*;
     fn ask(method: &str, host: &str, origin: Option<&str>) -> bool { allowed(&Request { method: method.into(), path: "/".into(), query: String::new(), origin: origin.map(|o| o.into()), host: host.into(), bearer: None, cookie: String::new(), keep: true, body: vec![] }, 8090).is_ok() }
 
+    fn test_ui(root: std::path::PathBuf, tx: Sender<keeper::Do>) -> Arc<Ui> {
+        Arc::new(Ui { door: Door::Here(1), engine: vec![1], api: "127.0.0.1:1".into(), typed: Typed::default(), root, extra: None, beside: None, card: None, keeper: Mutex::new(tx), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::default(), api_key: None, api_key_override: false, active: Mutex::default(), key_operation: Mutex::default(), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::default() })
+    }
+
+    #[test] fn api_key_is_saved_and_validated() {
+        let root = std::env::temp_dir().join(format!("pyroclast-ui-{}-key", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (tx, _rx) = channel();
+        let ui = test_ui(root.clone(), tx);
+        assert!(answer(&ui, "GET", "/api/api-key", b"").unwrap().unwrap().contains("\"api_key\":\"\""));
+        assert!(answer(&ui, "POST", "/api/api-key", br#"{"api_key":"secret"}"#).unwrap().unwrap().contains("\"api_key\":\"secret\""));
+        assert_eq!(ui.api_key().as_deref(), Some("secret"));
+        assert!(std::fs::read_to_string(root.join("ui.json")).unwrap().contains("\"api_key\": \"secret\""));
+        assert!(answer(&ui, "POST", "/api/api-key", br#"{"api_key":"two words"}"#).unwrap().is_err());
+        assert_eq!(ui.api_key().as_deref(), Some("secret"));
+        assert!(answer(&ui, "POST", "/api/api-key", br#"{"api_key":""}"#).unwrap().unwrap().contains("\"api_key\":\"\""));
+        assert_eq!(ui.api_key(), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test] fn api_key_response_includes_the_active_engine_key() {
+        let root = std::env::temp_dir().join(format!("pyroclast-ui-{}-active-key-response", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (tx, _rx) = channel();
+        let ui = test_ui(root.clone(), tx);
+        ui.set_active_api_key(42, Some("flag-key".into()));
+        ui.seen.lock().unwrap().up = true;
+        let body = answer(&ui, "GET", "/api/api-key", b"").unwrap().unwrap();
+        assert!(body.contains("\"api_key\":\"\""), "{body}");
+        assert!(body.contains("\"active_api_key\":\"flag-key\""), "{body}");
+        assert!(body.contains("\"active\":true"), "{body}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test] fn an_empty_override_does_not_use_the_saved_key() {
+        let root = std::env::temp_dir().join(format!("pyroclast-ui-{}-empty-key", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (tx, _rx) = channel();
+        let mut ui = test_ui(root.clone(), tx);
+        Arc::get_mut(&mut ui).unwrap().api_key_override = true;
+        ui.remember(|k| k.api_key = "saved".into());
+        assert_eq!(ui.configured_api_key(), None);
+        assert_eq!(ui.api_key(), None);
+        assert!(answer(&ui, "GET", "/api/api-key", b"").unwrap().unwrap().contains("\"override\":true"));
+        ui.set_active_api_key(42, Some("engine".into()));
+        ui.seen.lock().unwrap().up = true;
+        assert_eq!(ui.api_key().as_deref(), Some("engine"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn key_note_json(pid: u32, key: &str) -> String {
+        let mut fields = vec![("pid".into(), J::Num(pid.to_string())), ("api_key".into(), J::Str(key.into()))];
+        if let Some(identity) = Ui::process_start(pid) { fields.push(("process_started".into(), J::Str(identity))); }
+        J::Obj(fields).python()
+    }
+
+    #[test] fn launcher_key_belongs_to_one_process() {
+        let root = std::env::temp_dir().join(format!("pyroclast-ui-{}-launched-key", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        let (tx, _rx) = channel();
+        let ui = test_ui(root.clone(), tx);
+        let pid = std::process::id();
+        let other = pid.wrapping_add(1);
+        std::fs::write(root.join("logs/start.json"), key_note_json(pid, "secret")).unwrap();
+        assert_eq!(ui.launched_api_key(pid), Some(Some("secret".into())));
+        assert_eq!(ui.launched_api_key(other), None);
+        ui.record_api_key(pid, Some("rotated"));
+        assert_eq!(ui.launched_api_key(pid), Some(Some("rotated".into())));
+        assert!(std::fs::read_to_string(root.join("logs/start.json")).unwrap().contains("rotated"));
+        // Test the launcher note on its own, without the newer rotation record.
+        let _ = std::fs::remove_file(root.join("logs/active-key.json"));
+        std::fs::write(root.join("logs/start.json"), key_note_json(pid, "")).unwrap();
+        assert_eq!(ui.launched_api_key(pid), Some(None));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test] fn direct_rotation_is_remembered_without_a_launcher_note() {
+        let root = std::env::temp_dir().join(format!("pyroclast-ui-{}-direct-key", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        let (tx, _rx) = channel();
+        let ui = test_ui(root.clone(), tx);
+        let pid = std::process::id();
+        let other = pid.wrapping_add(1);
+        assert_eq!(ui.launched_api_key(pid), None);
+        ui.record_api_key(pid, Some("new"));
+        assert_eq!(ui.launched_api_key(pid), Some(Some("new".into())));
+        assert!(!root.join("logs/start.json").exists());
+        // The launcher can write its original note after a live rotation.
+        std::fs::write(root.join("logs/start.json"), key_note_json(pid, "original")).unwrap();
+        assert_eq!(ui.launched_api_key(pid), Some(Some("new".into())));
+        ui.record_api_key(pid, None);
+        assert_eq!(ui.launched_api_key(pid), Some(None));
+        // A note for another process is not overwritten by a direct engine.
+        std::fs::write(root.join("logs/start.json"), key_note_json(other, "other")).unwrap();
+        ui.record_api_key(pid, Some("newest"));
+        assert_eq!(ui.launched_api_key(pid), Some(Some("newest".into())));
+        assert!(std::fs::read_to_string(root.join("logs/start.json")).unwrap().contains(&other.to_string()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test] fn a_key_record_from_another_process_generation_is_ignored() {
+        let root = std::env::temp_dir().join(format!("pyroclast-ui-{}-process-generation", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        let (tx, _rx) = channel();
+        let ui = test_ui(root.clone(), tx);
+        let pid = std::process::id();
+        let Some(identity) = Ui::process_start(pid) else { return };
+        let note = J::Obj(vec![
+            ("pid".into(), J::Num(pid.to_string())),
+            ("api_key".into(), J::Str("old process".into())),
+            ("key_generation".into(), J::Num("99".into())),
+            ("process_started".into(), J::Str(format!("{identity}-old"))),
+        ]);
+        std::fs::write(root.join("logs/active-key.json"), note.python()).unwrap();
+        std::fs::write(root.join("logs/start.json"), key_note_json(pid, "launcher")).unwrap();
+        assert_eq!(ui.launched_api_key(pid), Some(Some("launcher".into())));
+        // A stale launcher note without process identity is not trusted either.
+        std::fs::write(root.join("logs/start.json"), format!(r#"{{"pid":{pid},"api_key":"stale"}}"#)).unwrap();
+        assert_eq!(ui.launched_api_key(pid), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn api_request(path: &str, authorization: Option<&str>) -> Request {
+        Request { method: "GET".into(), path: path.into(), query: String::new(), origin: None, host: "127.0.0.1:8090".into(), bearer: authorization.and_then(|a| a.strip_prefix("Bearer ")).map(str::to_owned), cookie: String::new(), keep: false, body: vec![] }
+    }
+
+    #[test] fn ui_api_auth_follows_the_current_key() {
+        let root = std::env::temp_dir().join(format!("pyroclast-ui-{}-auth", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (tx, _rx) = channel();
+        let ui = test_ui(root.clone(), tx);
+        ui.set_ui_api_key(Some("secret".into()));
+        for path in ["/api/state", "/api/api-key", "/api/chat"] {
+            assert!(!ui_api_allowed(&ui, &api_request(path, None)), "{path}");
+            assert!(!ui_api_allowed(&ui, &api_request(path, Some("Bearer wrong"))), "{path}");
+            assert!(ui_api_allowed(&ui, &api_request(path, Some("Bearer secret"))), "{path}");
+        }
+        for path in ["/api/open", "/api/closed", "/", "/ui.js"] {
+            assert!(ui_api_allowed(&ui, &api_request(path, None)), "{path}");
+        }
+        ui.set_ui_api_key(None);
+        assert!(ui_api_allowed(&ui, &api_request("/api/state", None)));
+        assert!(ui_api_allowed(&ui, &api_request("/api/state", Some("Bearer anything"))));
+        ui.remember(|k| k.api_key = "saved".into());
+        ui.set_active_api_key(42, Some("engine".into()));
+        let (pid, key, known) = ui.active_key_snapshot();
+        assert_eq!(pid, Some(42));
+        assert_eq!(key.as_deref(), Some("engine"));
+        assert!(known);
+        ui.clear_active_api_key();
+        let (pid, key, known) = ui.active_key_snapshot();
+        assert_eq!((pid, key, known), (None, None, false));
+        assert_eq!(ui.ui_auth_key().as_deref(), Some("saved"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
     #[test] fn only_the_own_page() {
         for h in ["127.0.0.1:8090", "localhost:8090", "LOCALHOST:8090"] { assert!(ask("GET", h, None), "{h}"); }
         for h in ["", "127.0.0.1", "127.0.0.1:8091", "evil.example:8090", "127.0.0.1.evil.example:8090", "localhost.evil.example:8090", "192.168.1.5:8090", "[::1]:8090"] { assert!(!ask("GET", h, None), "{h}"); }
@@ -570,7 +1017,8 @@ mod tests {
     }
     /// Without anything behind it.
     fn bare(door: Door, engine: u16, key: Option<Key>) -> Ui {
-        Ui { door, engine: vec![engine], api: "127.0.0.1:1".into(), key, typed: Typed::default(), root: std::env::temp_dir().join(format!("pyroclast-ui-{}-bare", std::process::id())), extra: None, beside: None, card: None, keeper: Mutex::new(channel().0), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::default(), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::default() }
+        let key = key.map(|k| k.text().to_owned());
+        Ui { door, engine: vec![engine], api: "127.0.0.1:1".into(), typed: Typed::default(), root: std::env::temp_dir().join(format!("pyroclast-ui-{}-bare", std::process::id())), extra: None, beside: None, card: None, keeper: Mutex::new(channel().0), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::default(), api_key: key.clone(), api_key_override: key.is_some(), active: Mutex::new(ActiveKey { key: key.clone(), ui_auth: key, ..ActiveKey::default() }), key_operation: Mutex::default(), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::default() }
     }
     /// `serve --ui` before an engine that answers with what it was asked: how to ask it.
     fn served(key: Option<&str>, open: bool) -> impl Fn(&str, &str, &str, &str) -> (u16, String) {
@@ -622,6 +1070,11 @@ mod tests {
         let (code, text) = ask("GET", "/v1/models", &format!("{key}Origin: https://evil.example\r\n"), "");
         assert!(code == 403 && !text.contains("ENGINE") && !text.contains("Access-Control-Allow-Origin"));
         for p in ["/_pyroclast/lan", "/v1/_pyroclast/lan"] { let (code, text) = ask("POST", p, key, "{\"on\":true}"); assert!(code == 404 && !text.contains("ENGINE"), "{p}"); }
+        // A local standalone page rotates through the served UI, not a 404.
+        for p in ["/_pyroclast/api-key", "/v1/_pyroclast/api-key"] {
+            let (code, text) = ask("POST", p, key, "{\"api_key\":\"the-right-key\"}");
+            assert_eq!(code, 200, "{p}: {text}");
+        }
         assert_eq!(ask("POST", "/api/logout", &cookie, "").0, 200);
         assert!(page(&cookie).1.contains("id=\"login\"") && ask("GET", "/api/state", &cookie, "").0 == 401);
     }
@@ -634,6 +1087,17 @@ mod tests {
             assert!(ask("GET", "/v1/models", "", "").1.contains("ENGINE GET /v1/models key="));
             assert_eq!(ask("POST", "/api/login", "", "{\"key\":\"x\"}").0, 404);
         }
+    }
+    #[test] fn served_health_reports_the_public_lan_port() {
+        let f = Served::new(vec![], None, &[8080], true, false);
+        let h = r#"{"status":"ok","engine":"pyroclast","lan":false,"lan_control":false,"lan_bind":"0.0.0.0","lan_port":18083}"#;
+        let (code, body) = public_health(h, &f);
+        assert_eq!(code, 200);
+        let j = J::parse(&body).unwrap();
+        assert!(j.get("lan").is_some_and(J::is_true));
+        assert!(!j.get("lan_control").is_some_and(J::is_true));
+        assert_eq!(j.get("lan_bind").and_then(J::str), Some("0.0.0.0"));
+        assert_eq!(j.get("lan_port").and_then(J::num), Some(8080.0));
     }
     #[test] fn starts_only_what_was_found() {
         let (tx, _rx) = channel();

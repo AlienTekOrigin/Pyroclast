@@ -60,7 +60,9 @@ pub fn run(ui: &Ui, todo: Receiver<Do>) {
                 if ours { own.phase = Phase::None; }
                 drop(own);
                 let r = if ours { Ok(()) } else { end_theirs(ui).and_then(|any| if any { Ok(()) } else { Err("Nothing that this page can stop is running.".into()) }) };
+                let ok = r.is_ok();
                 stop(&mut child);
+                if ok { ui.clear_active_api_key(); }
                 let _ = tell.send(r);
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -110,7 +112,8 @@ fn start(ui: &Ui, what: Start, note: String, child: &mut Option<Child>, told: &m
     let mut c = if other.is_empty() { Command::new(std::env::current_exe().map_err(|e| e.to_string())?) } else { let mut w = other.split('|'); let mut c = Command::new(w.next().unwrap_or_default()); c.args(w); c };
     let mut chosen = settings::load(&ui.root, &what.key);
     if ui.served() { chosen.retain(|c| !settings::LAN.contains(&c.0.as_str())); c.env(crate::server::BEHIND, "1"); } // the network is our business then
-    if let Some(k) = &ui.key { c.env("PYROCLAST_API_KEY", k.text()); } // not among the options, which every user of this PC can see
+    let key = ui.configured_api_key();
+    c.env("PYROCLAST_API_KEY", key.as_deref().unwrap_or("")); // not among the options, which every user of this PC can see
     let args = arguments(&ui.typed, &what, &chosen);
     // the other parts of a split model may lie in any folder of the page, unless it was said where
     let places = std::env::join_paths(ui.folders()).ok().filter(|_| !args.iter().any(|a| a == "--parts"));
@@ -128,6 +131,11 @@ fn start(ui: &Ui, what: Start, note: String, child: &mut Option<Child>, told: &m
     let mut own = ui.own.lock().unwrap();
     watch::gone(&mut ui.seen.lock().unwrap()); // what is known is about the one before
     *own = Own { phase: Phase::Loading, what, since: Instant::now(), why: String::new(), note, serial: own.serial + 1, pid };
+    drop(own);
+    // The phase and pid are visible before the key, so the watcher never sees
+    // a starting child as a key adopted from an already-dead foreign engine.
+    ui.set_active_api_key(pid, key);
+    super::connect::sync(ui);
     Ok(())
 }
 

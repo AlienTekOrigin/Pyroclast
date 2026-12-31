@@ -254,11 +254,21 @@
               <p class="lan-label">API address</p>
               <ul id="lan-address-list"></ul>
               <div class="row lan-way"><label>Address <select id="lan-bind"></select></label><label>Port <input id="lan-port" type="number" min="1" max="65535" step="1"></label><button type="button" id="lan-apply" class="small" hidden>Apply</button></div>
+              <div id="api-key-setup">
+                <p class="lan-label">API key <span class="dim" id="api-key-qualifier">(optional)</span></p>
+                <div class="row api-key-actions">
+                  <input id="api-key" type="password" autocomplete="off" placeholder="API key (optional)" aria-label="API key" aria-describedby="api-key-note">
+                  <button type="button" id="api-key-save" class="small">Save</button>
+                  <button type="button" id="api-key-clear" class="small ghost">Clear</button>
+                </div>
+                <p id="api-key-note" class="dim">Leave empty to allow any key.</p>
+              </div>
               <div class="row lan-actions"><button type="button" id="lan-toggle" class="main small">Enable LAN access</button><span id="lan-note" class="dim" role="status"></span></div>
               <p class="dim lan-warn" id="lan-about">With LAN access, every device in your network can use the model without a password or encryption. Your firewall may ask once whether to allow it.</p>
             </div>
           </div>
           <p class="connect-foot dim" id="api-about">OpenAI-compatible API. No API key needed.</p>
+          <p class="connect-foot dim" id="api-key-foot" hidden>OpenAI-compatible API. Optional API key; send it as a Bearer token.</p>
         </div>
         <div class="panel checks-panel">
           <div class="panel-head-row"><h2>System check</h2><div class="row"><span class="dim" id="check-text" role="status">Read-only diagnostics.</span><button type="button" class="small" id="recheck">Check again</button></div></div>
@@ -268,6 +278,7 @@
     </main>
   </div>
 </div>
+<dialog id="api-key-login" aria-labelledby="api-key-login-title"><form id="api-key-login-form" class="dialog-body"><h2 id="api-key-login-title">API key required</h2><p class="dim">Enter the key used by Pyroclast.</p><input id="api-key-login-input" type="password" autocomplete="current-password" required aria-label="API key"><p id="api-key-login-note" class="dim"></p><p class="buttons dialog-actions"><button type="button" id="api-key-login-cancel">Cancel</button><button type="submit" class="main">Unlock</button></p></form></dialog>
 <dialog id="delete-dialog" aria-labelledby="delete-title"><form method="dialog" class="dialog-body"><h2 id="delete-title">Delete model?</h2><ul id="delete-files" class="dialog-files"></ul><p id="delete-stays" class="dim" hidden></p><p id="delete-warn" class="off"></p><p class="buttons dialog-actions"><button type="submit" value="cancel" id="delete-cancel">Keep it</button><button type="button" class="danger" id="delete-confirm">Delete</button></p></form></dialog>
 <div id="toast" role="status" aria-live="polite" hidden></div>
 <noscript>This page needs JavaScript.</noscript>

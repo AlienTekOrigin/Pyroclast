@@ -161,6 +161,8 @@ mod imp {
     }
     /// When a process was started. Windows counts tenths of microseconds since 1601.
     pub fn started(pid: u32) -> Option<SystemTime> { Some(SystemTime::UNIX_EPOCH + Duration::from_micros((times(pid)?[0] / 10).checked_sub(11_644_473_600_000_000)?)) }
+    /// A stable identity for this exact process, independent of PID reuse.
+    pub fn process_start(pid: u32) -> Option<String> { Some(format!("windows:{}", times(pid)?[0])) }
     /// The process that listens on a port of this PC.
     pub fn listener(port: u16) -> Option<u32> {
         let mut size = 0;
@@ -273,6 +275,12 @@ mod imp {
         let ticks = unsafe { sysconf(2) }.max(1) as f64; // _SC_CLK_TCK
         Some(SystemTime::UNIX_EPOCH + Duration::from_secs(boot) + Duration::from_secs_f64(*stat(pid)?.get(18)? as f64 / ticks))
     }
+    /// The boot ID and kernel start tick identify one process across PID reuse.
+    pub fn process_start(pid: u32) -> Option<String> {
+        let boot = text("/proc/sys/kernel/random/boot_id");
+        if boot.is_empty() { return None; }
+        Some(format!("linux:{boot}:{}", stat(pid)?.get(18)?))
+    }
     /// Whether a `/proc/<pid>/cmdline` argv vector launches `pyroclast serve` on `port`.
     pub(super) fn cmdline_serves_port(words: &[String], port: u16, is_same_exe: bool) -> bool {
         let Some(first) = words.first() else { return false };
@@ -294,6 +302,37 @@ mod imp {
         let target = port.to_string();
         ports.unwrap_or("8083,8082").split(',').any(|p| p.trim() == target)
     }
+    /// The key in a process command line, if it has an --api-key option.
+    pub(super) fn cmdline_api_key(words: &[String]) -> Option<String> {
+        let mut key = None;
+        let mut i = 1;
+        while i < words.len() {
+            if words[i] == "--api-key" {
+                key = Some(words.get(i + 1).cloned().unwrap_or_default());
+                i += 2;
+            } else if let Some(v) = words[i].strip_prefix("--api-key=") {
+                key = Some(v.to_string());
+                i += 1;
+            } else { i += 1; }
+        }
+        key
+    }
+    /// Read a direct engine's key without printing it. The outer option says
+    /// whether the process supplied enough information to know its key.
+    pub(super) fn api_key(pid: u32) -> Option<Option<String>> {
+        let line = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let words: Vec<String> = line.split(|&b| b == 0).filter(|w| !w.is_empty()).map(|w| String::from_utf8_lossy(w).into_owned()).collect();
+        let key = match cmdline_api_key(&words) {
+            Some(key) => Some(key),
+            None => {
+                let env = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+                env.split(|&b| b == 0).find_map(|entry| {
+                    String::from_utf8_lossy(entry).strip_prefix("PYROCLAST_API_KEY=").map(|v| v.to_string())
+                })
+            }
+        };
+        Some(key.filter(|k| !k.is_empty()))
+    }
     /// The Pyroclast that serves on a port.
     pub fn listener(port: u16) -> Option<u32> {
         all("/proc").iter().find_map(|p| {
@@ -305,6 +344,16 @@ mod imp {
         })
     }
 }
+
+/// A directly launched engine's key, when the platform can read it.
+/// The outer option is unknown; the inner one is an explicitly empty key.
+#[cfg(not(windows))]
+pub fn api_key(pid: u32) -> Option<Option<String>> { imp::api_key(pid) }
+#[cfg(windows)]
+pub fn api_key(_pid: u32) -> Option<Option<String>> { None }
+
+/// A stable identity for this exact process, independent of PID reuse.
+pub fn process_start(pid: u32) -> Option<String> { imp::process_start(pid) }
 
 #[cfg(test)]
 mod tests {
@@ -331,6 +380,14 @@ mod tests {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             assert_eq!(listener(l.local_addr().unwrap().port()), Some(me));
         }
+    }
+    #[cfg(not(windows))]
+    #[test] fn direct_process_key_options() {
+        let argv = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(imp::cmdline_api_key(&argv(&["pyroclast", "serve"])), None);
+        assert_eq!(imp::cmdline_api_key(&argv(&["pyroclast", "serve", "--api-key", "secret"])), Some("secret".into()));
+        assert_eq!(imp::cmdline_api_key(&argv(&["pyroclast", "serve", "--api-key=one", "--api-key", "two"])), Some("two".into()));
+        assert_eq!(imp::cmdline_api_key(&argv(&["pyroclast", "serve", "--api-key="])), Some("".into()));
     }
     #[cfg(not(windows))]
     #[test] fn linux_sensor_helpers() {

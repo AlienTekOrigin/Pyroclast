@@ -15,17 +15,17 @@ const TITLE: &str = "Pyroclast (local)";
 const GUESS: usize = 65536;
 
 #[derive(Default)]
-pub struct Link { on: bool, wrote: Vec<String>, ctx: BTreeMap<String, usize>, trouble: String }
+pub struct Link { on: bool, wrote: Vec<String>, ctx: BTreeMap<String, usize>, trouble: String, api_key: String }
 impl Link {
     pub fn load(root: &Path) -> Link {
         let j = std::fs::read_to_string(root.join(FILE)).ok().and_then(|t| J::parse(&t).ok()).unwrap_or(J::Null);
         let ctx = match j.get("ctx") { Some(J::Obj(o)) => o.iter().filter_map(|(k, v)| Some((k.clone(), v.num()? as usize))).collect(), _ => BTreeMap::new() };
-        Link { on: j.get("on").is_some_and(J::is_true), wrote: j.get("wrote").map_or(vec![], |a| a.arr().iter().filter_map(|x| Some(x.str()?.to_string())).collect()), ctx, trouble: String::new() }
+        Link { on: j.get("on").is_some_and(J::is_true), wrote: j.get("wrote").map_or(vec![], |a| a.arr().iter().filter_map(|x| Some(x.str()?.to_string())).collect()), ctx, trouble: String::new(), api_key: j.get("api_key").and_then(J::str).unwrap_or("").to_string() }
     }
     fn save(&self, root: &Path) -> Result<(), String> {
         let wrote: Vec<String> = self.wrote.iter().map(|w| q(w)).collect();
         let ctx: Vec<String> = self.ctx.iter().map(|(k, v)| format!("\n    {}: {v}", q(k))).collect();
-        super::settings::replace(&root.join(FILE), &format!("{{\n  \"on\": {},\n  \"wrote\": [{}],\n  \"ctx\": {{{}}}\n}}", self.on, wrote.join(", "), ctx.join(",")))
+        super::settings::replace(&root.join(FILE), &format!("{{\n  \"on\": {},\n  \"wrote\": [{}],\n  \"ctx\": {{{}}},\n  \"api_key\": {}\n}}", self.on, wrote.join(", "), ctx.join(","), q(&self.api_key)))
     }
 }
 
@@ -308,6 +308,21 @@ fn entries(ui: &Ui, l: &Link) -> Option<Vec<Entry>> {
 }
 fn url(ui: &Ui) -> String { format!("http://{}/v1", ui.api) }
 
+/// The key in opencode belongs to Pyroclast only while it still has the value we wrote.
+/// `managed` is that value; an empty value means there is none. The boolean says whether
+/// the caller may remember the new key.
+fn with_api_key(old: Option<&J>, new: Option<J>, key: &str, managed: &str) -> (Option<J>, bool) {
+    let old_key = old.and_then(|j| j.get("settings")).and_then(|s| s.get("apiKey")).and_then(J::str);
+    let manage = old.is_none() || managed.is_empty() && old_key.is_none() || old_key == Some(managed);
+    if !manage { return (new, false); }
+    let Some(mut j) = new else { return (None, true); };
+    let J::Obj(ref mut o) = j else { return (Some(j), true); };
+    let mut settings = match o.iter().find(|x| x.0 == "settings") { Some((_, J::Obj(s))) => s.clone(), _ => vec![] };
+    if key.is_empty() { settings.retain(|x| x.0 != "apiKey"); } else { set(&mut settings, "apiKey", J::Str(key.into())); }
+    if settings.is_empty() { o.retain(|x| x.0 != "settings"); } else { set(o, "settings", J::Obj(settings)); }
+    (Some(j), true)
+}
+
 /// Brings opencode's list up to date. `on`: with our models or without them. Writes only if something changes.
 fn write(ui: &Ui, l: &mut Link, dir: &Path, on: bool) -> Result<(), String> {
     let (file, text, says) = open(dir)?;
@@ -319,15 +334,23 @@ fn write(ui: &Ui, l: &mut Link, dir: &Path, on: bool) -> Result<(), String> {
         add = all.into_iter().filter(|e| !there.iter().any(|t| t.1.eq_ignore_ascii_case(&e.name))).collect();
     }
     let old = says.iter().find_map(mine);
-    let new = with_key(section(old, &add, &l.wrote, &url)?, ui.key.as_ref().filter(|_| !add.is_empty()).map(|k| k.text()));
+    let key = ui.api_key().unwrap_or_default();
+    let (new, manage) = with_api_key(old, section(old, &add, &l.wrote, &url)?, &key, &l.api_key);
+    let next_api_key = if new.is_none() { String::new() } else if manage { key.clone() } else { l.api_key.clone() };
     let names: Vec<String> = add.into_iter().map(|e| e.name).collect();
     if new.as_ref() != old {
         let to = put(text.as_deref().unwrap_or(""), new.as_ref()).map_err(|e| format!("{} was not changed: {e}", file.display()))?;
         // remembered before: an entry that is ours but not known as such would stay for ever
         for n in &names { if !l.wrote.contains(n) { l.wrote.push(n.clone()); } }
+        // Keep the old managed key here until the opencode write succeeds. A
+        // failed store must not make the next sync mistake the old file for a hand edit.
         l.save(&ui.root)?;
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         store(&file, &to)?;
+        if l.api_key != next_api_key {
+            l.api_key = next_api_key;
+            l.save(&ui.root)?;
+        }
     }
     if l.wrote != names { l.wrote = names; l.save(&ui.root)?; }
     Ok(())
@@ -376,7 +399,8 @@ pub fn state(ui: &Ui) -> String {
     let at = |e: &Entry| there.iter().find(|t| t.1.eq_ignore_ascii_case(&e.name)).map(|t| t.0.clone());
     let list: Vec<String> = all.iter().flatten().map(|e| format!("{{\"family\":{},\"short\":{},\"ctx\":{},\"by\":{}}}", q(e.family), q(if e.short.is_empty() { e.family } else { &e.short }), l.ctx.get(&e.name).map_or("null".into(), |c| c.to_string()), at(e).map_or("null".into(), |t| q(&t)))).collect();
     let new: Vec<Entry> = all.iter().flatten().filter(|e| at(e).is_none()).cloned().collect();
-    let text = with_key(section(None, &new, &[], &url).ok().flatten(), ui.key.as_ref().map(|k| k.text())).map_or(String::new(), |j| Look { line: "\n", step: "  ".into() }.json(&obj(vec![("providers", J::Obj(vec![(ID.into(), j)]))]), 0));
+    let key = ui.api_key().unwrap_or_default();
+    let text = with_api_key(None, section(None, &new, &[], &url).ok().flatten(), &key, "").0.map_or(String::new(), |j| Look { line: "\n", step: "  ".into() }.json(&obj(vec![("providers", J::Obj(vec![(ID.into(), j)]))]), 0));
     let trouble = if l.trouble.is_empty() { &bad } else { &l.trouble };
     let copy = copy_of(&file);
     format!("{{\"found\":{},\"on\":{},\"busy\":{},\"file\":{},\"copy\":{},\"trouble\":{},\"models\":[{}],\"text\":{}}}", installed(&dir), l.on, all.is_none(), q(&file.to_string_lossy()), if copy.is_file() { q(&copy.to_string_lossy()) } else { "null".into() }, q(trouble), list.join(","), q(&text))
@@ -444,6 +468,24 @@ mod tests {
         let other = read(r#"{"settings": {"baseURL": "http://10.0.0.5:8083/v1"}, "models": {"m": {}}}"#);
         assert!(section(Some(&other), &[e("A", 8192)], &[], URL).is_err());
     }
+    #[test] fn api_key_is_managed_without_overwriting_a_hand_edit() {
+        let old = read(r#"{"settings":{"apiKey":"one","x":1},"models":{"A":{}}}"#);
+        let new = section(Some(&old), &[], &[], URL).unwrap();
+        let (changed, manage) = with_api_key(Some(&old), new, "two", "one");
+        assert!(manage);
+        let changed = changed.unwrap();
+        assert_eq!(changed.get("settings").unwrap().get("apiKey").unwrap().str(), Some("two"));
+        assert_eq!(changed.get("settings").unwrap().get("x").unwrap().num(), Some(1.0));
+        let (cleared, _) = with_api_key(Some(&changed), section(Some(&changed), &[], &[], URL).unwrap(), "", "two");
+        assert!(cleared.unwrap().get("settings").unwrap().get("apiKey").is_none());
+        let hand = read(r#"{"settings":{"apiKey":"theirs"},"models":{"A":{}}}"#);
+        let (kept, manage) = with_api_key(Some(&hand), section(Some(&hand), &[], &[], URL).unwrap(), "two", "");
+        assert!(!manage);
+        assert_eq!(kept.unwrap().get("settings").unwrap().get("apiKey").unwrap().str(), Some("theirs"));
+        let (fresh, _) = with_api_key(None, section(None, &[e("A", 8192)], &[], URL).unwrap(), "secret", "");
+        assert_eq!(fresh.unwrap().get("settings").unwrap().get("apiKey").unwrap().str(), Some("secret"));
+    }
+
     #[test] fn short_names() {
         for (t, f, want) in [("NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO", "NemoChonk Nano 95B", "GSQ-RCO"), ("Qwen4 35B-A3B Unbound", "Qwen4 35B-A3B", "Unbound"), ("Qwen4-35B-A3B", "Qwen4 35B-A3B", ""), ("OpenUncensored_Qwen4-35B-A3B-Uncensored", "Qwen4 35B-A3B", "OpenUncensored Uncensored"),
             ("Muse-Glimmer-1.5-30B-GSQ-RCO", "Muse Glimmer 1.5 30B", "GSQ-RCO"), ("my-model", "Qwen4 35B-A3B", "my-model"), ("é-Qwen4-35B-A3B-ü", "Qwen4 35B-A3B", "é ü")] { assert_eq!(beyond(t, f), want, "{t}"); }
@@ -468,7 +510,7 @@ mod tests {
         std::fs::write(d.join("opencode.json"), "{ \"a\": ").unwrap();
         assert!(open(&d).unwrap_err().contains("nothing was changed"));
         assert_eq!(line("expected : at byte 5", "{\n\n\"a\" 1"), "expected : in line 3");
-        let l = Link { on: true, wrote: vec!["a \"b\"".into()], ctx: [("m".to_string(), 81920)].into(), trouble: String::new() };
+        let l = Link { on: true, wrote: vec!["a \"b\"".into()], ctx: [("m".to_string(), 81920)].into(), trouble: String::new(), api_key: String::new() };
         l.save(&d).unwrap();
         let k = Link::load(&d);
         assert!(k.on && k.wrote == l.wrote && k.ctx == l.ctx);

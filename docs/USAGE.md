@@ -93,7 +93,7 @@ The search looks on Hugging Face for the models that Pyroclast runs and for thei
 ### Settings
 
 The settings are kept in `settings.json` beside `pyroclast.ps1` and `pyroclast.sh`, for each model. They are the [start options](#start-options) below and count for every start from the page, from these scripts and from opencode, but not for
-`pyroclast serve`. Saving them for the running model restarts it, which takes 10 to 30 seconds. If it does not start with the new ones, the ones before come back. Options that open Pyroclast to a network are not among them: that is the switch **LAN access** under **For other programs** on the Setup page, or the command line.
+`pyroclast serve`. Saving them for the running model restarts it, which takes 10 to 30 seconds. If it does not start with the new ones, the ones before come back. Options that open Pyroclast to a network are not among them: that is the switch **LAN access** under **For other programs** on the Setup page, or the command line. The optional API key is server-wide, not per-model; it is saved in `ui.json` under **For other programs** on Setup.
 
 **Names of your proxy** are typed, not chosen: the names under which a proxy on this PC, such as llama-swap, passes requests on, with commas between them. In `settings.json` that is `"hosts": "ai.example.com,my-box"`, without spaces. An address copied from the browser is cut down to its name.
 
@@ -160,7 +160,7 @@ On Linux a script starts a model in the background and opens the page:
 
 <table>
 <tr><td nowrap><b>opencode</b></td><td>Tested with NemoChonk, including tools and pictures, with Qwen4 and with Muse Glimmer</td></tr>
-<tr><td nowrap><b>Other OpenAI-compatible apps</b></td><td>Should work with the address <code>http://127.0.0.1:8083/v1</code> and any API key</td></tr>
+<tr><td nowrap><b>Other OpenAI-compatible apps</b></td><td>Should work with the address <code>http://127.0.0.1:8083/v1</code> and any API key when authentication is off, or your Bearer key</td></tr>
 <tr><td><b>Apps that need <code>/v1/completions</code> or embeddings</b></td><td>These endpoints are not offered</td></tr>
 </table>
 
@@ -173,6 +173,7 @@ long as it is on, whenever the page program runs. Tested with opencode 2.5.1.
 - **Chat length:** how long a chat can get depends on your card and settings, so the right number is entered when a model runs for the first time. Until then it says 65,536 tokens, or what you chose for `--ctx`.
 - **Your settings stay yours.** Pyroclast changes only the section `pyroclast` of `opencode.json` (or `opencode.jsonc`), comments and everything else stay. When you connect, it saves a copy beside it,
   `opencode.json.before-pyroclast`. If the file has a mistake in it, nothing is changed, and the page shows what to add by hand.
+- **API key:** when one is set, Pyroclast writes it as `settings.apiKey` in its own section. A key you edited yourself is left alone. For a hand-written provider, add `"apiKey": "KEY"` beside `baseURL`.
 - **Models you have added yourself** for the same address are recognized and left as they are.
 - **Disconnect** takes out what Pyroclast has added, and nothing else.
 
@@ -263,6 +264,7 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | `--belt` | auto | how many batches of experts move between RAM and the graphics card at once. More than 1 also lets the card calculate some experts straight from RAM (Qwen4 only). `auto` is 4 where few experts fit on the card, otherwise 1. The answers are as good either way |
 | `--port` | 8083,8082 | ports to listen on |
 | `--bind` | 127.0.0.1 | address to listen on. `0.0.0.0` opens Pyroclast to your network: **every device there can use it, without encryption, and without password unless you set `--api-key`** |
+| `--api-key KEY` | none | `serve` only: require `Authorization: Bearer KEY` for API routes, and the page of `--ui` [asks for it](#a-key-for-page-and-api) first. `PYROCLAST_API_KEY` works too. Empty disables authentication; keys cannot contain whitespace. [More](#api-key) |
 | `--temp`, `--top-p` | what suits the model | temperature and top-p for requests that name none. [More](#how-words-are-chosen) |
 | `--parts` | none | another folder in which parts of a split model may lie, for example on another drive; several as in `PATH`. The page looks in all its folders by itself |
 | `--lan` | off | `on`: other devices in this PC's network can use the model too, **without encryption, and without password unless you set `--api-key`**. The Setup page switches it while the model runs. While it is off, Pyroclast does not listen on the network at all |
@@ -270,7 +272,6 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | `--lan-port` | first of `--port` | with `--lan on`: the port for other devices. For this PC those of `--port` stay |
 | `--progress` | 0 (off) | print a line in the terminal every so many seconds while a prompt is read and while an answer is written: the speed since the last line and the average. With `--slots`, the lines of an answer carry its slot, and reading is not shown |
 | `--ui` | off | `serve` only: also serves [the page](#page-and-api-on-one-address), on the same address and port |
-| `--api-key` | none | `serve` only: the API answers only programs that send this key, and the page of `--ui` [asks for it](#a-key-for-page-and-api) first. Without it nobody is asked. The variable `PYROCLAST_API_KEY` does the same |
 | `--tailscale` | off | `on`: learn this PC's name from Tailscale at the start, so that `tailscale serve --bg 8083`, which you run yourself, can pass requests on. Everyone your tailnet lets in can then use the model |
 | `--hosts` | none | names under which a proxy on this PC, such as llama-swap, is reached, separated by commas. Also on the [Settings page](#settings). Not needed for `localhost` and plain addresses, except if a web page served by the proxy is to use Pyroclast |
 | `--kv` | f16 | Not for DeepSeek. Keeps the context's keys and values in fewer bits than 16, so that more tokens fit on the card. Qwen4: `int8`, or `nvfp4` or `q4_0` with 4 bits, for 1.7 or 2.6 times as many tokens. NemoChonk, Muse Glimmer and Gemma 4: `int8`, `k6v4` (keys in 6 bits, values in 4) or `q4_0`, for 1.6, 2.1 or 2.4 times as many with NemoChonk and 1.9, 2.9 or 3.6 times with Muse. **Not exact:** answers can differ from those without it ([Qwen4](MODELS.md#qwen4-files-with-nvfp4-experts), [NemoChonk and Muse](MODELS.md#a-chat-in-fewer-bits)) |
@@ -383,6 +384,18 @@ many texts. So `serve` counts which experts your chats really use, and the next 
 `previous_response_id` and `conversation` are not supported. Also `/v1/models`, `/v1/models/{id}`, `/v1/context`, `/health`, `/stats`, `/status` (busy or not, sizes of the last request), `/metrics` (counters
 for Prometheus, named as in llama.cpp), `/props` and [`/slots`](#chats-that-outlast-a-restart). While the model loads, `/health` answers with
 code 503 and `"status":"loading"`; chat requests wait until it is ready.
+
+### API key
+
+No key is required by default. Set one on **Setup → For other programs**, or with `pyroclast serve --api-key KEY` / `PYROCLAST_API_KEY`. The Setup value is saved in `ui.json`. With an engine running, Setup changes its key immediately, without reloading the model or restarting the engine; without an engine, it is used on the next start. Direct `pyroclast serve` takes its option or environment when the engine starts. Setup can still rotate that running process live, and the page remembers the rotated key for that process, so reopening the page does not read the original command-line or environment value again. A later engine start uses the option or environment again unless you change it. A command-line or environment key overrides the saved value, so changing that override requires changing the launcher (and restarting for that override). An empty key turns authentication off, and keys cannot contain whitespace. Key records are tied to the exact engine process so a reused PID cannot reuse an old key. After upgrading, restart the engine once so the launcher records that identity; subsequent Setup changes still apply live.
+
+Clients must send `Authorization: Bearer KEY`:
+
+```sh
+curl -H 'Authorization: Bearer KEY' http://127.0.0.1:8083/v1/models
+```
+
+Missing or wrong keys get `401` with `authentication_error`. `/health` and `OPTIONS` stay public so health checks and browser preflight keep working. LAN traffic is still not encrypted.
 
 During a long wait both streaming endpoints send an SSE comment every 15 seconds of silence.
 Clients reading the stream line by line should ignore lines starting with `:`. These comments carry no tokens.

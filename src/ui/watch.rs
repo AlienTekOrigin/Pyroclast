@@ -16,12 +16,12 @@ use std::time::{Duration, Instant, SystemTime};
 const GIB: f64 = (1u64 << 30) as f64;
 
 /// GET on this PC. None if nobody answers in time.
-pub fn ask(port: u16, path: &str) -> Option<String> { ask_as(port, path, "") }
-/// `pass`: the line with the key, if there is one.
-fn ask_as(port: u16, path: &str, pass: &str) -> Option<String> {
+pub fn ask(port: u16, path: &str) -> Option<String> { ask_with_key(port, path, None) }
+fn ask_with_key(port: u16, path: &str, key: Option<&str>) -> Option<String> {
     let mut s = connect(port)?;
     s.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
-    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{pass}Connection: close\r\n\r\n").as_bytes()).ok()?;
+    let auth = key.map(|k| format!("Authorization: Bearer {k}\r\n")).unwrap_or_default();
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}Connection: close\r\n\r\n").as_bytes()).ok()?;
     let mut b = vec![];
     let _ = s.take(1 << 20).read_to_end(&mut b);
     let text = String::from_utf8_lossy(&b);
@@ -31,22 +31,40 @@ fn ask_as(port: u16, path: &str, pass: &str) -> Option<String> {
 pub fn ours(health: &str) -> Option<J> { J::parse(health).ok().filter(|h| h.get("engine").and_then(J::str) == Some("pyroclast")) }
 pub fn connect(port: u16) -> Option<TcpStream> { TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(300)).ok() }
 
-/// Asks the running engine to open or close LAN access. Only the UI process on this PC can call this.
-pub fn set_lan(ui: &Ui, way: Option<Way>) -> Result<(), String> {
-    let port = ui.engine[0];
+fn post_engine(port: u16, path: &str, body: String, key: Option<&str>) -> Result<String, String> {
     let mut s = connect(port).ok_or("No model is running.")?;
     s.set_read_timeout(Some(Duration::from_secs(3))).ok();
     s.set_write_timeout(Some(Duration::from_secs(3))).ok();
-    let body = way.map_or("{\"on\":false}".into(), |w| format!("{{\"on\":true,\"bind\":\"{}\",\"port\":{}}}", w.ip, w.port.map_or("null".into(), |p| p.to_string())));
-    s.write_all(format!("POST /_pyroclast/lan HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", ui.pass(), body.len()).as_bytes()).map_err(|e| e.to_string())?;
+    let auth = key.map(|k| format!("Authorization: Bearer {k}\r\n")).unwrap_or_default();
+    s.write_all(format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).map_err(|e| e.to_string())?;
     let mut b = vec![];
     let _ = s.take(1 << 20).read_to_end(&mut b);
     let text = String::from_utf8_lossy(&b);
     let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
     let code = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).and_then(|x| x.parse::<u16>().ok()).unwrap_or(0);
-    if code == 200 { let mut s = ui.seen.lock().unwrap(); (s.lan, s.way, s.switched) = (way.is_some(), way.unwrap_or(s.way), s.switched + 1); return Ok(()); }
-    let why = J::parse(body).ok().and_then(|j| j.get("error").and_then(|e| e.get("message")).and_then(J::str).map(|x| x.to_string())).unwrap_or_else(|| format!("LAN access could not be switched ({code})."));
+    if code == 200 { return Ok(body.to_string()); }
+    let why = J::parse(body).ok().and_then(|j| j.get("error").and_then(|e| e.get("message").and_then(J::str).or_else(|| e.str()).map(str::to_owned))).unwrap_or_else(|| format!("The engine did not accept the request ({code})."));
     Err(why)
+}
+
+/// Asks the running engine to open or close LAN access. Only the UI process on this PC can call this.
+pub fn set_lan(ui: &Ui, way: Option<Way>) -> Result<(), String> {
+    let body = way.map_or("{\"on\":false}".into(), |w| format!("{{\"on\":true,\"bind\":\"{}\",\"port\":{}}}", w.ip, w.port.map_or("null".into(), |p| p.to_string())));
+    post_engine(ui.engine[0], "/_pyroclast/lan", body, ui.api_key().as_deref())?;
+    let mut s = ui.seen.lock().unwrap();
+    (s.lan, s.way, s.switched) = (way.is_some(), way.unwrap_or(s.way), s.switched + 1);
+    Ok(())
+}
+
+/// Rotate the running engine's key without reloading its model.
+pub fn set_api_key(ui: &Ui, key: Option<String>) -> Result<(), String> {
+    let body = format!("{{\"api_key\":{}}}", q(key.as_deref().unwrap_or("")));
+    match post_engine(ui.engine[0], "/_pyroclast/api-key", body, ui.api_key().as_deref()) {
+        Ok(_) => Ok(()),
+        Err(why) if why == "not found" => Err("This engine does not support live API-key changes. Restart it once with the new Pyroclast, then try again.".into()),
+        Err(why) if why == "missing or invalid API key" => Err("The running engine rejected the key known by this page. Restart it once with the new Pyroclast, or correct the key in its launcher.".into()),
+        Err(why) => Err(why),
+    }
 }
 
 /// The last speeds of a model. `read`: new tokens, all tokens of the prompt, seconds; `write`: tokens, tokens per second; `long`: reading
@@ -247,6 +265,7 @@ impl Seen {
     }
     /// The process that is not our child but that we may stop.
     pub fn theirs(&self) -> Option<u32> { self.pid.filter(|_| self.up && self.same) }
+    pub(super) fn process_id(&self) -> Option<u32> { self.pid }
     /// Another model: nothing of the one before holds any more.
     fn become_(&mut self, ui: &Ui, name: &str) {
         if self.name == name { return; }
@@ -265,17 +284,72 @@ pub fn run(ui: &Ui) {
     since(Instant::now());
     let (mut n, mut sensed) = (0usize, None::<Instant>);
     let mut sensors = Sensors::new(ui.card.as_ref());
-    let pass = ui.pass();
+    // A script can replace the engine without starting this page. Keep the last
+    // process identity through failed polls, and change keys only for a new process.
+    // A key adopted before this thread started still carries its process identity.
+    let (active_pid, active_process, active_known) = ui.active_process_snapshot();
+    let active_pid = active_known.then_some(active_pid).flatten();
+    let active_process = active_known.then_some(active_process).flatten();
+    let (mut engine_pid, mut engine_process, mut key_ready, mut first_look) = (active_pid, active_process, active_pid.is_some(), true);
     loop {
+        // A live Setup rotation can adopt a key before this thread saw the PID.
+        let (shared_pid, shared_process, shared_known) = ui.active_process_snapshot();
+        if !shared_known || shared_pid.is_none() {
+            engine_pid = None;
+            engine_process = None;
+            key_ready = false;
+        } else if shared_pid != engine_pid || shared_process != engine_process {
+            engine_pid = shared_pid;
+            engine_process = shared_process;
+            key_ready = true;
+        }
+        let mut key_changed = false;
+        let mut engine_lost = false;
         let watched = ui.asked.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(5));
         let (serial, own_pid) = { let o = ui.own.lock().unwrap(); (o.serial, matches!(o.phase, Phase::Loading | Phase::Ready).then_some(o.pid)) };
         let (ready, up, known, switched) = { let s = ui.seen.lock().unwrap(); (s.ready, s.up, s.pid, s.switched) };
         let port = ui.engine[0];
         let health = if n % 8 == 0 || !ready { Some(ask(port, "/health").and_then(|b| ours(&b))) } else { None };
-        let stats = if ready || matches!(&health, Some(Some(h)) if h.get("status").and_then(J::str) == Some("ok")) { ask_as(port, "/stats", &pass).and_then(|b| J::parse(&b).ok()) } else { None };
-        let metrics = if ready && n % 4 == 0 { ask_as(port, "/metrics", &pass) } else { None };
+        let healthy = matches!(&health, Some(Some(_)));
+        let listener = sensors::listener(port);
+        let listener_process = listener.and_then(sensors::process_start);
         // somebody else's engine: its process is the one that listens on the port
-        let pid = own_pid.or_else(|| if !up && !matches!(&health, Some(Some(_))) { None } else if known.is_some() && n % 8 != 0 { known } else { sensors::listener(port) });
+        let pid = own_pid.or_else(|| if !up && !healthy { None } else if known.is_some() && n % 8 != 0 { known } else { listener });
+        if let Some(pid) = pid {
+            let process = sensors::process_start(pid);
+            let new_pid = engine_pid.is_none_or(|old| process_changed(old, engine_process.as_deref(), pid, process.as_deref()));
+            if new_pid && (first_look || healthy) {
+                engine_pid = Some(pid);
+                engine_process = process;
+                key_ready = false;
+                if own_pid.is_some() {
+                    ui.set_configured_api_key(pid);
+                    key_ready = true;
+                } else {
+                    // A launcher writes start.json just after spawn. Keep the
+                    // configured key as a temporary fallback and retry until
+                    // the matching record can be read.
+                    if ui.adopt_api_key(pid, true) {
+                        key_ready = true;
+                        key_changed = true;
+                    }
+                }
+            } else if !key_ready && healthy {
+                if own_pid.is_some() {
+                    ui.set_configured_api_key(pid);
+                    key_ready = true;
+                } else if ui.adopt_api_key(pid, false) {
+                    key_ready = true;
+                    key_changed = true;
+                }
+            }
+        }
+        if first_look { first_look = false; }
+        // On the first observation `seen.up` is not set yet. The health result
+        // already tells us that the active key, not the saved setting, is needed.
+        let key = if own_pid.is_none() && (healthy || up) { ui.active_api_key() } else { ui.api_key() };
+        let stats = if ready || matches!(&health, Some(Some(h)) if h.get("status").and_then(J::str) == Some("ok")) { ask_with_key(port, "/stats", key.as_deref()).and_then(|b| J::parse(&b).ok()) } else { None };
+        let metrics = if ready && n % 4 == 0 { ask_with_key(port, "/metrics", key.as_deref()) } else { None };
         let from = pid.and_then(sensors::started);
         let memory = ((watched || up) && sensed.is_none_or(|t| t.elapsed() > Duration::from_secs(1))).then(|| {
             let seconds = sensed.replace(Instant::now()).map_or(0.0, |t| t.elapsed().as_secs_f64().min(5.0));
@@ -294,8 +368,16 @@ pub fn run(ui: &Ui) {
         if own.serial == serial {
             match &health {
                 Some(Some(h)) => { let name = h.get("model").and_then(J::str).unwrap_or("").to_string(); let lan = (seen.switched != switched).then_some((seen.lan, seen.way)); seen.become_(ui, &name); seen.health(h); if let Some(l) = lan { (seen.lan, seen.way) = l; } }
-                Some(None) => gone(&mut seen),
-                None if stats.is_none() => gone(&mut seen), // it answered before: ask for its health next time
+                Some(None) => {
+                    gone(&mut seen);
+                    // A different listener is a replacement, not a failed poll.
+                    engine_lost = engine_disappeared(up, engine_pid, engine_process.as_deref(), listener, listener_process.as_deref());
+                }
+                None if stats.is_none() => {
+                    gone(&mut seen);
+                    // A transient stats failure must not forget the active key.
+                    engine_lost = engine_disappeared(up, engine_pid, engine_process.as_deref(), listener, listener_process.as_deref());
+                }, // it answered before: ask for its health next time
                 None => {}
             }
             if own.phase == Phase::Loading && seen.ready { own.phase = Phase::Ready; own.what.undo = None; }
@@ -309,7 +391,18 @@ pub fn run(ui: &Ui) {
             let (name, last, done) = (seen.name.clone(), seen.last.clone(), worked.then(|| seen.history.json()));
             let foreign = seen.up && own.phase == Phase::None;
             let room = if seen.up && seen.ready { seen.ctx } else { 0 };
+            let own_running = matches!(own.phase, Phase::Loading | Phase::Ready);
             drop((own, seen));
+            // A foreign engine that ended must not leave the page's own API
+            // protected by a key that belongs only to that process. Re-arm
+            // discovery so a replacement engine is adopted on the next poll.
+            if engine_lost && !own_running {
+                ui.clear_active_api_key();
+                engine_pid = None;
+                engine_process = None;
+                key_ready = false;
+                key_changed = true;
+            }
             super::connect::learned(ui, &name, room);
             if !name.is_empty() {
                 if fresh { keep(ui, SPEEDS, &name, &last.json()); }
@@ -317,9 +410,22 @@ pub fn run(ui: &Ui) {
             }
             if foreign { ui.remember(|k| if k.last.1 != name { k.last = (String::new(), name.clone()); }); }
         } else { drop((own, seen)); }
+        if key_changed { super::connect::sync(ui); }
         n += 1;
         std::thread::sleep(Duration::from_millis(if watched { 350 } else { 2000 }));
     }
+}
+/// Whether two observations describe different processes, including PID reuse.
+fn process_changed(old_pid: u32, old_process: Option<&str>, new_pid: u32, new_process: Option<&str>) -> bool {
+    old_pid != new_pid || old_process != new_process
+}
+/// Whether a tracked engine is gone or replaced, rather than one poll having failed.
+fn engine_disappeared(up: bool, tracked: Option<u32>, tracked_process: Option<&str>, listener: Option<u32>, listener_process: Option<&str>) -> bool {
+    let replaced = match (tracked, listener) {
+        (Some(old), Some(new)) => process_changed(old, tracked_process, new, listener_process),
+        _ => false,
+    };
+    (up || tracked.is_some()) && listener.is_none() || replaced
 }
 pub fn gone(s: &mut Seen) { (s.up, s.ready, s.doing, s.active, s.queued, s.raw, s.chat) = (false, false, "idle", 0, 0, None, 0); s.agents.clear(); s.marks.clear(); s.knows.clear(); s.prompt = None; (s.pid, s.same, s.from, s.prompts, s.lan, s.lan_control) = (None, false, None, (0.0, 0.0), false, false); }
 
@@ -337,6 +443,9 @@ pub fn state(ui: &Ui) -> String {
     *ui.asked.lock().unwrap() = Some(Instant::now());
     let own = ui.own.lock().unwrap().clone();
     let (last_id, last_name) = ui.kept.lock().unwrap().last.clone();
+    // api_key() also looks at the engine state. Take that snapshot before
+    // locking `seen`, or this thread would try to lock the same mutex twice.
+    let (served, login) = (ui.served(), ui.served() && ui.api_key().is_some());
     let mut s = ui.seen.lock().unwrap();
     let ours = matches!(own.phase, Phase::Loading | Phase::Ready);
     let engine = match own.phase { Phase::Loading => "loading", Phase::Ready => "ready", _ if s.up => if s.ready { "ready" } else { "loading" }, Phase::Crashed => "crashed", Phase::None => "none" };
@@ -354,7 +463,7 @@ pub fn state(ui: &Ui) -> String {
     // with `serve --ui` it is about our own address, whatever the engine does
     let (port, lan, control, way) = match ui.front() { Some(f) => (f.ports[0], f.open.load(SeqCst), f.lan.is_some(), f.lan.as_ref().map_or(Default::default(), |l| l.lock().unwrap().way)), None => (ui.engine[0], live && s.lan, live && s.lan_control, s.way) };
     let way = way.json(port);
-    let mut o = format!("{{\"ui\":\"pyroclast\",\"files\":\"{:x}\",\"version\":{},\"port\":{port},\"served\":{},\"login\":{},\"lan\":{lan},\"lan_control\":{control},{way},\"engine\":\"{engine}\",\"own\":{},\"id\":{},\"name\":{},", super::files(), q(crate::VERSION), ui.served(), ui.front().is_some_and(|f| f.login.is_some()), ours || s.theirs().is_some(), q(&id), q(&name));
+    let mut o = format!("{{\"ui\":\"pyroclast\",\"files\":\"{:x}\",\"version\":{},\"port\":{port},\"served\":{},\"login\":{},\"lan\":{lan},\"lan_control\":{control},{way},\"engine\":\"{engine}\",\"own\":{},\"id\":{},\"name\":{},", super::files(), q(crate::VERSION), served, login, ours || s.theirs().is_some(), q(&id), q(&name));
     o += &format!("\"since\":{},\"stage\":{},\"why\":{},\"note\":{},\"log\":[{}],", if ours { secs(Some(own.since)) } else { "null".into() }, if engine == "loading" { q(stage) } else { "null".into() },
         q(if crashed { &own.why } else { "" }), q(if ours || crashed { &own.note } else { "" }), if crashed { lines(keeper::last_words(&ui.root)) } else { String::new() });
     o += &format!("\"engine_version\":{},\"pictures\":{},\"ctx\":{},\"fit\":{},\"experts\":{},", q(if live { &s.version } else { "" }), live && s.sees, if live { some(s.ctx) } else { "null".into() }, s.fit, s.experts);
@@ -391,6 +500,15 @@ pub fn state(ui: &Ui) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn a_lost_adopted_engine_is_not_a_transient_poll() {
+        assert!(engine_disappeared(false, Some(42), None, None, None));
+        assert!(engine_disappeared(true, Some(42), None, None, None));
+        assert!(engine_disappeared(false, Some(42), None, Some(43), None));
+        assert!(!engine_disappeared(true, Some(42), None, Some(42), None));
+        assert!(!engine_disappeared(false, None, None, None, None));
+        assert!(engine_disappeared(false, Some(42), Some("old"), Some(42), Some("new")));
+        assert!(!engine_disappeared(false, Some(42), Some("same"), Some(42), Some("same")));
+    }
     #[test] fn only_a_real_fire_is_shown() {
         let of = |t: &str| Learnt::of(&J::parse(t).unwrap());
         let l = of(r#"{"tokens":300,"experts":8,"there":[0.94,0.87],"fire":[[1,2,3,8],[0,0,0,0]]}"#).unwrap();

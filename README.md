@@ -95,7 +95,7 @@ That builds for the graphics card in your PC. After changing the card, or to run
 **3. Double-click `open-pyroclast.bat`.** The page opens in your browser and leads through the rest: it checks your PC, shows which models fit, downloads the one you
 choose and starts it. Close programs that use a lot of graphics memory first.
 
-**4. Use it:** in the page's own chat, or connect your app to `http://127.0.0.1:8083/v1`, with any API key.
+**4. Use it:** in the page's own chat, or connect your app to `http://127.0.0.1:8083/v1`, with any API key when authentication is off, or the key you set under **Setup → For other programs**.
 
 [More about the page](docs/USAGE.md#page-in-the-browser) · [set up opencode](docs/USAGE.md#opencode) · [several agents at once](docs/USAGE.md#several-agents-at-once) · [API](docs/USAGE.md#api)
 
@@ -128,7 +128,7 @@ $body = @{ messages = @(@{ role = "user"; content = "Hello! Who are you?" }) } |
 - **Long chats continue at once.** Only what is new gets read, and several chats stay ready in RAM.
 - **Private.** What you write stays on your PC, unless you let the chat search the internet. Only programs on your own PC can connect, unless you [open it to your network](docs/USAGE.md#page-and-api-on-one-address), with [a key](docs/USAGE.md#a-key-for-page-and-api) if you like.
 - **One model, one graphics card.** Answers come one after another, or [several at once](docs/USAGE.md#several-agents-at-once) with `--slots`.
-- **Not offered:** video, sound, embeddings, links to pictures, encryption.
+- **Not offered:** video, sound, embeddings, links to pictures, encryption, chat passwords.
 
 ## Documentation
 

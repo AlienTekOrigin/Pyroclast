@@ -153,7 +153,7 @@ fn hip_library_in(dir: &Path) -> Option<PathBuf> {
 
 /// (chip, NemoChonk's kernels, Qwen4's, probe kernels, Qwen4's for 4-bit files, Muse's, Qwen4's for files with NVFP4 experts, Qwen4's for
 /// 3-bit files, Qwen4's for files with experts in i-quants, Qwen4's for files with mixed experts, DeepSeek's, and so on as the functions of `Gpu` say), one entry per chip build.rs compiled for.
-type Code = (&'static str, &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8]);
+type Code = (&'static str, &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8]);
 static CODES: &[Code] = include!(concat!(env!("OUT_DIR"), "/codes.rs"));
 
 /// `siblings`: how many graphics units HIP sees, with this one.
@@ -212,6 +212,8 @@ impl Gpu {
     pub fn gemmax(&self) -> &'static [u8] { self.codes().unwrap().19 }
     /// and their draft models'
     pub fn gemmad(&self, experts: bool) -> &'static [u8] { let c = self.codes().unwrap(); if experts { c.21 } else { c.20 } }
+    /// Agnes 3.1 Flash in any of the common formats
+    pub fn qwen4h(&self) -> &'static [u8] { self.codes().unwrap().22 }
     pub fn probe(&self) -> &'static [u8] { self.codes().unwrap().3 }
 }
 /// The card to use: the wanted one, else the largest supported one, graphics inside a processor last.
@@ -477,7 +479,7 @@ impl Module {
         // A build with PYROCLAST_KERNELS embeds the kernels it did not build empty; say so instead of a HIP error.
         if code.is_empty() {
             let included = match gpu().codes() {
-                Some(c) => [("nemochonk", c.1), ("qwen4", c.2), ("probe", c.3), ("qwen4k", c.4), ("muse", c.5), ("qwen4n", c.6), ("qwen4k3", c.7), ("qwen4i", c.8), ("qwen4km", c.9), ("deepseek", c.10), ("qwen4f", c.11), ("qwen4a", c.12), ("nemochonka", c.13), ("nemochonki", c.14), ("qwen4g", c.15), ("deepseekm", c.16), ("nemochonkm", c.17)]
+                Some(c) => [("nemochonk", c.1), ("qwen4", c.2), ("probe", c.3), ("qwen4k", c.4), ("muse", c.5), ("qwen4n", c.6), ("qwen4k3", c.7), ("qwen4i", c.8), ("qwen4km", c.9), ("deepseek", c.10), ("qwen4f", c.11), ("qwen4a", c.12), ("nemochonka", c.13), ("nemochonki", c.14), ("qwen4g", c.15), ("deepseekm", c.16), ("nemochonkm", c.17), ("qwen4h", c.22)]
                     .iter().filter(|(_, code)| !code.is_empty()).map(|(name, _)| *name).collect::<Vec<_>>().join(", "),
                 None => String::new(),
             };

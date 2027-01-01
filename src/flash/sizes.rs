@@ -1,5 +1,6 @@
 // The sizes of Qwen3.8-Flash-Next, see src/qwen4/sizes.rs.
 pub const NEXT: bool = true;
+pub const DEEP: bool = false;
 pub const NAME: &str = "Qwen3.8-Flash-Next";
 pub const BLOCKS: usize = 48;
 /// For every expert, layer by layer: 255 times the root of the share of words that choose it, counted in 49 answers about many things in

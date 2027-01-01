@@ -11,11 +11,11 @@ const KNOWN: [(&str, &str); 16] = [("nemochonk", "NemoChonk Nano 95B"), ("qwen4"
 
 /// The models Pyroclast has GPU code for, and anything else. The order is that of the page.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub enum Kind { NemoChonk, Qwen4, Muse, Gemma26, Gemma31, FlashNext, DeepSeek, Other }
+pub enum Kind { NemoChonk, Qwen4, Agnes, Muse, Gemma26, Gemma31, FlashNext, DeepSeek, Other }
 impl Kind {
-    pub fn name(self) -> &'static str { match self { Kind::NemoChonk => "NemoChonk Nano 95B", Kind::Qwen4 => "Qwen4 35B-A3B", Kind::Muse => "Muse Glimmer 1.5 30B", Kind::FlashNext => "Qwen3.8-Flash-Next", Kind::DeepSeek => "DeepSeek V4.1 Flash", Kind::Gemma26 => "Gemma 4 26B-A4B", Kind::Gemma31 => "Gemma 4 31B", Kind::Other => "Other files" } }
+    pub fn name(self) -> &'static str { match self { Kind::NemoChonk => "NemoChonk Nano 95B", Kind::Qwen4 => "Qwen4 35B-A3B", Kind::Agnes => "Agnes 3.1 Flash", Kind::Muse => "Muse Glimmer 1.5 30B", Kind::FlashNext => "Qwen3.8-Flash-Next", Kind::DeepSeek => "DeepSeek V4.1 Flash", Kind::Gemma26 => "Gemma 4 26B-A4B", Kind::Gemma31 => "Gemma 4 31B", Kind::Other => "Other files" } }
     /// Whose settings these are (`who` in settings.rs). There are none for other files.
-    pub fn who(self) -> char { match self { Kind::NemoChonk => 'n', Kind::Qwen4 => 'q', Kind::Muse => 'm', Kind::FlashNext => 'f', Kind::DeepSeek => 'd', Kind::Gemma26 => 'x', Kind::Gemma31 => 'g', Kind::Other => '-' } }
+    pub fn who(self) -> char { match self { Kind::NemoChonk => 'n', Kind::Qwen4 | Kind::Agnes => 'q', Kind::Muse => 'm', Kind::FlashNext => 'f', Kind::DeepSeek => 'd', Kind::Gemma26 => 'x', Kind::Gemma31 => 'g', Kind::Other => '-' } }
 }
 
 /// Whether Pyroclast can run a file. `why`: what is in the way, in plain words; `detail`: the same for those who know the formats.
@@ -194,12 +194,14 @@ pub fn judge(mut g: Gguf) -> Verdict {
             (Kind::NemoChonk, Model::fits(&g))
         }
         "qwen4exp" => {
-            let next = crate::is_next(&g);
-            let kind = if next { Kind::FlashNext } else { Kind::Qwen4 };
+            let (next, agnes) = (crate::is_next(&g), crate::is_agnes(&g));
+            let kind = if next { Kind::FlashNext } else if agnes { Kind::Agnes } else { Kind::Qwen4 };
             let (h, experts) = if next { (crate::flash::model::H, crate::flash::model::EXPERTS) } else { (crate::qwen4::model::H, crate::qwen4::model::EXPERTS) };
-            if !(has(&g, "embedding_length", h) && has(&g, "expert_count", experts)) { return another(kind); }
+            // Agnes 3.1 Pro is as wide as Flash-Next and has more blocks: only the number of blocks tells such models apart
+            let blocks = crate::sized!(&g, q, q::model::Model::blocks_fit(&g));
+            if !(has(&g, "embedding_length", h) && has(&g, "expert_count", experts) && blocks.is_ok()) { return another(kind); }
             if let Err(why) = word_table(&mut g) { return no(kind, why, "per_layer_token_embd.weight".into()); }
-            (kind, if next { crate::flash::model::Model::formats(&g).map(|_| ()) } else { crate::qwen4::model::Model::formats(&g).map(|_| ()) })
+            (kind, crate::sized!(&g, q, q::model::Model::formats(&g).map(|_| ())))
         }
         "muse-glimmer" => {
             use crate::muse::{mixed, model::*};
@@ -219,7 +221,7 @@ pub fn judge(mut g: Gguf) -> Verdict {
             else if Dense::known(&g) { (Kind::Gemma31, Dense::fits(&g)) }
             else { return no(Kind::Other, "It is a Gemma 4 of another size. Pyroclast's GPU code is made for the 31B and the 26B-A4B alone.", format!("architecture {arch}, embedding_length {:?}, block_count {:?}", g.int("gemma4.embedding_length"), g.int("gemma4.block_count"))); }
         }
-        _ => return no(Kind::Other, "Pyroclast has no GPU code for this kind of model. It runs NemoChonk Nano 95B, Qwen4 35B-A3B, Muse Glimmer 1.5 30B, Gemma 4 31B and 26B-A4B, Qwen3.8-Flash-Next and DeepSeek V4.1 Flash.", format!("architecture {arch}")),
+        _ => return no(Kind::Other, "Pyroclast has no GPU code for this kind of model. It runs NemoChonk Nano 95B, Qwen4 35B-A3B, Agnes 3.1 Flash, Muse Glimmer 1.5 30B, Gemma 4 31B and 26B-A4B, Qwen3.8-Flash-Next and DeepSeek V4.1 Flash.", format!("architecture {arch}")),
     };
     if let Err(detail) = formats {
         if detail.contains("no tensor") { return no(kind, "It is not a whole model: something that belongs to one is missing.", detail); }
@@ -297,6 +299,17 @@ mod tests {
         let none = crate::eyes_file(&args(&d.join("d").join("it").join("model.gguf").to_string_lossy()).unwrap());
         assert!(none.is_none_or(|f| !f.starts_with(d.join("d"))));
         let _ = std::fs::remove_dir_all(&d);
+    }
+    /// Three models have Qwen4's architecture. Agnes 3.1 Flash differs from the 35B only in its number of blocks, Agnes 3.1 Pro from Flash-Next.
+    #[test] fn models_with_the_architecture_of_qwen4() {
+        let of = |h: i64, experts: i64, blocks: i64| {
+            let mut g = Gguf::listed(vec![]);
+            g.meta.insert("general.architecture".into(), Value::Str(b"qwen4exp".to_vec()));
+            for (k, v) in [("embedding_length", h), ("expert_count", experts), ("block_count", blocks)] { g.meta.insert(format!("qwen4exp.{k}"), Value::Int(v)); }
+            judge(g).kind
+        };
+        for (h, e, b, want) in [(2048, 256, 40, Kind::Qwen4), (2048, 256, 41, Kind::Qwen4), (2048, 256, 48, Kind::Agnes), (2048, 256, 49, Kind::Agnes), (2048, 256, 57, Kind::Other), (2048, 128, 49, Kind::Other),
+            (2560, 512, 48, Kind::FlashNext), (2560, 512, 49, Kind::FlashNext), (2560, 512, 57, Kind::Other)] { assert_eq!(of(h, e, b), want, "{h} {e} {b}"); }
     }
     #[test] fn finds_models_and_says_what_is_wrong() {
         let d = std::env::temp_dir().join(format!("pyroclast-ui-{}-scan", std::process::id()));

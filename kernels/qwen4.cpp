@@ -10,11 +10,16 @@
 #include "tiles.h"
 #include "mulv.h"
 
-// The sizes of the two models: Qwen3.8-Flash-Next (NEXT, build.rs compiles this file for it once more) and Qwen4 35B-A3B.
+// The sizes of the models: Qwen3.8-Flash-Next (NEXT, build.rs compiles this file for it once more), Agnes 3.1 Flash (DEEP, the same) and Qwen4 35B-A3B.
 #ifdef NEXT
 static constexpr int H = 2560, LOW = 320, HV = 48, AH = 24, EXPERTS = 512, KX = 10, XM = 640, ATTNS = 12;
 #else
-static constexpr int H = 2048, LOW = 256, HV = 32, AH = 16, EXPERTS = 256, KX = 8, XM = 512, ATTNS = 10;
+static constexpr int H = 2048, LOW = 256, HV = 32, AH = 16, EXPERTS = 256, KX = 8, XM = 512;
+#ifdef DEEP
+static constexpr int ATTNS = 12;
+#else
+static constexpr int ATTNS = 10;
+#endif
 #endif
 static constexpr int STREAMS = 4, WIDE = STREAMS * H;
 // How a matrix with H columns is shared out (see mulv): lanes per row, waves, threads of a group, row steps for n rows per group.

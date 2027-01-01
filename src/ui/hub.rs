@@ -29,6 +29,7 @@ struct Offer { id: &'static str, file: &'static str, kind: Kind, title: &'static
 const fn t(repo: &'static str, what: &'static str, to: &'static str, role: Role) -> Take { Take { repo, what, to, role } }
 const QWEN: &str = "unsloth/Qwen4-35B-A3B-GGUF";
 const QWEN_EYES: Take = t(QWEN, "mmproj-BF16.gguf", "Qwen4-35B-A3B-GGUF", Role::Eyes);
+const AGNES: &str = "Preyazz/Agnes-3.1-Flash-GGUF";
 const META: &str = "meta-models/Muse-Glimmer-1.5-30B-GGUF";
 const NEXT: &str = "unsloth/Qwen3.8-Flash-Next-GGUF";
 const G31: &str = "unsloth/gemma-4-31B-it-GGUF";
@@ -80,6 +81,7 @@ fn family(k: Kind) -> [Option<Take>; 3] {
     match k {
         Kind::NemoChonk => [Some(NEMO_DRAFT), Some(NEMO_EYES), None],
         Kind::Qwen4 => [Some(t(QWEN, "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", "", Role::Draft)), Some(QWEN_EYES), Some(t(QWEN, "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file", "", Role::Table))],
+        Kind::Agnes => [None, Some(t(AGNES, "mmproj-Agnes-3.1-Flash-F16.gguf", "", Role::Eyes)), None],
         Kind::Muse => [Some(t(META, "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "", Role::Draft)), Some(t(META, "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf", "", Role::Eyes)), None],
         Kind::FlashNext => [Some(t(NEXT, "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf", "", Role::Draft)), Some(t(NEXT, "mmproj-BF16.gguf", "", Role::Eyes)), None],
         Kind::Gemma26 => [Some(t(G26, "mtp-gemma-4-26B-A4B-it.gguf", "", Role::Draft)), Some(t(G26, "mmproj-BF16.gguf", "", Role::Eyes)), None],
@@ -88,7 +90,7 @@ fn family(k: Kind) -> [Option<Take>; 3] {
     }
 }
 /// What to search for: the names under which the families are found. The number: how many numbers such a model has, in billions.
-const FAMILIES: [(&str, &str, Kind, f64); 7] = [("qwen4", "Qwen4-35B-A3B", Kind::Qwen4, 56.4), ("nemochonk", "NemoChonk-Nano-95B", Kind::NemoChonk, 95.0), ("muse", "Muse-Glimmer-1.5-30B", Kind::Muse, 27.9),
+const FAMILIES: [(&str, &str, Kind, f64); 8] = [("qwen4", "Qwen4-35B-A3B", Kind::Qwen4, 56.4), ("agnes", "Agnes-3.1-Flash", Kind::Agnes, 63.2), ("nemochonk", "NemoChonk-Nano-95B", Kind::NemoChonk, 95.0), ("muse", "Muse-Glimmer-1.5-30B", Kind::Muse, 27.9),
     ("gemma-26b", "gemma-4-26B-A4B", Kind::Gemma26, 25.2), ("gemma-31b", "gemma-4-31B", Kind::Gemma31, 30.7), ("flash-next", "Qwen3.8-Flash-Next", Kind::FlashNext, 179.6), ("deepseek", "DeepSeek-V4.1-Flash", Kind::DeepSeek, 500.0)];
 /// The orders the page offers, as the site calls them.
 const ORDERS: [&str; 4] = ["downloads", "likes", "lastModified", "createdAt"];
@@ -102,7 +104,8 @@ struct Project { id: String, of: &'static str, downloads: f64, likes: f64, chang
 fn belongs(of: &str, arch: &str, total: f64) -> bool {
     match of {
         "qwen4" => arch == "qwen4exp" && total < 60e9 && total != 51_200_245_760.0,
-        "flash-next" => arch == "qwen4exp" && !(33e9..40e9).contains(&total) && !(52e9..60e9).contains(&total) && total != 20_480_458_752.0,
+        "agnes" => arch == "qwen4exp" && (60e9..66e9).contains(&total),
+        "flash-next" => arch == "qwen4exp" && !(33e9..40e9).contains(&total) && !(52e9..66e9).contains(&total) && total != 20_480_458_752.0,
         "nemochonk" => matches!(arch, "nemochonk" | "mistral5"),
         "muse" => arch == "muse-glimmer",
         "deepseek" => arch == "deepseek41",
@@ -143,7 +146,7 @@ pub fn fit(kind: Kind, main: u64, draft: u64, card: f64, ram: f64) -> (Level, St
             else { (No, format!("Too large for your card with {card:.0} GB: it needs about {:.0} GB.", without.ceil())) }
         }
         _ if card < 7.5 => (No, format!("Your card has {card:.0} GB. Nobody has run it with less than 8 GB.")),
-        Kind::NemoChonk | Kind::Qwen4 | Kind::Gemma26 => {
+        Kind::NemoChonk | Kind::Qwen4 | Kind::Agnes | Kind::Gemma26 => {
             // with 32 GB of RAM the first two were run with a part on the SSD; Gemma with less RAM only as `--ram` imitates it
             if ram >= main + 5.0 { (Good, "Fits into the memory of your PC.".into()) }
             else if ram >= 29.0 { (Slow, format!("Larger than your RAM ({ram:.0} GB): a part of it stays on the drive, which has to be an SSD. It runs, but slower.")) }
@@ -432,7 +435,7 @@ impl Project {
 pub fn word(l: Level) -> &'static str { match l { Level::Good => "good", Level::Slow => "slow", Level::No => "no", Level::Unknown => "" } }
 /// Whether a helper for the model in `dir` is on this PC already, where the loader finds it by itself: beside it or beside another model.
 fn here(dir: &Path, kind: Kind, role: Role) -> bool {
-    let wide = match kind { Kind::NemoChonk => crate::nemochonk::model::H, Kind::Qwen4 => crate::qwen4::model::H, Kind::Muse => crate::muse::model::H, Kind::FlashNext => crate::flash::model::H, Kind::Gemma26 => crate::gemma::moe::model::H, Kind::Gemma31 => crate::gemma::dense::model::H, _ => return false } as i64;
+    let wide = match kind { Kind::NemoChonk => crate::nemochonk::model::H, Kind::Qwen4 | Kind::Agnes => crate::qwen4::model::H, Kind::Muse => crate::muse::model::H, Kind::FlashNext => crate::flash::model::H, Kind::Gemma26 => crate::gemma::moe::model::H, Kind::Gemma31 => crate::gemma::dense::model::H, _ => return false } as i64;
     let up = dir.parent().unwrap_or(dir);
     let is = |n: &str| if role == Role::Eyes { (n.starts_with("mmproj-") || n.ends_with("-mmproj.gguf")) && n.ends_with(".gguf") } else { gguf::is_draft(n) };
     let good = |g: &Gguf| if role == Role::Eyes { crate::picture::Kind::of(g) == Some(reader(kind)) && g.int("clip.vision.projection_dim").is_none_or(|n| n == wide) } else { draft_of(kind, g) };
@@ -445,6 +448,7 @@ fn draft_of(k: Kind, g: &Gguf) -> bool {
     match k {
         Kind::NemoChonk => head(crate::nemochonk::model::BLOCKS, crate::nemochonk::model::H),
         Kind::Qwen4 => head(crate::qwen4::model::BLOCKS, crate::qwen4::model::H),
+        Kind::Agnes => head(crate::agnes::model::BLOCKS, crate::agnes::model::H),
         Kind::FlashNext => head(crate::flash::model::BLOCKS, crate::flash::model::H),
         Kind::Muse => crate::muse::draft::Draft::fits(g),
         Kind::Gemma26 => crate::gemma::draft::Draft::fits(g, crate::gemma::moe::model::H),
@@ -500,6 +504,8 @@ mod tests {
         for (total, small, large) in [(56_376_690_560.0, true, false), (179_551_050_368.0, false, true), (125_743_653_760.0, false, true), (51_200_245_760.0, false, true)] {
             assert_eq!((belongs("qwen4", "qwen4exp", total), belongs("flash-next", "qwen4exp", total)), (small, large), "{total}");
         }
+        // Agnes 3.1 Flash has the same architecture too
+        for (of, want) in [("agnes", true), ("qwen4", false), ("flash-next", false)] { assert_eq!(belongs(of, "qwen4exp", 63_175_741_952.0), want, "{of}"); }
         assert!(belongs("muse", "muse-glimmer", 27_854_794_240.0) && belongs("nemochonk", "mistral5", 0.0) && belongs("deepseek", "deepseek41", 0.0));
         // Gemma 4 comes in more sizes than the two
         for (total, small, large) in [(25_233_142_046.0, true, false), (30_697_345_596.0, false, true), (7_518_069_290.0, false, false)] { assert_eq!((belongs("gemma-26b", "gemma4", total), belongs("gemma-31b", "gemma4", total)), (small, large), "{total}"); }

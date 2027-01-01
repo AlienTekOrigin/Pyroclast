@@ -36,7 +36,7 @@ const N_CONV: u32 = (GCONV / 256) as u32;
 const N_GDN: u32 = 32 + NV.div_ceil(32); // per token: queries, keys, decay and beta
 const LOGITS: usize = 262144; // floats per row of logits; those past the vocabulary are never drawn
 const IMG: u32 = crate::tok::qwen::IMG;
-fn code() -> &'static [u8] { if NEXT { hip::gpu().qwen4f() } else { hip::gpu().qwen4() } }
+fn code() -> &'static [u8] { if NEXT { hip::gpu().qwen4f() } else if DEEP { hip::gpu().qwen4h() } else { hip::gpu().qwen4() } }
 const AHEAD_TOKENS: usize = if NEXT { usize::MAX } else { 40 }; // of a prompt for every expert that is fetched ahead: the GPU is busy with them in other parts of a layer for as long as the transfer takes; Qwen3.8-Flash-Next has slots of several sizes: there early_from_ram does it
 /// Reads what part `j` of an expert needs into the caches: of `maths::PARTS` in the first layer, then of `maths::PIECES` in the second.
 fn touch(m: &Model, e: usize, p: usize, j: usize) {

@@ -161,7 +161,8 @@ impl Joins {
 }
 
 pub struct Tokenizer { joins: Option<Joins>, pub family: Family, /// Qwen3.8-Flash-Next: Qwen4's tokens, but prompts laid out in another way
-    pub next: bool, pub c: Control, bytes: Vec<Vec<u8>>, rank: HashMap<Vec<u8>, u32>, base: u32, usual: std::ops::Range<u32>, ascii: [u8; 128] }
+    pub next: bool, /// Agnes 3.1 Flash: Qwen4's tokens and layout with a system message of its own
+    pub agnes: bool, pub c: Control, bytes: Vec<Vec<u8>>, rank: HashMap<Vec<u8>, u32>, base: u32, usual: std::ops::Range<u32>, ascii: [u8; 128] }
 
 fn class(c: char) -> u8 { RUNS[RUNS.partition_point(|r| r.0 <= c as u32) - 1].1 }
 
@@ -206,7 +207,7 @@ impl Tokenizer {
                 if (gemma::BYTES..gemma::BYTES + 256).contains(&i) { return vec![(i - gemma::BYTES) as u8]; }
                 if usual.contains(&i) { String::from_utf8_lossy(t).replace(Joins::SPACE, " ").into_bytes() } else { t.clone() }
             }).collect();
-            return Ok(Tokenizer { joins: Some(Joins::load(g, toks, &usual)?), family, next: false, c, bytes, rank: HashMap::new(), base: usual.start, usual, ascii: [0; 128] });
+            return Ok(Tokenizer { joins: Some(Joins::load(g, toks, &usual)?), family, next: false, agnes: false, c, bytes, rank: HashMap::new(), base: usual.start, usual, ascii: [0; 128] });
         }
         let base = usual.start;
         // GPT-2 byte-to-character table, reversed
@@ -226,7 +227,7 @@ impl Tokenizer {
         }
         let mut ascii = [0; 128];
         for (i, a) in ascii.iter_mut().enumerate() { *a = class(i as u8 as char); }
-        Ok(Tokenizer { joins: None, family, next: crate::is_next(g), c, bytes, rank, base, usual, ascii })
+        Ok(Tokenizer { joins: None, family, next: crate::is_next(g), agnes: crate::is_agnes(g), c, bytes, rank, base, usual, ascii })
     }
     /// For tests: these words, and control tokens without text.
     #[cfg(test)]
@@ -238,7 +239,7 @@ impl Tokenizer {
         };
         let mut bytes: Vec<Vec<u8>> = words.iter().map(|w| w.as_bytes().to_vec()).collect();
         bytes.resize(len as usize, vec![]);
-        Tokenizer { joins: None, family, next: false, c, bytes, rank: HashMap::new(), base: 0, usual: 0..usual, ascii: [0; 128] }
+        Tokenizer { joins: None, family, next: false, agnes: false, c, bytes, rank: HashMap::new(), base: 0, usual: 0..usual, ascii: [0; 128] }
     }
     pub fn bytes(&self, id: u32) -> &[u8] { self.bytes.get(id as usize).map_or(&[], |b| b) }
     pub fn is_special(&self, id: u32) -> bool { !self.usual.contains(&id) }

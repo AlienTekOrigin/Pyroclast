@@ -15,7 +15,7 @@ pub use crate::mem::Vram;
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 use std::sync::Mutex;
 
-pub use super::sizes::{AH, ATTN, BLOCKS, EXPERTS, H, HG, HV, JOIN, KX, LOW, NEXT, PLE_SIZE, PLE_W};
+pub use super::sizes::{AH, ATTN, BLOCKS, DEEP, EXPERTS, H, HG, HV, JOIN, KX, LOW, NEXT, PLE_SIZE, PLE_W};
 use super::sizes::{NAME, PLE_FROM, PLE_KERNEL_ROWS};
 pub const WIDE: usize = 4 * H; // the four residual streams
 pub const VOCAB: usize = 248320;
@@ -137,7 +137,7 @@ impl Model {
 
 fn slot(four: bool, sort: Sort, nv: bool, iq: bool) -> usize { if iq { iq::SLOT } else if nv { nv::SLOT } else if four { sort.slot() } else { experts::SLOT } }
 /// The kernels for a file.
-pub fn code(four: bool, sort: Sort, nv: bool, iq: bool) -> &'static [u8] { let g = hip::gpu(); if iq { g.qwen4i() } else if nv { g.qwen4n() } else if four { sort.code() } else { g.qwen4() } }
+pub fn code(four: bool, sort: Sort, nv: bool, iq: bool) -> &'static [u8] { let g = hip::gpu(); if DEEP { g.qwen4h() } else if iq { g.qwen4i() } else if nv { g.qwen4n() } else if four { sort.code() } else { g.qwen4() } }
 fn is_k(t: &Tensor) -> bool { matches!(t.ty, gguf::Q4_K | gguf::Q5_K | gguf::Q6_K | gguf::IQ4_XS) }
 /// Formats whose numbers can be read here, so that a draft head may have them: it is rounded to what the file's kernels know.
 fn known(ty: u32) -> bool { any::takes(ty) || matches!(ty, gguf::BF16 | gguf::F16 | gguf::F32) }
@@ -623,10 +623,10 @@ impl Model {
     /// Which sort of a 3- or 4-bit file it is, or `Any`. Any other file: `Four`, which then means nothing.
     pub fn sort(g: &Gguf) -> Sort { Self::way(g).map_or(if NEXT { Sort::Next } else { Sort::Four }, |w| w.1) }
     /// The formats and the sort. Kernels made for a few formats come first; a file that they cannot take, with every format it has,
-    /// is `Any`. PYROCLAST_ANY=1 sends every file there, to compare the two.
+    /// is `Any`. PYROCLAST_ANY=1 sends every file there, to compare the two. Agnes 3.1 Flash (`DEEP`) has no others.
     fn way(g: &Gguf) -> Result<((bool, bool, bool, PleKind), Sort), String> {
         let few = Self::few(g).and_then(|f| { let s = Self::few_sort(g); Self::fits(g, f, s).map(|_| (f, s)) });
-        if few.is_ok() && std::env::var("PYROCLAST_ANY").as_deref() != Ok("1") { return few; }
+        if few.is_ok() && !DEEP && std::env::var("PYROCLAST_ANY").as_deref() != Ok("1") { return few; }
         let t = g.tensor("per_layer_token_embd.weight").map_err(|e| format!("{e}: if it is in a file of its own, name that with --ple"))?;
         if !(gguf::is_table(t.ty) && t.ty != gguf::F8 || gguf::is_more_table(t.ty)) { return Err(format!("{}: type {} {:?} is not supported", t.name, t.ty, t.dims)); }
         ple_rows(t)?;
@@ -679,6 +679,11 @@ impl Model {
         let t = g.tensor("per_layer_token_embd.weight")?;
         Rows::open(Place { path: g.paths[t.file].clone(), off: t.off, row: t.bytes_of(PLE_W), rows: ple_rows(t)? })
     }
+    /// Whether the header says another number of blocks than this model has (with its draft head one more). Such a file must be refused:
+    /// of one with more blocks only the first ones would be calculated, without any warning.
+    pub fn blocks_fit(g: &Gguf) -> Result<(), String> {
+        match g.int("qwen4exp.block_count") { Some(n) if n != BLOCKS as i64 && n != BLOCKS as i64 + 1 => Err(format!("qwen4exp.block_count is {n} and not {BLOCKS}, so this is not {NAME}")), _ => Ok(()) }
+    }
     /// `rows`: the n-gram table, if it is to stay on the SSD.
     pub fn load(g: &Gguf, draft: Option<&Gguf>, threads: usize, rows: Option<Rows>) -> Result<Model, String> {
         match g.meta.get("general.architecture") {
@@ -688,6 +693,7 @@ impl Model {
         for (k, want) in [("embedding_length", H), ("expert_count", EXPERTS), ("expert_used_count", KX)] {
             if g.int(&format!("qwen4exp.{k}")).is_some_and(|v| v as usize != want) { return Err(format!("qwen4exp.{k} is not {want}, so this is not {NAME}")); }
         }
+        Self::blocks_fit(g)?;
         let (four, nv, iq, ple_kind) = Self::formats(g)?;
         let (table_t, sort) = (g.tensor("per_layer_token_embd.weight")?, Self::sort(g));
         let table_rows = ple_rows(table_t)?;
@@ -1002,6 +1008,13 @@ mod tests {
         assert!(e.contains("expected"), "{e}");
         assert!(e.contains(&format!("at least {PLE_KERNEL_ROWS}")), "{e}");
         assert!(!e.contains("is not supported"), "{e}");
+    }
+
+    #[test]
+    fn other_numbers_of_blocks_are_refused() {
+        let with = |n: usize| { let mut g = Gguf::listed(vec![]); g.meta.insert("qwen4exp.block_count".into(), gguf::Value::Int(n as i64)); Model::blocks_fit(&g) };
+        assert!(with(BLOCKS).is_ok() && with(BLOCKS + 1).is_ok() && Model::blocks_fit(&Gguf::listed(vec![])).is_ok());
+        for n in [BLOCKS - 1, BLOCKS + 2, 57] { assert!(with(n).unwrap_err().contains("block_count"), "{n}"); }
     }
 
     #[test]

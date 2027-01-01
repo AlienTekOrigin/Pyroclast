@@ -18,6 +18,9 @@ Layout:
   JSON string. They are made while the prompt is read, and only for the parts that are new, so that they do not hold up the first token
 - Tokens per pass: `VT` in each `graph.rs`. Qwen4 has 6, on cards under `ROOMY` 4 (`FEW_STATES`): two more recurrent states take 130 MB, which halved the chunk of a 12 GB card.
   With 7 or 8 its kernels spill registers, and a pass costs more per token than with 6. Tests must not assume that `VT` divides anything
+- `src/agnes/` Agnes 3.1 Flash: Qwen4 35B-A3B with 48 blocks in place of 40. Only `model.rs`, `engine.rs` and `graph.rs` are compiled once more, all else is Qwen4's own. Its kernels, `qwen4h` (`-DDEEP`), are `qwen4a` with
+  another `ATTNS`; it has no others, so every file takes `Sort::Any`. `is_agnes` and `Model::blocks_fit` go by `block_count`: a file with other blocks must be refused, or only the first ones are calculated. Blocks 16 to 27 are one group of four
+  three times over: their dense matrices are the same bytes, their experts are not (the files quantize each block by itself)
 - `src/muse/` Muse Glimmer: a dense model that lies in VRAM as a whole, so it has an engine of its own (`engine.rs`), its draft model
   (`draft.rs`), chat layout (`chat.rs`), several chats at once (`chats.rs`) and picture reader (`eyes.rs`). Kernels: `kernels/muse.cpp`, `kernels/museeyes.h`
 - `src/gemma/dense/` Gemma 4 31B, dense as well, with an engine of its own; what both Gemma models share is in `src/gemma/`. Kernels: `gemma`, `gemmax`, `gemmad`, `gemmadx`
@@ -53,7 +56,7 @@ Layout:
 - `kernels/formats.h` the formats of files in which every matrix has another one, for `mix.h` (Muse) and `iqn.h` (NemoChonk with i-quants: `nemochonk.cpp` with `-DIQ`, `nemochonki`; with `-DIQ -DMORE`, `nemochonkm`, for files that also have experts in K-formats, Q8_0, IQ4_XS or MXFP4).
   `iqn.h` has the same functions for these files as `anyn.h` and `anyx.h` for those with `-DANY`
 - `kernels/nemochonk.cpp`, `kernels/qwen4.cpp` (sharing `gemv.h`, `gemm.h`, `tiles.h`, `sample.h`; compiled five times: 8-bit files, `-DK4`
-  4-bit files, `-DK4 -DK3` 3-bit files, `-DK4 -DKM` files with mixed experts (Qwen4 Unbound), `-DNV4` NVFP4 files, `-DIQ` files with i-quants, `-DK4 -DANY -DMORE` finetunes and other files in any common formats, see `kernels/any.h`; with `-DNEXT` Qwen3.8-Flash-Next: `-DK4` for UD-Q4_K_XL, `-DK4 -DANY -DMORE` for all others), `kernels/probe.cpp` HIP kernels, compiled by `build.rs` with the ROCm 10.2 in `..\rocm-10.2`
+  4-bit files, `-DK4 -DK3` 3-bit files, `-DK4 -DKM` files with mixed experts (Qwen4 Unbound), `-DNV4` NVFP4 files, `-DIQ` files with i-quants, `-DK4 -DANY -DMORE` finetunes and other files in any common formats, see `kernels/any.h`; with `-DNEXT` Qwen3.8-Flash-Next: `-DK4` for UD-Q4_K_XL, `-DK4 -DANY -DMORE` for all others; with `-DDEEP` Agnes 3.1 Flash), `kernels/probe.cpp` HIP kernels, compiled by `build.rs` with the ROCm 10.2 in `..\rocm-10.2`
   (override with `PYROCLAST_ROCM`; without that folder also what `ROCM_PATH` or `HIP_PATH` name; `HIPCXX`, `HIP_DEVICE_LIB_PATH` and `GPU_TARGETS` count too, see docs/DEVELOPMENT.md) once per chip: RDNA 2 (gfx1030 to 1032), 3 (gfx1100 to 1103), 3.5 (gfx1150 to 1153), 4 (gfx1200, 1201).
   `src/hip.rs` picks the card and its code. What differs on RDNA 4 is behind `RDNA4` in `kernels/prelude.h`,
   what replaces the matrix units on RDNA 2 behind `RDNA2` (`mmuls`)

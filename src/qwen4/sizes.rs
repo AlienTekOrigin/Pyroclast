@@ -1,6 +1,7 @@
 // The sizes of Qwen4 35B-A3B. Qwen3.8-Flash-Next is built the same way, only wider: src/flash/mod.rs compiles the files of this
 // folder once more with its own sizes. kernels/qwen4.cpp knows all of these numbers too.
 pub const NEXT: bool = false; // Flash-Next
+pub const DEEP: bool = false; // Agnes 3.1 Flash, src/agnes
 pub const NAME: &str = "Qwen4 35B-A3B";
 pub const BLOCKS: usize = 40;
 pub static USAGE: Option<&[u8; BLOCKS * EXPERTS]> = None; // how busy each expert usually is

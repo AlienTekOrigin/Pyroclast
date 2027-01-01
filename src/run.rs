@@ -35,7 +35,7 @@ impl Kv {
 }
 /// `ram`: bytes of RAM the engine may still take, if known.
 /// `ssd`: whether the rarest experts may stay on the SSD: only if there is no other way (None), rather than a short context, or never.
-/// `repack`: whether SSD experts (Flash-Next 4-bit files) are repacked once into a cache in `~/.cache/pyroclast`, so a fetch is
+/// `repack`: whether SSD experts (Flash-Next files) are repacked once into a cache in `~/.cache/pyroclast`, so a fetch is
 /// a read, not a conversion; off (the default) skips the cache, auto uses it whenever there are experts on the SSD.
 /// `cpu_pace`: how much longer than on the PC of the estimates (`COST`) the processor takes to read an expert, and to calculate with it;
 /// None: the engine measures it. `cpu_times`: what it measured, microseconds per expert with 1 token and with 32 tokens;

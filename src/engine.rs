@@ -682,7 +682,7 @@ impl Engine {
                 if root.is_none() { eprintln!("  repack cache: no HOME or USERPROFILE; fetching by repacking each time"); }
                 root
             } else {
-                eprintln!("  repack cache: not used for this model (only Flash-Next 4-bit files are repacked)");
+                eprintln!("  repack cache: not used for this model (only Flash-Next files are repacked)");
                 None
             }
         } else { None };

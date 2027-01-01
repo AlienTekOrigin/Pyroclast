@@ -356,8 +356,9 @@ unsafe impl Sync for Model {}
 impl Model {
     pub fn code(&self) -> &'static [u8] { code(self.four, self.sort, self.nv, self.iq) }
     pub fn mixed(&self) -> bool { self.four && self.sort == Sort::Mixed }
-    /// Whether SSD experts are repacked into a sidecar cache: only Flash-Next 4-bit files, whose layouts `repack_matrix`
-    /// reproduces and whose build carries the cache code (`NEXT`).
+    /// Whether SSD experts are repacked into a sidecar cache: every Flash-Next file whose build carries the cache code
+    /// (`NEXT`), not only 4-bit ones: `few()` fails for any other format and the `Sort::Any` fallback also sets `four`,
+    /// so 3-bit, i-quant and other common formats are repacked too. `repack_matrix` reproduces their layouts.
     pub fn repacks(&self) -> bool { NEXT && self.four }
     /// See `Lists`: with mixed experts the kernels must know which expert a slot has.
     pub fn mark(&self) -> u32 { (self.mixed() as u32) << 16 }

@@ -10,9 +10,9 @@ ENV PYROCLAST_ROCM=/opt/rocm/core-10.2
 FROM base AS build
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
 # build.rs finds ccache by itself. It keeps the GPU code from one build to the next, so that much of it need not be compiled again.
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ccache && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ccache ca-certificates && rm -rf /var/lib/apt/lists/*
 ENV CCACHE_DIR=/ccache
-RUN curl -sSfL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+RUN curl -sSfL https://sh.rustup.rs -o /tmp/rustup-init.sh && sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain none && rm /tmp/rustup-init.sh
 WORKDIR /build
 # The Rust version the project names, in a layer of its own so that source changes do not fetch it again.
 COPY rust-toolchain.toml ./
@@ -24,11 +24,11 @@ RUN --mount=type=cache,target=/ccache if [ -n "$CHIPS" ]; then export PYROCLAST_
 
 # The whole ROCm image with Pyroclast in it, in case the small one lacks something: --target full
 FROM base AS full
-# On Linux, Python with Pillow opens the pictures of a chat.
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-pil && rm -rf /var/lib/apt/lists/*
+# On Linux, Python with Pillow opens pictures; curl is used by the UI for downloads.
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-pil curl ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=build /build/target/release/pyroclast /usr/local/bin/pyroclast
-# a new volume takes over these rights, whoever PUID is
-RUN mkdir -m 1777 /notes
+# new volumes take over these rights, whoever PUID is
+RUN mkdir -m 1777 /data /notes
 ENTRYPOINT ["pyroclast"]
 
 # The HIP runtime and what it loads, without compilers and headers.
@@ -39,10 +39,10 @@ RUN set -e; mkdir -p /runtime$PYROCLAST_ROCM/lib; cd $PYROCLAST_ROCM/lib; \
 
 FROM ${BASE_IMAGE} AS runtime
 ENV PYROCLAST_ROCM=/opt/rocm/core-10.2
-# On Linux, Python with Pillow opens the pictures of a chat.
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-pil && rm -rf /var/lib/apt/lists/*
+# On Linux, Python with Pillow opens pictures; curl is used by the UI for downloads.
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-pil curl ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=rocm-runtime /runtime/ /
 COPY --from=build /build/target/release/pyroclast /usr/local/bin/pyroclast
-# a new volume takes over these rights, whoever PUID is
-RUN mkdir -m 1777 /notes
+# new volumes take over these rights, whoever PUID is
+RUN mkdir -m 1777 /data /notes
 ENTRYPOINT ["pyroclast"]

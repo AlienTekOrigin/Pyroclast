@@ -1,6 +1,7 @@
 # Settings come from the environment or an .env file beside this one. See docs/DOCKER.md.
 services:
   pyroclast:
+    container_name: pyroclast
     build:
       context: .
       # "full" keeps the whole ROCm image, see docs/DOCKER.md
@@ -23,7 +24,7 @@ services:
       - "${VIDEO_GID:?set VIDEO_GID}"
       - "${RENDER_GID:?set RENDER_GID}"
     user: "${PUID:-1000}:${PGID:-1000}"
-    # Pyroclast needs these devices and no other rights. It writes to /tmp and /notes, nowhere else.
+    # Pyroclast needs these devices and no other rights. It writes to /tmp, /notes, and /data, nowhere else.
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     read_only: true
@@ -31,6 +32,8 @@ services:
     environment:
       HOME: /tmp
       PYROCLAST_NOTES: /notes
+      # Persistent data, chats, logs, downloads, and downloaded models live in the UI_DATA_DIR host folder
+      PYROCLAST_DATA_ROOT: /data
       # only who sends this key may use the API; empty: nobody is asked
       PYROCLAST_API_KEY: ${API_KEY:-}
     volumes:
@@ -41,6 +44,11 @@ services:
         bind: { create_host_path: false }
       # What Pyroclast notes for its next start: how much RAM the driver copes with, and which experts your chats use. No words.
       - notes:/notes
+      # UI settings, chats, logs, downloads, and downloaded models in the UI_DATA_DIR host folder
+      - type: bind
+        source: ${UI_DATA_DIR:-/home/you/pyroclast/ui-data}
+        target: /data
+        bind: { create_host_path: false }
     mem_limit: ${MEM_LIMIT:?set MEM_LIMIT, for example 54g}
     memswap_limit: ${MEM_LIMIT:?set MEM_LIMIT, for example 54g}
     ulimits:
@@ -63,8 +71,11 @@ services:
       timeout: 10s
       retries: 3
       start_period: 30m
+    # UI is on by default; set UI=off in .env for API-only mode.
     command:
       - serve
+      - --ui
+      - "${UI:-on}"
       - --model
       - /models/${MODEL:?set MODEL to the file or folder below MODELS}
       - --draft

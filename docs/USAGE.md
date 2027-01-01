@@ -88,6 +88,7 @@ The search looks on Hugging Face for the models that Pyroclast runs and for thei
 - **Before the download** of anything large, the first megabytes of a file are read, and the same check as at a start says whether it can run. A draft model and a picture reader
   come along if the file has none and there is none on the PC.
 - **Downloads** can be paused, go on after a crash or a restart, and are compared with the checksum on Hugging Face. They need the program `curl`, which is part of Windows 10 and 11.
+  Unless you choose another folder on the page or pass `--models DIR`, downloads go in a `downloads` folder under the page's data folder. Set `PYROCLAST_DOWNLOADS` to use a separate folder instead; the page creates it when needed. This optional setting is not enabled by default.
   Files that ask for a login are not supported.
 
 ### Settings
@@ -373,7 +374,7 @@ many texts. So `serve` counts which experts your chats really use, and the next 
 - **On the Status page** a fire shows what is learnt: the bigger it is, the more. Its outline is real, a place along it for each layer of the model, and the height for how many of the layer's experts your chats need. Below it stands how much of what earlier chats needed was in memory at this start, and how much it would have been without learning.
 - **What it brings:** with Qwen3.8-Flash-Next and `--ram 50`, the first 300 tokens after a start came 8 to 12% faster for code and 3 to 6% faster for everyday questions, also when the chats before were about something else.
   Pyroclast notices new topics by itself after some 160 tokens, so the difference then gets smaller.
-- **What is noted:** how often each expert was used, in a file of about 100 KB for each model, in the folder `expert-use` beside the program. No words, nothing about what was said. Older counts fade. Delete the folder to start afresh. The environment variable `PYROCLAST_NOTES` names another folder for `expert-use` and `page-lock.txt`, for example where nothing can be written beside the program.
+- **What is noted:** how often each expert was used, in a file of about 100 KB for each model, in the folder `expert-use` beside the program. No words, nothing about what was said. Older counts fade. Delete the folder to start afresh. The environment variable `PYROCLAST_NOTES` names another folder for `expert-use`, `page-lock.txt`, and `saved-chats`, for example where nothing can be written beside the program. Saved chats contain the chat text.
 - **Off:** **Learn from your chats** in the settings, or `--learn off`. The other commands, such as `bench` and `check`, never learn or look.
 
 ## API

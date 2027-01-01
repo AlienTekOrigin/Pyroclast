@@ -33,7 +33,7 @@ use crate::server::{self, at_home, gone, read_request, reason, Request};
 use keeper::{Do, Own, Phase, Start};
 use std::io::{BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
@@ -89,6 +89,8 @@ pub struct Ui {
     typed: Typed,
     /// The folder of pyroclast.ps1 and pyroclast.sh, with settings.json and logs.
     root: PathBuf,
+    /// Where downloaded model files go: PYROCLAST_DOWNLOADS or the data root's downloads folder.
+    downloads: PathBuf,
     /// --models
     extra: Option<PathBuf>,
     /// The folder of the model that followed `serve --ui`.
@@ -178,13 +180,30 @@ pub fn front(a: &crate::Args, ports: &[u16], hosts: Vec<String>, lan: bool, way:
 fn extra(a: &crate::Args) -> Result<Option<PathBuf>, String> { a.str("models").map(|d| std::path::absolute(d).ok().filter(|d| d.is_dir()).ok_or_else(|| format!("--models {d}: there is no such folder"))).transpose() }
 fn go(name: &str, f: impl FnOnce() + Send + 'static) -> Result<(), String> { std::thread::Builder::new().name(name.into()).spawn(f).map(|_| ()).map_err(|e| e.to_string()) }
 
+/// Where persistent data lies: PYROCLAST_DATA_ROOT, or beside the program as before.
+fn root_from(exe: &Path, named: Option<PathBuf>) -> PathBuf {
+    named.filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| {
+        exe.ancestors().find(|d| d.join("pyroclast.ps1").is_file() || d.join("pyroclast.sh").is_file()).or(exe.parent()).unwrap_or(exe).to_path_buf()
+    })
+}
+
+/// Where downloaded model files go: PYROCLAST_DOWNLOADS, or the data root's downloads folder.
+fn downloads_from(root: &Path, named: Option<PathBuf>) -> PathBuf {
+    named.filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| root.join("downloads"))
+}
+
 /// Everything behind the page: who looks after the engine, who watches it, the downloads and the first look for models.
 fn begin(door: Door, engine: Vec<u16>, api: String, key: Option<Key>, typed: Typed, extra: Option<PathBuf>, beside: Option<PathBuf>) -> Result<Arc<Ui>, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let root = exe.ancestors().find(|d| d.join("pyroclast.ps1").is_file() || d.join("pyroclast.sh").is_file()).or(exe.parent()).unwrap_or(&exe).to_path_buf();
+    let root = root_from(&exe, std::env::var_os("PYROCLAST_DATA_ROOT").map(PathBuf::from));
+    std::fs::create_dir_all(&root).map_err(|e| format!("Data folder {}: {e}", root.display()))?;
+    let downloads = downloads_from(&root, std::env::var_os("PYROCLAST_DOWNLOADS").map(PathBuf::from));
+    if let Err(e) = std::fs::create_dir_all(&downloads) {
+        eprintln!("Could not create downloads folder {}: {e}; using the existing model folders", downloads.display());
+    }
     let (kept, link) = (Kept::load(&root), connect::Link::load(&root));
     let (tx, rx) = channel();
-    let ui = Arc::new(Ui { door, engine, api, key, typed, root, extra, beside, card: pc::card(), keeper: Mutex::new(tx), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::new(kept), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::new(link) });
+    let ui = Arc::new(Ui { door, engine, api, key, typed, root, downloads, extra, beside, card: pc::card(), keeper: Mutex::new(tx), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::new(kept), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::new(link) });
     ui.jobs.load(&ui.root);
     let u = ui.clone(); go("keeper", move || keeper::run(&u, rx))?;
     let u = ui.clone(); go("watch", move || watch::run(&u))?;
@@ -248,14 +267,18 @@ impl Ui {
         let picked = self.kept.lock().unwrap().folder.clone();
         let mut all = models::usual();
         for f in self.extra.iter().chain(&self.beside).cloned().chain((!picked.is_empty()).then(|| picked.into())) { if !all.contains(&f) { all.push(f); } }
+        let downloads = self.downloads.clone();
+        if downloads.is_dir() && !all.contains(&downloads) { all.push(downloads); }
         all
     }
-    /// Where downloads go: the folder the user named, else the first of the usual ones, else a new one: beside Pyroclast's folder, as in the
-    /// docs, or in it if it holds nothing but the program.
+    /// Where downloads go: the folder the user named, else --models, else PYROCLAST_DOWNLOADS or the project's downloads folder, with the old fallbacks if that folder cannot be created.
     fn store(&self) -> PathBuf {
         let picked = PathBuf::from(self.kept.lock().unwrap().folder.clone());
         if picked.is_dir() { return picked; }
-        if let Some(f) = self.extra.iter().cloned().chain(models::usual()).chain(self.beside.clone()).next() { return f; }
+        if let Some(f) = &self.extra { return f.clone(); }
+        let downloads = self.downloads.clone();
+        if downloads.is_dir() { return downloads; }
+        if let Some(f) = models::usual().into_iter().chain(self.beside.clone()).next() { return f; }
         let beside = if self.root.join("pyroclast.ps1").is_file() || self.root.join("pyroclast.sh").is_file() { self.root.parent() } else { None };
         beside.unwrap_or(&self.root).join("models")
     }
@@ -544,6 +567,13 @@ fn relay(s: &mut TcpStream, mut e: TcpStream, head: &str, body: &[u8]) -> std::i
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn ui_root_can_be_named_without_touching_the_program_folder() {
+        let exe = std::env::temp_dir().join("pyroclast-ui-root-test").join("pyroclast");
+        let parent = exe.parent().unwrap().to_path_buf();
+        assert_eq!(root_from(&exe, Some("named-data".into())), PathBuf::from("named-data"));
+        assert_eq!(root_from(&exe, Some("".into())), parent);
+        assert_eq!(root_from(&exe, None), parent);
+    }
     fn ask(method: &str, host: &str, origin: Option<&str>) -> bool { allowed(&Request { method: method.into(), path: "/".into(), query: String::new(), origin: origin.map(|o| o.into()), host: host.into(), bearer: None, cookie: String::new(), keep: true, body: vec![] }, 8090).is_ok() }
 
     #[test] fn only_the_own_page() {
@@ -570,7 +600,28 @@ mod tests {
     }
     /// Without anything behind it.
     fn bare(door: Door, engine: u16, key: Option<Key>) -> Ui {
-        Ui { door, engine: vec![engine], api: "127.0.0.1:1".into(), key, typed: Typed::default(), root: std::env::temp_dir().join(format!("pyroclast-ui-{}-bare", std::process::id())), extra: None, beside: None, card: None, keeper: Mutex::new(channel().0), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::default(), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::default() }
+        let root = std::env::temp_dir().join(format!("pyroclast-ui-{}-bare", std::process::id()));
+        Ui { door, engine: vec![engine], api: "127.0.0.1:1".into(), key, typed: Typed::default(), root: root.clone(), downloads: root.join("downloads"), extra: None, beside: None, card: None, keeper: Mutex::new(channel().0), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::default(), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::default() }
+    }
+    #[test] fn downloads_prefer_the_named_model_folder() {
+        let data = std::env::temp_dir();
+        let ui = Ui { extra: Some(data.clone()), ..bare(Door::Here(1), 1, None) };
+        assert_eq!(ui.store(), data);
+    }
+    #[test] fn downloads_default_to_the_project_downloads_folder() {
+        let root = std::env::temp_dir().join(format!("pyroclast-ui-downloads-{}", std::process::id()));
+        let downloads = root.join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        let ui = Ui { root: root.clone(), downloads: downloads.clone(), ..bare(Door::Here(1), 1, None) };
+        assert_eq!(ui.store(), downloads);
+        assert!(ui.folders().contains(&downloads));
+        let _ = std::fs::remove_dir_all(root);
+    }
+    #[test] fn downloads_can_be_separate_from_the_data_root() {
+        let root = PathBuf::from("data");
+        assert_eq!(downloads_from(&root, None), root.join("downloads"));
+        assert_eq!(downloads_from(&root, Some("elsewhere".into())), PathBuf::from("elsewhere"));
+        assert_eq!(downloads_from(&root, Some("".into())), root.join("downloads"));
     }
     /// `serve --ui` before an engine that answers with what it was asked: how to ask it.
     fn served(key: Option<&str>, open: bool) -> impl Fn(&str, &str, &str, &str) -> (u16, String) {
@@ -640,7 +691,7 @@ mod tests {
         let verdict = models::Verdict { kind: models::Kind::Muse, ok: false, why: "no".into(), detail: String::new() };
         let one = models::Found { id: "00ff".into(), file: "m.gguf".into(), parts: vec![("m.gguf".into(), 1)], name: "m".into(), title: "m".into(), quant: String::new(), bits: None, bytes: 1, known: None, pictures: false, verdict };
         let root = std::env::temp_dir().join(format!("pyroclast-ui-{}-none", std::process::id()));
-        let ui = Arc::new(Ui { root, scan: Mutex::new(Scan { list: vec![one], ..Scan::default() }), keeper: Mutex::new(tx), ..bare(Door::Here(1), 1, None) });
+        let ui = Arc::new(Ui { root: root.clone(), downloads: root.join("downloads"), scan: Mutex::new(Scan { list: vec![one], ..Scan::default() }), keeper: Mutex::new(tx), ..bare(Door::Here(1), 1, None) });
         let start = |b: &str| answer(&ui, "POST", "/api/start", b.as_bytes()).unwrap().unwrap_err();
         for b in [r#"{"id":"C:\\Windows\\notepad.exe"}"#, r#"{"id":"m.gguf"}"#, r#"{"id":"../m"}"#, r#"{"id":""}"#, r#"{"path":"m.gguf"}"#, "{}"] { assert!(start(b).contains("no longer there"), "{b}"); }
         assert_eq!(start(r#"{"id":"00ff"}"#), "no"); // found, but it cannot run

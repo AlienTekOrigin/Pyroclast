@@ -21,7 +21,8 @@ pc 60 0 65536 110000 24560; run "$t/my models" "a \$b.gguf"
 has "RX 7900 XTX" CHIPS=gfx1100; has "64 GB" RAM=42; has "64 GB" MEM_LIMIT=54g; has "user" "PUID=$(id -u)"; has "group" "RENDER_GID=$(id -g)"; has "the card's own file" RENDER_NODE=/dev/dri/renderD129
 has "folder with a space" "MODELS='$t/my models'"; has "file with a \$" "MODEL='a \$b.gguf'"
 if [ "$(grep -c '^CHIPS=' "$t/p/.env")" = 1 ] && [ "$(wc -l < "$t/p/.env")" = "$(wc -l < "$t/p/.env.example")" ]; then echo "ok   the rest of the file is as before"; else echo "BAD  the file has other lines"; bad=1; fi
-printf 'RAM=20\nCTX=9\n' > "$t/p/.env"; run; has "what was there stays" RAM=20; has "what was there stays" CTX=9; has "what was missing comes" CHIPS=gfx1100
+printf 'RAM=20\nCTX=9\n' > "$t/p/.env"; run; has "what was there stays" RAM=20; has "what was there stays" CTX=9; has "what was missing comes" CHIPS=gfx1100; has "UI data default" "UI_DATA_DIR=/home/you/pyroclast/ui-data"
+printf 'RAM=20\nCTX=9\nUI_DATA_DIR=/custom/ui\n' > "$t/p/.env"; run; has "custom UI data stays" "UI_DATA_DIR=/custom/ui"
 pc 31 100306 512 120001 16304; run; has "graphics in the processor, RX 9070 XT" CHIPS=gfx1201; has "the card, not the processor" RENDER_NODE=/dev/dri/renderD129; has "32 GB" RAM=15
 pc 125 110501 98304; run; has "processor with large graphics" CHIPS=gfx1151
 pc 60 100300 16368; run; has "RX 6800 XT" CHIPS=gfx1030

@@ -16,6 +16,7 @@ on:
       - Cargo.lock
       - rust-toolchain.toml
       - .github/workflows/docker.yml
+      - .github/workflows/publish-docker.yml
   workflow_dispatch:
 
 permissions:
@@ -37,6 +38,12 @@ jobs:
         run: |
           cp .env.example .env
           docker compose config --quiet
+          docker compose config --format json > default.json
+          jq -e '.services.pyroclast | (.environment.PYROCLAST_DATA_ROOT == "/data") and ((.command | index("--ui")) != null) and ((.volumes | map(.target) | index("/data")) != null)' default.json
+          jq -e '.services.pyroclast.volumes[] | select(.target == "/data") | .type == "bind" and (.source == "ui-data" or (.source | endswith("/ui-data")))' default.json
+          jq -e '.services.pyroclast.command as $c | ($c | index("--ui")) as $i | $c[$i + 1] == "on"' default.json
+          UI=off docker compose config --format json > ui-off.json
+          jq -e '.services.pyroclast.command as $c | ($c | index("--ui")) as $i | $c[$i + 1] == "off"' ui-off.json
           COMPOSE_FILE=compose.yaml:compose.bridge.yaml BIND=0.0.0.0 docker compose config --format json > bridge.json
           jq -e '.services.pyroclast | (has("network_mode") | not) and .ports[0].host_ip == "127.0.0.1"' bridge.json
       - name: The script that writes .env
@@ -89,5 +96,6 @@ jobs:
         run: |
           docker run --rm --user 1000:1000 pyroclast:local --version
           docker run --rm --user 1000:1000 --entrypoint python3 pyroclast:local -c 'from PIL import Image, ImageOps, features; assert all(map(features.check, ["jpg", "zlib", "webp", "libtiff"]))'
+          docker run --rm --user 1000:1000 --entrypoint sh pyroclast:local -c 'command -v curl && test -w /data'
           # bash must know /dev/tcp, which the health check uses: "refused" and not "No such file"
           docker run --rm --user 1000:1000 --entrypoint bash pyroclast:local -c 'exec 3<>/dev/tcp/127.0.0.1/1' 2>&1 | grep refused

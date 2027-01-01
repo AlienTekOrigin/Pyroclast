@@ -10,6 +10,10 @@ connect.json
 downloads.json
 /chats/
 /saved-chats/
+/ui-data/
+/downloads/
 expert-use/
 page-lock.txt
 .env
+.env.git
+project.env

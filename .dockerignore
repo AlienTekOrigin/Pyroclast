@@ -2,6 +2,8 @@
 target
 *.gguf
 .env
+.env.git
+project.env
 # local files of a native run, as in .gitignore
 settings.json
 ui.json
@@ -14,3 +16,5 @@ logs
 *.log
 *.profile
 *.eprof
+ui-data/
+downloads/

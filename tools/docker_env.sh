@@ -80,6 +80,6 @@ put() {
 put VIDEO_GID "${b:-$a}"; put RENDER_GID "$a"
 put PUID "$(id -u)"; put PGID "$(id -g)"
 put RENDER_NODE "$node"; put CHIPS "$chip"; put RAM "$ram"; put MEM_LIMIT "${limit}g"
-put MODELS "$models"; put MODEL "$model"
+put MODELS "$models"; put MODEL "$model"; put UI_DATA_DIR '/home/you/pyroclast/ui-data'
 mv "$new" .env
 echo "Written to .env. Now set what is missing there, such as MODELS, MODEL, DRAFT and EYES, and start with: docker compose up -d --build"

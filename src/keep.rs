@@ -152,6 +152,14 @@ fn worth(known: &[&[u32]], saved: &[&[u32]]) -> Option<usize> {
 /// Whether a new file with the chat `new` makes one with `old` needless: it holds as good as all of it.
 fn covers(new: &[u32], old: &[u32]) -> bool { common(new, old) >= old.len() / 10 * 9 }
 
+/// Where automatically saved chats lie: in PYROCLAST_NOTES when set, otherwise in the current folder as before.
+fn saved_chats_dir(named: Option<PathBuf>) -> PathBuf {
+    match named.filter(|d| !d.as_os_str().is_empty()) {
+        Some(d) => d.join(FOLDER),
+        None => PathBuf::from(FOLDER),
+    }
+}
+
 impl Keeper {
     /// `gib`: --keep-chats. `asked`: --slot-save-path. None if neither is wanted.
     pub fn open(e: &mut dyn Engine, keep: f64, asked: Option<PathBuf>) -> Result<Option<Keeper>, String> {
@@ -159,13 +167,14 @@ impl Keeper {
         if e.opt().park == 0 { return Err("--keep-chats and --slot-save-path need RAM for chats that come back: --park must not be 0".into()); }
         if let Some(d) = &asked { std::fs::create_dir_all(d).map_err(|x| format!("--slot-save-path {}: {x}", d.display()))?; }
         let who = format!("{} {} {}", crate::VERSION, model_of(&FILES.lock().unwrap())?, e.shape());
-        let mut k = Keeper { who, dir: FOLDER.into(), most: (keep.max(0.0) * (1u64 << 30) as f64) as u64, asked, list: vec![], skip: vec![], full: false };
+        let dir = saved_chats_dir(std::env::var_os("PYROCLAST_NOTES").map(PathBuf::from));
+        let mut k = Keeper { who, dir, most: (keep.max(0.0) * (1u64 << 30) as f64) as u64, asked, list: vec![], skip: vec![], full: false };
         if k.most > 0 {
             std::fs::create_dir_all(&k.dir).map_err(|x| format!("{FOLDER}: {x}"))?;
             k.look();
             k.make_room();
             let (n, all) = k.list.iter().filter(|x| x.ours).fold((0, 0), |s, x| (s.0 + 1, s.1 + x.all));
-            eprintln!("  long chats are kept on the SSD, in {FOLDER}, up to {:.0} GiB: {n} of this model there now, {:.1} GiB", gib(k.most), gib(all));
+            eprintln!("  long chats are kept on the SSD, in {}, up to {:.0} GiB: {n} of this model there now, {:.1} GiB", k.dir.display(), gib(k.most), gib(all));
         }
         Ok(Some(k))
     }
@@ -348,6 +357,12 @@ pub fn there_and_back(e: &mut dyn Engine) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn saved_chats_use_notes_when_named() {
+        let named = PathBuf::from("notes");
+        assert_eq!(saved_chats_dir(Some(named.clone())), named.join(FOLDER));
+        assert_eq!(saved_chats_dir(Some("".into())), PathBuf::from(FOLDER));
+        assert_eq!(saved_chats_dir(None), PathBuf::from(FOLDER));
+    }
     #[test] fn a_sum_does_not_depend_on_the_pieces() {
         let b: Vec<u8> = (0..1000u32).map(|i| (i * 7919 >> 3) as u8).collect();
         let of = |cut: &[usize]| { let (mut s, mut at) = (Sum::new(), 0); for &n in cut { s.add(&b[at..at + n]); at += n; } s.add(&b[at..]); s.end() };

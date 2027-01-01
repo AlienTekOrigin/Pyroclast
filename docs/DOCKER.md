@@ -2,21 +2,29 @@
 
 Runs the server without installing ROCm or Rust on the host. The host needs the `amdgpu` driver and Docker with Compose.
 
-The image that runs is Ubuntu 24.04 with the HIP runtime, Pyroclast, and Python with Pillow for pictures. Without Python it was about 440 MB; Python should add about 50 MB. Building it needs AMD's `rocm/dev-ubuntu-24.04:10.2.0-full`, a download of about 9 GB and about 23 GB on disk. Docker keeps that image until you remove it.
+The image that runs is Ubuntu 24.04 with the HIP runtime, Pyroclast, Python with Pillow for pictures, and `curl` for UI downloads. Without Python it was about 440 MB; Python should add about 50 MB. Building it needs AMD's `rocm/dev-ubuntu-24.04:10.2.0-full`, a download of about 9 GB and about 23 GB on disk. Docker keeps that image until you remove it.
 
 ## Start
 
-1. Put the model in a folder, for example `~/models`. See [MODELS.md](MODELS.md).
-2. Write the settings for your PC, here with a model that lies in `~/models`:
+1. Put the model in a folder, for example `/home/you/models`. See [MODELS.md](MODELS.md).
+2. Write the settings for your PC, here with a model that lies in `/home/you/models`:
 
    ```sh
-   tools/docker_env.sh ~/models NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf
+   tools/docker_env.sh /home/you/models NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf
    ```
 
    It fills in the card, the groups that may use it, your user, the chip, and how much RAM the model gets. It says so if the driver or a supported card is missing, if the card or the model may not be used by you, or if the model is a link out of its folder, which the container could not follow. Settings that `.env` already has stay as they are.
    Then look through `.env`, above all at `DRAFT` and `EYES`. Each setting is explained there. By hand it works too: `cp .env.example .env`, and change it.
 
-3. Build and start:
+3. Create the UI data folder and make it writable by `PUID`/`PGID`, with appropriate permissions. The example uses `/home/you/pyroclast/ui-data`:
+
+   ```sh
+   mkdir -p /home/you/pyroclast/ui-data
+   ```
+
+   If you use another `UI_DATA_DIR`, create that folder instead. The UI bind mount uses `create_host_path: false`, so Docker will not create a missing folder for you.
+
+4. Build and start:
 
    ```sh
    docker compose up -d --build
@@ -27,15 +35,47 @@ The image that runs is Ubuntu 24.04 with the HIP runtime, Pyroclast, and Python 
 
 The server answers at `http://127.0.0.1:8083/v1`.
 
+## Paths and folders
+
+| Setting | Applies to | Meaning |
+| --- | --- | --- |
+| `UI_DATA_DIR` | Host and Compose | Host folder mounted at `/data`; defaults to `/home/you/pyroclast/ui-data` when unset. |
+| `PYROCLAST_DATA_ROOT` | Container | Root for UI settings, chats, logs, and download state; Compose sets it to `/data`. |
+| `DOWNLOADS_DIR` | Host, optional | Host folder for a separate downloads mount; used only when you add the example below. |
+| `PYROCLAST_DOWNLOADS` | Container, optional | Separate downloads directory; when unset, downloads use `<data-root>/downloads`. |
+| `MODELS` | Host and Compose | Host folder `/home/you/models`, mounted read-only at `/models`; do not use it as a downloads destination. |
+
+## Published images
+
+When a `v*` tag is pushed to `AlienTekOrigin/Pyroclast`, `.github/workflows/publish-docker.yml` builds the runtime image for all supported chips and publishes it to GHCR with SBOM and provenance attestations. Tags pushed to a fork do not publish an image.
+
+For the main repository, choose a released tag:
+
+```sh
+docker pull ghcr.io/AlienTekOrigin/Pyroclast:latest
+docker pull ghcr.io/AlienTekOrigin/Pyroclast:v0.7.6
+```
+
+To use a published image with the existing Compose configuration, tag it as `pyroclast:local` and start without `--build`:
+
+```sh
+docker tag ghcr.io/AlienTekOrigin/Pyroclast:latest pyroclast:local
+docker compose up -d
+```
+
+The publishing workflow uses `GITHUB_TOKEN` with `packages: write`; no separate registry password is required.
+
 ## Good to know
 
 - **Memory:** set `RAM` and `MEM_LIMIT` to what your PC can spare. If the container reaches its limit it is stopped, and the rest of the PC stays usable. Keep `MEM_LIMIT` well above `RAM`, because parked chats and other buffers come on top of it, as in the example above.
 - **Full image:** if the small image lacks something your card or your use needs, set `TARGET=full` in `.env` and build again. That keeps the whole ROCm image, about 23 GB.
-- **Build time:** without `CHIPS` the GPU code is built for all 13 supported chips, which takes longer. Docker keeps finished GPU code in its build cache, which makes the next builds faster. `docker builder prune` empties that cache.
+- **Build size and time:** keep `CHIPS=gfx1100` for your card and `TARGET=runtime` (the default) to limit compilation and keep the final image small. Without `CHIPS`, all 13 supported chips are built. The full ROCm image is still needed at build time. Use `docker system df -v` to distinguish images from build cache; `docker builder prune` empties the cache, not your models or UI data.
+- **Build metadata:** with a BuildKit driver that supports attestations, use `docker compose build --sbom=true --provenance=mode=max` to generate an SBOM and provenance attestation. Attestations require a compatible image store or builder, such as `docker-container` or the containerd image store.
 - **Network:** the container uses the host's network, which needs Linux. A `ports:` entry does not go together with that; change `PORT` instead. For a network of its own, see [below](#network).
 - **Card:** the container gets the one card that `RENDER_NODE` names, for example `/dev/dri/renderD128`. `/dev/dri` gives it all cards. If the start fails after you have changed a card, take the line out of `.env` and run the script again.
 - **User:** the container runs as user 1000. Set `PUID` and `PGID` if yours differ, so that it can read the model.
-- **Notes:** what Pyroclast notes for its next start lies in the volume `notes`: how much RAM the driver copes with, and with experts on the SSD, which of them your chats use. `docker compose down -v` deletes it.
+- **Container name:** the base Compose file sets `container_name: pyroclast`. A second stack with the same name on the same Docker host will conflict; use a different name in your own override if you need multiple instances.
+- **Notes:** what Pyroclast notes for its next start lies in the volume `notes`: how much RAM the driver copes with, and with experts on the SSD, which of them your chats use. `PYROCLAST_NOTES` also names the folder for `saved-chats`. `docker compose down -v` deletes it.
 - **Other commands:** stop the server first (`docker compose down`), then for example:
 
   ```sh
@@ -45,9 +85,46 @@ The server answers at `http://127.0.0.1:8083/v1`.
   docker compose run --rm pyroclast bench --pp 8000 --tg 256 $M
   ```
 - **Health:** Docker asks `/health` every 30 seconds. While the model loads, for up to 30 minutes, a failure does not count. After that, three failures in a row make the container `unhealthy`. Docker only shows this; it does not restart the container for it.
-- **Rights:** the container has no Linux capabilities, cannot get new rights, and can write only to `/tmp`, which is in RAM, and to its notes. The model folder is read-only.
+- **Rights:** the container has no Linux capabilities and cannot get new rights. It can write to `/tmp`, which is in RAM, to its notes, and to `/data` for UI data. The model folder is read-only.
 - **Tested** in version 0.6.5 on an RX 7900 XTX with Arch Linux as the host, with NemoChonk. The health check, pictures and the network of its own came later; they work for [a user](https://github.com/AlienTekOrigin/Pyroclast/issues/143) with 0.7.1. Reports are welcome.
-- **Not covered:** the page in the browser, `pyroclast ui`, its saved chats and settings.
+- **Web UI:** the default Compose file includes `serve --ui` and persistent UI data in the `UI_DATA_DIR` host folder. Set `UI=off` for API-only mode; see [Web UI](#web-ui).
+
+## Web UI
+
+The default Compose file enables `serve --ui`, sets `PYROCLAST_DATA_ROOT=/data`, and bind-mounts the `UI_DATA_DIR` host folder at `/data`. UI settings, chats, logs, and download state persist in that host folder. When the UI is enabled, Pyroclast creates `/data/downloads` and uses it as the default download folder unless the user selects another folder or passes `--models`. Downloaded models therefore persist in `UI_DATA_DIR/downloads` on the host; engine notes remain in `notes`. Set `UI_DATA_DIR` to an existing folder writable by `PUID`/`PGID`; if it is unset, `/home/you/pyroclast/ui-data` is used. The image includes `curl` for downloads.
+
+To store downloaded model files separately, set `PYROCLAST_DOWNLOADS` in the container and bind-mount that directory from the host. For example, add this to your existing Compose service configuration:
+
+```yaml
+services:
+  pyroclast:
+    environment:
+      PYROCLAST_DOWNLOADS: /downloads
+    volumes:
+      - type: bind
+        source: ${DOWNLOADS_DIR:?set DOWNLOADS_DIR to your downloads folder}
+        target: /downloads
+        bind: { create_host_path: false }
+```
+
+Set `DOWNLOADS_DIR` in `.env` to an existing host folder writable by `PUID`/`PGID`, for example:
+
+```dotenv
+DOWNLOADS_DIR=/home/you/pyroclast/downloads
+```
+
+Downloads then go to `/downloads` in the container and `/home/you/pyroclast/downloads` on the host. UI settings, chats, logs, and `downloads.json` remain in `UI_DATA_DIR` at `/data`. If you use an override, include it in `COMPOSE_FILE`. This optional setting is not enabled by default.
+
+Set `UI=off` in `.env` for API-only mode. Set `UI=on` or leave it unset to enable the UI again. Bridge networking works with either setting; use `COMPOSE_FILE=compose.yaml:compose.bridge.yaml` and `BIND=0.0.0.0` as described below.
+
+The page is served on the configured address and port, at `/`; the API remains under `/v1`. As with the API, the UI has no encryption. Set a long `API_KEY` before exposing it, and remember that `HOSTS` is not an access-control mechanism. `docker compose down -v` deletes the `notes` volume, but not the `UI_DATA_DIR` host folder.
+
+## Troubleshooting
+
+- **Bind mount fails because the host folder is missing:** create `UI_DATA_DIR` or `DOWNLOADS_DIR` first. Both UI and downloads mounts use `create_host_path: false`.
+- **Permission denied writing `/data` or `/downloads`:** check the host folder ownership and `PUID`/`PGID`. Do not use the read-only `/models` mount for downloads.
+- **`curl` cannot find the CA certificate bundle:** rebuild and recreate the image with `ca-certificates` installed; changing `.env` alone does not update an existing image.
+- **The container name is already in use:** stop or rename the other container, or use a different `container_name` in your own override.
 
 ## Pictures
 

@@ -177,7 +177,7 @@ fn any_format(l: &mut Lab) {
         }
         let (x, xw) = halves(&l.nums(T * H, 1.0));
         let (px, mid) = (l.up(&x), l.room(T * M * 2));
-        l.run("p_shared1", (M / 64, T.div_ceil(super::model::Model::shared_tokens(l.more))), 256, &PSharedArgs { w: mark(pw, ty), x: px, y: mid, t: T as i32, pad: 0 });
+        l.run("p_shared1", (M / 64, T.div_ceil(128)), 256, &PSharedArgs { w: mark(pw, ty), x: px, y: mid, t: T as i32, pad: 0 });
         let want: Vec<f64> = (0..T).flat_map(|t| { let x = &xw[t * H..(t + 1) * H]; act(&times(&ww[..M * H], x), &times(&ww[M * H..], x)) }).collect();
         check("p_shared1", off(&from_half(&l.get::<u16>(mid, T * M)), &want), 6e-4);
         for p in [pw, px, mid] { hip::free(p); }
@@ -715,8 +715,8 @@ fn prompts(l: &mut Lab) {
         let (pg, pt, px) = (l.up(&groups), l.up(&of.iter().map(|o| o.1).collect::<Vec<_>>()), l.up(&x));
         let (inter, part) = (l.room(of.len() * M * 2), l.room(T * KX * H * 2));
         let a = ExpertArgs { groups: pg, tasks: pt, x: px, inter, part, kind: kind.number(more), pad: 0 };
-        l.run("p_expert1", (M / 128, 4), 256, &a);
-        l.run("p_expert2", (H / 256, 4), 256, &a);
+        l.run("p_expert1", (M / 64, 4), 256, &a);
+        l.run("p_expert2", (H / 128, 4), 128, &a);
         let one = |e: usize, x: &[f64]| { let w: &Vec<Vec<f32>> = &made[e]; let mid: Vec<f64> = times(&w[0], x).iter().zip(&times(&w[1], x)).map(|(g, u)| silu(g.min(10.0)) * u.clamp(-10.0, 10.0)).collect(); times(&w[2], &mid) };
         let out: Vec<Vec<f64>> = of.iter().map(|o| one(o.0, &xw[o.2 * H..(o.2 + 1) * H])).collect();
         let got = l.get::<u16>(part, T * KX * H);
@@ -725,7 +725,7 @@ fn prompts(l: &mut Lab) {
         // the shared expert, then the sum
         let ((w1, v1), (w2, v2)) = (five(l, 2 * M, H), five(l, H, M));
         let (p1, p2, mid, u) = (l.up(&w1), l.up(&w2), l.room(T * M * 2), l.room(T * H * 4));
-        l.run("p_shared1", (M / 64, T.div_ceil(super::model::Model::shared_tokens(l.more))), 256, &PSharedArgs { w: p1, x: px, y: mid, t: T as i32, pad: 0 });
+        l.run("p_shared1", (M / 64, T.div_ceil(128)), 256, &PSharedArgs { w: p1, x: px, y: mid, t: T as i32, pad: 0 });
         l.run("p_mul_k", (T.div_ceil(256), H / 128), 256, &PMulArgs { w: p2, x: mid, y: u, t: T as i32, k: M as i32, n: H as i32, stride: H as i32, rows: 0, pad: 0 });
         let (wts, cpu) = (l.nums(T * KX, 0.5), l.nums(T * H, 1.0));
         let mut on = vec![0u8; T * KX];

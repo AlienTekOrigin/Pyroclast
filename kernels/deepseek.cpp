@@ -112,6 +112,20 @@ template <bool TWO, int TW, int NW, class RowAt, int KS, class XRow> DEV void ge
 template <bool TWO, int TW, int NW, class RowAt, int KS, class XRow> DEV void gemm_any(Tile<TW * 64, NW * 64, KS> (&m)[2], const u8* w, int K, int r0, i64 rows, int cnt, XRow x, Acc<4, 4>& c, RowAt at) {
     any_matrix<TWO>(w, K, r0, rows, c, at, [&](auto f, const u8* w, int rows, auto at) { gemm_roles<decltype(f)::FMT, TW, NW, 4, 4, KS>(m, w, 0, K, r0, rows, cnt, x, c, at); });
 }
+
+template <bool TWO, class RowAt = SameRow, class XRow> DEV void gemm_any_spec_o(Tile<128, 128, 64> (&m)[2], const u8* w, int K, int r0, i64 rows, int cnt, XRow x, Acc<4, 4>& c, RowAt at = {}) {
+    const AnyM a = tagged(w);
+    if (a.f == A_BF16) {
+        gemm_spec_o<BFW>(m, a.w, 0, K, r0, TWO ? 2 * rows : rows, cnt, x, c, at);
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) c.c[j][i] = c.c[j][i] * 0.0625f;
+        return;
+    }
+    const AnyM b = {TWO ? a.w + any_size(a.f, rows * K) : a.w, a.f};
+    gemm_spec_o<ANYT>(m, a.w, 0, K, r0, rows, cnt, x, c, AnyRows<TWO, false>{a, b, rows, K, r0});
+}
 #endif
 
 // ================================================================ the four residual streams
@@ -531,18 +545,22 @@ static constexpr int ROLE_COLUMNS = 64;
 template <int FMT, int TW, int NW, bool ROLES, class XRow, class Store> DEV void pmul_tile(const PMulArgs& a, const u8* s, int K, int r0, int cnt, XRow x, Store store) {
     Acc<4, 4> c;
     if constexpr (ROLES) {
-        LDS Tile<TW * 64, NW * 64, ROLE_COLUMNS> m[2];
 #ifdef MORE
-        if (is_tagged(a.w)) gemm_any<false, TW, NW>(m, a.w, K, r0, a.N, cnt, x, c, SameRow{}); else
-#endif
-        gemm_roles<FMT, TW, NW, 4, 4, ROLE_COLUMNS>(m, a.w, s, K, r0, a.N, cnt, x, c);
+        LDS Tile<TW * 64, NW * 64, 64> m[2];
+        if (is_tagged(a.w)) gemm_any_spec_o<false>(m, a.w, K, r0, a.N, cnt, x, c); else
+        gemm_spec_o<FMT>(m, a.w, s, K, r0, a.N, cnt, x, c);
         if (multiplies(TW * NW * 32)) gemm_out(c, store);
+#else
+        LDS Tile<TW * 64, NW * 64, ROLE_COLUMNS> m[2];
+        gemm_spec_o<FMT>(m, a.w, s, K, r0, a.N, cnt, x, c);
+        if (multiplies(TW * NW * 32)) gemm_out(c, store);
+#endif
     } else {
         LDS Tile<TW * 64, NW * 64, 64> m;
 #ifdef MORE
         if (is_tagged(a.w)) gemm_any<false, TW, NW>(m, a.w, K, r0, a.N, cnt, x, c, SameRow{}); else
 #endif
-        gemm<FMT, TW, NW, 4, 4, 64>(m, a.w, s, K, r0, a.N, cnt, x, c);
+        gemm_o<FMT, TW, NW, 4, 4, 64, false, false, true>(m, a.w, s, K, r0, a.N, cnt, x, c);
         gemm_out(c, store);
     }
 }
@@ -1585,23 +1603,20 @@ template <class Store> DEV void meet_out(const Acc<4, 4>& c, Store store) {
 // one kernel there are not enough registers for two roles.
 struct PSharedArgs { const u8* w; const f16* x; f16* y; i32 T, pad; };
 KERNEL WG(256) void p_shared1(PSharedArgs a) {
-#ifdef MORE
-    constexpr int TOKENS = 256;
-    LDS Tile<TOKENS, 128, 32> m;
-#else
     constexpr int TOKENS = 128;
+#ifdef MORE
+    LDS Tile<128, 128, 64> m[2];
+#else
     LDS Tile<TOKENS, 128, ROLE_COLUMNS> m[2];
 #endif
     const int g = gid(), t0 = gidy() * TOKENS;
     Acc<4, 4> c;
     const auto x = [&](int t) { return a.x + (i64)(t0 + t) * H; };
 #ifdef MORE
-    if (is_tagged(a.w)) gemm_any<true, 4, 2>(m, a.w, H, g * 64, XM, a.T - t0, x, c, GateUp{});
-    else gemm<KR5, 4, 2, 4, 4, 32>(m, a.w, 0, H, g * 64, 2 * XM, a.T - t0, x, c, 0, GateUp{});
-#else
-    gemm_roles<KR5, 2, 2, 4, 4, ROLE_COLUMNS>(m, a.w, 0, H, g * 64, 2 * XM, a.T - t0, x, c, GateUp{});
-    if (multiplies(128))
+    if (is_tagged(a.w)) gemm_any_spec_o<true>(m, a.w, H, g * 64, XM, a.T - t0, x, c, GateUp{}); else
 #endif
+    gemm_spec_o<KR5>(m, a.w, 0, H, g * 64, 2 * XM, a.T - t0, x, c, GateUp{});
+    if (!__builtin_amdgcn_readfirstlane(tid() >> 7))
     meet_out(c, [&](int t, int r, f32 v) { if (t0 + t < a.T) a.y[(i64)(t0 + t) * XM + g * 64 + r] = (f16)v; });
 }
 // Routed experts: up to 128 tokens of one expert per group. task = token * 6 + rank.
@@ -1618,23 +1633,23 @@ template <class Mul> DEV void raw_pick(int f, Mul mul) {
 #endif
 }
 KERNEL WG(256) void p_expert1(ExpertArgs a) {
+    LDS Tile<128, 128, 64> m[2];
     const Group g = a.groups[gidy()];
     const int y = gid();
     Acc<4, 4> c;
-    LDS Tile<128, 256, 64> m;
-    LDS u32 token[128];
-    if (tid() < g.cnt) token[tid()] = a.tasks[g.off + tid()] / KX;
-    barrier();
-    raw_pick(a.kind % FORMS, [&](auto f) { gemm<decltype(f)::FMT, 2, 4, 4, 4, 64, true>(m, g.expert, 0, H, y * 128, 2 * XM, g.cnt, [&](int t) { return a.x + (i64)token[t] * H; }, c, 0, GateUp{}); });
-    meet_out(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * XM + y * 128 + r] = (f16)v; });
+    const u32 tok = (tid() & 127) < g.cnt ? a.tasks[g.off + (tid() & 127)] / KX : 0;
+    const auto x = [&](int) { return a.x + (i64)tok * H; };
+    raw_pick(a.kind % FORMS, [&](auto f) { gemm_expert_o<decltype(f)::FMT>(m, g.expert, 0, H, y * 64, 2 * XM, g.cnt, x, c, GateUp{}); });
+    if (!__builtin_amdgcn_readfirstlane(tid() >> 7)) meet_out(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * XM + y * 64 + r] = (f16)v; });
 }
-KERNEL WG(256) void p_expert2(ExpertArgs a) {
-    LDS Tile<128, 256, 64> m;
+KERNEL WG(128) void p_expert2(ExpertArgs a) {
+    LDS Tile<128, 128, 64> m;
     const Group g = a.groups[gidy()];
-    const int r0 = gid() * 256;
+    const int r0 = gid() * 128;
     Acc<4, 4> c;
+    const auto x = [&](int t) { return a.inter + (i64)(g.off + t) * XM; };
     const u8* w = g.expert + 2 * raw_size(a.kind % FORMS);
-    raw_pick(a.kind / FORMS, [&](auto f) { gemm<decltype(f)::FMT, 2, 4, 4, 4, 64, true>(m, w, 0, XM, r0, H, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * XM; }, c); });
+    raw_pick(a.kind / FORMS, [&](auto f) { gemm_o<decltype(f)::FMT, 2, 2, 4, 4, 64, false, true>(m, w, 0, XM, r0, H, g.cnt, x, c); });
     gemm_out(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * H + r0 + r] = (f16)v; });
 }
 // Adds a token's experts to u, which has the one that all use: those of the GPU by their weights, then the CPU's sum of its own.

@@ -65,7 +65,8 @@ const PWIN: usize = 1024; // positions
 const WINDOW_KEYS: usize = 128; // positions in the window
 /// Routed experts of a prompt: tokens per group and its threads, then the groups for the rows of the first and of the second layer.
 const XT: (usize, u32) = (128, 256);
-const XG: (u32, u32) = ((XM / 128) as u32, (H / 256) as u32);
+const XT2: (usize, u32) = (128, 128);
+const XG: (u32, u32) = ((XM / 64) as u32, (H / 128) as u32);
 /// Numbers per token that the query's matrices give: attention's, then the search's.
 const QS: usize = 64 * HD + 32 * 128;
 /// Bytes of a block of 4096 positions of context. The model itself keeps its keys in 4 bits: there is nothing to choose.
@@ -218,7 +219,7 @@ impl Engine {
         let (sc, n) = (&self.sc, (b.g1 - b.g0) as u32);
         let x = ExpertArgs { groups: sc.groups + (b.g0 * 16) as Ptr, tasks: sc.tasks + (b.t0 * 4) as Ptr, x: sc.lat, inter: sc.inter, part: sc.part, kind: self.m.number(layer), pad: 0 };
         self.main.launch(first, (XG.0, n), th, &x);
-        self.main.launch(second, (XG.1, n), th, &x);
+        self.main.launch(second, (XG.1, n), XT2.1, &x);
     }
     fn expert_shape(&self, _: usize) -> (usize, u32, Kernel, Kernel) { (XT.0, XT.1, self.k.p_expert1, self.k.p_expert2) }
     /// `n` rows of a matrix times the f16 inputs of `t` tokens; results are FP32, except those of p_outa.
@@ -535,7 +536,7 @@ impl Engine {
             let seq = self.signal();
             self.flush();
             let (sc, u) = (&self.sc, self.sc.u + (full * H * 4) as Ptr);
-            s.launch(k.p_shared1, ((XM / 64) as u32, groups(n, Model::shared_tokens(self.m.more))), 256, &PSharedArgs { w: blk.shared[0].w, x: sc.lat, y: sc.mid, t: n as i32, pad: 0 });
+            s.launch(k.p_shared1, ((XM / 64) as u32, groups(n, 128)), 256, &PSharedArgs { w: blk.shared[0].w, x: sc.lat, y: sc.mid, t: n as i32, pad: 0 });
             self.gemm(k.p_mul_k, blk.shared[1].w, (XM, H), sc.mid, u, n, H);
             self.stamp("shared expert");
             self.flush();

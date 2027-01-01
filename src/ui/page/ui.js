@@ -561,7 +561,7 @@ function drawConnect(s) {
   $("lan-panel").classList.toggle("live", on);
   put($("lan-state"), on ? "On" : "Off");
   drawWay(m, ips, bind, port, canSwitch, on);
-  show($("api-key-setup"), !s.served);
+  show($("api-key-setup"), true);
   show($("api-about"), !!s.served);
   show($("api-key-foot"), !s.served);
   if (s.served) put($("api-about"), s.login ? "OpenAI-compatible API. Programs need the key that you logged in with." : "OpenAI-compatible API. No API key needed.");
@@ -936,7 +936,6 @@ $("save").onclick = () => act($("save"), async () => {
 
 // ---------------------------------------------------------------- API key
 async function loadApiKey() {
-  if (state && state.served) return; // served pages use the cookie login, not the standalone key controls
   try {
     const k = await get("/api/api-key");
     const required = (k.running && k.active) || k.ui_auth;

@@ -11,6 +11,7 @@ connect.json
 downloads.json
 chats
 saved-chats
+expert-use/
 page-lock.txt
 logs
 *.log

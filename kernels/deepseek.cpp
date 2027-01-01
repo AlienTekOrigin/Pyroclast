@@ -1634,7 +1634,7 @@ KERNEL WG(256) void p_expert2(ExpertArgs a) {
     const int r0 = gid() * 256;
     Acc<4, 4> c;
     const u8* w = g.expert + 2 * raw_size(a.kind % FORMS);
-    raw_pick(a.kind / FORMS, [&](auto f) { gemm<decltype(f)::FMT, 2, 4, 4, 4, 64>(m, w, 0, XM, r0, H, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * XM; }, c); });
+    raw_pick(a.kind / FORMS, [&](auto f) { gemm<decltype(f)::FMT, 2, 4, 4, 4, 64, true>(m, w, 0, XM, r0, H, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * XM; }, c); });
     gemm_out(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * H + r0 + r] = (f16)v; });
 }
 // Adds a token's experts to u, which has the one that all use: those of the GPU by their weights, then the CPU's sum of its own.

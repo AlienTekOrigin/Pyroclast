@@ -859,7 +859,7 @@ fn serve(mut s: TcpStream, seat: &Seat, sh: &Arc<Shared>, jobs: &Sender<Job>) ->
                 let (code, status, ctx) = sh.ready.get().map_or((503, "\"loading\",\"message\":\"loading model\",\"error\":{\"message\":\"Loading model\",\"type\":\"server_error\"}", 0), |x| (200, "\"ok\"", x.1));
                 let (name, arch) = model(sh);
                 let way = sh.lan.as_ref().map_or(Way::default(), |l| l.lock().unwrap().way).json(sh.ports[0]);
-                let b = format!("{{\"status\":{status},\"engine\":\"pyroclast\",\"version\":\"{}\",\"model\":\"{name}\",\"arch\":\"{arch}\",\"shim\":\"{arch}-tools\",\"tools\":true,\"vision\":{},\"max_ctx\":{ctx},\"vram_experts\":{},\"total_experts\":{},\"lan\":{},\"lan_control\":{},{way}}}", crate::VERSION, sh.sees.load(SeqCst), sh.vram_experts.load(SeqCst), sh.all_experts.load(SeqCst), sh.open.load(SeqCst), sh.lan.is_some());
+                let b = format!("{{\"status\":{status},\"engine\":\"pyroclast\",\"version\":\"{}\",\"model\":{},\"arch\":\"{arch}\",\"shim\":\"{arch}-tools\",\"tools\":true,\"vision\":{},\"max_ctx\":{ctx},\"vram_experts\":{},\"total_experts\":{},\"lan\":{},\"lan_control\":{},{way}}}", crate::VERSION, q(name), sh.sees.load(SeqCst), sh.vram_experts.load(SeqCst), sh.all_experts.load(SeqCst), sh.open.load(SeqCst), sh.lan.is_some());
                 reply(&mut s, Some(&rq), code, &b)?
             }
             ("GET", "/stats") => {
@@ -885,7 +885,7 @@ fn serve(mut s: TcpStream, seat: &Seat, sh: &Arc<Shared>, jobs: &Sender<Job>) ->
             }
             ("GET", "/props") => {
                 let ctx = sh.ready.get().map_or(0, |x| x.1);
-                reply(&mut s, Some(&rq), 200, &format!("{{\"model_path\":\"{}\",\"total_slots\":{},\"default_generation_settings\":{{\"n_ctx\":{ctx}}},\"modalities\":{{\"vision\":{},\"audio\":false}}}}", model(sh).0, sh.slots.load(SeqCst), sh.sees.load(SeqCst)))?
+                reply(&mut s, Some(&rq), 200, &format!("{{\"model_path\":{},\"total_slots\":{},\"default_generation_settings\":{{\"n_ctx\":{ctx}}},\"modalities\":{{\"vision\":{},\"audio\":false}}}}", q(model(sh).0), sh.slots.load(SeqCst), sh.sees.load(SeqCst)))?
             }
             ("POST", "/chat/completions") => match chat(&mut s, &rq, sh, jobs, false)? { true => {} false => return Ok(()) },
             ("POST", "/responses") => match chat(&mut s, &rq, sh, jobs, true)? { true => {} false => return Ok(()) },
@@ -951,8 +951,8 @@ fn form(b: &J) -> Result<Option<Option<J>>, String> {
 fn status(sh: &Shared) -> String {
     let (busy, waiting) = (sh.active.load(SeqCst), sh.queued());
     let phase = match (busy, sh.decoding.load(SeqCst)) { (0, 0) => "idle", (_, 0) => "prefill", _ => "decode" };
-    format!("{{\"busy\":{},\"queued\":{waiting},\"running\":{},\"slots\":{},\"phase\":\"{phase}\",\"prompt_tokens\":{},\"generated\":{},\"model\":\"{}\"}}",
-        busy > 0, busy.saturating_sub(waiting), sh.slots.load(SeqCst), sh.just_read.load(SeqCst), sh.just_wrote.load(SeqCst), model(sh).0)
+    format!("{{\"busy\":{},\"queued\":{waiting},\"running\":{},\"slots\":{},\"phase\":\"{phase}\",\"prompt_tokens\":{},\"generated\":{},\"model\":{}}}",
+        busy > 0, busy.saturating_sub(waiting), sh.slots.load(SeqCst), sh.just_read.load(SeqCst), sh.just_wrote.load(SeqCst), q(model(sh).0))
 }
 /// The counters for Prometheus, under llama.cpp's names, because dashboards know those.
 fn metrics(sh: &Shared) -> String {
@@ -1698,6 +1698,23 @@ mod tests {
         let mut all = String::new();
         s.read_to_string(&mut all).unwrap(); // ends, because the server closes after HTTP/1.0
         assert_eq!(all.split_whitespace().nth(1), Some("503"), "{all}");
+    }
+    /// A file may be called `a"b.gguf`: the page knows the engine only by JSON that it can read.
+    #[test]
+    fn any_name_of_a_model_stays_json() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (at, name) = (l.local_addr().unwrap(), "a\"b\\c\n");
+        let (tx, _rx) = channel();
+        super::listen(l, Arc::new(Shared::new(name.into(), 0, vec![], None, vec![at.port()], false, Default::default())), tx, None).unwrap();
+        for (path, key) in [("/health", "model"), ("/props", "model_path"), ("/status", "model"), ("/context", "model")] {
+            let mut s = std::net::TcpStream::connect(at).unwrap();
+            write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+            let mut all = String::new();
+            s.read_to_string(&mut all).unwrap();
+            let body = super::J::parse(all.split_once("\r\n\r\n").unwrap().1).unwrap_or_else(|e| panic!("{path}: {e}: {all}"));
+            assert_eq!(body.get(key).and_then(super::J::str), Some(name), "{path}");
+        }
     }
 
     #[test]

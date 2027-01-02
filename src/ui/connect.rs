@@ -1,7 +1,7 @@
 // Puts the models on this PC into opencode's list, if the user switches that on. opencode's file belongs to the user: only our own section
 // in it is touched, every other character stays, comments too. What is written is read again first; if anything else would differ, nothing
 // is written. In connect.json: whether it is on, which entries are ours, and how long a chat could get when each model ran last.
-use super::models::Kind;
+use super::models::{Found, Kind};
 use super::Ui;
 use crate::json::{q, J};
 use std::collections::BTreeMap;
@@ -22,6 +22,8 @@ impl Link {
         let ctx = match j.get("ctx") { Some(J::Obj(o)) => o.iter().filter_map(|(k, v)| Some((k.clone(), v.num()? as usize))).collect(), _ => BTreeMap::new() };
         Link { on: j.get("on").is_some_and(J::is_true), wrote: j.get("wrote").map_or(vec![], |a| a.arr().iter().filter_map(|x| Some(x.str()?.to_string())).collect()), ctx, trouble: String::new() }
     }
+    /// How long a chat with this model can get: as when it ran last, or as it is set.
+    fn context(&self, root: &Path, f: &Found) -> Option<usize> { self.ctx.get(&f.name).copied().or_else(|| super::settings::load(root, f.key()).iter().find(|c| c.0 == "ctx").and_then(|c| c.1.parse().ok())) }
     fn save(&self, root: &Path) -> Result<(), String> {
         let wrote: Vec<String> = self.wrote.iter().map(|w| q(w)).collect();
         let ctx: Vec<String> = self.ctx.iter().map(|(k, v)| format!("\n    {}: {v}", q(k))).collect();
@@ -298,14 +300,14 @@ fn entries(ui: &Ui, l: &Link) -> Option<Vec<Entry>> {
     let mut out: Vec<Entry> = vec![];
     for f in s.list.iter().filter(|f| f.verdict.ok) {
         if out.iter().any(|e| e.name == f.name) { continue; }
-        let set = super::settings::load(&ui.root, f.key()).iter().find(|c| c.0 == "ctx").and_then(|c| c.1.parse().ok());
         let (family, more) = (f.verdict.kind.name(), beyond(&f.title, f.verdict.kind.name()));
         let short = [more.as_str(), &f.quant].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", ");
         let title = format!("{family}{}{more}{}{}", if more.is_empty() { "" } else { " " }, if f.quant.is_empty() { "" } else { ", " }, f.quant);
-        out.push(Entry { name: f.name.clone(), family, short, title, pictures: f.pictures, ctx: l.ctx.get(&f.name).copied().or(set).unwrap_or(GUESS), brief: f.verdict.kind == Kind::NemoChonk });
+        out.push(Entry { name: f.name.clone(), family, short, title, pictures: f.pictures, ctx: l.context(&ui.root, f).unwrap_or(GUESS), brief: f.verdict.kind == Kind::NemoChonk });
     }
     Some(out)
 }
+pub fn context(ui: &Ui, f: &Found) -> Option<usize> { ui.link.lock().unwrap().context(&ui.root, f) }
 fn url(ui: &Ui) -> String { format!("http://{}/v1", ui.api) }
 
 /// Brings opencode's list up to date. `on`: with our models or without them. Writes only if something changes.

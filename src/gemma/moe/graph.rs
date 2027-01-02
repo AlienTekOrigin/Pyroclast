@@ -5,6 +5,8 @@ use super::super::kvq::{which, Form};
 use super::super::{cut, far, pieces, tops, units, Attn, Spans, FAR, GROUP, NEAR, PIECE, PROMPT, UNITS, WINDOW};
 
 const KX: usize = 8;
+const RING_DIV: usize = 128; // tokens per extra staging-ring part, see `lent`
+fn prompt_c(t: usize, chunk: usize) -> usize { t.next_multiple_of(SUB).min(chunk) }
 /// Numbers in an expert's input, and its result.
 const XI: usize = H;
 const XO: usize = H;
@@ -14,6 +16,8 @@ const AHEAD_TOKENS: usize = 40;
 const FORESEEN: usize = 0;
 const WARM: usize = 0;
 const WARMED: f32 = 1.0;
+/// Microseconds from the choice of a token's experts until the card can take one over PCIe.
+const BEGIN: f32 = 12.0;
 fn touch(_: &Model, _: usize, _: usize, _: usize) {}
 const MAIL: usize = 16384;
 const TURNS: bool = false;
@@ -21,6 +25,7 @@ const HINT: usize = 0;
 const SSD_CHUNK: usize = 8192;
 const LONG_CHUNK: usize = 16384; // of a long prompt, if there is room: larger ones are no faster here
 const MAX_PARTS: usize = PARTS;
+const FULL_PARTS: usize = 0; // see `gpu_only`
 const ABATCH: usize = 128;
 const SHARES: bool = false;
 const DRAFT_WORTH: f32 = 0.5;
@@ -34,6 +39,7 @@ const RING: usize = VT + 1;
 const FEW_STATES: usize = RING;
 const ROOMY: usize = 0;
 const ONE_STATE: bool = true; // the rings hold more than any pass writes: a wrong guess is written over
+const LAT_F32: bool = false;
 const SHOWN: usize = H * 4; // bytes per token of what the draft head sees of the model
 const SLIDING: usize = BLOCKS - FULL;
 const FULL: usize = BLOCKS / 6;
@@ -101,7 +107,7 @@ struct Own;
 impl Own { fn new(_: &mut Vram) -> Own { Own } }
 impl Scratch {
     /// The buffers whose size is always the same.
-    fn fixed(v: &mut Vram) -> Scratch {
+    fn fixed(v: &mut Vram, _m: &Model) -> Scratch {
         Scratch { route: v.get(VT * 256), hist: v.get(ABATCH * 2048 * 4), meta: v.get(ABATCH * 16), cnt: v.get(ABATCH * 1024), red: v.get(VT * 2048), vocab: v.get(VT * LOGITS * 4), token: v.get(256), list: v.get(VT * 2048 * 4), ..Scratch::default() }
     }
     /// The same scratch with the buffers whose size depends on the number of tokens `c` in a chunk taken from `get`.
@@ -146,7 +152,7 @@ impl Engine {
     fn inside(&self, _: usize) -> Option<(usize, Ptr)> { None }
     fn tokens_after(&self, t: usize) -> usize { t }
     fn for_draft(&self) -> Ptr { self.sc.xa }
-    fn shares(&self) -> bool { true }
+    fn shares(&self) -> usize { self.widest() }
     fn forget(&mut self) {}
     fn draft_catch_up(&mut self, _: u32) {}
     /// Guesses the tokens after `input` and keeps as many as are likely enough to be right together, see gemma/draft.rs.
@@ -167,6 +173,12 @@ impl Engine {
         (ids, out)
     }
     fn uncut(&self, now: usize, t: usize) -> usize { pieces(&self.pictures, now, t, usize::MAX / 2).first().map_or(t, |p| p.1) }
+    /// For checks: makes the chat's state hold no numbers, so that the next pass has none.
+    fn poison(&mut self) {
+        let bad = vec![f32::NAN; STATE / 4];
+        self.main.copy_h2d(self.state[self.ring], bad.as_ptr() as _, STATE);
+        self.main.sync();
+    }
     fn prompt_pairs(&mut self, _: &[u32], _: usize, _: usize) {}
     fn restored(&self) {}
     fn turned(&mut self) {}

@@ -1617,6 +1617,7 @@ template <class Mul> DEV void raw_pick(int f, Mul mul) {
     switch (f) { case 0: mul(FormatOf<RAW0>{}); break; case 1: mul(FormatOf<RAW1>{}); break; default: mul(FormatOf<RAW2>{}); }
 #endif
 }
+#define FEW_ROWS (!RDNA2)                   // most groups are not full: see gemm.h. On RDNA 2 it would take hundreds of registers too many
 KERNEL WG(256) void p_expert1(ExpertArgs a) {
     const Group g = a.groups[gidy()];
     const int y = gid();
@@ -1625,7 +1626,7 @@ KERNEL WG(256) void p_expert1(ExpertArgs a) {
     LDS u32 token[128];
     if (tid() < g.cnt) token[tid()] = a.tasks[g.off + tid()] / KX;
     barrier();
-    raw_pick(a.kind % FORMS, [&](auto f) { gemm<decltype(f)::FMT, 2, 4, 4, 4, 64>(m, g.expert, 0, H, y * 128, 2 * XM, g.cnt, [&](int t) { return a.x + (i64)token[t] * H; }, c, 0, GateUp{}); });
+    raw_pick(a.kind % FORMS, [&](auto f) { gemm<decltype(f)::FMT, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, 0, H, y * 128, 2 * XM, g.cnt, [&](int t) { return a.x + (i64)token[t] * H; }, c, 0, GateUp{}); });
     meet_out(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * XM + y * 128 + r] = (f16)v; });
 }
 KERNEL WG(256) void p_expert2(ExpertArgs a) {
@@ -1634,7 +1635,7 @@ KERNEL WG(256) void p_expert2(ExpertArgs a) {
     const int r0 = gid() * 256;
     Acc<4, 4> c;
     const u8* w = g.expert + 2 * raw_size(a.kind % FORMS);
-    raw_pick(a.kind / FORMS, [&](auto f) { gemm<decltype(f)::FMT, 2, 4, 4, 4, 64>(m, w, 0, XM, r0, H, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * XM; }, c); });
+    raw_pick(a.kind / FORMS, [&](auto f) { gemm<decltype(f)::FMT, 2, 4, 4, 4, 64, FEW_ROWS>(m, w, 0, XM, r0, H, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * XM; }, c); });
     gemm_out(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * H + r0 + r] = (f16)v; });
 }
 // Adds a token's experts to u, which has the one that all use: those of the GPU by their weights, then the CPU's sum of its own.

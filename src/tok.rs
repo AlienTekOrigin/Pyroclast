@@ -26,11 +26,11 @@ pub const SETTINGS: u32 = 36;
 pub const SETTINGS_END: u32 = 37;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Family { Tekken, Qwen, Muse, DeepSeek, Gemma }
+pub enum Family { Tekken, Qwen, Muse, DeepSeek, Gemma, Hy4 }
 impl Family {
     /// By the header of a model's file.
     pub fn of(g: &Gguf) -> Family {
-        match g.meta.get("tokenizer.ggml.pre") { Some(Value::Str(p)) if p.starts_with(b"qwen") => Family::Qwen, Some(Value::Str(p)) if p == b"llama4" || p == b"inkling2" => Family::Muse, Some(Value::Str(p)) if p == b"joyai-llm" => Family::DeepSeek, _ if matches!(g.meta.get("tokenizer.ggml.model"), Some(Value::Str(m)) if m == b"gemma4") => Family::Gemma, _ => Family::Tekken }
+        match g.meta.get("tokenizer.ggml.pre") { Some(Value::Str(p)) if p.starts_with(b"qwen") => Family::Qwen, Some(Value::Str(p)) if p == b"llama4" || p == b"inkling2" => Family::Muse, Some(Value::Str(p)) if p == b"joyai-llm" => Family::DeepSeek, Some(Value::Str(p)) if p == b"hy_v4" => Family::Hy4, _ if matches!(g.meta.get("tokenizer.ggml.model"), Some(Value::Str(m)) if m == b"gemma4") => Family::Gemma, _ => Family::Tekken }
     }
 }
 /// The control tokens the engine asks for. Muse has none for thoughts and tool calls: there `think` and the others are never written.
@@ -75,6 +75,33 @@ pub mod deepseek {
     pub const DSML: u32 = 128825;
     pub const REMINDER: u32 = 128828;
     pub const IMG: u32 = 129264;
+}
+
+pub mod hy4 {
+    pub const START: u32 = 120000;
+    pub const MIDDLE: u32 = 120001;
+    pub const PAD: u32 = 120002;
+    pub const END: u32 = 120025;
+    pub const THINK: u32 = 120029;
+    pub const THINK_END: u32 = 120030;
+    pub const TOOL_CALL: u32 = 120033;
+    pub const TOOL_CALL_END: u32 = 120034;
+    pub const TOOL_CALLS: u32 = 120035;
+    pub const TOOL_CALLS_END: u32 = 120036;
+    pub const TOOL_RESPONSE: u32 = 120037;
+    pub const TOOL_RESPONSE_END: u32 = 120038;
+    pub const REASONING_MODE: u32 = 120039;
+    pub const ARG_KEY: u32 = 120040;
+    pub const ARG_KEY_END: u32 = 120041;
+    pub const ARG_VALUE: u32 = 120042;
+    pub const ARG_VALUE_END: u32 = 120043;
+    pub const IMAGE_START: u32 = 120118;
+    pub const IMAGE_END: u32 = 120119;
+    pub const IMAGE_PAD: u32 = 120120;
+    pub const IMAGE_NEWLINE: u32 = 120121;
+    pub const VIDEO_START: u32 = 120122;
+    pub const VIDEO_END: u32 = 120123;
+    pub const VIDEO_PAD: u32 = 120124;
 }
 
 pub mod gemma {
@@ -193,6 +220,47 @@ impl Tokenizer {
                 if types[PAD as usize + 1..USUAL_END as usize].iter().any(|&t| t != 1) { return Err("the ordinary tokens are not where DeepSeek has them: this tokenizer is not supported".into()); }
                 (PAD + 1..USUAL_END, Control { eos: END, think: THINK, think_end: THINK_END, calls: PAD })
             }
+            Family::Hy4 => {
+                use hy4::*;
+                if toks.len() != 120832 { return Err(format!("the Hy4 tokenizer has {} tokens, not 120832", toks.len())); }
+                if types.len() != toks.len() { return Err("the Hy4 token types do not match its tokens".into()); }
+                if types[..120000].iter().any(|&t| t != 1) { return Err("the ordinary tokens are not where Hy4 has them: this tokenizer is not supported".into()); }
+                if types[120000..].iter().any(|&t| t == 1) { return Err("the special tokens are not where Hy4 has them: this tokenizer is not supported".into()); }
+                let start = toks.get(START as usize).ok_or("the Hy4 tokenizer has no start token")?;
+                let s = std::str::from_utf8(start).map_err(|_| "the Hy4 start token is not UTF-8")?;
+                let suffix = s.strip_prefix("<｜hy_start").and_then(|r| r.strip_suffix("｜>")).ok_or("token 120000 is not the Hy4 start token")?;
+                if !suffix.starts_with(':') || suffix.len() < 2 { return Err("the Hy4 start token has no suffix".into()); }
+                let check = |id: u32, want: String| -> Result<(), String> {
+                    if toks.get(id as usize).map(|t| &t[..]) != Some(want.as_bytes()) { return Err(format!("token {id} is not {want}: this Hy4 tokenizer is not supported")); }
+                    if types[id as usize] == 1 { return Err(format!("token {id} is not a special token: this Hy4 tokenizer is not supported")); }
+                    Ok(())
+                };
+                check(START, format!("<｜hy_start{suffix}｜>"))?;
+                check(MIDDLE, format!("<｜hy_middle{suffix}｜>"))?;
+                check(PAD, format!("<｜hy_pad{suffix}｜>"))?;
+                check(END, format!("<｜hy_end{suffix}｜>"))?;
+                check(THINK, format!("<think{suffix}>"))?;
+                check(THINK_END, format!("</think{suffix}>"))?;
+                check(TOOL_CALL, format!("<tool_call{suffix}>"))?;
+                check(TOOL_CALL_END, format!("</tool_call{suffix}>"))?;
+                check(TOOL_CALLS, format!("<tool_calls{suffix}>"))?;
+                check(TOOL_CALLS_END, format!("</tool_calls{suffix}>"))?;
+                check(TOOL_RESPONSE, format!("<tool_response{suffix}>"))?;
+                check(TOOL_RESPONSE_END, format!("</tool_response{suffix}>"))?;
+                check(REASONING_MODE, format!("<｜reasoning_mode{suffix}｜>"))?;
+                check(ARG_KEY, format!("<arg_key{suffix}>"))?;
+                check(ARG_KEY_END, format!("</arg_key{suffix}>"))?;
+                check(ARG_VALUE, format!("<arg_value{suffix}>"))?;
+                check(ARG_VALUE_END, format!("</arg_value{suffix}>"))?;
+                check(IMAGE_START, format!("<｜hy_image▁start{suffix}｜>"))?;
+                check(IMAGE_END, format!("<｜hy_image▁end{suffix}｜>"))?;
+                check(IMAGE_PAD, format!("<｜hy_image▁pad{suffix}｜>"))?;
+                check(IMAGE_NEWLINE, format!("<｜hy_image▁newline{suffix}｜>"))?;
+                check(VIDEO_START, format!("<｜hy_video▁start{suffix}｜>"))?;
+                check(VIDEO_END, format!("<｜hy_video▁end{suffix}｜>"))?;
+                check(VIDEO_PAD, format!("<｜hy_video▁pad{suffix}｜>"))?;
+                (0..120000, Control { eos: END, think: THINK, think_end: THINK_END, calls: TOOL_CALLS })
+            }
             Family::Gemma => {
                 use gemma::*;
                 for (id, want) in [(EOS, "<eos>"), (BEGIN, "<bos>"), (TOOL, "<|tool>"), (TOOL_END, "<tool|>"), (CALL, "<|tool_call>"), (CALL_END, "<tool_call|>"), (RESULT, "<|tool_response>"), (RESULT_END, "<tool_response|>"), (QUOTE, "<|\"|>"), (THINK_ON, "<|think|>"), (CHANNEL, "<|channel>"), (CHANNEL_END, "<channel|>"), (TURN, "<|turn>"), (TURN_END, "<turn|>"), (TURN_END + 1, "\n"), (BYTES, "<0x00>"), (BYTES + 255, "<0xFF>"), (IMG_START, "<|image>"), (IMG, "<|image|>"), (IMG_END, "<image|>")] {
@@ -249,7 +317,7 @@ impl Tokenizer {
     pub fn usual(&self) -> std::ops::Range<u32> { self.usual.clone() }
     pub fn len(&self) -> usize { self.bytes.len() }
     /// The token a text starts with in tests.
-    pub fn first(&self) -> u32 { match self.family { Family::Tekken => BOS, Family::Qwen => qwen::START, Family::Muse => muse::BEGIN, Family::DeepSeek => deepseek::BEGIN, Family::Gemma => gemma::BEGIN } }
+    pub fn first(&self) -> u32 { match self.family { Family::Tekken => BOS, Family::Qwen => qwen::START, Family::Muse => muse::BEGIN, Family::DeepSeek => deepseek::BEGIN, Family::Gemma => gemma::BEGIN, Family::Hy4 => hy4::START } }
     fn cls(&self, c: char) -> u8 { if (c as u32) < 128 { self.ascii[c as usize] } else { class(c) } }
 
     pub fn encode(&self, text: &str) -> Vec<u32> {
@@ -259,7 +327,7 @@ impl Tokenizer {
         let mut out = Vec::with_capacity(text.len() / 3);
         let (mut i, mut part) = (0, 0);
         while i < cs.len() {
-            let j = match self.family { Family::Qwen => split_qwen(&cs, i), Family::DeepSeek => split_deepseek(&cs, i, &mut part), f => split(&cs, i, f == Family::Muse, &mut part) };
+            let j = match self.family { Family::Qwen => split_qwen(&cs, i), Family::DeepSeek | Family::Hy4 => split_deepseek(&cs, i, &mut part), f => split(&cs, i, f == Family::Muse, &mut part) };
             let end = if j < ch.len() { ch[j].0 } else { text.len() };
             self.bpe(&text.as_bytes()[ch[i].0..end], &mut out);
             i = j;
@@ -398,8 +466,96 @@ fn split_deepseek(s: &[(char, u8)], i: usize, part: &mut usize) -> usize {
 }
 
 #[cfg(test)]
+pub(crate) fn hy4_test_gguf(suffix: &str) -> Gguf {
+    use crate::gguf::{Gguf, Value};
+    let mut byte_to_char = vec![String::new(); 256];
+    let mut extra = 0;
+    for b in 0..=255u8 {
+        if matches!(b, 33..=126 | 161..=172 | 174..=255) { byte_to_char[b as usize] = (b as char).to_string(); }
+        else { byte_to_char[b as usize] = char::from_u32(256 + extra).unwrap().to_string(); extra += 1; }
+    }
+    let mut toks: Vec<Vec<u8>> = Vec::with_capacity(120832);
+    for b in 0..=255u8 { toks.push(byte_to_char[b as usize].as_bytes().to_vec()); }
+    // Filler tokens start with a zero byte, so ordinary text never matches one as a whole piece.
+    for i in 256..120000u32 {
+        let x = i - 256;
+        let b = [0u8, (x & 0xFF) as u8, ((x >> 8) & 0xFF) as u8, ((x >> 16) & 0xFF) as u8];
+        let s: String = b.iter().map(|&b| byte_to_char[b as usize].as_str()).collect();
+        toks.push(s.into_bytes());
+    }
+    for id in 120000..120832u32 { toks.push(format!("<special {id}>").into_bytes()); }
+    let ctrl = |name: &str| format!("<{name}{suffix}>").into_bytes();
+    let bar = |name: &str| format!("<｜{name}{suffix}｜>").into_bytes();
+    let mut set = |id: u32, s: Vec<u8>| { toks[id as usize] = s; };
+    set(hy4::START, bar("hy_start"));
+    set(hy4::MIDDLE, bar("hy_middle"));
+    set(hy4::PAD, bar("hy_pad"));
+    set(hy4::END, bar("hy_end"));
+    set(hy4::THINK, ctrl("think"));
+    set(hy4::THINK_END, ctrl("/think"));
+    set(hy4::TOOL_CALL, ctrl("tool_call"));
+    set(hy4::TOOL_CALL_END, ctrl("/tool_call"));
+    set(hy4::TOOL_CALLS, ctrl("tool_calls"));
+    set(hy4::TOOL_CALLS_END, ctrl("/tool_calls"));
+    set(hy4::TOOL_RESPONSE, ctrl("tool_response"));
+    set(hy4::TOOL_RESPONSE_END, ctrl("/tool_response"));
+    set(hy4::REASONING_MODE, bar("reasoning_mode"));
+    set(hy4::ARG_KEY, ctrl("arg_key"));
+    set(hy4::ARG_KEY_END, ctrl("/arg_key"));
+    set(hy4::ARG_VALUE, ctrl("arg_value"));
+    set(hy4::ARG_VALUE_END, ctrl("/arg_value"));
+    set(hy4::IMAGE_START, format!("<｜hy_image▁start{suffix}｜>").into_bytes());
+    set(hy4::IMAGE_END, format!("<｜hy_image▁end{suffix}｜>").into_bytes());
+    set(hy4::IMAGE_PAD, format!("<｜hy_image▁pad{suffix}｜>").into_bytes());
+    set(hy4::IMAGE_NEWLINE, format!("<｜hy_image▁newline{suffix}｜>").into_bytes());
+    set(hy4::VIDEO_START, format!("<｜hy_video▁start{suffix}｜>").into_bytes());
+    set(hy4::VIDEO_END, format!("<｜hy_video▁end{suffix}｜>").into_bytes());
+    set(hy4::VIDEO_PAD, format!("<｜hy_video▁pad{suffix}｜>").into_bytes());
+    let types: Vec<i64> = (0..120832).map(|i| if i < 120000 { 1 } else { 3 }).collect();
+    let mut g = Gguf::listed(vec![]);
+    g.meta.insert("tokenizer.ggml.pre".into(), Value::Str(b"hy_v4".to_vec()));
+    g.meta.insert("tokenizer.ggml.tokens".into(), Value::Strs(toks));
+    g.meta.insert("tokenizer.ggml.token_type".into(), Value::Ints(types));
+    g
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn hy4_loads_and_validates() {
+        for suffix in [":6124c78e", ":opensource"] {
+            let tk = Tokenizer::load(&hy4_test_gguf(suffix)).unwrap();
+            assert_eq!(tk.family, Family::Hy4);
+            assert_eq!(tk.first(), hy4::START);
+            assert_eq!(tk.usual(), 0..120000);
+            assert_eq!((tk.c.eos, tk.c.think, tk.c.think_end, tk.c.calls), (hy4::END, hy4::THINK, hy4::THINK_END, hy4::TOOL_CALLS));
+        }
+        let mut g = hy4_test_gguf(":6124c78e");
+        if let Some(Value::Strs(toks)) = g.meta.get_mut("tokenizer.ggml.tokens") { toks[hy4::THINK as usize] = b"<think:wrong>".to_vec(); }
+        assert!(Tokenizer::load(&g).is_err());
+        let mut g = hy4_test_gguf(":6124c78e");
+        if let Some(Value::Ints(types)) = g.meta.get_mut("tokenizer.ggml.token_type") { types[5] = 2; }
+        assert!(Tokenizer::load(&g).is_err());
+        let mut g = hy4_test_gguf(":6124c78e");
+        if let Some(Value::Ints(types)) = g.meta.get_mut("tokenizer.ggml.token_type") { types[hy4::START as usize] = 1; }
+        assert!(Tokenizer::load(&g).is_err());
+        let mut g = hy4_test_gguf(":6124c78e");
+        if let Some(Value::Strs(toks)) = g.meta.get_mut("tokenizer.ggml.tokens") { toks.pop(); }
+        if let Some(Value::Ints(types)) = g.meta.get_mut("tokenizer.ggml.token_type") { types.pop(); }
+        assert!(Tokenizer::load(&g).is_err());
+    }
+    #[test] fn hy4_round_trip_and_pieces() {
+        let tk = Tokenizer::load(&hy4_test_gguf(":6124c78e")).unwrap();
+        let text = "Hello, 世界! 12345 x\n\nnext";
+        let ids = tk.encode(text);
+        let bytes: Vec<u8> = ids.iter().flat_map(|&i| tk.bytes(i).to_vec()).collect();
+        assert_eq!(bytes, text.as_bytes());
+        assert_eq!(ids, text.bytes().map(u32::from).collect::<Vec<_>>());
+        let cut = |t: &str| { let s: Vec<(char, u8)> = t.chars().map(|c| (c, class(c))).collect(); let (mut i, mut part, mut out) = (0, 0, vec![]); while i < s.len() { let j = split_deepseek(&s, i, &mut part); assert_eq!(j, split_deepseek(&s, i, &mut 0)); out.push(s[i..j].iter().map(|x| x.0).collect::<String>()); i = j; } out };
+        assert_eq!(cut("Hello world, it's 12345 x"), ["Hello", " world", ",", " it", "'s", " ", "123", "45", " x"]);
+        assert_eq!(cut("中文字と kana。1年"), ["中文字と", " kana", "。", "1", "年"]);
+        assert_eq!(cut("a.b (foo) \"bar\"!\n\nnext"), ["a", ".b", " (", "foo", ")", " \"", "bar", "\"!\n\n", "next"]);
+    }
     #[test]
     fn number_groups() {
         for muse in [false, true] {

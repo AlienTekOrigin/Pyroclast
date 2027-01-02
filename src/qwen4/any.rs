@@ -5,8 +5,8 @@
 // weights, upper bits. The kernels look up the formats when they run (kernels/any.h). Nothing is rounded.
 // Gemma's may have 16 bits per number too (BF16): then the blocks of 32 lie in the same order, as they are.
 use super::experts::{glu, place_in, H, M, PIECES};
-use super::kq::{self, ext_of, gemm, rows32, sums, Matrix, IQ2_T};
-use crate::gguf::{BF16, F16, IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, Q2_0, Q2_K, Q3_K, Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0};
+use super::kq::{self, ext_of, gemm, rows32, sums, Matrix, IQ2_T, IQ3_T, IQ3_U};
+use crate::gguf::{BF16, F16, IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, Q1_0, Q2_0, Q2_K, Q3_K, Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0};
 
 /// The formats that NemoChonk's kernels of this kind know too (src/nemochonk/any.rs).
 pub const LIST: [u32; 10] = [Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, IQ4_XS, IQ3_S, Q3_K, Q2_K, Q5_0];
@@ -20,19 +20,22 @@ const WHOLE: bool = M % 256 == 0;
 pub const ROUGH: u32 = if WHOLE { Q5_K } else { Q5_1 };
 
 /// The format of LIST that a matrix is held in: its own, or one that has the same numbers.
-pub const fn held(ty: u32) -> u32 { if ty == Q2_0 { Q4_0 } else { ty } }
+pub const fn held(ty: u32) -> u32 { if matches!(ty, Q2_0 | Q1_0) { Q4_0 } else { ty } }
 /// Whether a matrix can be held as it is.
 pub fn fits(ty: u32) -> bool { LIST.contains(&held(ty)) }
 /// The same for ALL.
 pub const fn own(ty: u32) -> u32 { match ty { IQ1_S | IQ1_M | IQ2_XXS | IQ2_XS => IQ2_S, _ => held(ty) } }
-/// What an expert's matrix is held in: Flash-Next's in IQ2_S as they are in the file, or they would take 1.8 times the RAM, VRAM and PCIe.
-pub const fn expert_own(ty: u32) -> u32 { if super::sizes::NEXT && ty == IQ2_S { IQ2_T } else { own(ty) } }
+/// What an expert's matrix is held in: Flash-Next's with 2 bits and Hy4's with 2 or 3 about as tight as in the file, or they would
+/// take up to 2.2 times the RAM, VRAM and PCIe.
+pub fn expert_own(ty: u32) -> u32 { if !super::sizes::TIGHT.contains(&ty) { own(ty) } else { kq::made_tight(ty) } }
+/// Whether this model's experts may be held in this tight format.
+fn tight_here(ty: u32) -> bool { super::sizes::TIGHT.contains(&kq::in_file(ty)) }
 pub fn takes(ty: u32) -> bool { ALL.contains(&own(ty)) }
 /// Bytes of a matrix of n weights. Shared experts may have 16 bits per number too: then it lies as in the file.
 pub const fn size(ty: u32, n: usize) -> usize { if matches!(ty, F16 | BF16) { n * 2 } else { kq::size(ty, n) } }
 
 /// The number of an expert whose gate, up and down have these formats: their numbers in GGUF files, 5 bits each.
-pub fn kind(t: [u32; 3]) -> Option<usize> { (t.iter().all(|t| ALL.contains(t) || super::sizes::NEXT && *t == IQ2_T) && (WHOLE || short(t[2]))).then(|| (t[0] | t[1] << 5 | t[2] << 10) as usize) }
+pub fn kind(t: [u32; 3]) -> Option<usize> { (t.iter().all(|t| ALL.contains(t) && !kq::is_tight(*t) || kq::is_tight(*t) && tight_here(*t)) && (WHOLE || short(t[2]))).then(|| (t[0] | t[1] << 5 | t[2] << 10) as usize) }
 /// Its formats: gate, up, down.
 pub const fn types(kind: usize) -> [u32; 3] { [kind as u32 & 31, kind as u32 >> 5 & 31, kind as u32 >> 10] }
 /// Where one of its matrices begins: 0 gate, 1 up, 2 down.
@@ -56,12 +59,12 @@ pub fn ranges(kind: usize, which: usize, from: usize, rows: usize, f: impl Fn(us
     let (kb, all) = if which < 2 { (H / 32, M) } else { (M / 32, H) };
     let (bits, first) = (kq::upper(ty, N) * 32 / N, kq::first_of(ty));
     // where the two bytes per block and the f16 of every 256 weights are, and how many bytes of these
-    let (second, third, each) = if ty == IQ2_T { (kq::tight2_at(N), kq::tight3_at(N), 2) } else { (kq::sc_at(N), kq::sup_at(N), 4) };
+    let (second, third, each) = if kq::is_tight(ty) { (kq::tight2_at(N), kq::tight3_at(ty, N), 2) } else { (kq::sc_at(N), kq::sup_at(N), 4) };
     for q in (from..from + rows).step_by(32) {
         for c in (0..kb).step_by(2) {
             let at = place_in(all, q, c, kb);
             f(base + at * first, 64 * first);
-            f(base + second + at * 2, 64 * 2);
+            if !kq::squeezed(ty) { f(base + second + at * 2, 64 * 2); }
             if kq::adds(ty) { f(base + third + at * 2, 64 * 2); }
             if bits > 0 { f(base + ext_of(ty, N) + at * bits, 64 * bits); }
         }
@@ -93,6 +96,8 @@ macro_rules! with { ($f:ident, $ty:expr, $kb:expr, $p:expr, $($a:expr),*) => { m
     IQ3_S => $f::<IQ3_S, { $kb }>(matrix($p), $($a),*), Q3_K => $f::<Q3_K, { $kb }>(matrix($p), $($a),*), Q2_K => $f::<Q2_K, { $kb }>(matrix($p), $($a),*),
     Q4_1 => $f::<Q4_1, { $kb }>(matrix($p), $($a),*), Q5_1 => $f::<Q5_1, { $kb }>(matrix($p), $($a),*), IQ4_NL => $f::<IQ4_NL, { $kb }>(matrix($p), $($a),*),
     IQ3_XXS => $f::<IQ3_XXS, { $kb }>(matrix($p), $($a),*), IQ2_S => $f::<IQ2_S, { $kb }>(matrix($p), $($a),*), IQ2_T => $f::<IQ2_T, { $kb }>(matrix($p), $($a),*),
+    IQ2_XXS => $f::<IQ2_XXS, { $kb }>(matrix($p), $($a),*), IQ2_XS => $f::<IQ2_XS, { $kb }>(matrix($p), $($a),*),
+    IQ3_T => $f::<IQ3_T, { $kb }>(matrix($p), $($a),*), IQ3_U => $f::<IQ3_U, { $kb }>(matrix($p), $($a),*),
     _ => $f::<Q5_0, { $kb }>(matrix($p), $($a),*),
 } } }
 pub unsafe fn layer1(e: *const u8, kind: usize, x: *const f32, r0: usize, r1: usize, mid: *mut f32) {
@@ -128,7 +133,8 @@ pub fn some() -> Vec<usize> {
     let (n, last) = (ALL.len(), ALL.into_iter().filter(|&t| WHOLE || short(t)).collect::<Vec<_>>());
     let pairs = [(Q6_K, Q8_0), (Q4_K, Q6_K), (Q5_K, Q8_0), (Q4_K, Q5_K), (IQ4_XS, Q5_K)];
     (0..n).map(|i| [ALL[i], ALL[(i + 3) % n], last[(i + 7) % last.len()]]).chain(ALL.map(|t| [t, t, if WHOLE { Q6_K } else { Q5_1 }])).chain(pairs.map(|(g, u)| [g, u, Q8_0]))
-        .chain([[IQ2_T, IQ2_T, IQ4_NL], [IQ2_T, Q4_K, Q8_0], [Q6_K, IQ2_T, IQ4_NL]].into_iter().filter(|_| super::sizes::NEXT)).map(|t| kind(t).unwrap()).collect()
+        .chain([[IQ2_T, IQ2_T, IQ4_NL], [IQ2_T, Q4_K, Q8_0], [Q6_K, IQ2_T, IQ4_NL]].into_iter().filter(|_| super::sizes::NEXT))
+        .chain([[IQ2_XXS, IQ2_XXS, IQ2_T], [IQ2_T, IQ2_T, IQ3_U], [IQ2_XS, IQ2_XS, IQ2_XXS], [IQ2_XXS, IQ2_T, IQ2_XS], [IQ2_XXS, IQ2_XXS, IQ3_T], [IQ3_T, IQ3_T, IQ3_U], [IQ3_U, IQ3_U, IQ2_T]].into_iter().filter(|_| tight_here(IQ2_XXS))).map(|t| kind(t).unwrap()).collect()
 }
 
 #[cfg(test)]
@@ -139,7 +145,7 @@ mod tests {
             let Some(k) = kind([a, b, c]) else { assert!(!WHOLE && !short(c)); continue };
             assert!(types(k) == [a, b, c] && k < 1 << 16 && k >= kq::KINDS.len());
         } } }
-        assert_eq!(kind([Q4_K, Q4_K, crate::gguf::IQ2_XS]), None);
+        assert_eq!(kind([Q4_K, Q4_K, IQ2_XS]).is_some(), tight_here(IQ2_XS));
     }
     /// Never a byte outside of the matrix, and all of its bytes but those that a format leaves empty.
     #[test] fn ranges_stay_inside() {
@@ -167,6 +173,14 @@ mod tests {
             let q = m[i / 32 * 16 + i % 16] >> (i % 32 / 16 * 4) & 15; // as the kernels read it
             assert!(v == want && (q as f32 - 8.0) * (0.5 + (i / 64) as f32) == want, "{i}: {v} {q} {want}");
         }
+    }
+    #[test] fn one_bit_fits_in_four() {
+        let b: Vec<u8> = (0..2).flat_map(|b| crate::gguf::f32_to_f16(0.5 + b as f32).to_le_bytes().into_iter().chain((0..16).map(move |i| (i * 37 + b * 11) as u8))).collect();
+        let want: Vec<f32> = (0..256).map(|i| (0.5 + (i / 128) as f32) * if b[i / 128 * 18 + 2 + i % 128 / 8] >> (i % 8) & 1 != 0 { 1.0 } else { -1.0 }).collect();
+        assert_eq!(kq::values(Q1_0, &b), want);
+        let mut m = vec![0u8; kq::size(Q4_0, 256)];
+        unsafe { kq::store(held(Q1_0), &kq::read(Q1_0, &b), kq::parts(m.as_mut_ptr(), 256), 0, |c| c) };
+        for (i, want) in want.into_iter().enumerate() { assert_eq!(((m[i / 32 * 16 + i % 16] >> (i % 32 / 16 * 4) & 15) as f32 - 8.0) * (0.5 + (i / 128) as f32), want, "{i}"); }
     }
     #[test] fn experts_with_sixteen_bits() {
         let kind = (BF16 | BF16 << 5 | BF16 << 10) as usize;
@@ -213,6 +227,40 @@ mod tests {
             println!("{t:?} {:.2} MB: read {plain:.0}, one token {one:.0}, in pieces {pieces:.0}, 32 tokens {all_:.0}", used(kind) as f64 / 1e6);
         }
     }
+    /// As the engine does it: a few experts at a time, in pieces, by all threads. From RAM, and from the caches.
+    #[test] #[ignore] fn speed_in_pieces() {
+        const MANY: usize = 160;
+        let pool = crate::cpu::Pool::new(std::thread::available_parallelism().unwrap().get() / 2);
+        let x: Vec<f32> = (0..H).map(|i| ((i * 7919) % 2001) as f32 / 1000.0 - 1.0).collect();
+        for t in [[IQ2_T, IQ2_T, IQ2_T], [IQ2_XXS, IQ2_XXS, IQ2_T], [IQ2_T, IQ2_T, IQ3_T], [IQ2_T, IQ2_T, IQ3_U]] {
+            let Some(kind) = kind(t) else { continue };
+            let size = used(kind).next_multiple_of(4096);
+            let all = vec![1u8; size * MANY + 4096];
+            let base = unsafe { all.as_ptr().add(all.as_ptr().align_offset(4096)) } as usize;
+            pool.hot(true);
+            let per = super::super::maths::PARTS;
+            let run = |first: usize, n: usize| {
+                let (mut mid, mut out) = (vec![0f32; n * M], vec![0f32; n * H]);
+                let did: Vec<std::sync::atomic::AtomicU32> = (0..n).map(|_| std::sync::atomic::AtomicU32::new(0)).collect();
+                let (mp, op) = (mid.as_mut_ptr() as usize, out.as_mut_ptr() as usize);
+                let t0 = std::time::Instant::now();
+                pool.run(n * (per + PIECES), &|j| unsafe {
+                    let (first_, j) = (j < n * per, if j < n * per { j } else { j - n * per });
+                    let parts = if first_ { per } else { PIECES };
+                    let (u, q) = (j / 2 % n, j / 2 / n * 2 + j % 2);
+                    let e = (base + (first + u) * 37 % MANY * size) as *const u8;
+                    if first_ { layer1(e, kind, x.as_ptr(), q * M / parts, (q + 1) * M / parts, (mp as *mut f32).add(u * M)); did[u].fetch_add(1, std::sync::atomic::Ordering::Release); }
+                    else { while did[u].load(std::sync::atomic::Ordering::Acquire) < per as u32 { std::hint::spin_loop(); } layer2(e, kind, (mp as *const f32).add(u * M), q, (op as *mut f32).add(u * H)); }
+                });
+                t0.elapsed().as_secs_f64() * 1e6 / n as f64
+            };
+            let mut cold: Vec<f64> = (0..120).map(|i| run(i * 5, 5)).collect();
+            let mut warm: Vec<f64> = (0..120).map(|_| run(0, 5)).collect();
+            cold.sort_by(f64::total_cmp); warm.sort_by(f64::total_cmp);
+            println!("{t:?} {:.2} MB, us per expert from RAM {:.1}, from the caches {:.1}", used(kind) as f64 / 1e6, cold[60], warm[60]);
+            pool.hot(false);
+        }
+    }
     #[test] fn experts_of_any_kind() {
         const LIMIT: f64 = 4e-6 * if H > 2560 { 1.5 } else { 1.0 }; // longer sums
         let mut seed = 7u32;
@@ -235,7 +283,11 @@ mod tests {
             unsafe { expert(e.as_ptr(), kind, &xs.iter().map(|x| x.as_ptr()).collect::<Vec<_>>(), &many.iter_mut().map(|y| y.as_mut_ptr()).collect::<Vec<_>>(), &mut vec![]) };
             for (x, y) in xs.iter().zip(&many) {
                 let row = |w: &[f64], r: usize| (0..H).map(|i| w[r * H + i] * x[i] as f64).sum::<f64>();
-                let mid: Vec<f64> = (0..M).map(|r| { let g = row(&want[0], r); super::super::experts::act(g) * row(&want[1], r) }).collect();
+                let mid: Vec<f64> = (0..M).map(|r| {
+                    let (mut g, mut u) = (row(&want[0], r), row(&want[1], r));
+                    if super::super::sizes::CLAMP { g = g.min(10.0); u = u.clamp(-10.0, 10.0); }
+                    super::super::experts::act(g) * u
+                }).collect();
                 let out: Vec<f64> = (0..H).map(|r| (0..M).map(|i| want[2][r * M + i] * mid[i]).sum()).collect();
                 let top = out.iter().fold(0f64, |a, b| a.max(b.abs()));
                 let (mut m, mut one) = (vec![0f32; M], vec![0f32; H]);

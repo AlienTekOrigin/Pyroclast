@@ -5,7 +5,7 @@
 | Where | What |
 | --- | --- |
 | `src/engine.rs` | the engine of all models with experts: reading, writing, expert cache, guessing. It is compiled once for each of them |
-| `src/nemochonk/`, `src/qwen4/`, `src/flash/` (Qwen3.8-Flash-Next), `src/agnes/` (Agnes 3.1 Flash; both are the files of `src/qwen4/` with other sizes), `src/deepseek/`, `src/gemma/moe/` | each of these models: its weights, its layers and its experts on the processor (`avx512.rs`, `avx2.rs`) |
+| `src/nemochonk/`, `src/qwen4/`, `src/flash/` (Qwen3.8-Flash-Next), `src/agnes/` (Agnes 3.1 Flash; both are the files of `src/qwen4/` with other sizes), `src/deepseek/`, `src/hy4/`, `src/gemma/moe/` | each of these models: its weights, its layers and its experts on the processor (`avx512.rs`, `avx2.rs`) |
 | `src/source.rs` | files from the chat the way the model would write them, for guesses |
 | `src/muse/`, `src/gemma/dense/` | Muse Glimmer and Gemma 4 31B, which have no experts: engines of their own |
 | `kernels/` | the GPU code (C++/HIP), compiled by `build.rs` |
@@ -30,6 +30,10 @@ python tools\readme_art.py                # redraws the charts from the saved re
 ```
 
 The build contains GPU code for the cards in your PC only. `PYROCLAST_CHIPS=all` builds for all 13 chips (use it for a program that others are to run; it takes many times as long), `PYROCLAST_CHIPS=gfx1201` (a list with commas) for certain ones. `PYROCLAST_KERNELS=muse` (also a list; the names are in `build.rs`) builds the kernels of one model only; such a program refuses the other models, and its `probe` command needs `nemochonk,probe` too.
+
+`PYROCLAST_CODE=DIR` takes finished GPU code from a folder, `NAME-CHIP.co` for every kernel and chip, and needs no ROCm. It has to come from a build of the very same source. That is how [releases](../.github/workflows/release.yml) are made: one job compiles for each chip, then Windows, Linux and Docker share the result.
+
+**A release** is made by GitHub when a tag `vX.Y.Z` is pushed: `Cargo.toml` and an entry `## X.Y.Z` in `CHANGELOG.md` have to be there. Started by hand under Actions, the same workflow builds everything and publishes nothing.
 The kernel compiles go through `ccache` when it is on PATH; `PYROCLAST_CCACHE=0` turns that off and `PYROCLAST_CCACHE=<path>` names one.
 
 For packages, and wherever ROCm is not in one folder, the build also takes the variables that other HIP projects use:

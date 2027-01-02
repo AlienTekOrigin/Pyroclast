@@ -89,6 +89,10 @@ The search looks on Hugging Face for the models that Pyroclast runs and for thei
   come along if the file has none and there is none on the PC.
 - **Downloads** can be paused, go on after a crash or a restart, and are compared with the checksum on Hugging Face. They need the program `curl`, which is part of Windows 10 and 11.
   Files that ask for a login are not supported.
+- **Where models come from:** Hugging Face. Where it cannot be reached, **Download from** below the search takes the address of a mirror of your own choice, such as `https://mirror.example`; **Back to Hugging Face** undoes that.
+  Search, checks and downloads then all go there and never quietly to another site. Use only a mirror that you trust: the checksums come from it too. It has to be `https://`, except for a program on the same PC, and no login is sent to it.
+  With `serve --ui` only the PC that Pyroclast runs on can change it; for one without a browser, set `PYROCLAST_HUB` to the address before the start. What was chosen on the page counts more.
+- **Behind a proxy:** searches and downloads use `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` from the environment that Pyroclast was started in, as `curl` does. This is not "Names of your proxy" in the settings, which is about requests that come in.
 
 ### Settings
 
@@ -120,6 +124,24 @@ pyroclast serve --model qwen4-4bit --bind 192.168.1.5 --port 8080 --ui --api-key
 - **Without `--model`** it starts NemoChonk as `serve` always does; if that is not on the PC, nothing, and you choose a model on the page. `--models DIR` looks for models there too.
 - **The engine is a process of its own,** which listens on a port from 18083 on that only this PC reaches. It ends with the program you started. What it says appears in your terminal, and in the folder `logs`.
 
+### Several models on one address
+
+`pyroclast serve --ui --router` starts without a model. Every request names the one it wants in `model`, and Pyroclast loads it when it is needed:
+
+```
+pyroclast serve --ui --router --bind 192.168.1.5 --port 8080 --api-key KEY
+```
+
+- **There is no list to write:** `/v1/models` shows every model that the page finds and that can run, with its state (`unloaded`, `loading` or `loaded`). `--models DIR` looks in another folder too. The short names of `--model` also work.
+- **One model at a time.** Requests stand in one line, in the order they came. If the next one names another model, the answers that are being written are finished first, then the model is changed. So programs that take turns with
+  different models wait for a load each time, and a chat has to be read again after a change.
+- **The first answer takes as long as the model loads,** and until then nothing is sent. Give your program enough time.
+- **Each model has its own [settings](#settings)** from the page. `--model` and options about one model, such as `--ctx`, are refused here.
+- **A request without `model`, or with a name that is not there,** gets code 400. Only `/v1/chat/completions` and `/v1/responses` load a model; `/stats`, `/metrics` and the others are about the one that runs, and answer with 503 if there is none.
+  `/health` says 200 as soon as Pyroclast runs, with or without a model.
+- **Stop on the page** frees the card and sends away the requests that wait. The next request loads a model again. Start and Stop on the page do not wait for answers that are being written.
+- **A model that does not start** is not tried again for a minute; the answer (503) says why.
+
 ### A key for page and API
 
 With `--api-key KEY` only those who know the key get in. Without it nobody is asked for one.
@@ -150,7 +172,7 @@ With `--api-key KEY` only those who know the key get in. Without it nobody is as
 On Linux a script starts a model in the background and opens the page:
 
 ```sh
-./pyroclast.sh start qwen4-4bit     # the other names: nemochonk, qwen4, qwen4-3bit, qwen4-unbound, flash-next, deepseek, muse, muse-int4, muse-3bit, muse-ora, gemma-26b-qat, gemma-31b
+./pyroclast.sh start qwen4-4bit     # the other names: nemochonk, qwen4, qwen4-3bit, qwen4-unbound, flash-next, deepseek, hy4, muse, muse-int4, muse-3bit, muse-ora, gemma-26b-qat, gemma-31b
 ./pyroclast.sh start --model /models/x.gguf --port 8080 --kv int8   # any model name or file, and any option of the engine
 ./pyroclast.sh stop                 # also: status, restart (with the model and options of the last start)
 ```
@@ -243,7 +265,8 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--ctx` | the model's own limit | longest chat, in tokens. Without it a chat can grow to what the model was made for, or to what fits on the card; the start says how far. If RAM is short, some experts live in graphics memory alone, which leaves less room; a number given here comes first, and more experts go to the SSD instead |
-| `--reserve` | 4 or more; Muse 3 or more; less on cards under 20 GB | GiB of graphics memory left for Windows and other programs |
+| `--reserve` | 4 or more; Muse 3 or more; less on cards under 20 GB | GiB of graphics memory that Pyroclast's own buffers leave. The graphics driver, Windows and other programs take theirs from it, so less than that stays free |
+| `--keep-free` | off | instead of `--reserve`: MiB of graphics memory that stay really free. What the driver and other programs hold is measured at the start and left besides. [More](#which-reserve) |
 | `--gpu` | the largest supported card | which graphics card to use, by number |
 | `--prefill-cpu-cost` | measured | how expensive the processor's part of reading a prompt is taken to be. Higher: the graphics card fetches more of the missing experts instead. Without this option Pyroclast [times the processor at the start](bench-results/2026-12-22-processor-timing/README.md), which is usually best. A number switches that off: 1 stands for a Ryzen 9 9950X3D. Not for Muse; Qwen4 files with NVFP4 experts always count as 1 |
 | `--prefill-cpu-cost-1k` | off | the same per 1,024 new tokens, at most `--prefill-cpu-cost`: with 64 and 4 it is 4 up to 1K tokens, 16 at 4K and 64 from 16K on |
@@ -254,6 +277,7 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | `--card` | all there is | use no more graphics memory than a card with this many GiB has |
 | `--park` | 8 | GiB of RAM for keeping other chats ready (0 = off) |
 | `--keep-chats` | 0 (off) | GiB on the SSD for long chats, so that they need not be read again after a restart. [More](#chats-that-outlast-a-restart) |
+| `--keep-idle` | 10 | seconds without work before a chat is saved to the SSD, with `--keep-chats` |
 | `--slot-save-path` | off | a folder for chats that a program saves and restores by request. [More](#chats-that-outlast-a-restart) |
 | `--ram` | what is free | GiB of RAM Pyroclast may use. If the experts do not fit, some are kept in graphics memory only, and the rarest on the SSD |
 | `--learn` | on | only with experts on the SSD: `serve` counts which experts your chats use, and the next start has those in memory first. The first answer after a start came 1 to 15% faster. The folder `expert-use` beside the program holds these counts and no words; delete it to start afresh. `off`: neither counts nor looks |
@@ -269,12 +293,13 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | `--lan-port` | first of `--port` | with `--lan on`: the port for other devices. For this PC those of `--port` stay |
 | `--progress` | 0 (off) | print a line in the terminal every so many seconds while a prompt is read and while an answer is written: the speed since the last line and the average. With `--slots`, the lines of an answer carry its slot, and reading is not shown |
 | `--ui` | off | `serve` only: also serves [the page](#page-and-api-on-one-address), on the same address and port |
+| `--router` | off | with `--ui`: no model at the start; [every request names one](#several-models-on-one-address), which is loaded when it is needed |
 | `--api-key` | none | `serve` only: the API answers only programs that send this key, and the page of `--ui` [asks for it](#a-key-for-page-and-api) first. Without it nobody is asked. The variable `PYROCLAST_API_KEY` does the same |
 | `--tailscale` | off | `on`: learn this PC's name from Tailscale at the start, so that `tailscale serve --bg 8083`, which you run yourself, can pass requests on. Everyone your tailnet lets in can then use the model |
 | `--hosts` | none | names under which a proxy on this PC, such as llama-swap, is reached, separated by commas. Also on the [Settings page](#settings). Not needed for `localhost` and plain addresses, except if a web page served by the proxy is to use Pyroclast |
-| `--kv` | f16 | Not for DeepSeek. Keeps the context's keys and values in fewer bits than 16, so that more tokens fit on the card. Qwen4: `int8`, or `nvfp4` or `q4_0` with 4 bits, for 1.7 or 2.6 times as many tokens. NemoChonk, Muse Glimmer and Gemma 4: `int8`, `k6v4` (keys in 6 bits, values in 4) or `q4_0`, for 1.6, 2.1 or 2.4 times as many with NemoChonk and 1.9, 2.9 or 3.6 times with Muse. **Not exact:** answers can differ from those without it ([Qwen4](MODELS.md#qwen4-files-with-nvfp4-experts), [NemoChonk and Muse](MODELS.md#a-chat-in-fewer-bits)) |
-| `--model` | nemochonk | `nemochonk`, `qwen4` (8-bit), `qwen4-4bit`, `qwen4-3bit`, `qwen4-unbound`, `flash-next`, `deepseek`, `muse`, `muse-int4`, `muse-3bit`, `muse-ora`, `gemma-26b-qat`, `gemma-26b`, `gemma-26b-8bit`, `gemma-31b`, or a model folder or file |
-| `--kv-spill` | 0 (off) | GiB of page-locked RAM for streaming old KV blocks out of VRAM. Not for Qwen3.8-Flash-Next and DeepSeek. Rounded down to whole blocks of the selected `--kv` format: 32 MiB for NemoChonk, 52, 27.6, 17.9 or 14.6 MiB for Muse Glimmer `f16`, `int8`, `k6v4` or `q4_0`, and 90, 51.25 or 32.5 MiB for Qwen4 `f16`, `int8` or 4-bit. Prompt reading stages spilled rows ahead in VRAM; Muse also stages them during writing, while NemoChonk and Qwen4 writing reads them directly over PCIe. Muse writing at 262K tokens is slower than without spill with an 8-block window (INT4: 197.5 tok/s off, 128.2 on; the automatic window reaches 199.9; [measurements](bench-results/2026-12-23-muse-kv-spill/README.md)) |
+| `--kv` | f16 | Not for DeepSeek and Hy4.1. Keeps the context's keys and values in fewer bits than 16, so that more tokens fit on the card. Qwen4: `int8`, or `nvfp4` or `q4_0` with 4 bits, for 1.7 or 2.6 times as many tokens. NemoChonk, Muse Glimmer and Gemma 4: `int8`, `k6v4` (keys in 6 bits, values in 4) or `q4_0`, for 1.6, 2.1 or 2.4 times as many with NemoChonk and 1.9, 2.9 or 3.6 times with Muse. **Not exact:** answers can differ from those without it ([Qwen4](MODELS.md#qwen4-files-with-nvfp4-experts), [NemoChonk and Muse](MODELS.md#a-chat-in-fewer-bits)) |
+| `--model` | nemochonk | `nemochonk`, `qwen4` (8-bit), `qwen4-4bit`, `qwen4-3bit`, `qwen4-unbound`, `flash-next`, `deepseek`, `hy4`, `muse`, `muse-int4`, `muse-3bit`, `muse-ora`, `gemma-26b-qat`, `gemma-26b`, `gemma-26b-8bit`, `gemma-31b`, or a model folder or file |
+| `--kv-spill` | 0 (off) | GiB of page-locked RAM for streaming old KV blocks out of VRAM. Not for Qwen3.8-Flash-Next, DeepSeek and Hy4.1. Rounded down to whole blocks of the selected `--kv` format: 32 MiB for NemoChonk, 52, 27.6, 17.9 or 14.6 MiB for Muse Glimmer `f16`, `int8`, `k6v4` or `q4_0`, and 90, 51.25 or 32.5 MiB for Qwen4 `f16`, `int8` or 4-bit. Prompt reading stages spilled rows ahead in VRAM; Muse also stages them during writing, while NemoChonk and Qwen4 writing reads them directly over PCIe. Muse writing at 262K tokens is slower than without spill with an 8-block window (INT4: 197.5 tok/s off, 128.2 on; the automatic window reaches 199.9; [measurements](bench-results/2026-12-23-muse-kv-spill/README.md)) |
 | `--kv-window` | automatic | blocks of 4,096 positions kept in VRAM for streamed KV; a power of two. Automatic keeps at most 8 blocks for NemoChonk and Qwen4; Muse Glimmer chooses the largest power of two that preserves the most context and fits its two staging buffers. Requires `--kv-spill`; must hold the prompt chunk and at least one open block |
 | `--ple` | off | Qwen4 only: the word table for the layers from a file of its own, instead of the one in the model file. [More](MODELS.md#a-word-table-from-another-file) |
 | `--lora` | off | Muse Glimmer 1.5 only: a GGUF LoRA adapter, rank 16 for `attn_output` and `ffn_down` |
@@ -283,7 +308,10 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | `--eyes` | found by itself | picture reader file, or `off` |
 | `--eyes-memory` | auto | NemoChonk and Qwen4/Flash picture readers: `ram` keeps the reader in RAM (page-locked when possible), `file` streams it from the GGUF file, `auto` keeps it in RAM and uses the file only when there is not enough free RAM (512 MiB is left free besides the reader's size). `file` uses about 3 GiB less RAM for the BF16 NemoChonk reader but reads it from the drive again when the file is not in the page cache. The picture output is the same in both modes. Muse Glimmer, DeepSeek and Gemma 4 keep their picture reader in RAM |
 
-**Which `--reserve`?** What it keeps free is never used for the chat, so the task manager always shows that much as free. With `--ctx`, or if the chat is shorter than the
+<a id="which-reserve"></a>**Which `--reserve`?** It is what Pyroclast's own buffers leave of the whole card, not what the task manager shows as free: the driver's share for Pyroclast and everything other programs hold
+come out of it. Without the option Pyroclast adds up what other programs hold at the start; a number given here is taken as it is. To say what is to stay free in the end, use
+`--keep-free` with a number of MiB, such as `--keep-free 1024`. It counts what is in use at the start: programs opened later take from what is free. What the driver takes last was measured under Windows
+on an RX 7900 XTX only, where about 0.1 GiB more than that stayed free at most; elsewhere it can be a little more or less. With `--ctx`, or if the chat is shorter than the
 model allows, the start says where the graphics memory went. An example from an RX 7900 XT with 20 GB and Muse Glimmer in 4 bits, [measured by its owner](https://github.com/AlienTekOrigin/Pyroclast/issues/51):
 
 | `--reserve` | Longest chat |
@@ -346,7 +374,7 @@ questions on different topics:
 
 Pyroclast remembers what it has read of a chat only while it runs. After a restart a long chat has to be read again, which can take a minute. Two ways around that:
 
-- **By itself:** choose **Chats kept on the SSD** in the settings, or start with `--keep-chats 32` for up to 32 GiB. Once Pyroclast has had nothing to do for ten seconds, it writes chats of more than 8,192 tokens to the
+- **By itself:** choose **Chats kept on the SSD** in the settings, or start with `--keep-chats 32` for up to 32 GiB. Once Pyroclast has had nothing to do for ten seconds (change this with `--keep-idle SEC`), it writes chats of more than 8,192 tokens to the
   folder `saved-chats`, and later those that have grown by an eighth. If a request goes on with one of them, it comes back, whichever program asks. When the room is used up, the chats that were not used for longest go.
 - **By request,** as with llama.cpp and Strata: start with `--slot-save-path FOLDER`, then
 
@@ -373,7 +401,7 @@ many texts. So `serve` counts which experts your chats really use, and the next 
 - **On the Status page** a fire shows what is learnt: the bigger it is, the more. Its outline is real, a place along it for each layer of the model, and the height for how many of the layer's experts your chats need. Below it stands how much of what earlier chats needed was in memory at this start, and how much it would have been without learning.
 - **What it brings:** with Qwen3.8-Flash-Next and `--ram 50`, the first 300 tokens after a start came 8 to 12% faster for code and 3 to 6% faster for everyday questions, also when the chats before were about something else.
   Pyroclast notices new topics by itself after some 160 tokens, so the difference then gets smaller.
-- **What is noted:** how often each expert was used, in a file of about 100 KB for each model, in the folder `expert-use` beside the program. No words, nothing about what was said. Older counts fade. Delete the folder to start afresh. The environment variable `PYROCLAST_NOTES` names another folder for `expert-use` and `page-lock.txt`, for example where nothing can be written beside the program.
+- **What is noted:** how often each expert was used, in a file of about 100 KB for each model, in the folder `expert-use` beside the program. No words, nothing about what was said. Older counts fade. Delete the folder to start afresh. The environment variable `PYROCLAST_NOTES` names another folder for `expert-use` and `page-lock.txt`, for example where nothing can be written beside the program. `PYROCLAST_DATA` does the same for what belongs to the page: settings, chats, logs and the chats saved on the SSD.
 - **Off:** **Learn from your chats** in the settings, or `--learn off`. The other commands, such as `bench` and `check`, never learn or look.
 
 ## API
@@ -392,11 +420,12 @@ Clients reading the stream line by line should ignore lines starting with `:`. T
 | `max_tokens`, `stop` | ending an answer. Thoughts count as well: see [below](#thoughts-and-max_tokens) |
 | `reasoning_effort` | `none`, `low`, `high`, `max` |
 | `reasoning_budget_tokens` | ends the model's thoughts after so many tokens, so that `max_tokens` leaves room for the answer. 0 = no thoughts, -1 = no limit. A thought cut short can make the answer worse. `thinking_budget_tokens` means the same. With Muse Glimmer it only chooses the effort (up to 512 `low`, up to 2,048 `medium`, above `high`), unless `reasoning_effort` is given |
-| `tools`, `tool_choice` | function calls |
+| `tools`, `tool_choice` | function calls. While streaming, the arguments arrive in pieces as they are written. The last piece of a call also has `"end": true`, which is not part of OpenAI's format and can be ignored |
 | `response_format` | `json_object` or `json_schema`. The model does not see the schema, so describe what you want in the prompt. Refused with error 400: `not`, `patternProperties`, `uniqueItems`, `contains`, `multipleOf`, `if`. `oneOf` counts as `anyOf`. |
 | `frequency_penalty`, `presence_penalty` | over the answer so far |
 | `repeat_penalty` with `repeat_last_n` | as in llama.cpp, over the last 64 tokens |
 | `repetition_penalty` | as in vLLM, over everything |
+| `logit_bias` | makes single tokens more or less likely from the first word on, thoughts included: `{"1234": -4}`, the number of a token and -100 to 100, added to its score. At most 64 tokens; control tokens such as the end of the answer are left alone. The numbers differ from model to model |
 
 Muse Glimmer also takes `medium` and `xhigh` as `reasoning_effort`; without it, it thinks at `xhigh`, as its own template does.
 
@@ -410,6 +439,7 @@ Muse Glimmer also takes `medium` and `xhigh` as `reasoning_effort`; without it, 
 | The same without thinking (before 0.6.7 as with thinking) | 0.7 | 0.8 | off | 20 |
 | [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) | 1.0 | 0.95 | off | 64 |
 | [DeepSeek V4.1 Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) | 1.0 | 1.0 | off | off |
+| [Hy4.1 Flash](MODELS.md#hy41-flash) | 0.9 | 1.0 | off | off |
 | [Gemma 4](https://huggingface.co/google/gemma-4-31B-it) | 1.0 | 0.95 | off | 64 |
 
 **NemoChonk:** Mistral recommends `temperature` 1.0 and `top_p` 1.0. Answers get more varied that way, but the next words are harder to guess: here it wrote about 187 instead of 203 tok/s. To use these values, choose them on the Settings page, or send them with the request.

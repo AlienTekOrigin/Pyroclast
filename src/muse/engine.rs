@@ -35,7 +35,7 @@ const PARTS: usize = 8; // FA_SPLIT in kernels/muse.cpp
 const PROMPT_BATCH: usize = 512; // the same two for prompts: PA_SPLIT, and tokens
 const PROMPT_PARTS: usize = 2;
 const LOGITS: usize = 262144; // floats per row of logits; those past the vocabulary are never drawn
-const DRAWN: usize = 8; // rows per launch of the drawing kernels
+const DRAWN: usize = 16; // rows per launch of the drawing kernels
 const PENALIZED: usize = 1 << 16; // ENTRIES in kernels/sample.h
 const DOWN_PARTS: usize = 3; // groups that share the columns of `down`; its 208 groups of rows alone would leave the GPU half idle
 const OUT_PARTS: usize = 2; // the same for `out`
@@ -91,7 +91,7 @@ fn full_index(layer: usize) -> usize { layer / 4 }
 static STAMPS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
 static STAMPED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(vec![]);
 macro_rules! kernels { ($($n:ident)*) => { struct Kernels { $($n: Kernel,)* } impl Kernels { fn new(m: &Module) -> Kernels { Kernels { $($n: m.get(stringify!($n)),)* } } } } }
-kernels! { d_stamp d_mul_q8 d_mul_k4 d_mul_k4_p d_mul_k6 d_head d_head_k4 d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_mul_z4 p_ffn1 p_mul_q8_tall p_mul_k4_tall p_mul_k6_tall p_ffn1_tall p_mul_q8_short p_mul_k4_short p_mul_k6_short p_ffn1_short d_mix d_mix_ffn d_mix8 d_mix8_ffn p_mix p_mix_ffn p_mix_tall p_mix_ffn_tall m_embed_bf16 m_embed_mix p_turn p_attn p_attn_s p_sum m_embed m_embed_k4 m_sums m_turn a_prep a_flash a_flash_s a_sum a_long a_long_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_mul_k4 f_mul_wide_k4 f_ffn_k4 f_head f_head_k4 f_mul_bf16 f_conv f_turn f_prep f_attn f_join f_top f_pick f_score f_score_bf16 d_flag v_put m_lora_a m_lora_b }
+kernels! { d_stamp d_mul_q8 d_mul_k4 d_mul_k4_p d_mul_k6 d_head d_head_k4 d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_mul_z4 p_ffn1 p_mul_q8_tall p_mul_k4_tall p_mul_k6_tall p_ffn1_tall p_mul_q8_short p_mul_k4_short p_mul_k6_short p_ffn1_short d_mix d_mix_ffn d_mix8 d_mix8_ffn p_mix p_mix_ffn p_mix_tall p_mix_ffn_tall m_embed_bf16 m_embed_mix p_turn p_attn p_attn_s p_sum m_embed m_embed_k4 m_sums m_turn a_prep a_flash a_flash_s a_sum a_long a_long_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_mul_k4 f_mul_wide_k4 f_ffn_k4 f_mul_wide_q8 f_ffn_q8 f_head f_head_k4 f_mul_bf16 f_conv f_turn f_prep f_attn f_join f_top f_pick f_score f_score_q8 f_score_bf16 d_flag v_put m_lora_a m_lora_b }
 
 /// The kernels for keys and values with fewer bits, in the blocks that see everything.
 struct Less { prep: Kernel, long: Kernel, long_sum: Kernel, prompt: Kernel, prompt_sum: Kernel, flash_s: Kernel, sum: Kernel, prompt_s: Kernel, moves: Kernel }
@@ -308,6 +308,7 @@ impl Engine {
             if ctx < opt.ctx.min(m.ctx) {
                 eprintln!("  graphics memory: {:.1} GiB, less {:.1} for other programs (--reserve) and {:.1} for the model and its working memory: {:.1} are left for the chat, {ctx} of {} tokens. Every GiB more holds {} more",
                     gib(opt.card), opt.reserve, gib(own.get()), gib(bytes), opt.ctx.min(m.ctx), (1 << 30) / (FULL_LAYERS * form.both()) / 1000 * 1000);
+                if ctx < 65536 { eprintln!("  For a longer chat: a smaller --reserve, if other programs need less{}", if opt.kv == Kv::F16 { ", or --kv int8, which keeps the chat in half the memory and is not exact" } else { "" }); }
             }
             // Each block its own piece: if Windows finds no room for all of them on the card, it moves whole pieces to system RAM.
             for (_, x) in kv.iter_mut().enumerate().filter(|x| full(x.0)) { *x = (get(ctx * form.k)?, get(ctx * form.v)?); }
@@ -775,13 +776,13 @@ impl Engine {
     // ------------------------------------------------------------ the draft model
     /// y = W x, both of up to 16 tokens; returns in how many parts y is.
     fn draft_mul(&self, m: &Mat, x: Ptr, sx: Ptr, y: Ptr, n: usize, scale: f32) -> i32 {
-        use crate::gguf::{Q4_0, Q4_K};
+        use crate::gguf::{Q4_0, Q4_K, Q8_0};
         let parts = if m.k == MIDDLE { DOWN_PARTS } else { 1 };
         let wide = m.k > H || (m.ty == Q4_K && (m.k / 32) % (16 * parts) == 0);
         assert_eq!(m.k / 32 % (if wide { 16 } else { 4 } * parts), 0, "columns would be left out");
         let sx = if m.ty == Q4_K && sx == 0 { self.sums(x, m.k, n); self.sc.sx } else { sx };
         let (rows, _, across) = q4_shapes()[0];
-        let (k, lanes) = match (m.ty, wide) { (Q4_K, true) => (self.k.f_mul_wide_k4, across), (Q4_K, false) => (self.k.f_mul_k4, 128), (Q4_0, true) => (self.k.f_mul_wide, across), (_, false) => (self.k.f_mul, 128), _ => (self.k.f_mul_wide, across) };
+        let (k, lanes) = match (m.ty, wide) { (Q4_K, true) => (self.k.f_mul_wide_k4, across), (Q4_K, false) => (self.k.f_mul_k4, 128), (Q4_0, true) => (self.k.f_mul_wide, across), (Q4_0, false) => (self.k.f_mul, 128), (Q8_0, true) => (self.k.f_mul_wide_q8, across), (Q8_0, false) => (self.k.d_mul_q8, 128), (ty, _) => unreachable!("a draft model's matrix in format {ty}") };
         self.main.launch(k, (groups(m.n, if wide { rows } else { 32 }), parts as u32), lanes, &Mul { w: m.w, s: m.s, x, sx, y, sy: 0, t: n as i32, k: m.k as i32, n: m.n as i32, stride: m.rows as i32, scale, parts: parts as i32 });
         parts as i32
     }
@@ -798,7 +799,8 @@ impl Engine {
         let q4 = pair.ty == crate::gguf::Q4_K;
         let sx = if q4 && sx == 0 { self.sums(x, H, BLOCK); self.sc.sx } else if q4 { sx } else { 0 };
         let (rows, _, lanes) = q4_shapes()[1];
-        self.main.launch(if q4 { self.k.f_ffn_k4 } else { self.k.f_ffn }, (groups(pair.n, rows), 1), lanes, &Mul { w: pair.w, s: pair.s, x, sx, y, sy: if q4 { self.sc.sums } else { 0 }, t: BLOCK as i32, k: H as i32, n: pair.n as i32, stride: MIDDLE as i32, scale: 1.0, parts: 1 });
+        let k = match pair.ty { crate::gguf::Q4_K => self.k.f_ffn_k4, crate::gguf::Q8_0 => self.k.f_ffn_q8, _ => self.k.f_ffn };
+        self.main.launch(k, (groups(pair.n, rows), 1), lanes, &Mul { w: pair.w, s: pair.s, x, sx, y, sy: if q4 { self.sc.sums } else { 0 }, t: BLOCK as i32, k: H as i32, n: pair.n as i32, stride: MIDDLE as i32, scale: 1.0, parts: 1 });
     }
     fn look_args(&self, f: &Flash, layer: usize, pos: usize, from: usize) -> Look {
         let (l, sc) = (&f.d.layers[layer], &self.sc);
@@ -807,7 +809,7 @@ impl Engine {
     /// The kernel for many tokens at once, if there is one for the draft model's matrix.
     fn prompt_kernel(&self, m: &Mat) -> Option<Kernel> {
         if m.mix { return None; }
-        match m.ty { crate::gguf::Q4_0 => Some(self.k.p_mul_z4), crate::gguf::Q4_K => Some(self.k.p_mul_k4), _ => None }
+        match m.ty { crate::gguf::Q4_0 => Some(self.k.p_mul_z4), crate::gguf::Q4_K => Some(self.k.p_mul_k4), crate::gguf::Q8_0 => Some(self.k.p_mul_q8), _ => None }
     }
     /// Shows it `n` tokens of the pass just queued, from the pass's token `first` on, which has position `pos`.
     fn remember(&mut self, first: usize, pos: usize, n: usize) {
@@ -901,7 +903,7 @@ impl Engine {
         let a = Pick { logits: sc.logits, seg: f.pad, cand: f.pad + (1 << 17), unary: f.pad + (1 << 17) + 4096, gate: sc.y, prev: f.d.prev, next: f.d.next, ids: p(f.ids), host_ids: p(f.best), host_scores: p(f.scores) };
         s.launch(k.f_top, (groups(VOCAB, 8192), n - 1), 256, &a);
         s.launch(k.f_pick, (n - 1, 1), 256, &a);
-        s.launch(if f.d.sel_bf16 { k.f_score_bf16 } else { k.f_score }, (n - 1, 1), 256, &a);
+        s.launch(match f.d.table_ty { crate::gguf::BF16 => k.f_score_bf16, crate::gguf::Q8_0 => k.f_score_q8, _ => k.f_score }, (n - 1, 1), 256, &a);
         s.launch(k.d_flag, (1, 1), 1, &Flag { flag: p(f.flag), v: f.seq });
         s.hand_over(self.ev[2]);
     }

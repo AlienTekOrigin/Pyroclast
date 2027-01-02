@@ -35,7 +35,7 @@ fn bare() -> Command {
 fn curl() -> Command {
     let mut c = bare();
     // no settings of the user's own (-q has to be first), nothing but HTTPS, also after being sent on to another address
-    let kinds = if super::hub::site().starts_with("http://127.0.0.1:") { "=http" } else { "=https" };
+    let kinds = if super::hub::site().starts_with("http://") { "=http" } else { "=https" };
     c.args(["-q", "-sS", "-L", "--fail", "--proto", kinds, "--proto-redir", kinds, "--max-redirs", "6", "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "30", "-A", &format!("pyroclast/{}", crate::VERSION)]);
     c
 }
@@ -53,7 +53,8 @@ fn explain(code: Option<i32>, said: &str) -> (String, bool) {
         (_, Some(401 | 403)) => ("The site wants a login for this file: its makers ask everybody to accept their terms first. Download it in the browser.".into(), false),
         (_, Some(404)) => ("The file is no longer there.".into(), false),
         (_, Some(429)) => ("The site asks for a pause: too many questions in a short time.".into(), true),
-        (Some(5 | 6 | 7), _) => ("There is no connection to huggingface.co.".into(), true),
+        (Some(5), _) => ("The proxy named in HTTPS_PROXY or ALL_PROXY was not found.".into(), true),
+        (Some(6 | 7), _) => (format!("There is no connection to {}.", super::hub::host()), true),
         _ => { let line = said.lines().last().unwrap_or("").trim(); (if line.is_empty() { format!("The connection ended ({}).", code.unwrap_or(-1)) } else { format!("The download failed: {line}") }, true) }
     }
 }
@@ -73,8 +74,8 @@ pub fn page(url: &str, args: &[String], most: u64) -> Result<Vec<u8>, String> {
     c.args(["-q", "-sS", "-i", "-g", "--proto", "=http,https", "--connect-timeout", "8", "--max-time", "20", "-H", "Accept: text/html,text/plain,application/json;q=0.9,*/*;q=0.5", "-H", "Accept-Language: en,*;q=0.5",
         "-A", &format!("Mozilla/5.0 (compatible; Pyroclast/{})", crate::VERSION)]).args(args).args(["--", url]);
     match run(c, most) {
-        // its reasons speak of downloads from Hugging Face
-        Err(e) if e.contains("huggingface.co") => Err("There is no connection to this site.".into()),
+        // its reasons speak of downloads
+        Err(e) if e.starts_with("There is no connection to ") => Err("There is no connection to this site.".into()),
         Err(e) => Err(e.replace("The download failed", "The page could not be loaded")),
         Ok(b) => Ok(b),
     }

@@ -16,6 +16,104 @@ LOOKUP(256, d_, choose, gid())
     }
     const f32* v = a.score + (i64)t * a.stride;
     u32 th = 0, rem = TOPB;                                // the digits found so far, and how many are still to come from here on
+#if RDNA2_35B
+    // Two reads of the scores: 2,048 bins of 1/64 octave from 2^-12 up, then the keys of the bin that holds the 512th, which each
+    // lane keeps for itself in the group's memory. A bin at either end, or more than 16 keys for a lane, is left to the four reads below.
+    LDS u32 ck[16][256];
+    LDS u32 over;
+    const int run = (n + 255) / 256;                       // a run of blocks per lane keeps the order
+    u32 gm[4] = {0, 0, 0, 0}, em[4] = {0, 0, 0, 0};
+    auto pick = [&] {                                      // sel: the bin with the `rem`th key from the top, and how many of its keys that takes
+        u32 b[8], own = 0;                                 // lane l owns bins 2047 - 8 l downwards
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { b[i] = hb[2047 - l * 8 - i]; own += b[i]; }
+        u32 sum = own, pre = before(sum);
+        if ((l & 31) == 0) w[wave][0] = sum;
+        barrier();
+#pragma unroll
+        for (int i = 0; i < 7; ++i) { const u32 x = w[i][0]; pre += i < wave ? x : 0; }
+        if (pre < rem && pre + own >= rem) {
+            u32 r = rem - pre;
+            int i = 0;
+            while (i < 7 && b[i] < r) r -= b[i++];
+            sel[0] = 2047 - l * 8 - i; sel[1] = r;
+        }
+        barrier();
+    };
+    auto bin = [](u32 k) { const int x = (int)(k >> 17) - 23744; return x < 0 ? 0 : x > 2047 ? 2047 : x; };
+#pragma unroll
+    for (int i = 0; i < 8; ++i) hb[i * 256 + l] = 0;
+    barrier();
+#pragma unroll 1
+    for (int i = l; i < n; i += 2048) {
+        f32 f[8];
+#pragma unroll
+        for (int q = 0; q < 8; ++q) { const int j = i + q * 256; f[q] = v[j < n ? j : 0]; }
+#pragma unroll
+        for (int q = 0; q < 8; ++q) if (i + q * 256 < n) __atomic_fetch_add(&hb[bin(okey(f[q]))], 1u, __ATOMIC_RELAXED);
+    }
+    barrier();
+    pick();
+    const int mid = (int)sel[0];
+    const u32 left = sel[1];
+    bool few = mid > 0 && mid < 2047;
+    if (l == 0) over = 0;
+    barrier();
+    int mine = 0;                                          // keys kept
+    if (few) {
+#pragma unroll 1
+        for (int i = 0; i < run; i += 8) {
+            f32 f[8];
+#pragma unroll
+            for (int q = 0; q < 8; ++q) { const int j = l * run + i + q; f[q] = v[i + q < run && j < n ? j : 0]; }
+            u32 g = 0, e = 0;
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                const bool in = i + q < run && l * run + i + q < n;
+                const int x = bin(okey(f[q]));
+                g |= (u32)(in && x > mid) << q; e |= (u32)(in && x == mid) << q;
+            }
+#pragma unroll
+            for (int q = 0; q < 4; ++q) if (q == i >> 5) { gm[q] |= g << (i & 31); em[q] |= e << (i & 31); }
+#pragma unroll
+            for (int q = 0; q < 8; ++q) if (e >> q & 1) { if (mine < 16) ck[mine][l] = okey(f[q]); ++mine; }
+        }
+        if (mine > 16) over = 1;
+        barrier();
+        few = !over;
+        barrier();
+    }
+    if (few) {
+        rem = left;
+        th = (u32)(mid + 23744) << 17;                     // the bits of a key above bit 17 are known: 11 more, then the last 6
+#pragma unroll 1
+        for (int level = 0; level < 2; ++level) {
+            const int sh = level == 0 ? 6 : 0;
+            const u32 mask = level == 0 ? ~0u << 17 : ~0u << 6, dm = level == 0 ? 2047 : 63;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) hb[i * 256 + l] = 0;
+            barrier();
+#pragma unroll
+            for (int i = 0; i < 16; ++i) if (i < mine) {
+                const u32 k = ck[i][l];
+                if ((k & mask) == th) __atomic_fetch_add(&hb[(k >> sh) & dm], 1u, __ATOMIC_RELAXED);
+            }
+            barrier();
+            pick();
+            th |= sel[0] << sh; rem = sel[1];
+            barrier();
+        }
+        int at = 0;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) for (u32 m = em[q]; m; m &= m - 1) {
+            const u32 k = ck[at++][l], one = m & -m;
+            if (k > th) gm[q] |= one;
+            if (k != th) em[q] &= ~one;
+        }
+    } else {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) gm[i] = em[i] = 0;
+#endif
 #pragma unroll 1
     for (int level = 0; level < 3; ++level) {
         const int sh = lshift(level);
@@ -54,8 +152,10 @@ LOOKUP(256, d_, choose, gid())
         barrier();
     }
     // Now `th` is the smallest key taken and `rem` how many of its ties. A run of blocks per lane keeps the order.
+#if !RDNA2_35B
     const int run = (n + 255) / 256;
     u32 gm[4] = {0, 0, 0, 0}, em[4] = {0, 0, 0, 0};
+#endif
 #pragma unroll 1
     for (int i = 0; i < run; i += 8) {
         f32 f[8];
@@ -71,6 +171,9 @@ LOOKUP(256, d_, choose, gid())
 #pragma unroll
         for (int q = 0; q < 4; ++q) if (q == i >> 5) { gm[q] |= g << (i & 31); em[q] |= e << (i & 31); }
     }
+#if RDNA2_35B
+    }
+#endif
     u32 gs = 0, es = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) { gs += __builtin_popcount(gm[i]); es += __builtin_popcount(em[i]); }

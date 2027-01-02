@@ -20,11 +20,16 @@ const TURNS: bool = false; // the threads calculate one expert after the other
 const FORESEEN: usize = 0;
 const WARM: usize = 0;
 const WARMED: f32 = 1.0;
+/// Microseconds from the choice of a token's experts until the card can take one over PCIe.
+const BEGIN: f32 = 12.0;
 fn touch(_: &Model, _: usize, _: usize, _: usize) { unreachable!() }
 const HINT: usize = 0; // where in a mail the guess at the next layer's experts is; 0: there is none
 const SSD_CHUNK: usize = 8192; // the longest chunk of a prompt if some experts stay on the SSD
 const LONG_CHUNK: usize = 32768; // of a long prompt, if there is room: reads faster
 const MAX_PARTS: usize = 12; // of the staging ring while a prompt is read
+const FULL_PARTS: usize = 0; // see `gpu_only`
+const RING_DIV: usize = 128; // tokens per extra staging-ring part, see `lent`
+fn prompt_c(t: usize, chunk: usize) -> usize { t.next_multiple_of(SUB).min(chunk) }
 const ABATCH: usize = 128; // prompt tokens per attention batch
 const SEEN: usize = 2048; // pairs the draft head attends to
 use super::experts::PIECES;
@@ -97,6 +102,7 @@ fn reads_ahead() -> bool {
 const CONV: usize = 16896 * 3 * 4;
 const SSM: usize = 24 * 64 * 128 * 4;
 const STATE: usize = 32 * (CONV + SSM);
+const LAT_F32: bool = false;
 
 #[repr(C)] #[derive(Clone, Copy)] struct Gemv { w: Ptr, s: Ptr, x: Ptr, y: Ptr, rows: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Planes { s: Signs, x: Ptr, look: Ptr }
@@ -1585,7 +1591,7 @@ struct Scratch {
 
 impl Scratch {
     /// The buffers whose size is always the same.
-    fn fixed(v: &mut Vram) -> Scratch {
+    fn fixed(v: &mut Vram, _m: &Model) -> Scratch {
         Scratch { st: 0, xa: 0, xr: 0, um: 0, us: 0, uu: 0, logits: 0, lat: 0, inter: 0, part: 0, proj: 0, conv: 0, o: 0, iq: 0, aq: 0, aiw: 0, list: 0, groups: 0, tasks: 0, score: 0, score_len: 0, dots: 0, apart: 0, abatch: 0,
             route: v.get(2048), hid: v.get(VT * (KX * I + 12288) * 4), hist: v.get(ABATCH * 2048 * 4), meta: v.get(ABATCH * 16), cnt: v.get(ABATCH * 1024), red: v.get(VT * 2048), vocab: v.get(VT * VOCAB * 4), token: v.get(256),
             join: v.get(VT * 2 * H * 4), res: v.get(VT * H * 4), na: v.get(VT * H * 4), nb: v.get(VT * H * 4), dh: v.get(H * 4), dkv: v.get(KV_POS * 1280), guessed: v.get((FEW + EXTRA) * 4),
@@ -1745,7 +1751,7 @@ impl Engine {
     /// Where a pass leaves what the draft head wants to see of the model.
     fn for_draft(&self) -> Ptr { self.sc.xa }
     /// Whether one pass can serve several chats, see `Rows` in engine.rs.
-    fn shares(&self) -> bool { self.opt.kv == Kv::F16 } // the kernels for several chats read f16
+    fn shares(&self) -> usize { if self.opt.kv == Kv::F16 { self.widest() } else { 0 } } // the kernels for several chats read f16
     /// The 40 blocks for `n` tokens; their final hidden states land in sc.xa. With `rows` they belong to several chats, and `pos` means nothing.
     fn graph(&self, ids: Ptr, pos: usize, n: usize, rows: Option<&Rows>) {
         let m = self.m.clone();
@@ -2463,6 +2469,12 @@ impl Engine {
     }
     /// Tokens of a chunk from position `now` on, at most `t`: only Gemma must not cut a picture.
     fn uncut(&self, _: usize, t: usize) -> usize { t }
+    /// For checks: makes the chat's state hold no numbers, so that the next pass has none.
+    fn poison(&mut self) {
+        let bad = vec![f32::NAN; STATE / 4];
+        self.main.copy_h2d(self.state[self.ring], bad.as_ptr() as _, STATE);
+        self.main.sync();
+    }
     /// After a chunk of the prompt: the draft head sees its last pairs.
     fn prompt_pairs(&mut self, ids: &[u32], at: usize, t: usize) {
         if let Some(d) = &self.m.clone().draft {

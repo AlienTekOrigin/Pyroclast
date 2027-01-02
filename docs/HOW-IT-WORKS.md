@@ -4,7 +4,7 @@
 
 ## Models larger than the graphics card
 
-NemoChonk, Qwen4, Qwen3.8-Flash-Next, DeepSeek and Gemma 4 26B are a *mixture of experts*: thousands of small networks, of which each token needs only a few. Pyroclast uses that. All
+NemoChonk, Qwen4, Qwen3.8-Flash-Next, DeepSeek, Hy4.1 Flash and Gemma 4 26B are a *mixture of experts*: thousands of small networks, of which each token needs only a few. Pyroclast uses that. All
 experts lie in RAM, and the most useful ones are also on the graphics card, changing as the topic changes. With 24 GB of
 graphics memory that is about a third of NemoChonk's 14,336 experts, about half of Qwen4's 10,240 in 8 bits and three quarters of them in 4 bits. If RAM is short too, the rarest stay on the SSD.
 

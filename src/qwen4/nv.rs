@@ -98,8 +98,8 @@ pub unsafe fn layer1(e: *const u8, x: *const f32, r0: usize, r1: usize, mid: *mu
     let f = factors(e);
     let (mut g, mut u) = ([0f32; 32], [0f32; 32]);
     for b in (r0..r1).step_by(32) {
-        rows32::<64>(e, N1, pair_row(0, b), x, &mut g);
-        rows32::<64>(e, N1, pair_row(1, b), x, &mut u);
+        rows32::<{ H / 32 }>(e, N1, pair_row(0, b), x, &mut g);
+        rows32::<{ H / 32 }>(e, N1, pair_row(1, b), x, &mut u);
         for i in 0..32 { g[i] *= f[0]; u[i] *= f[1]; }
         glu(g.as_ptr(), u.as_ptr(), mid.add(b), 32);
     }
@@ -109,7 +109,7 @@ pub unsafe fn layer2(e: *const u8, mid: *const f32, q: usize, out: *mut f32) {
     let f = factors(e)[2];
     for b in (q * H / PIECES..(q + 1) * H / PIECES).step_by(32) {
         let o = &mut *(out.add(b) as *mut [f32; 32]);
-        rows32::<16>(e.add(DOWN_AT), N2, b, mid, o);
+        rows32::<{ M / 32 }>(e.add(DOWN_AT), N2, b, mid, o);
         for v in o.iter_mut() { *v *= f; }
     }
 }
@@ -119,7 +119,7 @@ pub unsafe fn expert(e: *const u8, x: &[*const f32], out: &[*mut f32], tmp: &mut
     tmp.resize(x.len() * 3 * M, 0.0);
     let base = tmp.as_mut_ptr();
     let both: Vec<*mut f32> = (0..x.len()).map(|t| base.add(t * 3 * M)).collect(); // gate and up as they lie, then the product
-    gemm::<64>(e, N1, x, 2 * M, &both);
+    gemm::<{ H / 32 }>(e, N1, x, 2 * M, &both);
     let mid: Vec<*const f32> = both.iter().map(|&b| {
         for r in (0..M).step_by(32) {
             let (g, u) = (b.add(pair_row(0, r)), b.add(pair_row(1, r)));
@@ -128,7 +128,7 @@ pub unsafe fn expert(e: *const u8, x: &[*const f32], out: &[*mut f32], tmp: &mut
         }
         b.add(2 * M) as *const f32
     }).collect();
-    gemm::<16>(e.add(DOWN_AT), N2, &mid, H, out);
+    gemm::<{ M / 32 }>(e.add(DOWN_AT), N2, &mid, H, out);
     for &o in out { for i in 0..H { *o.add(i) *= f[2]; } }
 }
 
@@ -152,7 +152,7 @@ pub mod tests {
     /// An expert of made-up weights; `next` gives random bits.
     pub fn made_up(next: &mut impl FnMut() -> u32) -> Vec<u8> {
         let mut e = vec![0u8; SLOT];
-        for (at, n, kb) in [(0, N1, 64), (DOWN_AT, N2, 16)] {
+        for (at, n, kb) in [(0, N1, H / 32), (DOWN_AT, N2, M / 32)] {
             for q in 0..n / 32 / kb {
                 for c in (0..kb).step_by(2) {
                     let mut b = [0u8; 36];
@@ -205,12 +205,16 @@ pub mod tests {
         unsafe { expert(e.as_ptr(), &xs.iter().map(|x| x.as_ptr()).collect::<Vec<_>>(), &many.iter_mut().map(|y| y.as_mut_ptr()).collect::<Vec<_>>(), &mut vec![]) };
         for (x, y) in xs.iter().zip(&many) {
             let row = |up, r| (0..H).map(|i| w(0, N1, pair_row(up, r), H, i) * x[i] as f64).sum::<f64>() * f[up] as f64;
-            let mid: Vec<f64> = (0..M).map(|r| { let g = row(0, r); g / (1.0 + (-g).exp()) * row(1, r) }).collect();
+            let mid: Vec<f64> = (0..M).map(|r| {
+                let (mut g, mut u) = (row(0, r), row(1, r));
+                if super::super::sizes::CLAMP { g = g.min(10.0); u = u.clamp(-10.0, 10.0); }
+                g / (1.0 + (-g).exp()) * u
+            }).collect();
             let want: Vec<f64> = (0..H).map(|r| (0..M).map(|i| w(DOWN_AT, N2, r, M, i) * mid[i]).sum::<f64>() * f[2] as f64).collect();
             let top = want.iter().fold(0f64, |a, b| a.max(b.abs()));
             assert!(top > 1e-3, "the made-up expert says nothing: {top}");
             let (mut m, mut one) = (vec![0f32; M], vec![0f32; H]);
-            unsafe { for q in 0..16 { layer1(e.as_ptr(), x.as_ptr(), q * 32, q * 32 + 32, m.as_mut_ptr()); } for q in 0..PIECES { layer2(e.as_ptr(), m.as_ptr(), q, one.as_mut_ptr()); } }
+            unsafe { for q in 0..M / 32 { layer1(e.as_ptr(), x.as_ptr(), q * 32, q * 32 + 32, m.as_mut_ptr()); } for q in 0..PIECES { layer2(e.as_ptr(), m.as_ptr(), q, one.as_mut_ptr()); } }
             for r in 0..H { assert!((want[r] - y[r] as f64).abs() < top * 2e-6 && (want[r] - one[r] as f64).abs() < top * 2e-6, "{r}: {} {} {}", want[r], y[r], one[r]); }
         }
     }
@@ -228,13 +232,13 @@ pub mod tests {
             let to: Vec<_> = many.iter_mut().map(|y| y.as_mut_ptr()).collect();
             let mut down = vec![[0f32; 32]; H / 32];
             if wide {
-                for (i, o) in one.iter_mut().enumerate() { avx512::n_rows32::<64>(e.as_ptr(), N1, i * 32, xp[0], o); }
-                avx512::n_gemm::<64>(e.as_ptr(), N1, &xp, 2 * M, &to);
-                for (i, o) in down.iter_mut().enumerate() { avx512::n_rows32::<16>(e.as_ptr().add(DOWN_AT), N2, i * 32, xp[1], o); }
+                for (i, o) in one.iter_mut().enumerate() { avx512::n_rows32::<{ H / 32 }>(e.as_ptr(), N1, i * 32, xp[0], o); }
+                avx512::n_gemm::<{ H / 32 }>(e.as_ptr(), N1, &xp, 2 * M, &to);
+                for (i, o) in down.iter_mut().enumerate() { avx512::n_rows32::<{ M / 32 }>(e.as_ptr().add(DOWN_AT), N2, i * 32, xp[1], o); }
             } else {
-                for (i, o) in one.iter_mut().enumerate() { avx2::n_rows32::<64>(e.as_ptr(), N1, i * 32, xp[0], o); }
-                avx2::n_gemm::<64>(e.as_ptr(), N1, &xp, 2 * M, &to);
-                for (i, o) in down.iter_mut().enumerate() { avx2::n_rows32::<16>(e.as_ptr().add(DOWN_AT), N2, i * 32, xp[1], o); }
+                for (i, o) in one.iter_mut().enumerate() { avx2::n_rows32::<{ H / 32 }>(e.as_ptr(), N1, i * 32, xp[0], o); }
+                avx2::n_gemm::<{ H / 32 }>(e.as_ptr(), N1, &xp, 2 * M, &to);
+                for (i, o) in down.iter_mut().enumerate() { avx2::n_rows32::<{ M / 32 }>(e.as_ptr().add(DOWN_AT), N2, i * 32, xp[1], o); }
             }
             (one.concat(), many.concat(), down.concat())
         };

@@ -10,11 +10,33 @@ use crate::gguf::{self, Gguf};
 use crate::json::{q, J};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-/// PYROCLAST_HUB: another address on this PC, for tests without the internet.
-pub fn site() -> String { std::env::var("PYROCLAST_HUB").ok().filter(|s| s.starts_with("http://127.0.0.1:")).unwrap_or("https://huggingface.co".into()) }
+const USUAL: &str = "https://huggingface.co";
+/// The mirror that models come from instead, if the user has named one.
+static MIRROR: RwLock<String> = RwLock::new(String::new());
+pub fn site() -> String { let m = MIRROR.read().unwrap(); if m.is_empty() { USUAL.into() } else { m.clone() } }
+/// Only its name, for messages.
+pub fn host() -> String { let s = site(); s.split_once("://").map_or(s.clone(), |x| x.1.into()) }
+pub fn mirrored() -> bool { !MIRROR.read().unwrap().is_empty() }
+/// `at`: from `mirror`.
+pub fn use_mirror(at: String) { *MIRROR.write().unwrap() = at; }
+/// The address of a mirror as it was typed, or nothing for Hugging Face itself. What comes from a mirror is checked against the list that the
+/// same mirror sends, so nobody on the way may change it: HTTPS, or a program on this PC.
+pub fn mirror(typed: &str) -> Result<String, String> {
+    let s = typed.trim().trim_end_matches('/');
+    if s.is_empty() { return Ok(String::new()); }
+    let (kind, rest) = s.split_once("://").unwrap_or(("https", s));
+    let (place, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let (name, port) = place.split_once(':').map_or((place, None), |(n, p)| (n, Some(p)));
+    let plain = |s: &str, more: &str| !s.is_empty() && !s.contains("..") && s.chars().all(|c| c.is_ascii_alphanumeric() || more.contains(c));
+    if !plain(name, "-.") || port.is_some_and(|p| !p.parse::<u16>().is_ok_and(|p| p > 0)) || !path.is_empty() && !plain(path, "-._~/") { return Err("This is not the address of a mirror. It looks like https://mirror.example".into()); }
+    let (kind, name) = (kind.to_ascii_lowercase(), name.to_ascii_lowercase());
+    if kind != "https" && !(kind == "http" && matches!(name.as_str(), "127.0.0.1" | "localhost")) { return Err("The address of a mirror has to begin with https://, or anybody on the way could change the files.".into()); }
+    let s = format!("{kind}://{name}{}{}{path}", port.map_or(String::new(), |p| format!(":{p}")), if path.is_empty() { "" } else { "/" });
+    Ok(if s == USUAL { String::new() } else { s })
+}
 
 const GIB: f64 = (1u64 << 30) as f64;
 /// Files of a project: all whose path fits `what`, in which one * may stand for anything. `to`: their folder in the folder of the models.
@@ -32,11 +54,12 @@ const QWEN_EYES: Take = t(QWEN, "mmproj-BF16.gguf", "Qwen4-35B-A3B-GGUF", Role::
 const AGNES: &str = "Preyazz/Agnes-3.1-Flash-GGUF";
 const META: &str = "meta-models/Muse-Glimmer-1.5-30B-GGUF";
 const NEXT: &str = "unsloth/Qwen3.8-Flash-Next-GGUF";
+const HY4: &str = "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF";
 const G31: &str = "unsloth/gemma-4-31B-it-GGUF";
 const G31Q: &str = "unsloth/gemma-4-31B-it-qat-GGUF";
 const G26: &str = "unsloth/gemma-4-26B-A4B-it-GGUF";
 const G26Q: &str = "unsloth/gemma-4-26B-A4B-it-qat-GGUF";
-const OFFERS: [Offer; 15] = [
+const OFFERS: [Offer; 16] = [
     Offer { id: "qwen4-4bit", file: "Qwen4-35B-A3B-UD-Q4_K_XL", kind: Kind::Qwen4, title: "Qwen4 35B-A3B", quant: "UD-Q4_K_XL", bits: 4, about: "Fast, and a good all-rounder for chat and code.",
         take: &[t(QWEN, "UD-Q4_K_XL/*.gguf", "Qwen4-35B-A3B-GGUF/UD-Q4_K_XL", Role::Model), QWEN_EYES] },
     Offer { id: "qwen4-3bit", file: "Qwen4-35B-A3B-UD-Q3_K_XL", kind: Kind::Qwen4, title: "Qwen4 35B-A3B", quant: "UD-Q3_K_XL", bits: 3, about: "For cards with 12 or 16 GB: faster there than the 4-bit file, but less exact.",
@@ -70,12 +93,16 @@ const OFFERS: [Offer; 15] = [
     Offer { id: "flash-next", file: "Qwen3.8-Flash-Next-UD-Q4_K_XL", kind: Kind::FlashNext, title: "Qwen3.8-Flash-Next", quant: "UD-Q4_K_XL", bits: 4, about: "Much larger than Qwen4 35B. Made and tested with 96 GB of RAM.",
         take: &[t("unsloth/Qwen3.8-Flash-Next-GGUF", "UD-Q4_K_XL/*.gguf", "Qwen3.8-Flash-Next-UD-Q4_K_XL-GGUF", Role::Model), t("unsloth/Qwen3.8-Flash-Next-GGUF", "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf", "Qwen3.8-Flash-Next-UD-Q4_K_XL-GGUF", Role::Draft),
             t("unsloth/Qwen3.8-Flash-Next-GGUF", "mmproj-BF16.gguf", "Qwen3.8-Flash-Next-UD-Q4_K_XL-GGUF", Role::Eyes)] },
+    Offer { id: "hy4", file: "Hy4.1-flash-IQ2_M", kind: Kind::Hy4, title: "Hy4.1 Flash", quant: "IQ2_M", bits: 2, about: "Tencent's mixture of experts, four times as large as Qwen4 35B. Made and tested with 96 GB of RAM or more. New, and not tuned as far as the others yet.",
+        take: &[t("Xylolabs/Hy4.1-flash-GGUF", "Hy4.1-flash-IQ2_M-*.gguf", "Hy4.1-flash-GGUF", Role::Model), t(HY4, "dfly-Hy4.1-flash-Q8_0.gguf", "Hy4.1-flash-GGUF", Role::Draft), t(HY4, "mmproj-Hy4.1-flash-Q8_0.gguf", "Hy4.1-flash-GGUF", Role::Eyes)] },
     Offer { id: "deepseek", file: "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS", kind: Kind::DeepSeek, title: "DeepSeek V4.1 Flash", quant: "GSQ-RCO-IQ2_XXS", bits: 2, about: "The largest one by far, and slower than the others. Made and tested with 96 GB of RAM and a fast SSD.",
         take: &[t("ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-*.gguf", "DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", Role::Model), t("ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", "*-Engram-IQ4_NL.gguf", "DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", Role::Table),
             t("ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", "dspark-*-MXFP4.gguf", "DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", Role::Draft), t("ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", "mmproj-*-BF16.gguf", "DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", Role::Eyes)] },
 ];
 const NEMO_DRAFT: Take = t("unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF", "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf", "NemoChonk-MTP", Role::Draft);
 const NEMO_EYES: Take = t("AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF", "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf", "NemoChonk-llama", Role::Eyes);
+/// ISTA-DASLab's own table has 118 GiB; this one is the same in 4 bits.
+const HY4_TABLE: Take = t("Xylolabs/Hy4.1-flash-GGUF", "engram/Hy4.1-flash-engram-IQ4_NL.gguf_file", "", Role::Table);
 /// What a finetune takes from the model it was made from, if it came without: (draft model, picture reader, word table).
 fn family(k: Kind) -> [Option<Take>; 3] {
     match k {
@@ -86,12 +113,13 @@ fn family(k: Kind) -> [Option<Take>; 3] {
         Kind::FlashNext => [Some(t(NEXT, "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf", "", Role::Draft)), Some(t(NEXT, "mmproj-BF16.gguf", "", Role::Eyes)), None],
         Kind::Gemma26 => [Some(t(G26, "mtp-gemma-4-26B-A4B-it.gguf", "", Role::Draft)), Some(t(G26, "mmproj-BF16.gguf", "", Role::Eyes)), None],
         Kind::Gemma31 => [Some(t(G31, "mtp-gemma-4-31B-it.gguf", "", Role::Draft)), Some(t(G31, "mmproj-BF16.gguf", "", Role::Eyes)), None],
+        Kind::Hy4 => [Some(t(HY4, "dfly-Hy4.1-flash-Q8_0.gguf", "", Role::Draft)), Some(t(HY4, "mmproj-Hy4.1-flash-Q8_0.gguf", "", Role::Eyes)), Some(HY4_TABLE)],
         _ => [None, None, None],
     }
 }
 /// What to search for: the names under which the families are found. The number: how many numbers such a model has, in billions.
-const FAMILIES: [(&str, &str, Kind, f64); 8] = [("qwen4", "Qwen4-35B-A3B", Kind::Qwen4, 56.4), ("agnes", "Agnes-3.1-Flash", Kind::Agnes, 63.2), ("nemochonk", "NemoChonk-Nano-95B", Kind::NemoChonk, 95.0), ("muse", "Muse-Glimmer-1.5-30B", Kind::Muse, 27.9),
-    ("gemma-26b", "gemma-4-26B-A4B", Kind::Gemma26, 25.2), ("gemma-31b", "gemma-4-31B", Kind::Gemma31, 30.7), ("flash-next", "Qwen3.8-Flash-Next", Kind::FlashNext, 179.6), ("deepseek", "DeepSeek-V4.1-Flash", Kind::DeepSeek, 500.0)];
+const FAMILIES: [(&str, &str, Kind, f64); 9] = [("qwen4", "Qwen4-35B-A3B", Kind::Qwen4, 56.4), ("agnes", "Agnes-3.1-Flash", Kind::Agnes, 63.2), ("nemochonk", "NemoChonk-Nano-95B", Kind::NemoChonk, 95.0), ("muse", "Muse-Glimmer-1.5-30B", Kind::Muse, 27.9),
+    ("gemma-26b", "gemma-4-26B-A4B", Kind::Gemma26, 25.2), ("gemma-31b", "gemma-4-31B", Kind::Gemma31, 30.7), ("flash-next", "Qwen3.8-Flash-Next", Kind::FlashNext, 179.6), ("hy4", "Hy4.1-flash", Kind::Hy4, 219.0), ("deepseek", "DeepSeek-V4.1-Flash", Kind::DeepSeek, 500.0)];
 /// The orders the page offers, as the site calls them.
 const ORDERS: [&str; 4] = ["downloads", "likes", "lastModified", "createdAt"];
 /// A project in the list of a search. `bits`: of the models in it, by the names of its files, each with how it would fit this PC.
@@ -109,6 +137,7 @@ fn belongs(of: &str, arch: &str, total: f64) -> bool {
         "nemochonk" => matches!(arch, "nemochonk" | "mistral5"),
         "muse" => arch == "muse-glimmer",
         "deepseek" => arch == "deepseek41",
+        "hy4" => arch == "hy_v4_flash",
         "gemma-26b" => arch == "gemma4" && (24e9..27e9).contains(&total),
         "gemma-31b" => arch == "gemma4" && (29e9..33e9).contains(&total),
         _ => false,
@@ -152,10 +181,10 @@ pub fn fit(kind: Kind, main: u64, draft: u64, card: f64, ram: f64) -> (Level, St
             else if ram >= 29.0 { (Slow, format!("Larger than your RAM ({ram:.0} GB): a part of it stays on the drive, which has to be an SSD. It runs, but slower.")) }
             else { (No, format!("Your PC has {ram:.0} GB of RAM. It was never run with less than 32 GB.")) }
         }
-        Kind::FlashNext | Kind::DeepSeek => {
+        Kind::FlashNext | Kind::Hy4 | Kind::DeepSeek => {
             // Flash-Next was run with 104 GiB of files and 96 GB of RAM: its word table stays on the SSD, a part of the experts lies on the card.
             // With less RAM for it, the rarest experts stayed on the SSD too
-            if ram >= 88.0 && card > 19.0 && kind == Kind::FlashNext && main > ram + 12.0 { (Slow, format!("Larger than what fits into your RAM ({ram:.0} GB): a part of it stays on the drive, which has to be an SSD. It runs, but slower.")) }
+            if ram >= 88.0 && card > 19.0 && kind != Kind::DeepSeek && main > ram + 12.0 { (Slow, format!("Larger than what fits into your RAM ({ram:.0} GB): a part of it stays on the drive, which has to be an SSD. It runs, but slower.")) }
             // DeepSeek's smallest file, 241 GiB, 103 of them its word table, holds two thirds of its experts in memory. Of a larger one most stay on the SSD
             else if ram >= 88.0 && card > 19.0 && kind == Kind::DeepSeek && main > 255.0 { (Slow, format!("Much larger than your RAM ({ram:.0} GB) and card together: a large part of it is read from the SSD for every word. It runs, but slowly.")) }
             else if ram >= 88.0 && card > 19.0 { (Good, "Your PC has the memory it was tested with.".into()) }
@@ -195,8 +224,15 @@ fn safe(path: &str) -> bool {
 fn under(folder: &Path, to: &str) -> PathBuf { let mut p = folder.to_path_buf(); p.extend(to.split('/').filter(|x| !x.is_empty())); p }
 fn escaped(s: &str) -> String { s.bytes().map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/') { (b as char).to_string() } else { format!("%{b:02X}") }).collect() }
 fn address(repo: &str, path: &str) -> String { format!("{}/{repo}/resolve/main/{}", site(), escaped(path)) }
-/// Whether an address from downloads.json is one of ours.
-pub fn ours(url: &str) -> bool { url.strip_prefix(&site()).is_some_and(|r| r.starts_with('/') && r.contains("/resolve/main/") && !r.contains("..")) }
+/// The same file on the site that models come from now: downloads.json may be from before a mirror was named. None: not an address that we made.
+pub fn again(url: &str) -> Option<String> {
+    let (front, path) = url.split_once("/resolve/main/")?;
+    let mut back = front.rsplitn(3, '/');
+    let (name, owner, from) = (back.next()?, back.next()?, back.next()?);
+    let repo = repo_name(&format!("{owner}/{name}"))?;
+    let good = from.contains("://") && mirror(from).is_ok() && !path.is_empty() && !path.contains("..") && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./%".contains(&b));
+    good.then(|| format!("{}/{repo}/resolve/main/{path}", site()))
+}
 
 fn listing(text: &str) -> Result<Vec<Remote>, String> {
     let j = J::parse(text)?;
@@ -209,6 +245,8 @@ fn listing(text: &str) -> Result<Vec<Remote>, String> {
 }
 
 impl Hub {
+    /// Forgets what another site has said.
+    pub fn forget(&self) { self.lists.lock().unwrap().clear(); self.judged.lock().unwrap().clear(); self.plans.lock().unwrap().clear(); }
     fn list(&self, repo: &str) -> Result<Vec<Remote>, String> {
         if let Some((t, l)) = self.lists.lock().unwrap().get(repo) { if t.elapsed() < Duration::from_secs(600) { return Ok(l.clone()); } }
         let l = listing(&fetch::text(&format!("{}/api/models/{repo}/tree/main?recursive=true", site()))?)?;
@@ -269,9 +307,9 @@ impl Hub {
 
     /// The models of our list. Nothing is asked for on the internet, so the sizes are those of the files on the day they were tested.
     pub fn offers(card: f64, ram: f64) -> String {
-        const SIZES: [(&str, u64, u64, u64); 15] = [("qwen4-4bit", 36_239_364_384, 0, 37_142_186_528), ("qwen4-3bit", 30_881_001_760, 0, 31_783_823_904), ("qwen4", 62_290_657_568, 2_006_805_984, 65_200_285_696), ("qwen4-unbound", 35_505_197_504, 0, 36_408_019_424),
+        const SIZES: [(&str, u64, u64, u64); 16] = [("qwen4-4bit", 36_239_364_384, 0, 37_142_186_528), ("qwen4-3bit", 30_881_001_760, 0, 31_783_823_904), ("qwen4", 62_290_657_568, 2_006_805_984, 65_200_285_696), ("qwen4-unbound", 35_505_197_504, 0, 36_408_019_424),
             ("nemochonk", 53_382_543_904, 3_530_492_736, 60_288_515_360), ("muse-3bit", 12_627_774_976, 1_883_980_192, 16_176_048_928), ("muse-int4", 15_686_273_440, 1_883_980_192, 19_234_547_392), ("muse", 20_137_128_224, 1_573_620_736, 25_563_535_680),
-            ("flash-next", 111_334_654_778, 2_786_568_256, 115_028_765_978), ("deepseek", 249_400_979_751, 8_506_280_032, 258_879_467_879),
+            ("flash-next", 111_334_654_778, 2_786_568_256, 115_028_765_978), ("deepseek", 249_400_979_751, 8_506_280_032, 258_879_467_879), ("hy4", 91_901_371_424, 910_535_456, 93_596_430_720),
             ("gemma-26b-qat", 14_249_047_104, 251_939_328, 15_695_814_688), ("gemma-26b", 16_947_541_728, 461_766_816, 18_604_136_800), ("gemma-26b-8bit", 27_636_232_928, 461_766_816, 29_292_828_000), ("gemma-31b-qat", 17_287_670_048, 279_955_968, 18_768_352_512), ("gemma-31b", 17_399_835_584, 514_687_104, 19_115_249_184)];
         let list: Vec<String> = OFFERS.iter().map(|o| {
             let (_, main, draft, all) = SIZES.iter().find(|s| s.0 == o.id).unwrap();
@@ -435,13 +473,13 @@ impl Project {
 pub fn word(l: Level) -> &'static str { match l { Level::Good => "good", Level::Slow => "slow", Level::No => "no", Level::Unknown => "" } }
 /// Whether a helper for the model in `dir` is on this PC already, where the loader finds it by itself: beside it or beside another model.
 fn here(dir: &Path, kind: Kind, role: Role) -> bool {
-    let wide = match kind { Kind::NemoChonk => crate::nemochonk::model::H, Kind::Qwen4 | Kind::Agnes => crate::qwen4::model::H, Kind::Muse => crate::muse::model::H, Kind::FlashNext => crate::flash::model::H, Kind::Gemma26 => crate::gemma::moe::model::H, Kind::Gemma31 => crate::gemma::dense::model::H, _ => return false } as i64;
+    let wide = match kind { Kind::NemoChonk => crate::nemochonk::model::H, Kind::Qwen4 | Kind::Agnes => crate::qwen4::model::H, Kind::Muse => crate::muse::model::H, Kind::FlashNext => crate::flash::model::H, Kind::Hy4 => crate::hy4::model::H, Kind::Gemma26 => crate::gemma::moe::model::H, Kind::Gemma31 => crate::gemma::dense::model::H, _ => return false } as i64;
     let up = dir.parent().unwrap_or(dir);
     let is = |n: &str| if role == Role::Eyes { (n.starts_with("mmproj-") || n.ends_with("-mmproj.gguf")) && n.ends_with(".gguf") } else { gguf::is_draft(n) };
     let good = |g: &Gguf| if role == Role::Eyes { crate::picture::Kind::of(g) == Some(reader(kind)) && g.int("clip.vision.projection_dim").is_none_or(|n| n == wide) } else { draft_of(kind, g) };
-    [dir, up].iter().any(|d| std::fs::read_dir(d).into_iter().flatten().flatten().any(|e| is(&e.file_name().to_string_lossy()) && Gguf::open(&e.path()).is_ok_and(|g| good(&g)))) || gguf::draft_near(dir, |n| is(n), good).is_some()
+    [dir, up].iter().any(|d| std::fs::read_dir(d).into_iter().flatten().flatten().any(|e| is(&e.file_name().to_string_lossy()) && Gguf::open(&e.path()).is_ok_and(|g| good(&g)))) || gguf::draft_near(dir, |n| is(n), |g, _| good(g)).is_some()
 }
-fn reader(k: Kind) -> crate::picture::Kind { match k { Kind::NemoChonk => crate::picture::Kind::Nemo, Kind::Muse => crate::picture::Kind::Muse, Kind::DeepSeek => crate::picture::Kind::Deep, Kind::Gemma26 | Kind::Gemma31 => crate::picture::Kind::Gemma, _ => crate::picture::Kind::Qwen } }
+fn reader(k: Kind) -> crate::picture::Kind { match k { Kind::NemoChonk => crate::picture::Kind::Nemo, Kind::Muse => crate::picture::Kind::Muse, Kind::DeepSeek => crate::picture::Kind::Deep, Kind::Hy4 => crate::picture::Kind::Hy, Kind::Gemma26 | Kind::Gemma31 => crate::picture::Kind::Gemma, _ => crate::picture::Kind::Qwen } }
 /// Whether a file is a draft model for this family.
 fn draft_of(k: Kind, g: &Gguf) -> bool {
     let head = |b: usize, h: usize| g.tensors.get(&format!("blk.{b}.nextn.eh_proj.weight")).is_some_and(|t| t.dims == [2 * h, h]);
@@ -451,6 +489,7 @@ fn draft_of(k: Kind, g: &Gguf) -> bool {
         Kind::Agnes => head(crate::agnes::model::BLOCKS, crate::agnes::model::H),
         Kind::FlashNext => head(crate::flash::model::BLOCKS, crate::flash::model::H),
         Kind::Muse => crate::muse::draft::Draft::fits(g),
+        Kind::Hy4 => crate::hy4::draft::Dfly::fits(g),
         Kind::Gemma26 => crate::gemma::draft::Draft::fits(g, crate::gemma::moe::model::H),
         Kind::Gemma31 => crate::gemma::draft::Draft::fits(g, crate::gemma::dense::model::H),
         _ => false,
@@ -493,11 +532,42 @@ pub fn room(d: &Path) -> Option<u64> { d.ancestors().find(|d| d.is_dir()).and_th
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn a_mirror_is_named_by_its_address() {
+        for (typed, at) in [("", ""), ("  ", ""), ("https://huggingface.co/", ""), ("huggingface.co", ""), ("hf-mirror.com", "https://hf-mirror.com"), (" https://HF-Mirror.com/ ", "https://hf-mirror.com"),
+            ("https://files.example:8443/hf/", "https://files.example:8443/hf"), ("http://127.0.0.1:9000", "http://127.0.0.1:9000"), ("http://localhost:9000/", "http://localhost:9000")] { assert_eq!(mirror(typed).as_deref(), Ok(at), "{typed}"); }
+        for typed in ["http://mirror.example", "http://127.0.0.1.evil.example", "ftp://mirror.example", "https://", "https://user:pass@mirror.example", "https://a@b", "https://x.example/?a=b", "https://x.example/../y", "https://x.example:0", "https://x.example:port", "https://x y"] { assert!(mirror(typed).is_err(), "{typed}"); }
+    }
+    /// Which files of a family on the site would run, and why the others do not, from their first 16 MB. One file of every format that a project
+    /// has and no project before it had, and at least two of each; with PYROCLAST_NAMES=A,B only those with A or B in their names:
+    /// PYROCLAST_FAMILY=hy4 cargo test --release which_files_run -- --ignored --nocapture
+    #[test] #[ignore] fn which_files_run() {
+        let Ok(of) = std::env::var("PYROCLAST_FAMILY") else { println!("PYROCLAST_FAMILY is not set: nothing checked"); return };
+        let hub = Hub::default();
+        let found = J::parse(&hub.search(&J::parse(&format!("{{\"family\":{}}}", q(&of))).unwrap(), 24.0, 96.0).unwrap()).unwrap();
+        let only: Vec<String> = std::env::var("PYROCLAST_NAMES").map_or(vec![], |v| v.split(',').map(str::to_string).collect());
+        let (mut seen, mut jobs) = (std::collections::HashSet::new(), vec![]);
+        for m in found.get("projects").unwrap().arr() {
+            let repo = m.get("id").and_then(J::str).unwrap().to_string();
+            let Ok(list) = hub.list(&repo) else { println!("  {repo}: no list of its files"); continue };
+            let mut n = 0;
+            for (key, _) in groups(&list) { if !only.is_empty() && !only.iter().any(|x| repo.contains(x) || key.contains(x)) { continue; } let new = seen.insert(models::quant(key.rsplit('/').next().unwrap()).1); if new || n < 2 { n += 1; jobs.push((repo.clone(), key)); } }
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| for _ in 0..8 { s.spawn(|| while let Some((repo, key)) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            match hub.plan_other(repo, key, Path::new("nowhere"), 24.0, 96.0) {
+                Ok(p) => println!("{} {repo} {key}: {} {} {:?}", if p.verdict.ok { "RUNS" } else { "NO  " }, p.verdict.why, p.verdict.detail, p.roles.iter().filter(|r| !matches!(r, Role::Model)).collect::<Vec<_>>()),
+                Err(e) => println!("FAIL {repo} {key}: {e}"),
+            }
+        }); });
+    }
     #[test] fn names_of_projects() {
         for s in ["unsloth/Qwen4-35B-A3B-GGUF", "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF", " hf.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main?x=1#y "] { assert_eq!(repo_name(s).as_deref(), Some("unsloth/Qwen4-35B-A3B-GGUF"), "{s}"); }
         for s in ["", "a", "a/", "/b", "../b", "a/..", "a b/c", "-x/y", "a/b\"c", "https://evil.example/a/b/c d", "a/b%2e"] { assert_eq!(repo_name(s), None, "{s}"); }
         assert_eq!(address("a/b", "x y/ä#.gguf"), format!("{}/a/b/resolve/main/x%20y/%C3%A4%23.gguf", site()));
-        assert!(ours(&address("a/b", "c.gguf")) && !ours("https://evil.example/a/b/resolve/main/c") && !ours("https://huggingface.co.evil.example/a/resolve/main/c"));
+        // what was begun on one site goes on from the one that counts now, and from no other
+        let c = address("a/b", "x y/c.gguf");
+        for from in [USUAL, "https://mirror.example", "https://mirror.example/hf", "http://127.0.0.1:9000"] { assert_eq!(again(&c.replace(&site(), from)).as_ref(), Some(&c), "{from}"); }
+        for bad in ["https://evil.example/a/resolve/main/c", "http://evil.example/a/b/resolve/main/c", "https://x.example/a/b/resolve/main/../c", "https://x.example/a/b/resolve/main/{c,d}", "https://x.example/a/b/blob/main/c", "file:///a/b/resolve/main/c"] { assert_eq!(again(bad), None, "{bad}"); }
     }
     #[test] fn families_of_projects() {
         // as the site describes Agent-Venus-35BA3B, -125BA6B, the latter without and with nothing but its word table

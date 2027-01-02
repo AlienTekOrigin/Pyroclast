@@ -6,7 +6,7 @@
 // is the answer, and any other name is the tool that is called.
 use crate::json::J;
 use crate::prompt::{meaning_of, role, url, Look, Memory, Out, Prompt, Start, PICTURE};
-use crate::qwen4::chat::{kinds, value};
+#[cfg(test)] use crate::qwen4::chat::{kinds, value};
 use crate::tok::{muse::*, Tokenizer};
 
 const HEAD: &str = "You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: ";
@@ -62,7 +62,7 @@ const TO: &str = r#"Use the appropriate recipient for each message:
 fn lines(s: &str) -> String { s.replace("\r\n", "\n") }
 fn line(s: &str) -> String { s.replace(['\r', '\n'], " ") }
 fn attr(s: &str) -> String { line(s).replace('&', "&amp;").replace('"', "&quot;").replace('\'', "&#39;").replace('<', "&lt;").replace('>', "&gt;") }
-fn plain(s: &str) -> String { s.replace("&gt;", ">").replace("&lt;", "<").replace("&#39;", "'").replace("&quot;", "\"").replace("&amp;", "&") }
+pub(crate) fn plain(s: &str) -> String { s.replace("&gt;", ">").replace("&lt;", "<").replace("&#39;", "'").replace("&quot;", "\"").replace("&amp;", "&") }
 
 fn part(p: &J) -> Result<&str, String> {
     match p.get("type").and_then(|t| t.str()).unwrap_or("text") {
@@ -99,8 +99,41 @@ fn schema(f: &J) -> String {
         Some(p) => p.python(),
     }
 }
-/// The date here, as the template wants it.
-pub fn today() -> String { let (y, m, d) = crate::win::today(); format!("{y:04}-{m:02}-{d:02}") }
+/// The date here, as the template wants it. PYROCLAST_TODAY: another one, for tests.
+pub fn today() -> String { std::env::var("PYROCLAST_TODAY").unwrap_or_else(|_| { let (y, m, d) = crate::win::today(); format!("{y:04}-{m:02}-{d:02}") }) }
+
+/// Where the prompt of a chat that goes on has its date, and where its first question ends. The date stands near the start, so with a new one
+/// after midnight nothing of the chat would be known any more, neither in memory nor on the SSD (issue 243). Hence a chat keeps the date it began with.
+pub struct Day { at: std::ops::Range<usize>, until: usize }
+impl Day {
+    /// `base`: tokens before the first question. None if there is no answer yet: such a chat begins today.
+    pub fn of(ids: &[u32], base: usize, body: &J, tk: &Tokenizer) -> Option<Day> {
+        if base == 0 || !body.get("messages")?.arr().iter().any(|m| role(m) == "assistant") { return None; }
+        let date = tk.encode(&today());
+        let at = ids.windows(date.len()).take(64).position(|w| w == date)?;
+        let until = base + ids[base..].iter().position(|&t| t == END_OF_TURN)? + 1;
+        Some(Day { at: at..at + date.len(), until })
+    }
+    /// Takes the date over from the one of the chats `known` that goes on here, if there is one: all but the date is the same in it up to the end
+    /// of the first question. Of several it is the one that has most in common, and then the one of today.
+    pub fn keep<'a>(&self, ids: &mut [u32], known: impl Iterator<Item = &'a [u32]>) {
+        let (at, until) = (self.at.clone(), self.until);
+        let best = known.filter(|k| k.len() >= until && k[..at.start] == ids[..at.start] && k[at.end..until] == ids[at.end..until])
+            .max_by_key(|k| (k[until..].iter().zip(&ids[until..]).take_while(|(a, b)| a == b).count(), k[at.clone()] == ids[at.clone()]));
+        if let Some(k) = best { ids[at.clone()].copy_from_slice(&k[at]); }
+    }
+}
+#[test] fn a_chat_keeps_the_date_it_began_with() {
+    let day = || Day { at: 2..4, until: 7 };
+    let kept = |known: &[&[u32]]| { let mut ids = vec![1, 2, 30, 31, 5, 6, 7, 8, 9, 10]; day().keep(&mut ids, known.iter().copied()); assert!(ids[..2] == [1, 2] && ids[4..] == [5, 6, 7, 8, 9, 10]); (ids[2], ids[3]) };
+    let old: &[u32] = &[1, 2, 20, 21, 5, 6, 7, 8];
+    assert_eq!(kept(&[&[], old]), (20, 21));
+    // another question, or other instructions: another chat
+    assert_eq!(kept(&[&[1, 2, 20, 21, 5, 6, 99, 8], &[1, 3, 20, 21, 5, 6, 7, 8], &[1, 2, 20, 21, 5]]), (30, 31));
+    // the same question was asked on both days: the answers tell which chat it is
+    assert_eq!(kept(&[old, &[1, 2, 30, 31, 5, 6, 7, 77]]), (20, 21));
+    assert_eq!(kept(&[&[1, 2, 20, 21, 5, 6, 7, 77], &[1, 2, 30, 31, 5, 6, 7, 78]]), (30, 31));
+}
 
 impl Out<'_> {
     /// A message's content with its pictures in their places.
@@ -272,12 +305,14 @@ pub fn recipient(head: &str) -> Option<&str> {
     Some(rest.trim().strip_prefix("to=").unwrap_or("").split_whitespace().next().unwrap_or("user"))
 }
 /// Map a namespaced tool name ("exec.exec", "functions.exec") to the declared tool.
-fn declared(name: &str, schemas: &[(String, J)]) -> String {
+pub(crate) fn declared(name: &str, schemas: &[(String, J)]) -> String {
     if schemas.iter().any(|t| t.0 == name) { return name.to_string(); }
     name.rsplit('.').find(|part| schemas.iter().any(|t| t.0 == *part)).unwrap_or(name).to_string()
 }
 
 /// The calls in a message to the tool `to`, as name and JSON arguments. `whole`: the model ended the message itself.
+/// Production parses calls as fragments (`muse_feed` in `prompt.rs`); this is what the tests compare the fragments against.
+#[cfg(test)]
 pub fn calls(raw: &str, to: &str, schemas: &[(String, J)], whole: bool) -> Vec<(String, String)> {
     const OPEN: &str = "<atem:invoke name=\"";
     const PARAMETER: &str = "<atem:parameter name=\"";

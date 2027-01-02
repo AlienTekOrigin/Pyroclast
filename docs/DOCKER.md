@@ -2,7 +2,7 @@
 
 Runs the server without installing ROCm or Rust on the host. The host needs the `amdgpu` driver and Docker with Compose.
 
-The image that runs is Ubuntu 24.04 with the HIP runtime, Pyroclast, and Python with Pillow for pictures. Without Python it was about 440 MB; Python should add about 50 MB. Building it needs AMD's `rocm/dev-ubuntu-24.04:10.2.0-full`, a download of about 9 GB and about 23 GB on disk. Docker keeps that image until you remove it.
+The image that runs is Ubuntu 24.04 with the HIP runtime, Pyroclast, and Python with Pillow for pictures, and `curl` for the page's downloads. Without Python and `curl` it was about 440 MB; they should add about 55 MB, and the GPU code for all 13 chips about 450 MB more than that for one. Building it needs AMD's `rocm/dev-ubuntu-24.04:10.2.0-full`, a download of about 9 GB and about 23 GB on disk. Docker keeps that image until you remove it.
 
 ## Start
 
@@ -27,6 +27,25 @@ The image that runs is Ubuntu 24.04 with the HIP runtime, Pyroclast, and Python 
 
 The server answers at `http://127.0.0.1:8083/v1`.
 
+### Without building
+
+From version 0.7.7 on there is a finished image for all supported cards. Name it in `.env`, and step 3 becomes:
+
+```sh
+echo 'IMAGE=ghcr.io/alientekorigin/pyroclast:latest' >> .env
+docker compose pull
+docker compose up -d --no-build
+```
+
+`latest` is the newest version; `:v0.7.7` stays at that one. GitHub builds the image from the version's tag, [in the open](../.github/workflows/release.yml).
+
+## The page in the browser
+
+`UI=on` in `.env` serves [the page](USAGE.md#page-in-the-browser) on the same address as the API: `http://127.0.0.1:8083`. Everyone who can reach that address can do all that the page can, so set `API_KEY` before you open it to others.
+
+Its settings, its chats and the models it downloads lie in the volume `data`, in the container `/data`, and outlast a new container. `DATA=` with a folder of yours puts them there; it has to exist, and the user `PUID` has to be able to write to it. Your models in `MODELS` stay read-only.
+`docker compose down -v` deletes the volume with everything in it.
+
 ## Good to know
 
 - **Memory:** set `RAM` and `MEM_LIMIT` to what your PC can spare. If the container reaches its limit it is stopped, and the rest of the PC stays usable. Keep `MEM_LIMIT` well above `RAM`, because parked chats and other buffers come on top of it, as in the example above.
@@ -45,9 +64,9 @@ The server answers at `http://127.0.0.1:8083/v1`.
   docker compose run --rm pyroclast bench --pp 8000 --tg 256 $M
   ```
 - **Health:** Docker asks `/health` every 30 seconds. While the model loads, for up to 30 minutes, a failure does not count. After that, three failures in a row make the container `unhealthy`. Docker only shows this; it does not restart the container for it.
-- **Rights:** the container has no Linux capabilities, cannot get new rights, and can write only to `/tmp`, which is in RAM, and to its notes. The model folder is read-only.
+- **Rights:** the container has no Linux capabilities, cannot get new rights, and can write only to `/tmp`, which is in RAM, to its notes, and to `/data` for the page. The model folder is read-only.
 - **Tested** in version 0.6.5 on an RX 7900 XTX with Arch Linux as the host, with NemoChonk. The health check, pictures and the network of its own came later; they work for [a user](https://github.com/AlienTekOrigin/Pyroclast/issues/143) with 0.7.1. Reports are welcome.
-- **Not covered:** the page in the browser, `pyroclast ui`, its saved chats and settings.
+- **Not tried yet:** the page and the finished image have not been run on a card in Docker. Please [tell us](https://github.com/AlienTekOrigin/Pyroclast/issues/143) whether they work for you.
 
 ## Pictures
 

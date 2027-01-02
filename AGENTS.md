@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Pyroclast: a from-scratch inference engine in Rust (no crates) with HIP C++ kernels, written for six
-families of models, NemoChonk Nano 95B A7B, Qwen4 35B-A3B, Qwen3.8-Flash-Next, DeepSeek V4.1 Flash, Muse Glimmer 1.5 30B and Gemma 4 (26B-A4B and 31B), with their finetunes in the common formats, on one Radeon with RDNA 2, 3 or 4. Developed and tested on one PC with Windows;
+families of models, NemoChonk Nano 95B A7B, Qwen4 35B-A3B, Qwen3.8-Flash-Next, DeepSeek V4.1 Flash, Hy4.1 Flash, Muse Glimmer 1.5 30B and Gemma 4 (26B-A4B and 31B), with their finetunes in the common formats, on one Radeon with RDNA 2, 3 or 4. Developed and tested on one PC with Windows;
 the Linux version (docs/LINUX-PORT.md) and all other cards were tested by others (docs/HARDWARE.md, docs/benchmarks/community.md). Every other number comes from this PC:
 Radeon RX 7900 XTX, Ryzen 9 9950X3D, 96 GB RAM.
 See [README.md](README.md) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
@@ -11,7 +11,7 @@ Layout:
 - `src/main.rs` commands: `serve`, `chat`, `bench`, `logits`, `check`, `same`, `tune`, `profile`,
   `tokens`, `see`, `probe`, `prompt`, `gdn-test`, `attn-test`, `tiles-test`, `search-test`, `nv-test`, `kv-test`, `iq-test`
 - `src/engine.rs` the engine (prefill/decode, expert cache, draft guessing), shared by all models with experts: it is included by
-  the `mod.rs` of `src/nemochonk/`, `src/qwen4/`, `src/flash/` (Qwen3.8-Flash-Next, with most of Qwen4's code), `src/deepseek/` and `src/gemma/moe/`. Each of these folders holds what is the model's own: `model.rs` shapes and weight
+  the `mod.rs` of `src/nemochonk/`, `src/qwen4/`, `src/flash/` (Qwen3.8-Flash-Next, with most of Qwen4's code), `src/deepseek/`, `src/hy4/` and `src/gemma/moe/`. Each of these folders holds what is the model's own: `model.rs` shapes and weight
   loading, `graph.rs` what a pass launches on the GPU, `experts.rs` the experts on the CPU, their maths
   twice: `avx512.rs` and `avx2.rs`, chosen at the start (`src/cpu.rs`)
 - `src/source.rs` texts to guess from besides the chat (`Lookup::ready` in `engine.rs`): files with numbered lines without the numbers, for NemoChonk also as a
@@ -48,6 +48,7 @@ Layout:
 - `src/ui/` the page in the browser (`pyroclast ui`): it loads no model and never touches the card. `mod.rs` serves it and refuses everybody but the
   page itself. `serve --ui` (`front`) is the same program on the server's address: it answers what belongs to the page and hands everything else on to the engine, unchanged, so `welcome` in `server.rs` still decides who may ask
   that, and `invited` who may use the page. With it LAN access opens that program's own ports (`switch_ports`), never the engine's (`behind`), and nothing under `/_pyroclast/` is handed on: to the engine everybody would seem to be on this PC.
+  `router.rs` (`--router`) lets requests choose the model: one line for all, and only its first may start a model. Whatever goes to the engine there needs a `Place`, or a change of the model cuts it off.
   New paths of the engine must not begin with `/api/` or be a file of the page. `login.rs` asks for the key of `--api-key` (`src/key.rs`; for the API `knows` in `server.rs` does) before anything of the page is answered; `keeper.rs` the engine as a child process; `watch.rs` what `/health`, `/stats` and `/metrics` say; `hub.rs` the search on Hugging Face, what belongs to a download, and the list of models a first start picks from; `jobs.rs` the queue of downloads; `fetch.rs` loads files through `curl` and checks them; `chats.rs` keeps the chats, one file each; `connect.rs` writes our section of opencode's settings, and must never change anything else in that file; `models.rs` finds GGUF files, and its
   `check` alone decides from the header whether one can run; `web.rs` searches the internet and opens pages for the chat: only if the user has switched it on, and never an address in a private network; `remove.rs` deletes a model: only what the page has shown before, and all of it or nothing; `sensors.rs` reads the card, the processor and what goes to and from the drive, `history.rs` adds up over all runs of a model what its time went into and says what limits the speed, `insight.rs` warns of what slows it down right now,
   `settings.rs` has the options. `page/` is built into the program; nothing is loaded from elsewhere. Without a card: set
@@ -115,6 +116,14 @@ Rules of the road:
   A `Stream::new()` while loading made the copy of the experts' inputs hold up the main queue, and Qwen4 read prompts 5 to 16% slower with the very same kernels.
   So after changes to loading or streams, compare the reading speed of 8-bit Qwen4 with the version before (step "router, route" of `PYROCLAST_STAMPS=1`).
 - RDNA 2 and RDNA 4 changes must not touch RDNA 3: compare the disassembly of the gfx1100 code object before and after.
+- Qwen4 35B has ways of its own on RDNA 2: `RDNA2_35B` in `kernels/qwen4.cpp` and `rdna2_35b()` in `src/qwen4/graph.rs` are one condition, so change both. Measured on one Linux PC with an RX 6800 XT in a
+  PCIe 3.0 x4 slot (`docs/bench-results/2027-01-01-qwen4-rx-6800-xt`), not with a faster slot and not on Windows.
+  - What it shares with the other cards and models is shared as text, by a macro or a file that is included twice (`gemm_few`, `ROWS_AHEAD` with `mulv_row.h`). A function around the old one changed their machine code too.
+  - `p_route_send` sends an expert's inputs to RAM only for tokens that need an expert outside VRAM. The other tokens' places in `h_lat` hold old numbers: never read them.
+  - `gpu_only` leaves the processor out of prompt chunks of 16,384 tokens or more (`FULL_PARTS`). Any `--prefill-cpu-cost` turns that off, so test it without. The card then calculates what the processor did
+    before, which rounds differently: compare with `--prefill-cpu-cost 1e9`, where the processor gets nothing either.
+- What a group writes to VRAM and then reads itself needs `barrier_vram()` on RDNA 2 (`kernels/qwen4.cpp`). With a plain fence the compiler puts the wait for the writes behind the barrier: `p_rest*` then
+  chose wrong blocks on RDNA 2, which did not use them before.
 - Changes to the code for the processor or to how it is built (`[profile.release]`, `build.rs`): compare the microseconds per expert that `PYROCLAST_PACE=1` prints, with `--simd avx2` too and for every format of experts. 0.6.3 checked only AVX-512 and made 4-bit Qwen4 up to 29% slower (#130)
   Test RDNA 4 code with `--features as-rdna4`: logits should be bit-identical to the normal build's. Since 0.2.2 or earlier they are not (Qwen4 4-bit: mean KL
   0.009, cause unknown), so compare with the as-rdna4 build of the version before until that is found.

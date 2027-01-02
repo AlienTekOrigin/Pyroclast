@@ -1,5 +1,9 @@
 // The sizes of Gemma 4 26B-A4B, see src/qwen4/sizes.rs.
 pub const NEXT: bool = false;
+/// Formats that its experts are held in as tight as in the file, see IQ2_T in kq.rs.
+pub const TIGHT: &[u32] = &[];
+/// Its experts do not clamp their gate and up, as Hy4's do.
+pub const CLAMP: bool = false;
 /// Its experts have gelu where the others have silu.
 pub const GELU: bool = true;
 pub const H: usize = 2816;

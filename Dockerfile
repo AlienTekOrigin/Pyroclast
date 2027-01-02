@@ -20,15 +20,23 @@ RUN rustup toolchain install
 COPY . .
 # Optional: build the GPU code for your chip only, for example --build-arg CHIPS=gfx1100
 ARG CHIPS=
-RUN --mount=type=cache,target=/ccache if [ -n "$CHIPS" ]; then export PYROCLAST_CHIPS="$CHIPS"; fi; ccache -z; cargo build --release && ccache -s
+# If there is a folder `code` with finished GPU code, as in .github/workflows/release.yml, that is taken instead.
+RUN --mount=type=cache,target=/ccache if [ -n "$CHIPS" ]; then export PYROCLAST_CHIPS="$CHIPS"; fi; if [ -d code ]; then export PYROCLAST_CODE=/build/code; fi; \
+    ccache -z; cargo build --release && ccache -s
+
+# Only the GPU code, for release.yml: --target code --output code
+FROM build AS compiled
+RUN mkdir /code && find target/release/build -name "*.co" -exec cp {} /code/ \; && ls /code/*.co
+FROM scratch AS code
+COPY --from=compiled /code/ /
 
 # The whole ROCm image with Pyroclast in it, in case the small one lacks something: --target full
 FROM base AS full
-# On Linux, Python with Pillow opens the pictures of a chat.
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-pil && rm -rf /var/lib/apt/lists/*
+# On Linux, Python with Pillow opens the pictures of a chat. The page downloads models with curl.
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-pil curl ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=build /build/target/release/pyroclast /usr/local/bin/pyroclast
 # a new volume takes over these rights, whoever PUID is
-RUN mkdir -m 1777 /notes
+RUN mkdir -m 1777 /notes /data
 ENTRYPOINT ["pyroclast"]
 
 # The HIP runtime and what it loads, without compilers and headers.
@@ -39,10 +47,10 @@ RUN set -e; mkdir -p /runtime$PYROCLAST_ROCM/lib; cd $PYROCLAST_ROCM/lib; \
 
 FROM ${BASE_IMAGE} AS runtime
 ENV PYROCLAST_ROCM=/opt/rocm/core-10.2
-# On Linux, Python with Pillow opens the pictures of a chat.
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-pil && rm -rf /var/lib/apt/lists/*
+# On Linux, Python with Pillow opens the pictures of a chat. The page downloads models with curl.
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-pil curl ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=rocm-runtime /runtime/ /
 COPY --from=build /build/target/release/pyroclast /usr/local/bin/pyroclast
 # a new volume takes over these rights, whoever PUID is
-RUN mkdir -m 1777 /notes
+RUN mkdir -m 1777 /notes /data
 ENTRYPOINT ["pyroclast"]

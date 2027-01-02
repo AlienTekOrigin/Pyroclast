@@ -235,7 +235,7 @@ struct Out { volatile u32 seq; u32 token; u32 overflow; f32 max_logit; };
 #define VOCAB_ROW 262144                                   // LOGITS in graph.rs
 struct SampleArgs {
     const f32* logits; f32* red; const i32* list; u32* token; Out* out;
-    u32 seq; i32 mode, top_k; f32 inv_temp, top_p, min_p, u[8];
+    u32 seq; i32 mode, top_k; f32 inv_temp, top_p, min_p, u[16];
 };
 DEV void own_row(SampleArgs& a) {
     const int t = gidy();
@@ -246,7 +246,7 @@ DEV void own_row(SampleArgs& a) {
 // Repetition penalties, before anything is drawn. Each entry: token (top bit: also divide by `rep`), amount to subtract.
 // Row t has n[t] entries, ENTRIES apart.
 #define ENTRIES 65536                                      // PENALIZED in engine.rs
-struct AdjustArgs { f32* logits; const u32* list; i32 n[8]; f32 rep; };
+struct AdjustArgs { f32* logits; const u32* list; i32 n[16]; f32 rep; };
 KERNEL WG(64) void s_adjust(AdjustArgs a) {
     const int t = gidy(), i = gid() * 64 + tid();
     if (i >= a.n[t]) return;

@@ -26,7 +26,11 @@ unsafe fn rows32<const KB: usize>(w: *const u8, s: *const u8, q: usize, x: *cons
 /// Y[t][r] = W[r] . X[t] for up to 32 tokens.
 unsafe fn gemm<const KB: usize>(w: *const u8, s: *const u8, x: &[*const f32], rows: usize, y: &[*mut f32]) { if wide() { avx512::gemm::<KB>(w, s, x, rows, y) } else { avx2::gemm::<KB>(w, s, x, rows, y) } }
 /// out = silu(g) * u for `n` values, a multiple of 16.
-pub(crate) unsafe fn glu(g: *const f32, u: *const f32, out: *mut f32, n: usize) { if wide() { avx512::glu(g, u, out, n) } else { avx2::glu(g, u, out, n) } }
+pub(crate) unsafe fn glu_plain(g: *const f32, u: *const f32, out: *mut f32, n: usize) { if wide() { avx512::glu(g, u, out, n) } else { avx2::glu(g, u, out, n) } }
+/// Hy4's routed-expert clamps: gate = min(gate, 10), up = clamp(up, -10, 10).
+pub(crate) unsafe fn glu_clamp(g: *const f32, u: *const f32, out: *mut f32, n: usize) { if wide() { avx512::glu_clamp(g, u, out, n) } else { avx2::glu_clamp(g, u, out, n) } }
+/// Routed expert GLU: clamped in the Hy4 compile unit, unclamped in Qwen4 and Flash-Next.
+pub(crate) unsafe fn glu(g: *const f32, u: *const f32, out: *mut f32, n: usize) { if super::sizes::CLAMP { glu_clamp(g, u, out, n) } else { glu_plain(g, u, out, n) } }
 /// Values r0..r1 of silu(gate x) * (up x); both bounds are multiples of 32.
 pub unsafe fn layer1(e: *const u8, x: *const f32, r0: usize, r1: usize, mid: *mut f32) {
     let s = e.add(W1);
@@ -83,7 +87,11 @@ mod tests {
         unsafe { expert(e.as_ptr(), &xs.iter().map(|x| x.as_ptr()).collect::<Vec<_>>(), &many.iter_mut().map(|y| y.as_mut_ptr()).collect::<Vec<_>>(), &mut vec![]) };
         for (x, y) in xs.iter().zip(&many) {
             let row = |up, r| (0..H).map(|i| w(0, pair_row(up, r), H, i, W1) * x[i] as f64).sum::<f64>();
-            let mid: Vec<f64> = (0..M).map(|r| { let g = row(0, r); super::super::experts::act(g) * row(1, r) }).collect();
+            let mid: Vec<f64> = (0..M).map(|r| {
+                let (mut g, mut u) = (row(0, r), row(1, r));
+                if super::super::sizes::CLAMP { g = g.min(10.0); u = u.clamp(-10.0, 10.0); }
+                super::super::experts::act(g) * u
+            }).collect();
             let want: Vec<f64> = (0..H).map(|r| (0..M).map(|i| w(W1 + S1, r, M, i, W1 + S1 + W2) * mid[i]).sum()).collect();
             let top = want.iter().fold(0f64, |a, b| a.max(b.abs()));
             let (mut m, mut one) = (vec![0f32; M], vec![0f32; H]);
@@ -130,6 +138,41 @@ mod tests {
             let (a, b) = (run(true), run(false));
             assert!(a.0.iter().chain(&a.1).all(|x| x.is_finite() && *x != 0.0));
             same(&a.0, &b.0, &format!("rows32, format {which}")); same(&a.1, &b.1, &format!("gemm, format {which}"));
+        }
+    }
+    #[test] fn clamp_glu_boundaries_and_kernels_agree() {
+        if !super::super::sizes::CLAMP || super::super::sizes::GELU { return; } // Hy4's routed experts only
+        let gs = [-100.0f32, -5.0, -1.0, 0.0, 1.0, 9.0, 9.999, 10.0, 10.001, 100.0];
+        let us = [-100.0f32, -10.0, -9.999, -1.0, 0.0, 1.0, 9.999, 10.0, 10.001, 100.0];
+        let n = 160;
+        let g: Vec<f32> = (0..n).map(|i| gs[i % gs.len()]).collect();
+        let u: Vec<f32> = (0..n).map(|i| us[(i * 3) % us.len()]).collect();
+        let mut a = vec![0f32; n];
+        let mut b = vec![0f32; n];
+        let gc: Vec<f32> = g.iter().map(|&x| x.min(10.0)).collect();
+        let uc: Vec<f32> = u.iter().map(|&x| x.clamp(-10.0, 10.0)).collect();
+        unsafe { avx2::glu_clamp(g.as_ptr(), u.as_ptr(), a.as_mut_ptr(), n); avx2::glu(gc.as_ptr(), uc.as_ptr(), b.as_mut_ptr(), n); }
+        assert_eq!(a, b);
+        for i in 0..n {
+            let (x, y) = (g[i].min(10.0), u[i].clamp(-10.0, 10.0));
+            let want = (x / (1.0 + (-x).exp()) * y) as f32;
+            assert!((a[i] - want).abs() <= 1e-4 * want.abs().max(1.0), "{i}: {} vs {want}", a[i]);
+        }
+        // Gate is only capped from above; up is capped from both sides.
+        let g2 = [100.0f32, 10.0, -5.0, -5.0, 100.0, 10.0, -5.0, -5.0];
+        let u2 = [1.0f32; 8];
+        unsafe { avx2::glu_clamp(g2.as_ptr(), u2.as_ptr(), b.as_mut_ptr(), 8); }
+        assert!(b[0] == b[1] && b[2] == b[3] && b[0] > b[2]);
+        let g3 = [1.0f32; 8];
+        let u3 = [100.0f32, 10.0, -100.0, -10.0, 100.0, 10.0, -100.0, -10.0];
+        unsafe { avx2::glu_clamp(g3.as_ptr(), u3.as_ptr(), b.as_mut_ptr(), 8); }
+        assert!(b[0] == b[1] && b[2] == b[3] && b[0] > b[2]);
+        if is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512dq") && is_x86_feature_detected!("avx512vl") {
+            let mut c = vec![0f32; n];
+            let mut d = vec![0f32; n];
+            unsafe { avx512::glu_clamp(g.as_ptr(), u.as_ptr(), c.as_mut_ptr(), n); avx512::glu(gc.as_ptr(), uc.as_ptr(), d.as_mut_ptr(), n); }
+            assert_eq!(c, d);
+            crate::cpu::tests::same(&a, &c, "glu_clamp");
         }
     }
 }

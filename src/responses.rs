@@ -75,7 +75,7 @@ pub fn to_chat(b: &J) -> Result<J, String> {
         _ => return Err("'input' must be text or a list of items".into()),
     }
     let mut c = vec![("messages".to_string(), J::Arr(msgs))];
-    for k in ["model", "stream", "temperature", "top_p", "top_k", "min_p", "seed", "stop", "parallel_tool_calls", "repeat_penalty", "repeat_last_n", "repetition_penalty", "presence_penalty", "frequency_penalty", "reasoning_budget_tokens", "thinking_budget_tokens"] {
+    for k in ["model", "stream", "temperature", "top_p", "top_k", "min_p", "seed", "stop", "parallel_tool_calls", "repeat_penalty", "repeat_last_n", "repetition_penalty", "presence_penalty", "frequency_penalty", "logit_bias", "reasoning_budget_tokens", "thinking_budget_tokens"] {
         if let Some(v) = b.get(k) { c.push((k.into(), v.clone())); }
     }
     if let Some(n) = b.get("max_output_tokens") { c.push(("max_completion_tokens".into(), n.clone())); }
@@ -98,10 +98,11 @@ pub fn to_chat(b: &J) -> Result<J, String> {
 #[derive(PartialEq, Clone, Copy)]
 enum Kind { Reasoning, Message }
 /// Turns the pieces of one answer into Responses events (when streaming) and, at the end, the response.
-pub struct Writer { pub stream: bool, key: String, made: u64, model: String, seq: usize, done: Vec<String>, open: Option<(Kind, String)>, text: String }
+pub struct Writer { pub stream: bool, key: String, made: u64, model: String, seq: usize, done: Vec<String>, open: Option<(Kind, String)>, text: String, /// a function call being written: item id, call id, name, output index, arguments so far
+    call: Option<(String, String, String, usize, String)> }
 
 impl Writer {
-    pub fn new(stream: bool, key: &str, made: u64, model: &str) -> Writer { Writer { stream, key: key.into(), made, model: model.into(), seq: 0, done: vec![], open: None, text: String::new() } }
+    pub fn new(stream: bool, key: &str, made: u64, model: &str) -> Writer { Writer { stream, key: key.into(), made, model: model.into(), seq: 0, done: vec![], open: None, text: String::new(), call: None } }
     pub fn id(&self) -> String { format!("resp_{}", self.key) }
     fn event(&mut self, kind: &str, fields: &str) -> String {
         if !self.stream { return String::new(); }
@@ -151,25 +152,57 @@ impl Writer {
         o
     }
 
+    /// Ends the call being written, if any, at the status given.
+    fn close_call(&mut self, status: &str) -> String {
+        let Some((id, call, name, n, args)) = self.call.take() else { return String::new() };
+        let item = format!("{{\"type\":\"function_call\",\"id\":\"{id}\",\"call_id\":\"{call}\",\"name\":{},\"arguments\":{},\"status\":\"{status}\"}}", q(&name), q(&args));
+        let mut o = self.event("function_call_arguments.done", &format!("\"item_id\":\"{id}\",\"output_index\":{n},\"name\":{},\"arguments\":{}", q(&name), q(&args)));
+        o += &self.event("output_item.done", &format!("\"output_index\":{n},\"item\":{item}"));
+        self.done.push(item);
+        o
+    }
     /// The events for one piece of the answer (nothing when not streaming).
     pub fn piece(&mut self, p: Piece) -> String {
         match p {
             Piece::Think(t) => self.write(Kind::Reasoning, &t),
             Piece::Text(t) => self.write(Kind::Message, &t),
             Piece::Call { name, args } => {
-                let mut o = self.close("completed");
+                let mut o = self.close("completed") + &self.close_call("completed");
                 let (id, n) = (self.item_id("fc"), self.done.len());
                 let call = format!("call_{}_{n}", self.key);
-                let item = |status: &str, a: &str| format!("{{\"type\":\"function_call\",\"id\":\"{id}\",\"call_id\":\"{call}\",\"name\":{},\"arguments\":{},\"status\":\"{status}\"}}", q(&name), q(a));
-                o += &self.event("output_item.added", &format!("\"output_index\":{n},\"item\":{}", item("in_progress", "")));
-                o += &self.event("function_call_arguments.delta", &format!("\"item_id\":\"{id}\",\"output_index\":{n},\"delta\":{}", q(&args)));
-                o += &self.event("function_call_arguments.done", &format!("\"item_id\":\"{id}\",\"output_index\":{n},\"name\":{},\"arguments\":{}", q(&name), q(&args)));
-                let done = item("completed", &args);
-                o += &self.event("output_item.done", &format!("\"output_index\":{n},\"item\":{done}"));
-                self.done.push(done);
+                let item = format!("{{\"type\":\"function_call\",\"id\":\"{id}\",\"call_id\":\"{call}\",\"name\":{},\"arguments\":{},\"status\":\"in_progress\"}}", q(&name), q(""));
+                o += &self.event("output_item.added", &format!("\"output_index\":{n},\"item\":{item}"));
+                self.call = Some((id, call, name, n, String::new()));
+                o += &self.call_delta(&args);
+                o += &self.close_call("completed");
                 o
             }
+            Piece::CallDelta { name, args, end } => match name {
+                Some(name) => {
+                    let mut o = self.close("completed") + &self.close_call("completed");
+                    let (id, n) = (self.item_id("fc"), self.done.len());
+                    let call = format!("call_{}_{n}", self.key);
+                    let item = format!("{{\"type\":\"function_call\",\"id\":\"{id}\",\"call_id\":\"{call}\",\"name\":{},\"arguments\":{},\"status\":\"in_progress\"}}", q(&name), q(""));
+                    o += &self.event("output_item.added", &format!("\"output_index\":{n},\"item\":{item}"));
+                    self.call = Some((id, call, name, n, String::new()));
+                    if !args.is_empty() { o += &self.call_delta(&args); }
+                    if end { o += &self.close_call("completed"); }
+                    o
+                }
+                None => {
+                    let mut o = if args.is_empty() { String::new() } else { self.call_delta(&args) };
+                    if end { o += &self.close_call("completed"); }
+                    o
+                }
+            },
         }
+    }
+    /// One arguments fragment of the call being written.
+    fn call_delta(&mut self, delta: &str) -> String {
+        let Some((id, _, _, n, args)) = &mut self.call else { return String::new() };
+        let (id, n) = (id.clone(), *n);
+        *args += delta;
+        self.event("function_call_arguments.delta", &format!("\"item_id\":\"{id}\",\"output_index\":{n},\"delta\":{}", q(delta)))
     }
     fn write(&mut self, k: Kind, t: &str) -> String {
         if t.is_empty() { return String::new(); }
@@ -184,9 +217,12 @@ impl Writer {
     /// The end: the last events when streaming, otherwise the whole response. `finish` is the chat finish reason.
     pub fn finish(&mut self, finish: &str, prompt: usize, cached: usize, written: usize, thought: usize) -> String {
         let cut = finish == "length";
-        let mut o = self.close(if cut { "incomplete" } else { "completed" });
+        let incomplete = cut || self.call.is_some();
+        if !self.stream && self.call.is_some() { self.call = None; } // a whole response drops an unfinished call
+        let mut o = self.close_call(if incomplete { "incomplete" } else { "completed" });
+        o += &self.close(if cut { "incomplete" } else { "completed" });
         let usage = format!(",\"usage\":{{\"input_tokens\":{prompt},\"input_tokens_details\":{{\"cached_tokens\":{cached}}},\"output_tokens\":{written},\"output_tokens_details\":{{\"reasoning_tokens\":{thought}}},\"total_tokens\":{}}}", prompt + written);
-        let status = if cut { "incomplete" } else { "completed" };
+        let status = if incomplete { "incomplete" } else { "completed" };
         let r = self.response(status, "").replace(",\"usage\":null", &usage).replace("\"incomplete_details\":null", if cut { "\"incomplete_details\":{\"reason\":\"max_output_tokens\"}" } else { "\"incomplete_details\":null" });
         if !self.stream { return r; }
         o += &self.event(status, &format!("\"response\":{r}"));
@@ -194,7 +230,8 @@ impl Writer {
     }
     /// When streaming: the engine failed.
     pub fn failed(&mut self, why: &str) -> String {
-        let mut o = self.close("incomplete");
+        let mut o = self.close_call("incomplete");
+        o += &self.close("incomplete");
         let r = self.response("failed", "").replace("\"error\":null", &format!("\"error\":{{\"code\":\"server_error\",\"message\":{}}}", q(why)));
         o += &self.event("failed", &format!("\"response\":{r}"));
         o
@@ -275,6 +312,35 @@ mod tests {
             assert_eq!(done.get("output_index"), x.get("output_index"));
             assert_eq!(done.get("item").unwrap().get("id"), x.get("item").unwrap().get("id"));
         }
+    }
+    #[test] fn streamed_call_deltas() {
+        let mut w = Writer::new(true, "k", 7, "nemo");
+        let mut o = w.start();
+        for p in [Piece::CallDelta { name: Some("f".into()), args: "{".into(), end: false }, Piece::CallDelta { name: None, args: "\"a\": 1".into(), end: false }, Piece::CallDelta { name: None, args: "}".into(), end: true }] { o += &w.piece(p); }
+        o += &w.finish("tool_calls", 10, 4, 6, 0);
+        let e = events(&o);
+        assert_eq!(types(&e), ["created", "in_progress", "output_item.added", "function_call_arguments.delta", "function_call_arguments.delta", "function_call_arguments.delta", "function_call_arguments.done", "output_item.done", "completed"]);
+        let deltas: Vec<&str> = e.iter().filter(|x| x.get("type").unwrap().str() == Some("response.function_call_arguments.delta")).map(|x| x.get("delta").unwrap().str().unwrap()).collect();
+        assert_eq!(deltas.join(""), "{\"a\": 1}");
+        assert_eq!(e.last().unwrap().get("response").unwrap().get("output").unwrap().arr()[0].get("arguments").unwrap().str(), Some("{\"a\": 1}"));
+        // the same fragments, whole, land in the response at the end
+        let mut w = Writer::new(false, "k", 7, "nemo");
+        for p in [Piece::CallDelta { name: Some("f".into()), args: "{".into(), end: false }, Piece::CallDelta { name: None, args: "}".into(), end: true }] { assert!(w.piece(p).is_empty()); }
+        let r = J::parse(&w.finish("tool_calls", 3, 0, 5, 0)).unwrap();
+        assert_eq!(r.get("output").unwrap().arr()[0].get("arguments").unwrap().str(), Some("{}"));
+    }
+    #[test] fn cut_off_call_is_not_completed() {
+        let mut w = Writer::new(false, "k", 7, "nemo");
+        assert!(w.piece(Piece::CallDelta { name: Some("f".into()), args: "{".into(), end: false }).is_empty());
+        let r = J::parse(&w.finish("length", 3, 0, 5, 0)).unwrap();
+        assert!(r.get("output").unwrap().arr().is_empty());
+        let mut w = Writer::new(true, "k", 7, "nemo");
+        let mut o = w.start() + &w.piece(Piece::CallDelta { name: Some("f".into()), args: "{".into(), end: false });
+        o += &w.finish("length", 3, 0, 5, 0);
+        let e = events(&o);
+        let item = e.last().unwrap().get("response").unwrap().get("output").unwrap().arr()[0].clone();
+        assert_eq!(item.get("status").unwrap().str(), Some("incomplete"));
+        assert_eq!(item.get("arguments").unwrap().str(), Some("{"));
     }
     #[test] fn whole_and_cut_off() {
         let mut w = Writer::new(false, "k", 7, "nemo");

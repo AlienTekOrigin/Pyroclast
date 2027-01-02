@@ -11,7 +11,9 @@
 
 | Version | In short | Speed on this PC |
 | --- | --- | --- |
-| **0.7.6** | [the Status page shows which part of the PC limits the speed](../USAGE.md#what-limits-the-speed), builds for Linux distributions | writes Muse Glimmer INT4 1% faster, the rest the same. [Against 0.6.3](../bench-results/v0.7.6/README.md): reads NemoChonk 10% faster and Qwen4 1 to 5%, writes Muse Glimmer 11 to 13% faster |
+| **0.7.8** | Muse Glimmer and Gemma 4 31B answer again: in 0.7.7 both stopped at the first word | not measured again; no kernel was changed |
+| **0.7.7** | [Hy4.1 Flash](../MODELS.md#hy41-flash), installing with one command, Docker images, a way past a stop with experts on the SSD | reads DeepSeek 2.5% faster, and Qwen4 on RDNA 2 by its authors' measurements; the rest the same |
+| 0.7.6 | [the Status page shows which part of the PC limits the speed](../USAGE.md#what-limits-the-speed), builds for Linux distributions | writes Muse Glimmer INT4 1% faster, the rest the same. [Against 0.6.3](../bench-results/v0.7.6/README.md): reads NemoChonk 10% faster and Qwen4 1 to 5%, writes Muse Glimmer 11 to 13% faster |
 | 0.7.5 | seven pull requests and [faster prompts](../../CHANGELOG.md) | reads 3 to 8% faster, depending on the model |
 | 0.7.4 | a fix for broken answers with certain versions of ROCm | the same |
 | 0.7.3 | temperature and top-p for programs that send none, profiles in the chat, parts of a model on different drives | reads Qwen4, Gemma 4 26B and DeepSeek about 5% faster, NemoChonk in 2 bits 3% |
@@ -203,6 +205,12 @@ with the same prompts in direct turn, [old and new are as fast as each other](..
 | 0.5.11 | 47.6 (0%) | 628 (−2%) | 1,449 (+8%) | 1,942 (+13%) | 2,176 (+16%) | 854 ms |
 | 0.5.9 | 47.5 (+5%) | 639 (+3%) | 1,342 (+2%) | 1,715 (+1%) | 1,878 (+1%) | 863 ms |
 | 0.5.7 | 45.2 | 620 | 1,318 | 1,690 | 1,861 | 868 ms |
+
+**Hy4.1 Flash**
+
+| Version | Writes | Reads 2K | Reads 8K | Reads 16K | Reads 32K | First token |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **0.7.7** | 62.6 | 1,006 | 1,617 | 1,618 | 1,612 | 479 ms |
 
 **Qwen4 35B-A3B Unbound**
 

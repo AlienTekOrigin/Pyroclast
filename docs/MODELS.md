@@ -2,9 +2,9 @@
 
 [← Start page](../README.md)
 
-[Which one?](#which-one) · [Folders](#folders) · [NemoChonk](#nemochonk-nano-95b) ([finetunes](#nemochonk-finetunes-and-other-files)) · [Qwen4](#qwen4-35b-a3b) ([finetunes](#qwen4-finetunes-and-other-files)) · [Muse Glimmer](#muse-glimmer-15-30b) · [Qwen3.8-Flash-Next](#qwen38-flash-next) ([finetunes](#qwen38-flash-next-finetunes-and-other-files)) · [DeepSeek](#deepseek-v41-flash) · [Gemma 4](#gemma-4) · [Pictures](#pictures)
+[Which one?](#which-one) · [Folders](#folders) · [NemoChonk](#nemochonk-nano-95b) ([finetunes](#nemochonk-finetunes-and-other-files)) · [Qwen4](#qwen4-35b-a3b) ([finetunes](#qwen4-finetunes-and-other-files)) · [Muse Glimmer](#muse-glimmer-15-30b) · [Qwen3.8-Flash-Next](#qwen38-flash-next) ([finetunes](#qwen38-flash-next-finetunes-and-other-files)) · [DeepSeek](#deepseek-v41-flash) · [Hy4.1 Flash](#hy41-flash) · [Gemma 4](#gemma-4) · [Pictures](#pictures)
 
-One model runs at a time. Every model needs its own GPU code, so other models do not work. Finetunes do, if they are of [NemoChonk Nano 95B](#nemochonk-finetunes-and-other-files), [Qwen4 35B-A3B](#qwen4-finetunes-and-other-files), [Muse Glimmer 1.5 30B](#muse-finetunes-and-other-files), [Qwen3.8-Flash-Next](#qwen38-flash-next-finetunes-and-other-files), [DeepSeek V4.1 Flash](#deepseek-finetunes-and-other-files) or [Gemma 4](#gemma-4) 26B-A4B and 31B.
+One model runs at a time. Every model needs its own GPU code, so other models do not work. Finetunes do, if they are of [NemoChonk Nano 95B](#nemochonk-finetunes-and-other-files), [Qwen4 35B-A3B](#qwen4-finetunes-and-other-files), [Muse Glimmer 1.5 30B](#muse-finetunes-and-other-files), [Qwen3.8-Flash-Next](#qwen38-flash-next-finetunes-and-other-files), [DeepSeek V4.1 Flash](#deepseek-finetunes-and-other-files), [Hy4.1 Flash](#hy41-flash) or [Gemma 4](#gemma-4) 26B-A4B and 31B.
 
 ## Which one?
 
@@ -21,6 +21,7 @@ One model runs at a time. Every model needs its own GPU code, so other models do
 | **Muse Glimmer 1.5 30B, Ora 3.1 bpw** | at least 262,144 tokens | 262,144 | a 24 GB graphics card | `--model muse-ora` |
 | **Qwen3.8-Flash-Next** | 262,144 tokens | 151,045 | 96 GB of RAM, or [64 GB with a smaller file](HARDWARE.md#qwen38-flash-next-and-deepseek-v41-flash), a 24 GB graphics card and an SSD | `--model flash-next` |
 | **DeepSeek V4.1 Flash, 2-bit** | 1,048,576 tokens | 553,455 | 96 GB of RAM, a 24 GB graphics card and a fast SSD with 242 GiB of room | `--model deepseek` |
+| **Hy4.1 Flash, 2-bit** | 139,264 tokens on a 24 GB card | 32,000 | 96 GB of RAM, a 24 GB graphics card and an SSD with 87 GiB of room | `--model hy4` |
 | **Gemma 4 26B-A4B, 4-bit** | 262,144 tokens | 32,000 | a 24 GB graphics card | `--model gemma-26b-qat` |
 | **Gemma 4 31B, 4-bit** | 35,840 tokens on a 24 GB card | 32,000 | a 24 GB graphics card | `--model gemma-31b-qat` |
 
@@ -386,7 +387,7 @@ hf download nokeepai/Muse-Glimmer-1.5-30B-Unbound-GGUF Muse-Glimmer-1.5-30B-Unbo
 | Feed-forward layers, most of the model | Q4_K and Q6_K (4 and 6 bits) |
 | Attention, word table and output layer | Q8_0 (8-bit) |
 | Draft model (guesses ahead), separate file | Q4_0, 1.5 GiB |
-| Picture reader, separate file | BF16 (16-bit), 3.6 GiB |
+| Picture reader, separate file | BF16 (16-bit), 3.6 GiB; files in Q8_0 (1.9 GiB) work too |
 
 The other sizes on that page do not work.
 
@@ -413,6 +414,21 @@ With a long prompt it can miss the task: asked to ignore a list of 300 lines and
 
 An Unbound LoRA adapter can be applied to the INT4 base without another model file: `pyroclast serve --model muse-int4 --lora path\to\Muse-Glimmer-1.5-30B-Unbound-rank16-LoRA.gguf` (`--lora-scale 0` turns it off).
 The `rank16` adapter (59.3 MiB, SHA-256 `475e811c5076979bf9c5e79f9d0d43a6966be814afce5609e9a5e027b18ca706`) comes from [jpashazade/Muse-Glimmer-1.5-30B-Unbound-LoRA-GGUF](https://huggingface.co/jpashazade/Muse-Glimmer-1.5-30B-Unbound-LoRA-GGUF), a third-party repository, not from nokeepai. Its author describes it as an SVD extraction of the difference between `nokeepai/Muse-Glimmer-1.5-30B-Unbound` and `meta-models/Muse-Glimmer-1.5-30B`; spot checks of sampled tensors agree (cosine similarity 0.99 on three attention matrices and 0.97 to 0.99 on sampled feed-forward rows; one checked unchanged matrix matched exactly). It carries the upstream Apache-2.0 NOTICE. Like the Unbound model, it removes refusals and needs moderation.
+
+### Draft models in other formats
+
+Draft models for Muse Glimmer (`dflash-*.gguf`) work in Q4_0, in Q4_K and, since [#230](https://github.com/AlienTekOrigin/Pyroclast/issues/230), in Q8_0, each with or without BF16 parts.
+[Unsloth](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) offers two of them. With its UD-Q4_K_XL file (14.6 GiB) on an RX 7900 XTX with a Ryzen 7 5800X3D:
+
+| Draft model | Size | Writes English prose | Writes text like source code | Longest chat |
+| --- | ---: | ---: | ---: | ---: |
+| none | | 48 tok/s | | 514,048 tokens |
+| `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` | 1.8 GiB | 94 tok/s | 324 tok/s | 369,664 tokens |
+| `dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf` | 2.8 GiB | 94 tok/s | 314 tok/s | 296,960 tokens |
+
+So take the smaller one: the 8-bit one guesses hardly better. Other languages can be slower, Polish prose came at 65 tok/s. [Numbers and checks](bench-results/2027-01-01-muse-draft-q8/README.md).
+
+The draft models in BF16 and NVFP4 on that page do not work, and neither do those with tables in Q4_K. One that lies beside the model is left out, with a line that says why; another one in the folder or in that of another model takes its place, or none.
 
 ### The 3-bit file
 
@@ -562,6 +578,34 @@ Any finetune of DeepSeek V4.1 Flash can run, and any other file of it, such as [
 - **Larger files keep more experts on the SSD,** and that costs a lot: every expert that is not in memory takes 2 ms or more to fetch.
 
 Numbers and checks: [0.5.9](bench-results/v0.5.9/README.md) · [0.5.7](bench-results/v0.5.7/README.md)
+
+## Hy4.1 Flash
+
+Made by Tencent. The 2-bit file is from [Xylolabs](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF), the draft model and the picture reader are from [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF).
+On the page: **Get models**, then Hy4.1 Flash. Or:
+
+```powershell
+hf download Xylolabs/Hy4.1-flash-GGUF --include "Hy4.1-flash-IQ2_M-*.gguf" --local-dir models\Hy4.1-flash-GGUF
+hf download ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF --include "dfly-Hy4.1-flash-Q8_0.gguf" "mmproj-Hy4.1-flash-Q8_0.gguf" --local-dir models\Hy4.1-flash-GGUF
+```
+
+| Part | Size | Where it lives |
+| --- | ---: | --- |
+| Model, IQ2_M (about 2 bits per number), two files | 85.6 GiB | graphics memory and RAM (45 GiB of experts); its word table stays on the SSD, only the rows that are needed get read |
+| Draft model (guesses ahead), Q8_0 | 0.9 GiB | graphics memory |
+| Picture reader, Q8_0 | 0.7 GiB | RAM |
+
+| | |
+| --- | --- |
+| **Type** | Mixture of experts: 42 layers, 41 of them with 512 experts each. Each token uses 16 per layer, more than in any other model here |
+| **Context** | made for 1,048,576 tokens; 139,264 is what fits on a 24 GB card beside the experts |
+| **License** | Tencent Hy License 1.0, with conditions of its own: read it before you use the model for more than trying it |
+
+- **Tried on one PC:** RX 7900 XTX, 96 GB of RAM. It writes 63 tok/s in BetterBench and reads up to 1,618. [All numbers](benchmarks/hy4.md)
+- **New, and not tuned as far as the others yet.** Most of a step is spent on experts that are in RAM and not on the card.
+- **Other files and finetunes** can run with experts in the formats from 1 to 8 bits. The page reads the beginning of a file and says so before the download. Only the IQ2_M file was really run here.
+- **Not with it:** the chat in fewer bits (`--kv`) and old parts of a chat in RAM (`--kv-spill`).
+- **Several agents** work, up to four: they share each pass, so each one alone is slower.
 
 ## Gemma 4
 

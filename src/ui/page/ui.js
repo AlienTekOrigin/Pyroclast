@@ -425,8 +425,7 @@ function drawDetails(s) {
     s.experts ? ["Experts used", s.hit || 0, s.hit == null ? dash : `${Math.round(100 * s.hit)}% on the card`, s.hit != null && s.hit < .8 ? "hot" : ""] : ["On the card", 1, "the whole model"],
     s.experts && ["Experts there", s.fit / s.experts, `${num(s.fit)} of ${num(s.experts)}`],
     ["Per step", (s.step || 0) / 4, s.step == null ? dash : `${s.step.toFixed(1)} tokens`],
-    ["Remembered", s.kept || 0, s.kept == null ? dash : s.kept ? `${Math.round(100 * s.kept)}% of prompts` : "nothing yet"],
-    s.ctx && ["Last chat", (s.chat || 0) / s.ctx, `${count(s.chat || 0)} of ${Math.round(s.ctx / 1024)}K`]]);
+    ["Remembered", s.kept || 0, s.kept == null ? dash : s.kept ? `${Math.round(100 * s.kept)}% of prompts` : "nothing yet"]]);
   const v = s.vram;
   show($("vram-panel"), !!v);
   if (v) {
@@ -451,9 +450,13 @@ function drawModel(s) {
     put($("model-name"), look.title);
     put($("model-file"), m ? [m.quant, size(m.bytes), folderOf(m)].filter(x => x).join(", ") : "");
   }
-  const about = !live ? [] : [m && m.bits && `${m.bits}-bit`, s.ctx && `${Math.round(s.ctx / 1024)}K tokens of chat`, s.pictures && "Reads pictures", s.slots > 1 && `${s.slots} chats at once`, s.slots < 2 && s.active > 1 && `${s.active - 1} more waiting`].filter(x => x);
+  const about = !live ? [] : [m && m.bits && `${m.bits}-bit`, s.pictures && "Reads pictures", s.slots > 1 && `${s.slots} chats at once`, s.slots < 2 && s.active > 1 && `${s.active - 1} more waiting`].filter(x => x);
   keep($("model-about"), about.map(x => [x]), () => el("li"), (e, x) => put(e, x[0]));
   show($("model-about"), about.length > 0);
+  // how long a chat can get, and how much of that the present one takes; with several at once the longest
+  const room = live && s.ctx, used = s.chat || 0;
+  show($("context"), !!room);
+  if (room) meters($("context"), [[s.slots > 1 ? "Context, longest chat" : "Context", used / room, `${num(used)} of ${num(room)} tokens`, used / room > .9 ? "hot" : ""]]);
 }
 function draw() {
   if (!state) return;
@@ -482,9 +485,10 @@ function draw() {
     put($("model-menu-label"), label);
   }
   if ($("chat-ctx")) {
-    const showCtx = s.engine === "ready" && s.ctx > 0 && s.chat > 0 && typeof talk !== "undefined" && talk.length > 0;
+    const showCtx = s.engine === "ready" && s.ctx > 0, begun = s.chat > 0 && typeof talk !== "undefined" && talk.length > 0;
     show($("chat-ctx"), showCtx);
-    if (showCtx) {
+    if (showCtx && !begun) put($("chat-ctx"), `${count(s.ctx)} ctx`);
+    else if (showCtx) {
       const pct = Math.min(100, Math.round(100 * s.chat / s.ctx));
       put($("chat-ctx"), `${count(s.chat)} / ${count(s.ctx)} ctx (${pct}%)`);
     }

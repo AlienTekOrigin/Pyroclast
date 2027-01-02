@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 const MAGIC: &[u8; 16] = b"PYROCLAST CHAT 1";
 /// Shorter chats are read again as fast as they would come back.
 const LEAST: usize = 8192;
-/// Nothing is saved before the PC has been left alone for so long.
+/// Nothing is saved before the PC has been left alone for so long, unless `--keep-idle` says otherwise.
 pub const IDLE: Duration = Duration::from_secs(10);
 /// So much of the drive stays free.
 const SPARE: u64 = 4 << 30;
@@ -125,7 +125,8 @@ fn open(p: &Path) -> Result<Open, String> {
 struct Entry { file: PathBuf, ours: bool, head: Head, all: u64, used: SystemTime }
 
 /// `most`: bytes for the chats that are saved by themselves, 0: none. `asked`: where the files are that a request names.
-pub struct Keeper { who: String, dir: PathBuf, most: u64, asked: Option<PathBuf>, list: Vec<Entry>, /// chats that cannot be saved, and whether none can
+/// `idle`: how long the engine must be left alone before it saves a chat.
+pub struct Keeper { who: String, dir: PathBuf, most: u64, asked: Option<PathBuf>, idle: Duration, list: Vec<Entry>, /// chats that cannot be saved, and whether none can
     skip: Vec<u64>, full: bool }
 
 /// A request to save or restore the chat of a slot; the answer is JSON, or an HTTP code and what is wrong.
@@ -153,22 +154,24 @@ fn worth(known: &[&[u32]], saved: &[&[u32]]) -> Option<usize> {
 fn covers(new: &[u32], old: &[u32]) -> bool { common(new, old) >= old.len() / 10 * 9 }
 
 impl Keeper {
-    /// `gib`: --keep-chats. `asked`: --slot-save-path. None if neither is wanted.
-    pub fn open(e: &mut dyn Engine, keep: f64, asked: Option<PathBuf>) -> Result<Option<Keeper>, String> {
+    /// `keep`: --keep-chats. `asked`: --slot-save-path. `idle`: --keep-idle. None if neither is wanted.
+    pub fn open(e: &mut dyn Engine, keep: f64, asked: Option<PathBuf>, idle: Duration) -> Result<Option<Keeper>, String> {
         if keep <= 0.0 && asked.is_none() { return Ok(None); }
         if e.opt().park == 0 { return Err("--keep-chats and --slot-save-path need RAM for chats that come back: --park must not be 0".into()); }
         if let Some(d) = &asked { std::fs::create_dir_all(d).map_err(|x| format!("--slot-save-path {}: {x}", d.display()))?; }
         let who = format!("{} {} {}", crate::VERSION, model_of(&FILES.lock().unwrap())?, e.shape());
-        let mut k = Keeper { who, dir: FOLDER.into(), most: (keep.max(0.0) * (1u64 << 30) as f64) as u64, asked, list: vec![], skip: vec![], full: false };
+        let mut k = Keeper { who, dir: crate::ui::data().unwrap_or_default().join(FOLDER), most: (keep.max(0.0) * (1u64 << 30) as f64) as u64, asked, idle, list: vec![], skip: vec![], full: false };
         if k.most > 0 {
             std::fs::create_dir_all(&k.dir).map_err(|x| format!("{FOLDER}: {x}"))?;
             k.look();
             k.make_room();
             let (n, all) = k.list.iter().filter(|x| x.ours).fold((0, 0), |s, x| (s.0 + 1, s.1 + x.all));
-            eprintln!("  long chats are kept on the SSD, in {FOLDER}, up to {:.0} GiB: {n} of this model there now, {:.1} GiB", gib(k.most), gib(all));
+            eprintln!("  long chats are kept on the SSD, in {}, up to {:.0} GiB: {n} of this model there now, {:.1} GiB", k.dir.display(), gib(k.most), gib(all));
         }
         Ok(Some(k))
     }
+    /// How long the engine must be left alone before a chat is saved.
+    pub fn idle_after(&self) -> Duration { self.idle }
     fn look(&mut self) {
         for f in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             let (file, name) = (f.path(), f.file_name().to_string_lossy().into_owned());
@@ -190,6 +193,8 @@ impl Keeper {
         }
     }
 
+    /// The chats on the SSD that this model can go on with.
+    pub fn saved(&self) -> impl Iterator<Item = &[u32]> { self.list.iter().filter(|x| x.ours).map(|x| &x.head.tokens[..]) }
     /// Before the engine looks for what it knows of a request: if a file knows more, that chat comes back.
     pub fn before(&mut self, e: &mut dyn Engine, ids: &[u32]) {
         if self.list.is_empty() || ids.len() < LEAST { return; }

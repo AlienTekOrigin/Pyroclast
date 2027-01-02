@@ -1,0 +1,945 @@
+=== PYROCLAST_076 500
+  RDNA 2 on Linux: one hardware queue, because prompts can hang with more (GPU_MAX_HW_QUEUES changes it)
+Pyroclast 0.7.6 on AMD Radeon RX 6800 XT (gfx1030, RDNA 2, 16 GiB), processor with 8 cores, AVX2 | other programs hold 0.4 GiB of VRAM, reserving 1.20
+  page-locked 11.2 GiB of RAM in 3.5 s
+  weights loaded after 12.7 s (2.47 GiB in VRAM)
+  page-locked 20.9 GiB of RAM in 6.2 s
+  ready after 37.2 s: 5668 of 10240 experts in VRAM, context up to 262144, prompts in chunks of 16384, 784 us per expert over PCIe
+  reading prompts: this processor takes 2.4 times as long as a Ryzen 9 9950X3D to fetch an expert from RAM, 4.9 times to calculate, and gets less to do
+round 1: read 500 tokens in 0.822 s = 608 tok/s  (waiting 0.19, planning 0.01, CPU 0.59, end 0.00 s)
+         wrote 256 tokens: 101.0 tok/s, 89.7% of experts in VRAM, 33.1 cold per token, CPU 2.25 ms per token, 944 swaps, 1.93 tokens per pass (124 of 144 guesses right)
+round 2: read 500 tokens in 0.484 s = 1033 tok/s  (waiting 0.16, planning 0.01, CPU 0.29, end 0.00 s)
+         wrote 256 tokens: 142.9 tok/s, 95.9% of experts in VRAM, 13.0 cold per token, CPU 0.93 ms per token, 595 swaps, 2.80 tokens per pass (165 of 186 guesses right)
+round 3: read 500 tokens in 0.438 s = 1142 tok/s  (waiting 0.16, planning 0.00, CPU 0.25, end 0.00 s)
+         wrote 256 tokens: 140.5 tok/s, 93.5% of experts in VRAM, 20.9 cold per token, CPU 1.44 ms per token, 725 swaps, 3.15 tokens per pass (175 of 223 guesses right)
+launching a token takes the CPU 812 us; time from the previous MoE layer's mail to this one's (us), CPU answer time, cold experts:
+  block  0   8795     90  1.38
+  block  1    579     92  1.43
+  block  2    462     91  1.44
+  block  3    514     80  1.24
+  block  4    474     82  1.30
+  block  5    454     90  1.45
+  block  6    460     86  1.38
+  block  7    495     90  1.44
+  block  8    460     98  1.57
+  block  9    456    102  1.62
+  block 10    460     89  1.44
+  block 11    490     99  1.61
+  block 12    475     95  1.52
+  block 13    441    107  1.72
+  block 14    459    112  1.80
+  block 15    502     86  1.37
+  block 16    434     90  1.38
+  block 17    437     87  1.32
+  block 18    433    105  1.64
+  block 19    473     77  1.19
+  block 20    406     69  1.07
+  block 21    391     76  1.17
+  block 22    401    106  1.64
+  block 23    441    104  1.60
+  block 24    411    104  1.33
+  block 25    406    120  1.56
+  block 26    419    130  1.68
+  block 27    464    136  1.62
+  block 28    434    131  1.71
+  block 29    427    123  1.58
+  block 30    420    140  1.81
+  block 31    466    151  1.99
+  block 32    447    135  1.76
+  block 33    426    133  1.74
+  block 34    427    144  1.89
+  block 35    463    164  2.12
+  block 36    455    163  2.13
+  block 37    448    128  1.67
+  block 38    422    142  1.86
+  block 39    464    132  1.68
+  slow moments (token, layer, reply ms, gap ms): [(217, 27, 3, 0)]
+  the GPU read 0.00 experts per layer from RAM, the CPU 1.57
+  total 26393 us
+exit 0
+=== PYROCLAST_076_QWEN4 500
+  RDNA 2 on Linux: one hardware queue, because prompts can hang with more (GPU_MAX_HW_QUEUES changes it)
+Pyroclast 0.7.6 on AMD Radeon RX 6800 XT (gfx1030, RDNA 2, 16 GiB), processor with 8 cores, AVX2 | other programs hold 0.4 GiB of VRAM, reserving 1.20
+  page-locked 11.2 GiB of RAM in 3.5 s
+  weights loaded after 12.8 s (2.47 GiB in VRAM)
+  page-locked 20.9 GiB of RAM in 6.2 s
+  ready after 37.2 s: 5668 of 10240 experts in VRAM, context up to 262144, prompts in chunks of 16384, 783 us per expert over PCIe
+  reading prompts: this processor takes 2.3 times as long as a Ryzen 9 9950X3D to fetch an expert from RAM, 4.8 times to calculate, and gets less to do
+round 1: read 500 tokens in 0.815 s = 614 tok/s  (waiting 0.20, planning 0.01, CPU 0.58, end 0.00 s)
+         wrote 256 tokens: 102.2 tok/s, 89.7% of experts in VRAM, 32.8 cold per token, CPU 2.21 ms per token, 944 swaps, 1.93 tokens per pass (124 of 145 guesses right)
+round 2: read 500 tokens in 0.479 s = 1043 tok/s  (waiting 0.16, planning 0.01, CPU 0.29, end 0.00 s)
+         wrote 256 tokens: 145.3 tok/s, 95.5% of experts in VRAM, 14.4 cold per token, CPU 0.99 ms per token, 650 swaps, 2.93 tokens per pass (169 of 194 guesses right)
+round 3: read 500 tokens in 0.421 s = 1189 tok/s  (waiting 0.15, planning 0.01, CPU 0.24, end 0.00 s)
+         wrote 256 tokens: 149.0 tok/s, 94.1% of experts in VRAM, 18.9 cold per token, CPU 1.29 ms per token, 637 swaps, 3.23 tokens per pass (177 of 202 guesses right)
+launching a token takes the CPU 799 us; time from the previous MoE layer's mail to this one's (us), CPU answer time, cold experts:
+  block  0   8961     90  1.41
+  block  1    566     84  1.32
+  block  2    447     96  1.57
+  block  3    506     74  1.19
+  block  4    465     83  1.34
+  block  5    451     87  1.44
+  block  6    451     86  1.35
+  block  7    482     94  1.52
+  block  8    453     96  1.58
+  block  9    453     84  1.35
+  block 10    442     97  1.60
+  block 11    488     94  1.53
+  block 12    467     91  1.48
+  block 13    437    103  1.68
+  block 14    451    110  1.76
+  block 15    490     95  1.52
+  block 16    435     88  1.40
+  block 17    435     86  1.34
+  block 18    435     96  1.53
+  block 19    469     78  1.22
+  block 20    404     68  1.06
+  block 21    387     70  1.08
+  block 22    397     95  1.50
+  block 23    435    105  1.65
+  block 24    410    105  1.37
+  block 25    407    122  1.59
+  block 26    417    136  1.77
+  block 27    455    125  1.62
+  block 28    421    129  1.68
+  block 29    422    114  1.48
+  block 30    411    133  1.74
+  block 31    449    142  1.89
+  block 32    436    137  1.79
+  block 33    425    144  1.89
+  block 34    430    133  1.75
+  block 35    444    152  2.00
+  block 36    439    149  1.96
+  block 37    436    126  1.67
+  block 38    417    131  1.72
+  block 39    448    118  1.51
+  slow moments (token, layer, reply ms, gap ms): []
+  the GPU read 0.00 experts per layer from RAM, the CPU 1.55
+  total 26273 us
+exit 0
+=== PYROCLAST_076_QWEN4 500
+  RDNA 2 on Linux: one hardware queue, because prompts can hang with more (GPU_MAX_HW_QUEUES changes it)
+Pyroclast 0.7.6 on AMD Radeon RX 6800 XT (gfx1030, RDNA 2, 16 GiB), processor with 8 cores, AVX2 | other programs hold 0.4 GiB of VRAM, reserving 1.20
+  page-locked 11.2 GiB of RAM in 3.5 s
+  weights loaded after 12.8 s (2.47 GiB in VRAM)
+  page-locked 20.9 GiB of RAM in 6.2 s
+  ready after 37.2 s: 5668 of 10240 experts in VRAM, context up to 262144, prompts in chunks of 16384, 784 us per expert over PCIe
+  reading prompts: this processor takes 2.3 times as long as a Ryzen 9 9950X3D to fetch an expert from RAM, 4.9 times to calculate, and gets less to do
+round 1: read 500 tokens in 0.812 s = 616 tok/s  (waiting 0.19, planning 0.01, CPU 0.58, end 0.00 s)
+         wrote 256 tokens: 101.6 tok/s, 89.5% of experts in VRAM, 33.6 cold per token, CPU 2.28 ms per token, 944 swaps, 1.93 tokens per pass (124 of 143 guesses right)
+round 2: read 500 tokens in 0.471 s = 1062 tok/s  (waiting 0.16, planning 0.00, CPU 0.28, end 0.00 s)
+         wrote 256 tokens: 136.6 tok/s, 96.1% of experts in VRAM, 12.5 cold per token, CPU 0.88 ms per token, 604 swaps, 2.66 tokens per pass (160 of 200 guesses right)
+round 3: read 500 tokens in 0.425 s = 1176 tok/s  (waiting 0.15, planning 0.00, CPU 0.24, end 0.00 s)
+         wrote 256 tokens: 123.7 tok/s, 94.5% of experts in VRAM, 17.6 cold per token, CPU 1.17 ms per token, 776 swaps, 2.41 tokens per pass (150 of 201 guesses right)
+launching a token takes the CPU 790 us; time from the previous MoE layer's mail to this one's (us), CPU answer time, cold experts:
+  block  0   8198     84  1.32
+  block  1    554     90  1.43
+  block  2    445     87  1.42
+  block  3    493     70  1.11
+  block  4    459     74  1.16
+  block  5    438     73  1.21
+  block  6    435     78  1.28
+  block  7    470     78  1.29
+  block  8    436     88  1.36
+  block  9    436     73  1.19
+  block 10    423     65  1.06
+  block 11    453     83  1.37
+  block 12    445     85  1.37
+  block 13    417     96  1.55
+  block 14    431    103  1.69
+  block 15    470     80  1.29
+  block 16    415     83  1.30
+  block 17    414     88  1.37
+  block 18    417    100  1.59
+  block 19    456     60  0.92
+  block 20    386     53  0.81
+  block 21    373     83  1.28
+  block 22    393     98  1.55
+  block 23    425    107  1.68
+  block 24    397     81  1.04
+  block 25    379     99  1.28
+  block 26    393    125  1.62
+  block 27    440    103  1.32
+  block 28    398    104  1.35
+  block 29    397    101  1.32
+  block 30    394    116  1.49
+  block 31    437    116  1.54
+  block 32    410    111  1.45
+  block 33    398    110  1.43
+  block 34    402    122  1.59
+  block 35    431    126  1.63
+  block 36    415    126  1.65
+  block 37    413    107  1.41
+  block 38    398    124  1.63
+  block 39    436    117  1.50
+  slow moments (token, layer, reply ms, gap ms): [(67, 8, 2, 0)]
+  the GPU read 0.00 experts per layer from RAM, the CPU 1.37
+  total 24818 us
+exit 0
+=== PYROCLAST_076 500
+  RDNA 2 on Linux: one hardware queue, because prompts can hang with more (GPU_MAX_HW_QUEUES changes it)
+Pyroclast 0.7.6 on AMD Radeon RX 6800 XT (gfx1030, RDNA 2, 16 GiB), processor with 8 cores, AVX2 | other programs hold 0.4 GiB of VRAM, reserving 1.20
+  page-locked 11.2 GiB of RAM in 3.5 s
+  weights loaded after 12.7 s (2.47 GiB in VRAM)
+  page-locked 20.9 GiB of RAM in 6.2 s
+  ready after 36.8 s: 5668 of 10240 experts in VRAM, context up to 262144, prompts in chunks of 16384, 783 us per expert over PCIe
+  reading prompts: this processor takes 2.3 times as long as a Ryzen 9 9950X3D to fetch an expert from RAM, 4.8 times to calculate, and gets less to do
+round 1: read 500 tokens in 0.812 s = 615 tok/s  (waiting 0.19, planning 0.01, CPU 0.58, end 0.00 s)
+         wrote 256 tokens: 98.5 tok/s, 90.2% of experts in VRAM, 31.3 cold per token, CPU 2.14 ms per token, 976 swaps, 1.88 tokens per pass (120 of 147 guesses right)
+round 2: read 500 tokens in 0.479 s = 1044 tok/s  (waiting 0.16, planning 0.00, CPU 0.28, end 0.00 s)
+         wrote 256 tokens: 145.7 tok/s, 96.1% of experts in VRAM, 12.3 cold per token, CPU 0.85 ms per token, 566 swaps, 2.83 tokens per pass (166 of 188 guesses right)
+round 3: read 500 tokens in 0.431 s = 1161 tok/s  (waiting 0.16, planning 0.00, CPU 0.24, end 0.00 s)
+         wrote 256 tokens: 142.4 tok/s, 93.1% of experts in VRAM, 22.0 cold per token, CPU 1.48 ms per token, 675 swaps, 3.15 tokens per pass (175 of 215 guesses right)
+launching a token takes the CPU 802 us; time from the previous MoE layer's mail to this one's (us), CPU answer time, cold experts:
+  block  0   8689     83  1.31
+  block  1    572     90  1.44
+  block  2    455     92  1.51
+  block  3    511     85  1.35
+  block  4    473     79  1.27
+  block  5    445     90  1.49
+  block  6    451     84  1.35
+  block  7    484     89  1.44
+  block  8    456     95  1.56
+  block  9    449    102  1.69
+  block 10    455     91  1.48
+  block 11    486     92  1.52
+  block 12    464     88  1.41
+  block 13    432    114  1.88
+  block 14    458    108  1.75
+  block 15    491     90  1.47
+  block 16    434     80  1.25
+  block 17    429     84  1.30
+  block 18    425    105  1.65
+  block 19    472     69  1.09
+  block 20    401     66  1.05
+  block 21    390     69  1.07
+  block 22    394    105  1.66
+  block 23    443     99  1.54
+  block 24    405    103  1.36
+  block 25    408    113  1.50
+  block 26    414    133  1.74
+  block 27    458    119  1.56
+  block 28    419    114  1.50
+  block 29    415    106  1.38
+  block 30    406    149  1.73
+  block 31    470    140  1.88
+  block 32    436    117  1.53
+  block 33    410    127  1.65
+  block 34    424    158  1.78
+  block 35    478    156  2.06
+  block 36    446    149  1.97
+  block 37    437    130  1.71
+  block 38    425    136  1.80
+  block 39    459    118  1.55
+  slow moments (token, layer, reply ms, gap ms): [(21, 30, 6, 0), (21, 31, 0, 6), (83, 34, 8, 0), (83, 35, 1, 8)]
+  the GPU read 0.00 experts per layer from RAM, the CPU 1.53
+  total 26072 us
+exit 0
+=== PYROCLAST_076 8000
+  RDNA 2 on Linux: one hardware queue, because prompts can hang with more (GPU_MAX_HW_QUEUES changes it)
+Pyroclast 0.7.6 on AMD Radeon RX 6800 XT (gfx1030, RDNA 2, 16 GiB), processor with 8 cores, AVX2 | other programs hold 0.4 GiB of VRAM, reserving 1.20
+  page-locked 11.2 GiB of RAM in 3.6 s
+  weights loaded after 12.6 s (2.47 GiB in VRAM)
+  page-locked 20.9 GiB of RAM in 6.1 s
+  ready after 36.6 s: 5668 of 10240 experts in VRAM, context up to 262144, prompts in chunks of 16384, 783 us per expert over PCIe
+  reading prompts: this processor takes 2.3 times as long as a Ryzen 9 9950X3D to fetch an expert from RAM, 4.8 times to calculate, and gets less to do
+round 1: read 8000 tokens in 4.829 s = 1657 tok/s  (waiting 2.59, planning 0.02, CPU 2.16, end 0.01 s)
+         wrote 256 tokens: 137.3 tok/s, 89.4% of experts in VRAM, 33.9 cold per token, CPU 2.29 ms per token, 768 swaps, 3.54 tokens per pass (184 of 189 guesses right)
+round 2: read 8000 tokens in 4.069 s = 1966 tok/s  (waiting 2.49, planning 0.02, CPU 1.51, end 0.01 s)
+         wrote 256 tokens: 126.3 tok/s, 95.9% of experts in VRAM, 13.2 cold per token, CPU 0.89 ms per token, 403 swaps, 2.41 tokens per pass (150 of 204 guesses right)
+round 3: read 8000 tokens in 3.810 s = 2100 tok/s  (waiting 2.45, planning 0.02, CPU 1.29, end 0.01 s)
+         wrote 256 tokens: 154.9 tok/s, 96.2% of experts in VRAM, 12.0 cold per token, CPU 0.84 ms per token, 217 swaps, 3.07 tokens per pass (173 of 204 guesses right)
+launching a token takes the CPU 832 us; time from the previous MoE layer's mail to this one's (us), CPU answer time, cold experts:
+  block  0  55942     51  0.77
+  block  1    560     63  0.97
+  block  2    463     68  1.09
+  block  3    592     70  1.10
+  block  4    495     72  1.14
+  block  5    460     97  1.61
+  block  6    467     75  1.20
+  block  7    551     75  1.20
+  block  8    446     93  1.51
+  block  9    450    105  1.75
+  block 10    454    112  1.85
+  block 11    553    104  1.71
+  block 12    458    103  1.70
+  block 13    438     88  1.43
+  block 14    429    103  1.70
+  block 15    545     83  1.36
+  block 16    416     57  0.88
+  block 17    404     55  0.85
+  block 18    397     82  1.31
+  block 19    490     58  0.91
+  block 20    389     85  1.32
+  block 21    400     72  1.11
+  block 22    395    104  1.66
+  block 23    492    109  1.71
+  block 24    422     97  1.26
+  block 25    416    130  1.74
+  block 26    440    142  1.87
+  block 27    528    132  1.75
+  block 28    448    125  1.66
+  block 29    439    119  1.58
+  block 30    433    163  2.18
+  block 31    552    161  2.15
+  block 32    470    151  2.00
+  block 33    454    178  2.39
+  block 34    476    147  1.95
+  block 35    526    149  2.00
+  block 36    457    170  2.31
+  block 37    473    159  2.13
+  block 38    463    144  1.92
+  block 39    535    155  2.06
+  slow moments (token, layer, reply ms, gap ms): []
+  the GPU read 0.00 experts per layer from RAM, the CPU 1.57
+  total 74218 us
+exit 0
+=== PYROCLAST_076_QWEN4 8000
+  RDNA 2 on Linux: one hardware queue, because prompts can hang with more (GPU_MAX_HW_QUEUES changes it)
+Pyroclast 0.7.6 on AMD Radeon RX 6800 XT (gfx1030, RDNA 2, 16 GiB), processor with 8 cores, AVX2 | other programs hold 0.4 GiB of VRAM, reserving 1.20
+  page-locked 11.2 GiB of RAM in 3.5 s
+  weights loaded after 12.2 s (2.47 GiB in VRAM)
+  page-locked 20.9 GiB of RAM in 6.1 s
+  ready after 36.1 s: 5668 of 10240 experts in VRAM, context up to 262144, prompts in chunks of 16384, 781 us per expert over PCIe
+  reading prompts: this processor takes 2.3 times as long as a Ryzen 9 9950X3D to fetch an expert from RAM, 4.8 times to calculate, and gets less to do
+round 1: read 8000 tokens in 4.651 s = 1720 tok/s  (waiting 2.55, planning 0.02, CPU 2.02, end 0.01 s)
+         wrote 256 tokens: 138.3 tok/s, 89.5% of experts in VRAM, 33.6 cold per token, CPU 2.28 ms per token, 768 swaps, 3.54 tokens per pass (184 of 192 guesses right)
+round 2: read 8000 tokens in 3.810 s = 2100 tok/s  (waiting 2.38, planning 0.02, CPU 1.36, end 0.01 s)
+         wrote 256 tokens: 131.9 tok/s, 96.0% of experts in VRAM, 12.9 cold per token, CPU 0.88 ms per token, 391 swaps, 2.55 tokens per pass (156 of 210 guesses right)
+round 3: read 8000 tokens in 3.514 s = 2277 tok/s  (waiting 2.27, planning 0.02, CPU 1.17, end 0.01 s)
+         wrote 256 tokens: 157.8 tok/s, 96.4% of experts in VRAM, 11.7 cold per token, CPU 0.82 ms per token, 209 swaps, 3.07 tokens per pass (173 of 204 guesses right)
+launching a token takes the CPU 867 us; time from the previous MoE layer's mail to this one's (us), CPU answer time, cold experts:
+  block  0  54286     54  0.82
+  block  1    563     60  0.92
+  block  2    464     63  1.00
+  block  3    592     66  1.04
+  block  4    497     77  1.25
+  block  5    467     93  1.53
+  block  6    464     79  1.25
+  block  7    553     85  1.37
+  block  8    446     90  1.48
+  block  9    449    106  1.74
+  block 10    452    114  1.87
+  block 11    556    113  1.75
+  block 12    469     98  1.62
+  block 13    431     89  1.44
+  block 14    423    101  1.68
+  block 15    544     86  1.40
+  block 16    415     66  1.02
+  block 17    403     62  0.95
+  block 18    400     87  1.38
+  block 19    496     62  0.98
+  block 20    391     83  1.29
+  block 21    404     79  1.22
+  block 22    400    112  1.79
+  block 23    505    110  1.74
+  block 24    423     97  1.27
+  block 25    420    121  1.60
+  block 26    431    149  1.95
+  block 27    538    126  1.64
+  block 28    442    127  1.69
+  block 29    439    121  1.59
+  block 30    430    171  2.26
+  block 31    562    169  2.25
+  block 32    473    150  1.98
+  block 33    451    164  2.16
+  block 34    464    157  2.07
+  block 35    539    158  2.10
+  block 36    467    179  2.42
+  block 37    479    163  2.17
+  block 38    464    144  1.90
+  block 39    541    160  2.08
+  slow moments (token, layer, reply ms, gap ms): [(171, 11, 2, 0)]
+  the GPU read 0.00 experts per layer from RAM, the CPU 1.59
+  total 72631 us
+exit 0
+=== PYROCLAST_076_QWEN4 8000
+  RDNA 2 on Linux: one hardware queue, because prompts can hang with more (GPU_MAX_HW_QUEUES changes it)
+Pyroclast 0.7.6 on AMD Radeon RX 6800 XT (gfx1030, RDNA 2, 16 GiB), processor with 8 cores, AVX2 | other programs hold 0.4 GiB of VRAM, reserving 1.20
+  page-locked 11.2 GiB of RAM in 3.5 s
+  weights loaded after 12.1 s (2.47 GiB in VRAM)
+  page-locked 20.9 GiB of RAM in 6.2 s
+  ready after 36.1 s: 5668 of 10240 experts in VRAM, context up to 262144, prompts in chunks of 16384, 785 us per expert over PCIe
+  reading prompts: this processor takes 2.3 times as long as a Ryzen 9 9950X3D to fetch an expert from RAM, 4.9 times to calculate, and gets less to do
+round 1: read 8000 tokens in 4.643 s = 1723 tok/s  (waiting 2.56, planning 0.02, CPU 2.01, end 0.01 s)
+         wrote 256 tokens: 138.1 tok/s, 89.5% of experts in VRAM, 33.7 cold per token, CPU 2.30 ms per token, 768 swaps, 3.54 tokens per pass (184 of 189 guesses right)
+round 2: read 8000 tokens in 3.811 s = 2099 tok/s  (waiting 2.38, planning 0.02, CPU 1.36, end 0.01 s)
+         wrote 256 tokens: 125.1 tok/s, 95.8% of experts in VRAM, 13.6 cold per token, CPU 0.92 ms per token, 422 swaps, 2.41 tokens per pass (150 of 211 guesses right)
+round 3: read 8000 tokens in 3.480 s = 2299 tok/s  (waiting 2.26, planning 0.02, CPU 1.15, end 0.01 s)
+         wrote 256 tokens: 158.1 tok/s, 96.4% of experts in VRAM, 11.6 cold per token, CPU 0.81 ms per token, 194 swaps, 3.07 tokens per pass (173 of 203 guesses right)
+launching a token takes the CPU 856 us; time from the previous MoE layer's mail to this one's (us), CPU answer time, cold experts:
+  block  0  53010     49  0.74
+  block  1    555     60  0.93
+  block  2    455     67  1.06
+  block  3    589     69  1.07
+  block  4    486     75  1.20
+  block  5    460     89  1.47
+  block  6    459     76  1.22
+  block  7    553     73  1.16
+  block  8    441     91  1.49
+  block  9    449    104  1.73
+  block 10    448    112  1.85
+  block 11    550    102  1.67
+  block 12    451    100  1.66
+  block 13    430     89  1.44
+  block 14    423    107  1.78
+  block 15    545     89  1.45
+  block 16    417     64  0.97
+  block 17    403     63  0.97
+  block 18    400     91  1.43
+  block 19    497     61  0.95
+  block 20    385     84  1.29
+  block 21    401     76  1.14
+  block 22    397    105  1.65
+  block 23    496    116  1.83
+  block 24    421     97  1.27
+  block 25    415    125  1.64
+  block 26    432    140  1.85
+  block 27    529    131  1.71
+  block 28    440    128  1.69
+  block 29    441    119  1.56
+  block 30    427    166  2.20
+  block 31    557    162  2.15
+  block 32    468    154  2.02
+  block 33    451    165  2.20
+  block 34    463    152  2.00
+  block 35    534    152  1.98
+  block 36    453    178  2.37
+  block 37    472    159  2.13
+  block 38    460    152  1.99
+  block 39    542    152  1.99
+  slow moments (token, layer, reply ms, gap ms): []
+  the GPU read 0.00 experts per layer from RAM, the CPU 1.57
+  total 71205 us
+exit 0
+=== PYROCLAST_076 8000
+  RDNA 2 on Linux: one hardware queue, because prompts can hang with more (GPU_MAX_HW_QUEUES changes it)
+Pyroclast 0.7.6 on AMD Radeon RX 6800 XT (gfx1030, RDNA 2, 16 GiB), processor with 8 cores, AVX2 | other programs hold 0.4 GiB of VRAM, reserving 1.20
+  page-locked 11.2 GiB of RAM in 3.6 s
+  weights loaded after 12.5 s (2.47 GiB in VRAM)
+  page-locked 20.9 GiB of RAM in 6.1 s
+  ready after 36.5 s: 5668 of 10240 experts in VRAM, context up to 262144, prompts in chunks of 16384, 783 us per expert over PCIe
+  reading prompts: this processor takes 2.3 times as long as a Ryzen 9 9950X3D to fetch an expert from RAM, 4.9 times to calculate, and gets less to do
+round 1: read 8000 tokens in 4.770 s = 1677 tok/s  (waiting 2.56, planning 0.02, CPU 2.14, end 0.01 s)
+         wrote 256 tokens: 142.8 tok/s, 92.2% of experts in VRAM, 25.0 cold per token, CPU 1.74 ms per token, 800 swaps, 3.40 tokens per pass (181 of 195 guesses right)
+round 2: read 8000 tokens in 4.078 s = 1962 tok/s  (waiting 2.49, planning 0.02, CPU 1.51, end 0.01 s)
+         wrote 256 tokens: 134.2 tok/s, 95.7% of experts in VRAM, 13.9 cold per token, CPU 0.94 ms per token, 414 swaps, 2.66 tokens per pass (160 of 207 guesses right)
+round 3: read 8000 tokens in 3.813 s = 2098 tok/s  (waiting 2.45, planning 0.02, CPU 1.29, end 0.01 s)
+         wrote 256 tokens: 156.4 tok/s, 96.3% of experts in VRAM, 12.0 cold per token, CPU 0.84 ms per token, 217 swaps, 3.11 tokens per pass (174 of 204 guesses right)
+launching a token takes the CPU 794 us; time from the previous MoE layer's mail to this one's (us), CPU answer time, cold experts:
+  block  0  57308     57  0.87
+  block  1    579     57  0.89
+  block  2    468     72  1.13
+  block  3    594     62  0.96
+  block  4    494     72  1.14
+  block  5    467     89  1.44
+  block  6    465     71  1.13
+  block  7    556     72  1.15
+  block  8    450     81  1.30
+  block  9    450     90  1.47
+  block 10    439     91  1.47
+  block 11    544     99  1.62
+  block 12    467     96  1.57
+  block 13    439     94  1.53
+  block 14    436     98  1.60
+  block 15    550     87  1.41
+  block 16    425     63  0.96
+  block 17    415     67  1.05
+  block 18    412     83  1.31
+  block 19    505     54  0.83
+  block 20    389     71  1.14
+  block 21    400     81  1.26
+  block 22    411     96  1.49
+  block 23    492     93  1.47
+  block 24    417     78  1.00
+  block 25    410    100  1.30
+  block 26    421    121  1.58
+  block 27    521    115  1.49
+  block 28    436    114  1.49
+  block 29    433    108  1.41
+  block 30    426    149  1.95
+  block 31    545    134  1.76
+  block 32    446    135  1.77
+  block 33    444    136  1.77
+  block 34    442    160  1.61
+  block 35    550    142  1.89
+  block 36    458    153  2.05
+  block 37    457    150  1.99
+  block 38    460    135  1.77
+  block 39    533    142  1.86
+  slow moments (token, layer, reply ms, gap ms): [(32, 34, 9, 0), (32, 35, 0, 10)]
+  the GPU read 0.00 experts per layer from RAM, the CPU 1.42
+  total 75553 us
+exit 0
+=== PYROCLAST_076 16384
+  RDNA 2 on Linux: one hardware queue, because prompts can hang with more (GPU_MAX_HW_QUEUES changes it)
+Pyroclast 0.7.6 on AMD Radeon RX 6800 XT (gfx1030, RDNA 2, 16 GiB), processor with 8 cores, AVX2 | other programs hold 0.4 GiB of VRAM, reserving 1.20
+  page-locked 11.2 GiB of RAM in 3.6 s
+  weights loaded after 12.4 s (2.47 GiB in VRAM)
+  page-locked 20.9 GiB of RAM in 6.1 s
+  ready after 36.2 s: 5668 of 10240 experts in VRAM, context up to 262144, prompts in chunks of 16384, 782 us per expert over PCIe
+  reading prompts: this processor takes 2.3 times as long as a Ryzen 9 9950X3D to fetch an expert from RAM, 4.8 times to calculate, and gets less to do
+round 1: read 16384 tokens in 8.379 s = 1955 tok/s  (waiting 5.28, planning 0.03, CPU 2.99, end 0.01 s)
+         wrote 256 tokens: 100.5 tok/s, 94.6% of experts in VRAM, 17.4 cold per token, CPU 1.19 ms per token, 812 swaps, 1.81 tokens per pass (115 of 156 guesses right)
+round 2: read 16384 tokens in 7.649 s = 2142 tok/s  (waiting 5.25, planning 0.03, CPU 2.29, end 0.02 s)
+         wrote 256 tokens: 133.1 tok/s, 95.4% of experts in VRAM, 14.8 cold per token, CPU 1.00 ms per token, 307 swaps, 2.60 tokens per pass (158 of 200 guesses right)
+round 3: read 16384 tokens in 7.358 s = 2227 tok/s  (waiting 5.25, planning 0.03, CPU 2.00, end 0.01 s)
+         wrote 256 tokens: 152.9 tok/s, 96.9% of experts in VRAM, 9.8 cold per token, CPU 0.69 ms per token, 256 swaps, 2.90 tokens per pass (168 of 183 guesses right)
+launching a token takes the CPU 806 us; time from the previous MoE layer's mail to this one's (us), CPU answer time, cold experts:
+  block  0  80976     40  0.60
+  block  1    524     46  0.71
+  block  2    419     53  0.84
+  block  3    539     47  0.73
+  block  4    439     42  0.65
+  block  5    409     60  0.99
+  block  6    411     44  0.70
+  block  7    508     52  0.83
+  block  8    405     49  0.78
+  block  9    394     58  0.93
+  block 10    391     64  1.02
+  block 11    494     64  1.03
+  block 12    408     68  1.09
+  block 13    383     61  0.99
+  block 14    383     67  1.08
+  block 15    483     55  0.87
+  block 16    375     45  0.69
+  block 17    369     39  0.60
+  block 18    367     51  0.80
+  block 19    463     51  0.80
+  block 20    369     36  0.55
+  block 21    355     45  0.69
+  block 22    361     57  0.89
+  block 23    449     61  0.95
+  block 24    370     81  1.07
+  block 25    382     76  1.01
+  block 26    378     86  1.14
+  block 27    469     74  0.96
+  block 28    383     67  0.88
+  block 29    373     77  1.02
+  block 30    378     96  1.28
+  block 31    476     85  1.12
+  block 32    387     80  1.06
+  block 33    377     94  1.26
+  block 34    392     76  0.99
+  block 35    460     90  1.19
+  block 36    391     88  1.16
+  block 37    386     90  1.19
+  block 38    383     77  1.00
+  block 39    466     98  1.28
+  slow moments (token, layer, reply ms, gap ms): []
+  the GPU read 0.00 experts per layer from RAM, the CPU 0.94
+  total 97122 us
+exit 0
+=== PYROCLAST_076_QWEN4 16384
+  RDNA 2 on Linux: one hardware queue, because prompts can hang with more (GPU_MAX_HW_QUEUES changes it)
+Pyroclast 0.7.6 on AMD Radeon RX 6800 XT (gfx1030, RDNA 2, 16 GiB), processor with 8 cores, AVX2 | other programs hold 0.4 GiB of VRAM, reserving 1.20
+  page-locked 11.2 GiB of RAM in 3.6 s
+  weights loaded after 12.1 s (2.47 GiB in VRAM)
+  page-locked 20.9 GiB of RAM in 6.1 s
+  ready after 35.9 s: 5668 of 10240 experts in VRAM, context up to 262144, prompts in chunks of 16384, 781 us per expert over PCIe
+  reading prompts: this processor takes 2.3 times as long as a Ryzen 9 9950X3D to fetch an expert from RAM, 4.9 times to calculate, and gets less to do
+round 1: read 16384 tokens in 7.907 s = 2072 tok/s  (waiting 7.69, planning 0.05, CPU 0.00, end 0.13 s)
+         wrote 256 tokens: 126.5 tok/s, 95.8% of experts in VRAM, 13.4 cold per token, CPU 0.91 ms per token, 342 swaps, 2.38 tokens per pass (149 of 205 guesses right)
+round 2: read 16384 tokens in 6.352 s = 2579 tok/s  (waiting 6.20, planning 0.04, CPU 0.00, end 0.06 s)
+         wrote 256 tokens: 109.6 tok/s, 94.6% of experts in VRAM, 17.4 cold per token, CPU 1.17 ms per token, 340 swaps, 1.88 tokens per pass (120 of 161 guesses right)
+round 3: read 16384 tokens in 6.243 s = 2624 tok/s  (waiting 6.11, planning 0.04, CPU 0.00, end 0.05 s)
+         wrote 256 tokens: 127.8 tok/s, 96.3% of experts in VRAM, 11.9 cold per token, CPU 0.82 ms per token, 240 swaps, 2.43 tokens per pass (151 of 223 guesses right)
+launching a token takes the CPU 796 us; time from the previous MoE layer's mail to this one's (us), CPU answer time, cold experts:
+  block  0  67970     36  0.54
+  block  1    513     38  0.59
+  block  2    411     42  0.67
+  block  3    527     41  0.63
+  block  4    424     46  0.71
+  block  5    397     70  1.14
+  block  6    402     58  0.93
+  block  7    489     59  0.97
+  block  8    392     57  0.91
+  block  9    382     68  1.14
+  block 10    382     79  1.32
+  block 11    484     84  1.28
+  block 12    401     72  1.17
+  block 13    364     64  1.07
+  block 14    365     66  1.09
+  block 15    459     67  1.11
+  block 16    363     40  0.62
+  block 17    347     36  0.55
+  block 18    349     30  0.45
+  block 19    435     52  0.82
+  block 20    355     42  0.65
+  block 21    345     49  0.77
+  block 22    355     62  0.99
+  block 23    445     70  1.12
+  block 24    367     72  0.95
+  block 25    369     73  0.95
+  block 26    371     80  1.05
+  block 27    462     83  1.07
+  block 28    379     63  0.81
+  block 29    367     83  1.09
+  block 30    376     85  1.09
+  block 31    462     89  1.16
+  block 32    383     85  1.11
+  block 33    374     94  1.22
+  block 34    380     73  0.94
+  block 35    456     81  1.06
+  block 36    382     69  0.92
+  block 37    366     91  1.22
+  block 38    384     76  0.95
+  block 39    460     95  1.22
+  slow moments (token, layer, reply ms, gap ms): [(330, 11, 3, 0)]
+  the GPU read 0.00 experts per layer from RAM, the CPU 0.95
+  total 83696 us
+exit 0
+=== PYROCLAST_076_QWEN4 16384
+  RDNA 2 on Linux: one hardware queue, because prompts can hang with more (GPU_MAX_HW_QUEUES changes it)
+Pyroclast 0.7.6 on AMD Radeon RX 6800 XT (gfx1030, RDNA 2, 16 GiB), processor with 8 cores, AVX2 | other programs hold 0.4 GiB of VRAM, reserving 1.20
+  page-locked 11.2 GiB of RAM in 3.7 s
+  weights loaded after 12.7 s (2.47 GiB in VRAM)
+  page-locked 20.9 GiB of RAM in 6.2 s
+  ready after 36.7 s: 5668 of 10240 experts in VRAM, context up to 262144, prompts in chunks of 16384, 782 us per expert over PCIe
+  reading prompts: this processor takes 2.3 times as long as a Ryzen 9 9950X3D to fetch an expert from RAM, 4.8 times to calculate, and gets less to do
+round 1: read 16384 tokens in 7.922 s = 2068 tok/s  (waiting 7.70, planning 0.05, CPU 0.00, end 0.13 s)
+         wrote 256 tokens: 126.3 tok/s, 95.8% of experts in VRAM, 13.4 cold per token, CPU 0.90 ms per token, 342 swaps, 2.38 tokens per pass (149 of 205 guesses right)
+round 2: read 16384 tokens in 6.357 s = 2577 tok/s  (waiting 6.21, planning 0.04, CPU 0.00, end 0.06 s)
+         wrote 256 tokens: 109.5 tok/s, 94.6% of experts in VRAM, 17.4 cold per token, CPU 1.17 ms per token, 340 swaps, 1.88 tokens per pass (120 of 161 guesses right)
+round 3: read 16384 tokens in 6.255 s = 2620 tok/s  (waiting 6.12, planning 0.04, CPU 0.00, end 0.05 s)
+         wrote 256 tokens: 128.0 tok/s, 96.3% of experts in VRAM, 11.9 cold per token, CPU 0.81 ms per token, 240 swaps, 2.43 tokens per pass (151 of 223 guesses right)
+launching a token takes the CPU 803 us; time from the previous MoE layer's mail to this one's (us), CPU answer time, cold experts:
+  block  0  68089     36  0.54
+  block  1    513     38  0.59
+  block  2    413     42  0.67
+  block  3    530     40  0.63
+  block  4    424     45  0.71
+  block  5    397     70  1.14
+  block  6    402     57  0.93
+  block  7    489     59  0.97
+  block  8    393     56  0.91
+  block  9    381     68  1.14
+  block 10    382     79  1.32
+  block 11    483     76  1.28
+  block 12    394     71  1.17
+  block 13    363     64  1.07
+  block 14    365     66  1.09
+  block 15    459     67  1.11
+  block 16    362     40  0.62
+  block 17    347     36  0.55
+  block 18    350     30  0.45
+  block 19    435     52  0.82
+  block 20    356     41  0.65
+  block 21    345     49  0.77
+  block 22    355     62  0.99
+  block 23    444     70  1.12
+  block 24    367     72  0.95
+  block 25    370     73  0.95
+  block 26    372     79  1.05
+  block 27    460     83  1.07
+  block 28    381     63  0.81
+  block 29    367     84  1.09
+  block 30    375     85  1.09
+  block 31    463     90  1.16
+  block 32    384     85  1.11
+  block 33    374     92  1.22
+  block 34    379     72  0.94
+  block 35    456     81  1.06
+  block 36    380     69  0.92
+  block 37    367     91  1.22
+  block 38    383     74  0.95
+  block 39    458     96  1.22
+  slow moments (token, layer, reply ms, gap ms): []
+  the GPU read 0.00 experts per layer from RAM, the CPU 0.95
+  total 83809 us
+exit 0
+=== PYROCLAST_076 16384
+  RDNA 2 on Linux: one hardware queue, because prompts can hang with more (GPU_MAX_HW_QUEUES changes it)
+Pyroclast 0.7.6 on AMD Radeon RX 6800 XT (gfx1030, RDNA 2, 16 GiB), processor with 8 cores, AVX2 | other programs hold 0.4 GiB of VRAM, reserving 1.20
+  page-locked 11.2 GiB of RAM in 3.6 s
+  weights loaded after 12.2 s (2.47 GiB in VRAM)
+  page-locked 20.9 GiB of RAM in 6.2 s
+  ready after 36.2 s: 5668 of 10240 experts in VRAM, context up to 262144, prompts in chunks of 16384, 782 us per expert over PCIe
+  reading prompts: this processor takes 2.3 times as long as a Ryzen 9 9950X3D to fetch an expert from RAM, 4.8 times to calculate, and gets less to do
+round 1: read 16384 tokens in 8.392 s = 1952 tok/s  (waiting 5.30, planning 0.03, CPU 2.99, end 0.01 s)
+         wrote 256 tokens: 97.1 tok/s, 92.7% of experts in VRAM, 23.4 cold per token, CPU 1.58 ms per token, 897 swaps, 1.80 tokens per pass (114 of 147 guesses right)
+round 2: read 16384 tokens in 7.616 s = 2151 tok/s  (waiting 5.25, planning 0.03, CPU 2.27, end 0.01 s)
+         wrote 256 tokens: 131.9 tok/s, 95.5% of experts in VRAM, 14.5 cold per token, CPU 0.98 ms per token, 295 swaps, 2.58 tokens per pass (157 of 204 guesses right)
+round 3: read 16384 tokens in 7.370 s = 2223 tok/s  (waiting 5.25, planning 0.03, CPU 2.02, end 0.01 s)
+         wrote 256 tokens: 148.1 tok/s, 97.1% of experts in VRAM, 9.4 cold per token, CPU 0.68 ms per token, 238 swaps, 2.90 tokens per pass (168 of 199 guesses right)
+launching a token takes the CPU 786 us; time from the previous MoE layer's mail to this one's (us), CPU answer time, cold experts:
+  block  0  80532     45  0.69
+  block  1    528     52  0.82
+  block  2    427     56  0.89
+  block  3    545     50  0.78
+  block  4    444     47  0.75
+  block  5    418     63  1.05
+  block  6    415     57  0.92
+  block  7    511     55  0.89
+  block  8    406     56  0.91
+  block  9    398     64  1.04
+  block 10    391     66  1.05
+  block 11    496     71  1.16
+  block 12    410     70  1.12
+  block 13    386     65  1.06
+  block 14    387     78  1.28
+  block 15    497     61  0.99
+  block 16    380     53  0.79
+  block 17    375     47  0.70
+  block 18    377     63  1.01
+  block 19    481     54  0.84
+  block 20    371     48  0.74
+  block 21    362     51  0.80
+  block 22    368     62  0.97
+  block 23    454     70  1.10
+  block 24    379     96  1.25
+  block 25    395     89  1.17
+  block 26    388    106  1.41
+  block 27    488     93  1.23
+  block 28    398     80  1.06
+  block 29    385     98  1.30
+  block 30    395    121  1.33
+  block 31    502     98  1.30
+  block 32    398     87  1.14
+  block 33    382     92  1.22
+  block 34    387     83  1.09
+  block 35    463    101  1.34
+  block 36    404     94  1.24
+  block 37    389     92  1.22
+  block 38    387     80  1.04
+  block 39    468    105  1.36
+  slow moments (token, layer, reply ms, gap ms): [(299, 30, 6, 0), (299, 31, 0, 7)]
+  the GPU read 0.00 experts per layer from RAM, the CPU 1.05
+  total 96968 us
+exit 0
+=== PYROCLAST_076 60000
+  RDNA 2 on Linux: one hardware queue, because prompts can hang with more (GPU_MAX_HW_QUEUES changes it)
+Pyroclast 0.7.6 on AMD Radeon RX 6800 XT (gfx1030, RDNA 2, 16 GiB), processor with 8 cores, AVX2 | other programs hold 0.4 GiB of VRAM, reserving 1.20
+  page-locked 11.2 GiB of RAM in 3.6 s
+  weights loaded after 12.2 s (2.47 GiB in VRAM)
+  page-locked 20.9 GiB of RAM in 6.2 s
+  ready after 36.3 s: 5668 of 10240 experts in VRAM, context up to 262144, prompts in chunks of 16384, 782 us per expert over PCIe
+  reading prompts: this processor takes 2.3 times as long as a Ryzen 9 9950X3D to fetch an expert from RAM, 4.8 times to calculate, and gets less to do
+round 1: read 60000 tokens in 29.064 s = 2064 tok/s  (waiting 20.78, planning 0.10, CPU 8.00, end 0.05 s)
+         wrote 256 tokens: 101.1 tok/s, 92.7% of experts in VRAM, 23.3 cold per token, CPU 1.57 ms per token, 837 swaps, 1.96 tokens per pass (126 of 158 guesses right)
+round 2: read 60000 tokens in 28.178 s = 2129 tok/s  (waiting 20.81, planning 0.10, CPU 7.07, end 0.06 s)
+         wrote 256 tokens: 147.4 tok/s, 94.6% of experts in VRAM, 17.4 cold per token, CPU 1.19 ms per token, 390 swaps, 3.23 tokens per pass (177 of 207 guesses right)
+round 3: read 60000 tokens in 28.186 s = 2129 tok/s  (waiting 20.84, planning 0.10, CPU 7.05, end 0.06 s)
+         wrote 256 tokens: 132.6 tok/s, 95.6% of experts in VRAM, 14.1 cold per token, CPU 0.96 ms per token, 233 swaps, 2.63 tokens per pass (159 of 206 guesses right)
+launching a token takes the CPU 810 us; time from the previous MoE layer's mail to this one's (us), CPU answer time, cold experts:
+  block  0 290653     70  1.06
+  block  1    540     58  0.89
+  block  2    435     67  1.07
+  block  3    598     64  1.02
+  block  4    457     67  1.06
+  block  5    435     85  1.36
+  block  6    436     71  1.14
+  block  7    567     78  1.28
+  block  8    426     71  1.17
+  block  9    414     86  1.41
+  block 10    415     82  1.32
+  block 11    545     78  1.28
+  block 12    423     75  1.21
+  block 13    396     72  1.17
+  block 14    401     84  1.35
+  block 15    540     84  1.37
+  block 16    399     66  1.01
+  block 17    385     59  0.89
+  block 18    385     91  1.44
+  block 19    524     50  0.77
+  block 20    379     70  1.10
+  block 21    381     84  1.32
+  block 22    394    104  1.64
+  block 23    530     89  1.39
+  block 24    399     99  1.29
+  block 25    402    100  1.32
+  block 26    396    116  1.53
+  block 27    532    114  1.49
+  block 28    416     91  1.19
+  block 29    394     98  1.26
+  block 30    395    125  1.65
+  block 31    537    118  1.56
+  block 32    417    125  1.65
+  block 33    415    113  1.48
+  block 34    402    108  1.41
+  block 35    524    119  1.58
+  block 36    418    112  1.49
+  block 37    406    114  1.53
+  block 38    406    112  1.48
+  block 39    527    118  1.54
+  slow moments (token, layer, reply ms, gap ms): []
+  the GPU read 0.00 experts per layer from RAM, the CPU 1.30
+  total 308044 us
+exit 0
+=== PYROCLAST_076_QWEN4 60000
+  RDNA 2 on Linux: one hardware queue, because prompts can hang with more (GPU_MAX_HW_QUEUES changes it)
+Pyroclast 0.7.6 on AMD Radeon RX 6800 XT (gfx1030, RDNA 2, 16 GiB), processor with 8 cores, AVX2 | other programs hold 0.4 GiB of VRAM, reserving 1.20
+  page-locked 11.2 GiB of RAM in 3.5 s
+  weights loaded after 12.5 s (2.47 GiB in VRAM)
+  page-locked 20.9 GiB of RAM in 6.1 s
+  ready after 36.4 s: 5668 of 10240 experts in VRAM, context up to 262144, prompts in chunks of 16384, 785 us per expert over PCIe
+  reading prompts: this processor takes 2.3 times as long as a Ryzen 9 9950X3D to fetch an expert from RAM, 4.8 times to calculate, and gets less to do
+round 1: read 60000 tokens in 24.702 s = 2429 tok/s  (waiting 24.23, planning 0.12, CPU 0.00, end 0.26 s)
+         wrote 256 tokens: 103.2 tok/s, 92.7% of experts in VRAM, 23.5 cold per token, CPU 1.55 ms per token, 660 swaps, 1.92 tokens per pass (123 of 165 guesses right)
+round 2: read 60000 tokens in 23.491 s = 2554 tok/s  (waiting 23.10, planning 0.11, CPU 0.00, end 0.18 s)
+         wrote 256 tokens: 135.1 tok/s, 94.3% of experts in VRAM, 18.3 cold per token, CPU 1.28 ms per token, 458 swaps, 2.93 tokens per pass (169 of 217 guesses right)
+round 3: read 60000 tokens in 23.596 s = 2543 tok/s  (waiting 23.20, planning 0.11, CPU 0.00, end 0.19 s)
+         wrote 256 tokens: 128.1 tok/s, 94.8% of experts in VRAM, 16.7 cold per token, CPU 1.14 ms per token, 347 swaps, 2.60 tokens per pass (158 of 221 guesses right)
+launching a token takes the CPU 817 us; time from the previous MoE layer's mail to this one's (us), CPU answer time, cold experts:
+  block  0 236790     75  1.15
+  block  1    540     66  1.04
+  block  2    434     69  1.12
+  block  3    599     72  1.14
+  block  4    462     76  1.22
+  block  5    435     91  1.50
+  block  6    441     68  1.09
+  block  7    555    101  1.68
+  block  8    440     78  1.29
+  block  9    422     94  1.56
+  block 10    420     94  1.53
+  block 11    549     93  1.54
+  block 12    436     92  1.50
+  block 13    408     85  1.40
+  block 14    407     89  1.47
+  block 15    534     96  1.59
+  block 16    409     59  0.90
+  block 17    380     54  0.84
+  block 18    384     50  0.76
+  block 19    498     71  1.14
+  block 20    389     66  1.06
+  block 21    378     74  1.17
+  block 22    383     86  1.35
+  block 23    501     83  1.29
+  block 24    385    116  1.57
+  block 25    411    123  1.61
+  block 26    411    129  1.70
+  block 27    532    124  1.63
+  block 28    418     96  1.26
+  block 29    391    107  1.41
+  block 30    400    128  1.68
+  block 31    523    122  1.63
+  block 32    417    135  1.80
+  block 33    419    131  1.73
+  block 34    410    115  1.53
+  block 35    514    125  1.64
+  block 36    414    130  1.75
+  block 37    411    134  1.80
+  block 38    417    122  1.60
+  block 39    519    151  1.57
+  slow moments (token, layer, reply ms, gap ms): [(210, 39, 9, 0)]
+  the GPU read 0.00 experts per layer from RAM, the CPU 1.41
+  total 254184 us
+exit 0
+=== PYROCLAST_076_QWEN4 60000
+  RDNA 2 on Linux: one hardware queue, because prompts can hang with more (GPU_MAX_HW_QUEUES changes it)
+Pyroclast 0.7.6 on AMD Radeon RX 6800 XT (gfx1030, RDNA 2, 16 GiB), processor with 8 cores, AVX2 | other programs hold 0.4 GiB of VRAM, reserving 1.20
+  page-locked 11.2 GiB of RAM in 3.6 s
+  weights loaded after 12.3 s (2.47 GiB in VRAM)
+  page-locked 20.9 GiB of RAM in 6.1 s
+  ready after 36.1 s: 5668 of 10240 experts in VRAM, context up to 262144, prompts in chunks of 16384, 783 us per expert over PCIe
+  reading prompts: this processor takes 2.3 times as long as a Ryzen 9 9950X3D to fetch an expert from RAM, 4.9 times to calculate, and gets less to do
+round 1: read 60000 tokens in 24.710 s = 2428 tok/s  (waiting 24.24, planning 0.12, CPU 0.00, end 0.26 s)
+         wrote 256 tokens: 103.2 tok/s, 92.7% of experts in VRAM, 23.5 cold per token, CPU 1.56 ms per token, 660 swaps, 1.92 tokens per pass (123 of 165 guesses right)
+round 2: read 60000 tokens in 23.484 s = 2555 tok/s  (waiting 23.09, planning 0.11, CPU 0.00, end 0.18 s)
+         wrote 256 tokens: 135.9 tok/s, 94.3% of experts in VRAM, 18.3 cold per token, CPU 1.25 ms per token, 458 swaps, 2.93 tokens per pass (169 of 217 guesses right)
+round 3: read 60000 tokens in 23.597 s = 2543 tok/s  (waiting 23.20, planning 0.11, CPU 0.00, end 0.19 s)
+         wrote 256 tokens: 128.0 tok/s, 94.8% of experts in VRAM, 16.7 cold per token, CPU 1.14 ms per token, 347 swaps, 2.60 tokens per pass (158 of 221 guesses right)
+launching a token takes the CPU 817 us; time from the previous MoE layer's mail to this one's (us), CPU answer time, cold experts:
+  block  0 236739     75  1.15
+  block  1    539     66  1.04
+  block  2    436     69  1.12
+  block  3    598     72  1.14
+  block  4    461     77  1.22
+  block  5    436     91  1.50
+  block  6    441     68  1.09
+  block  7    556    102  1.68
+  block  8    439     78  1.29
+  block  9    422     94  1.56
+  block 10    421     94  1.53
+  block 11    549     93  1.54
+  block 12    436     92  1.50
+  block 13    408     85  1.40
+  block 14    409     89  1.47
+  block 15    533     97  1.59
+  block 16    409     59  0.90
+  block 17    383     53  0.84
+  block 18    383     49  0.76
+  block 19    494     71  1.14
+  block 20    387     66  1.06
+  block 21    378     74  1.17
+  block 22    385     86  1.35
+  block 23    500     83  1.29
+  block 24    384    116  1.57
+  block 25    411    124  1.61
+  block 26    412    129  1.70
+  block 27    531    124  1.63
+  block 28    418    100  1.26
+  block 29    396    107  1.41
+  block 30    401    127  1.68
+  block 31    522    123  1.63
+  block 32    413    135  1.80
+  block 33    419    131  1.73
+  block 34    412    115  1.53
+  block 35    514    125  1.64
+  block 36    413    130  1.75
+  block 37    413    134  1.80
+  block 38    417    122  1.60
+  block 39    519    122  1.57
+  slow moments (token, layer, reply ms, gap ms): []
+  the GPU read 0.00 experts per layer from RAM, the CPU 1.41
+  total 254137 us
+exit 0
+=== PYROCLAST_076 60000
+  RDNA 2 on Linux: one hardware queue, because prompts can hang with more (GPU_MAX_HW_QUEUES changes it)
+Pyroclast 0.7.6 on AMD Radeon RX 6800 XT (gfx1030, RDNA 2, 16 GiB), processor with 8 cores, AVX2 | other programs hold 0.4 GiB of VRAM, reserving 1.20
+  page-locked 11.2 GiB of RAM in 3.4 s
+  weights loaded after 12.4 s (2.47 GiB in VRAM)
+  page-locked 20.9 GiB of RAM in 6.2 s
+  ready after 36.4 s: 5668 of 10240 experts in VRAM, context up to 262144, prompts in chunks of 16384, 785 us per expert over PCIe
+  reading prompts: this processor takes 2.3 times as long as a Ryzen 9 9950X3D to fetch an expert from RAM, 4.9 times to calculate, and gets less to do
+round 1: read 60000 tokens in 29.099 s = 2062 tok/s  (waiting 20.81, planning 0.10, CPU 8.00, end 0.06 s)
+         wrote 256 tokens: 97.3 tok/s, 92.9% of experts in VRAM, 22.9 cold per token, CPU 1.53 ms per token, 873 swaps, 1.90 tokens per pass (122 of 179 guesses right)
+round 2: read 60000 tokens in 28.195 s = 2128 tok/s  (waiting 20.81, planning 0.10, CPU 7.09, end 0.06 s)
+         wrote 256 tokens: 133.2 tok/s, 95.6% of experts in VRAM, 14.2 cold per token, CPU 0.97 ms per token, 313 swaps, 2.71 tokens per pass (162 of 219 guesses right)
+round 3: read 60000 tokens in 28.219 s = 2126 tok/s  (waiting 20.85, planning 0.10, CPU 7.07, end 0.06 s)
+         wrote 256 tokens: 131.2 tok/s, 94.9% of experts in VRAM, 16.4 cold per token, CPU 1.11 ms per token, 345 swaps, 2.68 tokens per pass (161 of 211 guesses right)
+launching a token takes the CPU 804 us; time from the previous MoE layer's mail to this one's (us), CPU answer time, cold experts:
+  block  0 275650     68  1.03
+  block  1    543     64  1.00
+  block  2    438     60  0.97
+  block  3    596     67  1.07
+  block  4    458     58  0.93
+  block  5    428     84  1.38
+  block  6    435     56  0.88
+  block  7    554     83  1.36
+  block  8    431     69  1.11
+  block  9    415     84  1.39
+  block 10    413     85  1.38
+  block 11    549     81  1.33
+  block 12    425     74  1.19
+  block 13    393     80  1.32
+  block 14    408     86  1.42
+  block 15    538     83  1.35
+  block 16    396     63  0.97
+  block 17    383     62  0.94
+  block 18    385     88  1.39
+  block 19    524     50  0.77
+  block 20    378     68  1.07
+  block 21    380     88  1.39
+  block 22    396    104  1.63
+  block 23    529     86  1.34
+  block 24    396     94  1.24
+  block 25    399     95  1.24
+  block 26    398    107  1.41
+  block 27    534    107  1.41
+  block 28    416     80  1.04
+  block 29    389     95  1.24
+  block 30    402    118  1.56
+  block 31    534    106  1.41
+  block 32    415    114  1.52
+  block 33    409    111  1.48
+  block 34    409    105  1.38
+  block 35    521    121  1.60
+  block 36    416    111  1.49
+  block 37    409    128  1.74
+  block 38    416    111  1.47
+  block 39    529    116  1.53
+  slow moments (token, layer, reply ms, gap ms): []
+  the GPU read 0.00 experts per layer from RAM, the CPU 1.28
+  total 293035 us
+exit 0
+AB_DONE

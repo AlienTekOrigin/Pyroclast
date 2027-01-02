@@ -5,13 +5,13 @@
 // The format is looked up once, before a loop (`any_pick`), and the loop is compiled for each format, with the arithmetic of the kernels
 // that know only a few formats. Looked up for every block instead, the branches between the loads cost 5 to 14% of a writing step.
 #pragma once
-#if defined(NEXT) && defined(MORE)
-#define TIGHT                                              // Flash-Next's experts in IQ2_S lie as tight as in the file: A_IQ2T
+#if (defined(NEXT) && defined(MORE)) || defined(TIGHT_ALL)
+#define TIGHT                                              // Flash-Next's experts in IQ2_S lie as tight as in the file: A_IQ2T; with TIGHT_ALL (Hy4) those in all i-quants of 2 and 3 bits
 #include "grids.h"
 #endif
 
 // The formats by their numbers in GGUF files. Those from A_Q41 on are only for words and tables, or for the Qwen models (MORE).
-enum { A_Q40 = 2, A_Q50 = 6, A_Q80 = 8, A_Q2K = 10, A_Q3K = 11, A_Q4K = 12, A_Q5K = 13, A_Q6K = 14, A_IQ3S = 21, A_IQ4XS = 23, A_F16 = 1, A_Q41 = 3, A_Q51 = 7, A_IQ4NL = 20, A_BF16 = 30, A_IQ3XXS = 18, A_IQ2S = 22, A_IQ2T = 24 };
+enum { A_Q40 = 2, A_Q50 = 6, A_Q80 = 8, A_Q2K = 10, A_Q3K = 11, A_Q4K = 12, A_Q5K = 13, A_Q6K = 14, A_IQ3S = 21, A_IQ4XS = 23, A_F16 = 1, A_Q41 = 3, A_Q51 = 7, A_IQ4NL = 20, A_BF16 = 30, A_IQ3XXS = 18, A_IQ2S = 22, A_IQ2T = 24, A_IQ2XXS = 16, A_IQ2XS = 17, A_IQ3T = 26, A_IQ3U = 27 };
 // any_adds: formats with an f16 per 32 weights that is added; these lie where the others have two per 256. any_looks: 4 bits pick one of
 // 16 numbers, sizes and signs of an i-quant (LOOK in kq.rs).
 #ifdef MORE
@@ -21,10 +21,22 @@ DEV constexpr bool any_looks(int f) { return f == A_IQ3XXS || f == A_IQ2S; }
 DEV constexpr bool any_adds(int) { return false; }
 DEV constexpr bool any_looks(int) { return false; }
 #endif
-// IQ2_T in src/qwen4/kq.rs: per 32 weights 8 bytes with the low bytes of four indices and the signs, then 2 bytes with the upper bits of the
-// indices and two scales, then an f16 per 256. Only experts have it, and what it gives is what A_IQ2S gives, to the last bit.
+// The tight formats, see IQ2_T in src/qwen4/kq.rs: per 32 weights 8 bytes with the low bytes of four indices and the signs, then 2 bytes with the
+// upper bits of the indices and two scales, then an f16 per 256. Only experts have them, and what they give is what the others give, to the last
+// bit. any_fours: eight indices of 4 weights each, the signs are a fourth part. any_squeezed: signs and scale share 32 bits, no second part.
+#ifdef TIGHT_ALL
+DEV constexpr bool any_fours(int f) { return f == A_IQ3T || f == A_IQ3U; }
+DEV constexpr bool any_squeezed(int f) { return f == A_IQ2XXS || f == A_IQ3U; }
+DEV constexpr bool any_tight(int f) { return f == A_IQ2T || f == A_IQ2XXS || f == A_IQ2XS || any_fours(f); }
+#else
+DEV constexpr bool any_fours(int) { return false; }
+DEV constexpr bool any_squeezed(int) { return false; }
 DEV constexpr bool any_tight(int f) { return f == A_IQ2T; }
+#endif
 template <int F> DEV constexpr i64 any_sc_at(i64 n) { return any_tight(F) ? n / 4 : n / 2; }
+template <int F> DEV constexpr i64 any_sup_at(i64 n) { return any_sc_at<F>(n) + (any_squeezed(F) ? 0 : n / 16); }
+// Where the upper bits are, or the signs of any_fours.
+template <int F> DEV constexpr i64 any_ext_at(i64 n);
 // Without MORE some lines below are as they were before MORE: NemoChonk's kernels stay the same, instruction for instruction.
 #ifdef MORE
 DEV constexpr i64 any_third(int f, i64 n) { return any_adds(f) ? n / 16 : n / 64; }
@@ -37,12 +49,13 @@ DEV int any_more(int f) { return f == A_Q5K || f == A_Q50 || (any_adds(f) && f =
 DEV int any_more(int f) { return f == A_Q5K || f == A_Q50 ? 4 : f == A_Q6K ? 8 : f == A_Q80 ? 16 : 0; } // bytes of upper bits per 32 weights
 #endif
 #ifdef TIGHT
-DEV i64 any_size(int f, i64 n) { return f == A_IQ2T ? n / 4 + n / 16 + n / 128 : f == A_F16 || f == A_BF16 ? n * 2 : n / 2 + n / 16 + any_third(f, n) + n / 32 * any_more(f); }
+DEV i64 any_size(int f, i64 n) { return any_tight(f) ? n / 4 + (any_squeezed(f) ? 0 : n / 16) + n / 128 + (any_fours(f) ? n / 8 : 0) : f == A_F16 || f == A_BF16 ? n * 2 : n / 2 + n / 16 + any_third(f, n) + n / 32 * any_more(f); }
 #elif defined(MORE)
 DEV i64 any_size(int f, i64 n) { return f == A_F16 || f == A_BF16 ? n * 2 : n / 2 + n / 16 + any_third(f, n) + n / 32 * any_more(f); }
 #else
 DEV i64 any_size(int f, i64 n) { return f == A_F16 || f == A_BF16 ? n * 2 : n / 2 + n / 16 + n / 64 + n / 32 * any_more(f); }
 #endif
+template <int F> DEV constexpr i64 any_ext_at(i64 n) { return any_sup_at<F>(n) + (any_tight(F) ? n / 128 : any_third(F, n)); }
 // A block of 32 weights: where its parts are, and the format.
 struct AnyAt { const u32x4* low; const u16* sc; const f16x2* sup; const u8* ext; int f; };
 // Block `b` of a matrix of n weights at w. `s`: which 256 weights of the matrix, row by row, it is part of.
@@ -157,6 +170,14 @@ template <bool WIDE = false, class Run> DEV void any_pick(int f, Run run) {
 #ifdef TIGHT
     if constexpr (!WIDE) { if (f == A_IQ2T) { run(AnyF<A_IQ2T>{}); return; } } // the others are no expert's
 #endif
+#ifdef TIGHT_ALL
+    if constexpr (!WIDE) {
+        if (f == A_IQ2XXS) { run(AnyF<A_IQ2XXS>{}); return; }
+        if (f == A_IQ2XS) { run(AnyF<A_IQ2XS>{}); return; }
+        if (f == A_IQ3T) { run(AnyF<A_IQ3T>{}); return; }
+        if (f == A_IQ3U) { run(AnyF<A_IQ3U>{}); return; }
+    }
+#endif
     switch (f) {
         ANY_ONE(A_Q40) ANY_ONE(A_Q50) ANY_ONE(A_Q80) ANY_ONE(A_Q2K) ANY_ONE(A_Q3K) ANY_ONE(A_Q5K) ANY_ONE(A_Q6K) ANY_ONE(A_IQ3S) ANY_ONE(A_IQ4XS)
 #ifdef MORE
@@ -172,20 +193,33 @@ DEV constexpr int any_bits(int f) { return f == A_Q5K || f == A_Q50 || f == A_Q5
 DEV constexpr int any_bits(int f) { return f == A_Q5K || f == A_Q50 ? 5 : f == A_Q6K ? 6 : f == A_Q80 ? 8 : f == A_IQ4XS ? 14 : 4; }
 #endif
 #ifdef MORE
-DEV constexpr int any_extra(int f) { return f == A_Q5K || f == A_Q50 || f == A_Q51 ? 4 : f == A_Q6K ? 8 : f == A_Q80 ? 16 : 0; } // any_more as a constant
+DEV constexpr int any_extra(int f) { return f == A_Q5K || f == A_Q50 || f == A_Q51 || any_fours(f) ? 4 : f == A_Q6K ? 8 : f == A_Q80 ? 16 : 0; } // any_more as a constant
 #else
 DEV constexpr int any_extra(int f) { return f == A_Q5K || f == A_Q50 ? 4 : f == A_Q6K ? 8 : f == A_Q80 ? 16 : 0; } // any_more as a constant
 #endif
+// Four times 7 bits of signs: the eighth of every 8 makes the number of negative weights even.
+DEV u32 any_signs(u32 p) {
+    const u32 s = (p & 0x7Fu) | (p << 1 & 0x7F00u) | (p << 2 & 0x7F0000u) | (p << 3 & 0x7F000000u);
+    u32 y = s ^ s >> 4;
+    y ^= y >> 2; y ^= y >> 1;
+    return s | (y & 0x01010101u) << 7;
+}
 // The first 16 bytes of block `at` of a matrix of n weights. Tight: four entries of the codebook, 2 bits per weight, and the signs.
+// any_fours: eight indices, and in the third number their ninth bits.
 template <int F> DEV u32x4 any_low(const u8* w, i64 n, i64 at) {
 #ifdef TIGHT
+    if constexpr (any_fours(F)) {
+        const u32x2 v = ((const u32x2*)w)[at];
+        return {v.x, v.y, any_squeezed(F) ? 0u : (u32)(w + n / 4)[at * 2], 0};
+    } else
     if constexpr (any_tight(F)) {
         const u32x2 v = ((const u32x2*)w)[at];
-        const u32 high = ((const u16*)(w + n / 4))[at];
+        const u32 high = any_squeezed(F) ? 0u : (u32)((const u16*)(w + n / 4))[at];
+        constexpr u32 BOOK = F == A_IQ2XXS ? 0u : F == A_IQ2XS ? 256u : 768u; // as in grids::eight()
         u32 e[4];
 #pragma unroll
-        for (int l = 0; l < 4; ++l) e[l] = GRID2[768u + ((v.x >> l * 8 & 255u) | (high << (8 - 2 * l) & 0x300u))];
-        return {e[0] | e[1] << 16, e[2] | e[3] << 16, v.y, 0};
+        for (int l = 0; l < 4; ++l) e[l] = GRID2[BOOK + ((v.x >> l * 8 & 255u) | (high << (8 - 2 * l) & 0x300u))];
+        return {e[0] | e[1] << 16, e[2] | e[3] << 16, any_squeezed(F) ? any_signs(v.y) : v.y, any_squeezed(F) ? v.y : 0u};
     } else
 #endif
     return ((const u32x4*)w)[at];
@@ -197,6 +231,13 @@ template <int F> DEV f16x2 any_two(const u8* sup, i64 at) {
 }
 // Word i of the 32 weights' q, weights 4i .. 4i + 3. With Q8_0 a byte is the weight itself, signed.
 template <int F> DEV u32 any_q(const u32x4& low, const u32x4& up, int i) {
+#ifdef TIGHT_ALL
+    if constexpr (any_fours(F)) {
+        const u32 e = GRID3X[(low[i >> 2] >> (i & 3) * 8 & 255u) + (F == A_IQ3U ? GRID3_X : (low.z >> i & 1u) << 8)];
+        const u32 minus = (((any_squeezed(F) ? any_signs(up.x) : up.x) >> i * 4 & 15u) * 0x00204081u) & 0x01010101u;
+        return 0x80808080u + e - 2u * (e & minus * 255u);          // no byte of e is above 62
+    } else
+#endif
     if constexpr (any_tight(F)) {
         const u32 e = low[i >> 2] >> (i & 3) * 8 & 255u, minus = ((low.z >> i * 4 & 15u) * 0x00204081u) & 0x01010101u;
         return __builtin_amdgcn_perm(0x44556778u, 0xBCAB9988u, ((e | e << 6 | e << 12 | e << 18) & 0x03030303u) | minus << 2);
@@ -210,11 +251,16 @@ template <int F> DEV u32x4 any_ext(const u8* p) {
     else if constexpr (any_extra(F) == 16) return *(const u32x4*)p;
     else return {0, 0, 0, 0};
 }
-// The two bytes per block that scale it, and in the upper half the f16 that is added, if the format has one.
+// The two bytes per block that scale it, and in the upper half the f16 that is added, if the format has one. Not for any_squeezed: any_scales.
 template <int F> DEV u32 any_sc(const u8* sc, const u8* sup, i64 at) {
     if constexpr (any_tight(F)) { const u32 s = ((const u16*)sc)[at]; return ((s >> 7 & 30u) | 1u) | ((s >> 11 & 30u) | 1u) << 8; } // as A_IQ2S has them
     else if constexpr (any_adds(F)) return (u32)((const u16*)sc)[at] | (u32)((const u16*)sup)[at] << 16;
     else return ((const u16*)sc)[at];
+}
+// The same for every format; `low` and `up`: what any_low and any_ext gave for the block.
+template <int F> DEV u32 any_scales(const u32x4& low, const u32x4& up, const u8* sc, const u8* sup, i64 at) {
+    if constexpr (any_squeezed(F)) return (((any_fours(F) ? up.x : low.w) >> 27 & 30u) | 1u) * 0x0101u;
+    else return any_sc<F>(sc, sup, at);
 }
 template <int F> DEV KScale any_ks(u32 sc, f16x2 d) {
     KScale k;
@@ -224,7 +270,8 @@ template <int F> DEV KScale any_ks(u32 sc, f16x2 d) {
     else if constexpr (any_adds(F)) { k.a0 = k.a1 = (f32)__builtin_bit_cast(f16, (u16)sc); k.c0 = k.c1 = -(f32)__builtin_bit_cast(f16, (u16)(sc >> 16)); }
     else if constexpr (F == A_IQ4NL) { k.a0 = k.a1 = (f32)__builtin_bit_cast(f16, (u16)sc); k.c0 = k.c1 = 128.0f * k.a0; }
     else if constexpr (F == A_IQ3XXS) { k.a0 = k.a1 = (f32)d.x * 0.25f * (f32)(sc & 255); k.c0 = k.c1 = 128.0f * k.a0; }
-    else if constexpr (F == A_IQ2S || F == A_IQ2T) { const f32 x = (f32)d.x * 0.125f; k.a0 = x * (f32)(sc & 255); k.a1 = x * (f32)(sc >> 8 & 255); k.c0 = 128.0f * k.a0; k.c1 = 128.0f * k.a1; }
+    else if constexpr (any_fours(F)) { k.a0 = k.a1 = (f32)d.x * (F == A_IQ3U ? 0.25f : 1.0f) * (f32)(sc & 255); k.c0 = k.c1 = 128.0f * k.a0; }
+    else if constexpr (F == A_IQ2S || any_tight(F)) { const f32 x = (f32)d.x * 0.125f; k.a0 = x * (f32)(sc & 255); k.a1 = x * (f32)(sc >> 8 & 255); k.c0 = 128.0f * k.a0; k.c1 = 128.0f * k.a1; }
     else return kq_scale<F == A_Q40 ? 40 : F == A_IQ3S ? 3 : any_bits(F)>(sc, d);
     return k;
 }
@@ -232,7 +279,7 @@ template <int F> DEV KScale any_ks(u32 sc, f16x2 d) {
 // rounded on its own depends on how many tokens a kernel has, and a guessed token must get the bits it would get alone.
 template <int F> DEV f32 any_sum(const f32 (&d)[2], const f32 (&xs)[2], const KScale& k) {
     if constexpr (F == A_Q80) return (d[0] + d[1]) * k.a0;
-    else if constexpr (F == A_Q6K || F == A_Q3K || F == A_IQ2S || F == A_IQ2T) { constexpr f32 less = F == A_Q6K ? 32.0f : F == A_Q3K ? 4.0f : 128.0f; return __builtin_fmaf(__builtin_fmaf(-less, xs[0], d[0]), k.a0, __builtin_fmaf(-less, xs[1], d[1]) * k.a1); }
+    else if constexpr (F == A_Q6K || F == A_Q3K || F == A_IQ2S || (any_tight(F) && !any_fours(F))) { constexpr f32 less = F == A_Q6K ? 32.0f : F == A_Q3K ? 4.0f : 128.0f; return __builtin_fmaf(__builtin_fmaf(-less, xs[0], d[0]), k.a0, __builtin_fmaf(-less, xs[1], d[1]) * k.a1); }
     else if constexpr (F == A_Q2K) return __builtin_fmaf(d[0], k.a0, d[1] * k.a1) - __builtin_fmaf(xs[0], k.c0, xs[1] * k.c1);
     else return __builtin_fmaf(d[0] + d[1], k.a0, -((xs[0] + xs[1]) * k.c0));
 }
@@ -311,11 +358,11 @@ template <bool TWO, bool TILES> struct AnyRows {
             }
             return;
         } else {
-        const u8* sc = w + any_sc_at<F>(n); const u8* sup = sc + n / 16; const u8* ext = sup + any_third(F, n);
-        const u32x4 low = any_low<F>(w, n, at);
-        const u32 s = any_sc<F>(sc, sup, at);
+        const u8* sc = w + any_sc_at<F>(n); const u8* sup = w + any_sup_at<F>(n); const u8* ext = w + any_ext_at<F>(n);
+        const u32x4 low = any_low<F>(w, n, at), up = any_ext<F>(ext + at * any_extra(F));
+        const u32 s = any_scales<F>(low, up, sc, sup, at);
         const f16x2 d = any_two<F>(sup, row * (K / 256) + (c >> 8));
-        any_fill<F>(low, any_ext<F>(ext + at * any_extra(F)), s, d, e);
+        any_fill<F>(low, up, s, d, e);
         }
     }
     // The same for 16 of the 32 weights: `half` 0: the words 0, 1 (columns 8 half .. + 7 of each 16), 1: the words 2, 3.
@@ -350,10 +397,10 @@ template <bool TWO, bool TILES> struct AnyRows {
 // ================================================================ matrix times vector for the experts
 // Tiles of 256 rows x 64 columns: 64 rows, one token. A wave reads whole pieces of its tiles, NW waves share the K columns. ROWS blocks
 // of 16 rows from row r0 on: all of a's, or with TWO the first half a's and the others the same rows of b. Both have N weights.
-template <int F, int R0, int C, i64 N> DEV void any_more_of(const u8* w, int at, u32x4 (&up)[4], u32 (&sc)[4]) {
-    const u8* s = w + any_sc_at<F>(N); const u8* ext = s + N / 16 + any_third(F, N);
+template <int F, int R0, int C, i64 N> DEV void any_more_of(const u8* w, int at, const u32x4 (&v)[4], u32x4 (&up)[4], u32 (&sc)[4]) {
+    const u8* ext = w + any_ext_at<F>(N);
 #pragma unroll
-    for (int r = 0; r < C; ++r) { sc[R0 + r] = any_sc<F>(s, s + N / 16, at + r * 32); up[R0 + r] = any_ext<F>(ext + (i64)(at + r * 32) * any_extra(F)); }
+    for (int r = 0; r < C; ++r) { up[R0 + r] = any_ext<F>(ext + (i64)(at + r * 32) * any_extra(F)); sc[R0 + r] = any_scales<F>(v[R0 + r], up[R0 + r], w + any_sc_at<F>(N), w + any_sup_at<F>(N), at + r * 32); }
 }
 template <int F, int R0, int C> DEV void any_add(const u32x4 (&v)[4], const u32x4 (&up)[4], const u32 (&sc)[4], const f16x2 (&sup)[4], const f32x4 (&xv)[8], const f32 (&xs)[2], f32 (&acc)[4]) {
 #pragma unroll
@@ -378,7 +425,7 @@ template <int FA, int FB, int K, int NW, i64 N, int ROWS, bool TWO> DEV void til
     for (int r = 0; r < ROWS; ++r)
         if constexpr (any_tight(FA) || any_tight(FB)) {
             const int s = (r0 + r % PER * 16 + row) * (K / 256) + (wave * STEPS * 64 >> 8);
-            sup[r] = r < PER ? any_two<FA>(a + any_sc_at<FA>(N) + N / 16, s) : any_two<FB>(b + any_sc_at<FB>(N) + N / 16, s);
+            sup[r] = r < PER ? any_two<FA>(a + any_sup_at<FA>(N), s) : any_two<FB>(b + any_sup_at<FB>(N), s);
         } else sup[r] = ((const f16x2*)((r < PER ? a : b) + N / 2 + N / 16))[(r0 + r % PER * 16 + row) * (K / 256) + (wave * STEPS * 64 >> 8)];
 #pragma unroll 1
     for (int st = wave * STEPS; st < (wave + 1) * STEPS; ++st) {
@@ -389,8 +436,8 @@ template <int FA, int FB, int K, int NW, i64 N, int ROWS, bool TWO> DEV void til
         for (int r = 0; r < ROWS; ++r)
             if constexpr (any_tight(FA) || any_tight(FB)) v[r] = r < PER ? any_low<FA>(a, N, at + r % PER * 32) : any_low<FB>(b, N, at + r % PER * 32);
             else v[r] = ((const u32x4*)(r < PER ? a : b))[at + r % PER * 32];
-        any_more_of<FA, 0, PER, N>(a, at, up, sc);
-        if constexpr (TWO) any_more_of<FB, PER, PER, N>(b, at, up, sc);
+        any_more_of<FA, 0, PER, N>(a, at, v, up, sc);
+        if constexpr (TWO) any_more_of<FB, PER, PER, N>(b, at, v, up, sc);
 #pragma unroll
         for (int i = 0; i < 8; ++i) xv[i] = xp[i];
         f32 xs[2] = {0, 0};
@@ -432,7 +479,7 @@ template <int K, int NW, int ROWS, bool TWO> DEV void tile_wide(const u8* a, con
 // one after the other, with the same results.
 #define ANY_PAIRS(M) M(A_Q6K, A_Q80) M(A_Q4K, A_Q6K) M(A_Q5K, A_Q80) M(A_Q4K, A_Q5K) M(A_IQ4XS, A_Q5K)
 #define ANY_TWO(A, B) case A | B << 5: tile_rows<A, B, K, NW, N, 4, true>(a.w, b.w, x, r0, 0, part); break;
-// Then fin(sum) with the results sum(row).
+// A whole tile, by a group of NW waves. Then fin(sum) with the results sum(row).
 template <int K, int NW, i64 N, bool TWO, class Fin> DEV void tile_any(AnyM a, AnyM b, const f32* x, int r0, Fin fin) {
     LDS f32 part[NW][64];
 #ifdef ANY_WIDE

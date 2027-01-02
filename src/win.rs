@@ -30,6 +30,11 @@ mod imp {
         let mut s = Status { len: std::mem::size_of::<Status>() as u32, load: 0, total: 0, free: 0, rest: [0; 5] };
         if unsafe { GlobalMemoryStatusEx(&mut s) } != 0 { Some((s.free as usize, s.rest[1] as usize)) } else { None }
     }
+    /// Total physical RAM of this PC.
+    pub fn total_ram() -> Option<usize> {
+        let mut s = Status { len: std::mem::size_of::<Status>() as u32, load: 0, total: 0, free: 0, rest: [0; 5] };
+        if unsafe { GlobalMemoryStatusEx(&mut s) } != 0 { Some(s.total as usize) } else { None }
+    }
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct Item { name: *mut u16, status: u32, value: i64 }
@@ -71,6 +76,11 @@ mod imp {
         let s = std::fs::read_to_string("/proc/meminfo").ok()?;
         s.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.trim().trim_end_matches(" kB").parse::<usize>().ok().map(|k| k * 1024)
     }
+    /// Total physical RAM of this PC.
+    pub fn total_ram() -> Option<usize> {
+        let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+        s.lines().find_map(|l| l.strip_prefix("MemTotal:"))?.trim().trim_end_matches(" kB").parse::<usize>().ok().map(|k| k * 1024)
+    }
     /// GiB of VRAM in use on every DRM card, named after its sysfs node ("card0", ...).
     pub fn vram_in_use() -> Vec<(String, f64)> {
         let mut all = vec![];
@@ -90,7 +100,7 @@ mod imp {
     }
 }
 
-pub use imp::{free_commit, free_ram, vram_in_use, today, uptime};
+pub use imp::{free_commit, free_ram, total_ram, vram_in_use, today, uptime};
 
 /// The entry of one card. Windows names adapters like "luid_0x00000000_0x0000d2b1_phys_0". If none fits, the busiest one.
 /// Linux has no adapter LUIDs in sysfs; there the entries are named by PCI address.

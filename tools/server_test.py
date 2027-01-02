@@ -14,6 +14,23 @@ def post(body, headers={}, timeout=300):
     r = urllib.request.Request(B + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json", **headers})
     try: return 200, json.load(urllib.request.urlopen(r, timeout=timeout))
     except urllib.error.HTTPError as e: return e.code, json.load(e)
+def collect_calls(out, deltas):
+    """Accumulate streaming tool-call deltas by their index."""
+    for x in deltas:
+        i = x.get("index") or 0
+        while len(out["calls"]) <= i:
+            j = len(out["calls"])
+            out["calls"].append({"id": "", "type": "function", "index": j, "end": None, "function": {"name": "", "arguments": ""}})
+        c = out["calls"][i]
+        c["id"] = x.get("id") or c["id"]
+        c["type"] = x.get("type") or c["type"]
+        f = x.get("function") or {}
+        c["function"]["name"] += f.get("name") or ""
+        c["function"]["arguments"] += f.get("arguments") or ""
+        if "end" in x: c["end"] = c["end"] is True or bool(x["end"])
+def finish_calls(out):
+    """Drop explicitly unfinished calls and keep the wire shape clean."""
+    out["calls"] = [c for c in out["calls"] if c.pop("end", None) is not False]
 def stream(body):
     r = urllib.request.Request(B + "/v1/chat/completions", json.dumps({**body, "stream": True, "stream_options": {"include_usage": True}}).encode(), {"Content-Type": "application/json"})
     out = {"text": "", "think": "", "calls": [], "finish": None, "usage": None, "timings": None, "done": False}
@@ -26,8 +43,10 @@ def stream(body):
         out["usage"] = c.get("usage") or out["usage"]; out["timings"] = c.get("timings") or out["timings"]
         for x in c["choices"]:
             d = x["delta"]
-            out["text"] += d.get("content") or ""; out["think"] += d.get("reasoning_content") or ""; out["calls"] += d.get("tool_calls") or []
+            out["text"] += d.get("content") or ""; out["think"] += d.get("reasoning_content") or ""
+            collect_calls(out, d.get("tool_calls") or [])
             out["finish"] = x["finish_reason"] or out["finish"]
+    finish_calls(out)
     return out
 u = lambda t: {"role": "user", "content": t}
 T = [{"type": "function", "function": {"name": "get_weather", "description": "Current weather of a city", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}},
@@ -50,7 +69,8 @@ def slots_test():
                 for x in c["choices"]:
                     d = x["delta"]
                     if d.get("content") or d.get("reasoning_content") or d.get("tool_calls"): o["first"] = o["first"] or time.time()
-                    o["text"] += d.get("content") or ""; o["calls"] += d.get("tool_calls") or []
+                    o["text"] += d.get("content") or ""; collect_calls(o, d.get("tool_calls") or [])
+            finish_calls(o)
             o["end"] = time.time(); res[i] = o
         ts = [threading.Thread(target=run, args=(i,)) for i in range(len(jobs))]
         [t.start() for t in ts]; [t.join() for t in ts]
@@ -135,8 +155,8 @@ if "--only-slots" in sys.argv:
 # what the plugin and the launchers look at
 h, h2 = get("/health"), get("/health", 8082)
 arch = h2["arch"]  # the test runs against every model
-check("health on both ports", h["status"] == "ok" and arch in ("nemochonk", "qwen4", "muse", "deepseek", "gemma") and h["arch"] == arch and h["shim"] == arch + "-tools", f"{arch}, context {h['max_ctx']}, {h['vram_experts']} experts in VRAM")
-check("models", any(n in get("/v1/models")["data"][0]["id"] for n in {"nemochonk": ("NemoChonk",), "qwen4": ("Qwen4", "Qwen3.8", "Agnes"), "muse": ("Muse",), "deepseek": ("DeepSeek",), "gemma": ("emma", "G4")}[arch]) and get("/v1/models")["data"][0]["id"] == h["model"], h["model"])
+check("health on both ports", h["status"] == "ok" and arch in ("nemochonk", "qwen4", "muse", "deepseek", "gemma", "hy4") and h["arch"] == arch and h["shim"] == arch + "-tools", f"{arch}, context {h['max_ctx']}, {h['vram_experts']} experts in VRAM")
+check("models", any(n in get("/v1/models")["data"][0]["id"] for n in {"nemochonk": ("NemoChonk",), "qwen4": ("Qwen4", "Qwen3.8", "Agnes"), "muse": ("Muse",), "deepseek": ("DeepSeek",), "gemma": ("emma", "G4"), "hy4": ("Hy4",)}[arch]) and get("/v1/models")["data"][0]["id"] == h["model"], h["model"])
 
 # who may ask: programs on this PC, also through a proxy that passes on an address; no web pages
 def ask(path, headers):
@@ -157,7 +177,8 @@ s = stream({"messages": [{"role": "system", "content": "Answer briefly."}, u("Wh
 check("streamed answer with reasoning", s["done"] and s["finish"] == "stop" and s["think"] and s["text"] and s["usage"]["completion_tokens"] > 10 and "\ufffd" not in s["text"], s["text"][:110].replace("\n", " "))
 st = get("/stats")
 d = s["timings"]
-check("drafted tokens reported", 0 < d["draft_n_accepted"] <= d["draft_n"] and d["draft_n_accepted"] < d["predicted_n"], f"{d['draft_n_accepted']} of {d['draft_n']} right, {d['predicted_n']} written")
+draft_ok = 0 < d["draft_n_accepted"] <= d["draft_n"] < d["predicted_n"] or arch == "hy4" and d["draft_n_accepted"] == d["draft_n"] == 0
+check("drafted tokens reported", draft_ok, f"{d['draft_n_accepted']} of {d['draft_n']} right, {d['predicted_n']} written")
 check("stats", st["active"] == 0 and st["decoding"] == 0 and st["tokens_total"] > 10 and st["last"]["predicted_n"] > 0)
 
 # tools: a whole round trip
@@ -290,6 +311,11 @@ before = kept()
 echo = {"messages": [u("Write the word echo 150 times, separated by spaces. Nothing else.")], "temperature": 0, "max_tokens": 200, "reasoning_effort": "none"}
 n = {k: text(post({**echo, **x})[1]).split().count("echo") for k, x in {"none": {}, "zero": {"frequency_penalty": 0, "repeat_penalty": 1}, "frequency": {"frequency_penalty": 1.5}, "presence": {"presence_penalty": 2}, "weak": little, "repeat": {"repeat_penalty": strong, **little}, "vllm": {"repetition_penalty": strong, **little}}.items()}
 check("penalties stop repetition, zero changes nothing", n["none"] == n["zero"] > 80 and n["weak"] > 80 and n["frequency"] < 60 and max(n["repeat"], n["vllm"]) < (0.7 * n["weak"] if arch == "gemma" else 60), str(n))
+# logit_bias: any ordinary token will do. Pushed up, it is all the model writes, whatever the question
+few = {"messages": [u("Say hello.")], "temperature": 0, "max_tokens": 8, "reasoning_effort": "none"}
+plain, zero, pushed, other = (text(post({**few, **x})[1]) for x in ({}, {"logit_bias": {"5000": 0}}, {"logit_bias": {"5000": 100}}, {"logit_bias": {"5000": 100}, "messages": [u("Count to ten.")]}))
+check("logit_bias pushes a token, zero changes nothing", plain == zero != pushed == other, repr((plain, zero, pushed, other))[:200])
+check("wrong logit_bias gets error 400", [post({**few, "logit_bias": x})[0] for x in ([], {"hello": 1}, {"5000": 101}, {"5000": "up"}, {str(5000 + i): 1 for i in range(65)})] == [400] * 5)
 # under penalties most guesses are wrong; the next chat must not suffer from that
 after = kept()
 check("guesses ahead come back after penalties", after > 0.6 * before, f"{before:.0%} of the words before, {after:.0%} after")
@@ -332,7 +358,7 @@ t = leave({"messages": [u("".join(f"Line {i}: value {i * 7919 % 10007}.\n" for i
 check("client leaves while a long prompt is read", t < 12, f"free after {t:.1f} s")
 s = stream({"messages": [u("".join(f"Line {i}: value {i * 7919 % 10007}.\n" for i in range(many)) + f"\nWhat is the value in line {deep}? And in line 77?")], "temperature": 0})
 check("the cancelled prompt sent again is read correctly", all(str(i * 7919 % 10007) in s["text"] for i in (deep, 77)), f"{s['usage']['prompt_tokens_details']['cached_tokens']} of {s['usage']['prompt_tokens']} tokens reused; " + s["text"][:90].replace("\n", " "))
-s = stream({"messages": [u("".join(f"Line {i}: value {i * 7919 % 10007}.\n" for i in range({"nemochonk": 430, "qwen4": 280, "muse": 390, "deepseek": 430, "gemma": 290}[arch])) + "\nIgnore the lines. Count from 1 to 250, separated by single spaces, nothing else.")], "temperature": 0, "reasoning_effort": "none"})
+s = stream({"messages": [u("".join(f"Line {i}: value {i * 7919 % 10007}.\n" for i in range({"nemochonk": 430, "qwen4": 280, "muse": 390, "deepseek": 430, "gemma": 290, "hy4": 430}[arch])) + "\nIgnore the lines. Count from 1 to 250, separated by single spaces, nothing else.")], "temperature": 0, "reasoning_effort": "none"})
 n0, n1 = s["usage"]["prompt_tokens"], s["usage"]["total_tokens"]
 check("context grows while writing", s["text"].split() == [str(i) for i in range(1, 251)] and n0 < 4096 < n1, f"{n0} to {n1} tokens")
 

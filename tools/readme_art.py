@@ -36,7 +36,8 @@ ALSO = {"qwen4-unbound": "Qwen4 35B-A3B Unbound", "muse-int4": "Muse Glimmer 30B
 SOLO = {"flash-next-iq4xs": dict(name="Qwen3.8-Flash-Next, UD-IQ4_XS", title="Qwen3.8-Flash-Next, UD-IQ4_XS", quant="UD-IQ4_XS", page="flash-next", banner="Qwen3.8-Flash-Next", why="not compared"),
         "gemma-26b-qat": dict(name="Gemma 4 26B", title="Gemma 4 26B-A4B, 4-bit", quant="QAT UD-Q4_K_XL", page="gemma", banner="Gemma 4 26B-A4B", why="not compared"),
         "gemma-31b": dict(name="Gemma 4 31B", title="Gemma 4 31B, 4-bit", quant="Q4_K_S", page="gemma", banner="Gemma 4 31B", why="not compared"),
-        "deepseek": dict(name="DeepSeek V4.1 Flash", title="DeepSeek V4.1 Flash, 2-bit", quant="GSQ-RCO IQ2_XXS", page="deepseek", banner="DeepSeek V4.1 Flash", why="Avalon cannot run it")}
+        "deepseek": dict(name="DeepSeek V4.1 Flash", title="DeepSeek V4.1 Flash, 2-bit", quant="GSQ-RCO IQ2_XXS", page="deepseek", banner="DeepSeek V4.1 Flash", why="Avalon cannot run it"),
+        "hy4": dict(name="Hy4.1 Flash", title="Hy4.1 Flash, 2-bit", quant="IQ2_M", page="hy4", banner="Hy4.1 Flash", why="not compared")}
 NEW = max((v for v in VERSIONS if (v / "nemochonk-reading.json").exists()), key=VERSIONS.index)  # the newest that ran with the older models; one that only adds models has no such runs
 number = lambda d: d.name[1:]
 CODING = RESULTS / "2026-12-23-copies"  # MODEL-VERSION.json: six requests of a coding tool (coding.py), for versions that change how fast code is written
@@ -165,7 +166,7 @@ def label(m):
     return d["title"].split(",")[0], {"muse": "Unbound ", "nemochonk": "Uncensored "}.get(m, "") + d["quant"]
 
 
-MAKERS = {"nemochonk": "mistral", "qwen4": "qwen", "muse": "meta", "flash-next": "qwen", "deepseek": "deepseek", "gemma": "gemma"}
+MAKERS = {"nemochonk": "mistral", "qwen4": "qwen", "muse": "meta", "flash-next": "qwen", "deepseek": "deepseek", "hy4": "tencent", "gemma": "gemma"}
 
 
 maker = lambda model: next(n for m, n in MAKERS.items() if model.startswith(m))

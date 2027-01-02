@@ -52,24 +52,6 @@ template <class Do> DEV void iq_pick(int fmt, Do f) {
 // Both are what RDNA 2 needs to read these formats at the speed of its memory: the constants turn them off for the others.
 constexpr bool ROW_AHEAD = RDNA2;
 constexpr int X_BOOK = RDNA2 ? 8192 : 0;                   // bytes of the codebooks for experts
-// f(row, its blocks) for RW rows, which `load` fetches. AHEAD: a wave holds two rows; one is worked on, the next is on its way from memory.
-// They take turns in the same registers. `start` runs once the first ones are asked for.
-template <bool AHEAD, int RW, class Raw, class Load, class Start, class Do> DEV void by_rows(Load load, Start start, Do f) {
-    if constexpr (AHEAD) {
-        auto fetch = [&](int r, Raw& m) { load(r, m); __atomic_signal_fence(__ATOMIC_ACQ_REL); };   // for the compiler: loads above stay above
-        Raw ring[2];
-        fetch(0, ring[0]); fetch(1, ring[1]);
-        start();
-#pragma unroll 1
-        for (int r = 0; r < RW; r += 2)
-#pragma unroll
-            for (int i = 0; i < 2; ++i) { f(r + i, ring[i]); if (r + 2 < RW) fetch(r + i + 2, ring[i]); }
-    } else {
-        start();
-#pragma unroll 1
-        for (int r = 0; r < RW; ++r) { Raw m; load(r, m); f(r, m); }
-    }
-}
 // Loads come back in the order they were asked for, so a look into a codebook in the card's memory would wait for the row that is on its way,
 // and the largest books do not fit into the first cache beside the inputs. So a group copies the book it needs to its own memory: BYTES of it
 // for all formats and matrices of a kernel. Those of the formats with 2 bits lie there as bytes, 8 weights in 8.

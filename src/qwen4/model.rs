@@ -619,6 +619,11 @@ fn halves(v: &[f32], exact: bool) -> Result<(Vec<u16>, f32), String> {
 impl Model {
     /// Whether the experts have 4 bits in the K formats, or NVFP4, or are i-quants, and how the n-gram table is stored (in a file with
     /// i-quants it has 4 bits like a 4-bit file's); or why this table cannot be used.
+    /// Whether the file has as many blocks as this model, or one more with the draft head. Of one with more only the first ones would be
+    /// calculated, and nobody would say that its answers are nonsense.
+    pub fn blocks_fit(g: &Gguf) -> Result<(), String> {
+        match g.int("qwen4exp.block_count") { Some(n) if n != BLOCKS as i64 && n != BLOCKS as i64 + 1 => Err(format!("qwen4exp.block_count is {n} and not {BLOCKS}: this is another model, and Pyroclast has no GPU code for it")), _ => Ok(()) }
+    }
     pub fn formats(g: &Gguf) -> Result<(bool, bool, bool, PleKind), String> { Ok(Self::way(g)?.0) }
     /// Which sort of a 3- or 4-bit file it is, or `Any`. Any other file: `Four`, which then means nothing.
     pub fn sort(g: &Gguf) -> Sort { Self::way(g).map_or(if NEXT { Sort::Next } else { Sort::Four }, |w| w.1) }
@@ -679,13 +684,9 @@ impl Model {
         let t = g.tensor("per_layer_token_embd.weight")?;
         Rows::open(Place { path: g.paths[t.file].clone(), off: t.off, row: t.bytes_of(PLE_W), rows: ple_rows(t)? })
     }
-    /// Whether the header says another number of blocks than this model has (with its draft head one more). Such a file must be refused:
-    /// of one with more blocks only the first ones would be calculated, without any warning.
-    pub fn blocks_fit(g: &Gguf) -> Result<(), String> {
-        match g.int("qwen4exp.block_count") { Some(n) if n != BLOCKS as i64 && n != BLOCKS as i64 + 1 => Err(format!("qwen4exp.block_count is {n} and not {BLOCKS}, so this is not {NAME}")), _ => Ok(()) }
-    }
     /// `rows`: the n-gram table, if it is to stay on the SSD.
     pub fn load(g: &Gguf, draft: Option<&Gguf>, threads: usize, rows: Option<Rows>) -> Result<Model, String> {
+        Self::blocks_fit(g)?;
         match g.meta.get("general.architecture") {
             Some(gguf::Value::Str(s)) if s == b"qwen4exp" => {}
             a => return Err(format!("not a Qwen4 file: {a:?}")),
@@ -693,7 +694,6 @@ impl Model {
         for (k, want) in [("embedding_length", H), ("expert_count", EXPERTS), ("expert_used_count", KX)] {
             if g.int(&format!("qwen4exp.{k}")).is_some_and(|v| v as usize != want) { return Err(format!("qwen4exp.{k} is not {want}, so this is not {NAME}")); }
         }
-        Self::blocks_fit(g)?;
         let (four, nv, iq, ple_kind) = Self::formats(g)?;
         let (table_t, sort) = (g.tensor("per_layer_token_embd.weight")?, Self::sort(g));
         let table_rows = ple_rows(table_t)?;

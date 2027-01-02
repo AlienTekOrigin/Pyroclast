@@ -103,13 +103,13 @@ impl Sizes {
 }
 pub struct Store { /// some experts are in neither VRAM nor RAM, but only in the model file
     pub on_ssd: bool, /// in how many pieces one of them is read: when it is needed at once, and when many are
-    pub pieces: [u8; 2], pins: Vec<AtomicU8>, base: *mut u8, pub sizes: Sizes, class: Vec<u8>, pub places: usize, pub locked: usize, place: Vec<AtomicU32>, free: Mutex<Vec<Vec<u32>>>, left: Vec<AtomicU8>, direct: Vec<Ptr>, sums: Vec<AtomicU64>, /// by block: bits of its experts that always stay in VRAM, as the processor has them, and how many bytes of each expert
+    pub pieces: [u8; 2], pins: Vec<AtomicU8>, base: *mut u8, pub sizes: Sizes, class: Vec<u8>, pub places: usize, pub locked: usize, gpu: Option<Ptr>, place: Vec<AtomicU32>, free: Mutex<Vec<Vec<u32>>>, left: Vec<AtomicU8>, direct: Vec<Ptr>, sums: Vec<AtomicU64>, /// by block: bits of its experts that always stay in VRAM, as the processor has them, and how many bytes of each expert
     pub apart: Vec<(*mut u8, usize)> }
 unsafe impl Send for Store {}
 unsafe impl Sync for Store {}
 impl Store {
     /// Before the experts are loaded.
-    pub fn none() -> Store { Store { on_ssd: false, pieces: [0; 2], pins: vec![], base: std::ptr::null_mut(), sizes: Sizes::one(1), class: vec![], places: 0, locked: 0, place: vec![], free: Mutex::new(vec![vec![]]), left: vec![], direct: vec![], sums: vec![], apart: vec![] } }
+    pub fn none() -> Store { Store { on_ssd: false, pieces: [0; 2], pins: vec![], base: std::ptr::null_mut(), sizes: Sizes::one(1), class: vec![], places: 0, locked: 0, gpu: None, place: vec![], free: Mutex::new(vec![vec![]]), left: vec![], direct: vec![], sums: vec![], apart: vec![] } }
     /// `direct`: for each expert the VRAM slot it is loaded into and lives in alone, or 0. `parts`: jobs that load one expert.
     /// The first places are page-locked, `group` at a time, as far as Windows allows it.
     /// `on_ssd`: not every expert will be loaded.
@@ -118,17 +118,30 @@ impl Store {
     }
     /// The same for experts of several classes; `class`: that of each expert.
     pub fn sized(sizes: Sizes, class: Vec<u8>, places: usize, group: usize, parts: u8, direct: Vec<Ptr>, on_ssd: bool) -> Result<Store, String> {
+        Store::sized_with(sizes, class, places, group, parts, direct, on_ssd, true, false)
+    }
+    /// The same with all places as one page-locked block, so the GPU can read them contiguously.
+    pub fn sized_contiguous(sizes: Sizes, class: Vec<u8>, places: usize, group: usize, parts: u8, direct: Vec<Ptr>, on_ssd: bool) -> Result<Store, String> {
+        Store::sized_with(sizes, class, places, group, parts, direct, on_ssd, true, true)
+    }
+    /// The same in ordinary RAM, with no page-locked places: for experts only the processor reads.
+    #[cfg(test)]
+    pub fn sized_unlocked(sizes: Sizes, class: Vec<u8>, places: usize, parts: u8, direct: Vec<Ptr>, on_ssd: bool) -> Result<Store, String> {
+        Store::sized_with(sizes, class, places, 1, parts, direct, on_ssd, false, false)
+    }
+    fn sized_with(sizes: Sizes, class: Vec<u8>, places: usize, group: usize, parts: u8, direct: Vec<Ptr>, on_ssd: bool, lock_ram: bool, whole: bool) -> Result<Store, String> {
         let all = direct.len();
         let full = places >= all;
         let places = if full { all } else { places };
         let base = big_host(sizes.at(places))?;
-        let locked = lock(base, places / group, sizes.at(group), ENGINE_PINS) * group;
+        let gpu = if lock_ram && whole { crate::mem::lock_whole(base, sizes.at(places), ENGINE_PINS) } else { None };
+        let locked = if gpu.is_some() { places } else if lock_ram { lock(base, places / group, sizes.at(group), ENGINE_PINS) * group } else { 0 };
         // the page-locked ones first
         let mut free: Vec<Vec<u32>> = vec![vec![]; sizes.classes()];
         for p in (0..places as u32).rev() { free[sizes.class(p as usize) as usize].push(p); }
         let place = (0..all).map(|e| AtomicU32::new(if full { free[class.get(e).map_or(0, |&c| c as usize)].pop().expect("as many places of each class as experts") } else { NONE })).collect();
         Ok(Store {
-            on_ssd, pieces: [parts; 2], pins: (0..all).map(|_| AtomicU8::new(0)).collect(), base, sizes, class, places, locked, direct, place,
+            on_ssd, pieces: [parts; 2], pins: (0..all).map(|_| AtomicU8::new(0)).collect(), base, sizes, class, places, locked, gpu, direct, place,
             free: Mutex::new(free),
             left: (0..all).map(|_| AtomicU8::new(parts)).collect(),
             sums: if std::env::var_os("PYROCLAST_SUMS").is_some() { (0..all).map(|_| AtomicU64::new(0)).collect() } else { vec![] },
@@ -162,6 +175,7 @@ impl Store {
     pub fn locked_place(&self, e: usize) -> Option<u32> { self.place.get(e).map(|p| p.load(Acquire)).filter(|&p| (p as usize) < self.locked) }
     /// The address of the page-locked RAM for the GPU, if all of it is one piece there.
     pub fn for_gpu(&self) -> Option<Ptr> {
+        if let Some(p) = self.gpu { return Some(p); }
         let at = |p: usize| crate::hip::device_ptr(self.addr(p as u32)).ok();
         let base = if self.locked > 0 { at(0)? } else { return None };
         (0..self.locked).all(|p| at(p) == Some(base + self.sizes.at(p) as Ptr)).then_some(base)
@@ -218,12 +232,13 @@ impl Store {
 fn sum(b: &[u8]) -> u64 { b.chunks_exact(8).fold(0xCBF2_9CE4_8422_2325, |h, x| (h ^ u64::from_le_bytes(x.try_into().unwrap())).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29)) }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    fn store(all: usize, places: usize) -> Store {
+    /// With places that are all alike, in plain memory.
+    pub(crate) fn store(all: usize, places: usize) -> Store {
         let mem = vec![0u8; all * 8].leak().as_mut_ptr();
         let full = places >= all;
-        Store { on_ssd: false, pieces: [1; 2], pins: (0..all).map(|_| AtomicU8::new(0)).collect(), base: mem, sizes: Sizes::one(8), class: vec![], places, locked: 2, place: (0..all).map(|e| AtomicU32::new(if full { e as u32 } else { NONE })).collect(), free: Mutex::new(vec![if full { vec![] } else { (0..places as u32).rev().collect() }]), left: (0..all).map(|_| AtomicU8::new(1)).collect(), direct: vec![0; all], sums: vec![], apart: vec![] }
+        Store { on_ssd: false, pieces: [1; 2], pins: (0..all).map(|_| AtomicU8::new(0)).collect(), base: mem, sizes: Sizes::one(8), class: vec![], places, locked: 2, gpu: None, place: (0..all).map(|e| AtomicU32::new(if full { e as u32 } else { NONE })).collect(), free: Mutex::new(vec![if full { vec![] } else { (0..places as u32).rev().collect() }]), left: (0..all).map(|_| AtomicU8::new(1)).collect(), direct: vec![0; all], sums: vec![], apart: vec![] }
     }
     #[test]
     fn places_are_never_shared() {

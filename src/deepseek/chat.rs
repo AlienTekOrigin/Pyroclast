@@ -240,6 +240,9 @@ mod tests {
         // a value may hold tags of its own; the kind of a value can be missing or wrong
         assert_eq!(c("<~ parameter name=\"path\" string=\"true\">a</~ parameter> b</~ parameter>\n</~ invoke>", false), one(&format!(r#"{{"path": "a</{MARK} parameter> b"}}"#)));
         assert_eq!(c("<~ parameter name=\"path\">7</~ parameter>\n<~ parameter name=\"n\" string=\"false\">seven</~ parameter>\n</~ invoke>", false), one(r#"{"path": "7", "n": "seven"}"#));
+        assert_eq!(c("<~ parameter name=\"path\" string=\"false\">{\"a\": 1}</~ parameter>\n</~ invoke>", true), one(r#"{"path": {"a": 1}}"#));
+        assert_eq!(c("<~ parameter name=\"path\" string=\"true\">{\"a\": 1}</~ parameter>\n</~ invoke>", true), one(r#"{"path": "{\"a\": 1}"}"#));
+        assert_eq!(c("<~ parameter name=\"n\" string=\"false\">1</~ parameter>\n<~ parameter name=\"n\" string=\"false\">2</~ parameter>\n</~ invoke>", true), one(r#"{"n": 2}"#));
         let two = c("\n</~ invoke>\n<~ invoke name=\"g\">\n<~ parameter name=\"a\" string=\"true\">unfin", false);
         assert_eq!(two, one("{}"));
         assert!(calls("no call", &t, true).is_empty());

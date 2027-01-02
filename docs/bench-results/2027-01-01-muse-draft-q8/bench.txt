@@ -1,0 +1,53 @@
+## bench --draft Q4_K_M-1
+  weights loaded after 6.1 s (15.90 GiB in VRAM)
+  graphics memory: 24.0 GiB, less 3.0 for other programs (--reserve) and 16.4 for the model and its working memory: 4.6 are left for the chat, 369664 of 1048576 tokens. Every GiB more holds 80000 more
+  ready after 6.6 s: context up to 369664, prompts in chunks of 1536, 20.98 GiB of VRAM in all
+round 1: read 4096 tokens in 2.586 s = 1584 tok/s  (waiting 0.00, planning 0.00, CPU 0.00, end 0.00 s)
+         wrote 384 tokens: 353.6 tok/s, 25.79 ms per pass, 9.12 tokens per pass (342 of 580 guesses right)
+round 2: read 4096 tokens in 2.587 s = 1584 tok/s  (waiting 0.00, planning 0.00, CPU 0.00, end 0.00 s)
+         wrote 384 tokens: 427.1 tok/s, 27.18 ms per pass, 11.61 tokens per pass (351 of 478 guesses right)
+round 3: read 4096 tokens in 2.583 s = 1586 tok/s  (waiting 0.00, planning 0.00, CPU 0.00, end 0.00 s)
+         wrote 384 tokens: 201.5 tok/s, 27.55 ms per pass, 5.55 tokens per pass (315 of 1015 guesses right)
+
+## bench --draft Q4_K_M-2
+  weights loaded after 6.2 s (15.90 GiB in VRAM)
+  graphics memory: 24.0 GiB, less 3.0 for other programs (--reserve) and 16.4 for the model and its working memory: 4.6 are left for the chat, 369664 of 1048576 tokens. Every GiB more holds 80000 more
+  ready after 6.7 s: context up to 369664, prompts in chunks of 1536, 20.98 GiB of VRAM in all
+round 1: read 4096 tokens in 2.557 s = 1602 tok/s  (waiting 0.00, planning 0.00, CPU 0.00, end 0.00 s)
+         wrote 384 tokens: 351.9 tok/s, 25.91 ms per pass, 9.12 tokens per pass (342 of 580 guesses right)
+round 2: read 4096 tokens in 2.599 s = 1576 tok/s  (waiting 0.00, planning 0.00, CPU 0.00, end 0.00 s)
+         wrote 384 tokens: 408.3 tok/s, 28.42 ms per pass, 11.61 tokens per pass (351 of 478 guesses right)
+round 3: read 4096 tokens in 2.561 s = 1599 tok/s  (waiting 0.00, planning 0.00, CPU 0.00, end 0.00 s)
+         wrote 384 tokens: 201.9 tok/s, 27.49 ms per pass, 5.55 tokens per pass (315 of 1023 guesses right)
+
+## bench --draft Q8_0-1
+  weights loaded after 6.1 s (16.92 GiB in VRAM)
+  graphics memory: 24.0 GiB, less 3.0 for other programs (--reserve) and 17.3 for the model and its working memory: 3.7 are left for the chat, 296960 of 1048576 tokens. Every GiB more holds 80000 more
+  ready after 6.4 s: context up to 296960, prompts in chunks of 1024, 20.98 GiB of VRAM in all
+round 1: read 4096 tokens in 2.603 s = 1573 tok/s  (waiting 0.00, planning 0.00, CPU 0.00, end 0.00 s)
+         wrote 384 tokens: 342.4 tok/s, 26.63 ms per pass, 9.12 tokens per pass (342 of 582 guesses right)
+round 2: read 4096 tokens in 2.586 s = 1584 tok/s  (waiting 0.00, planning 0.00, CPU 0.00, end 0.00 s)
+         wrote 384 tokens: 423.8 tok/s, 28.24 ms per pass, 11.97 tokens per pass (352 of 478 guesses right)
+round 3: read 4096 tokens in 2.668 s = 1535 tok/s  (waiting 0.00, planning 0.00, CPU 0.00, end 0.00 s)
+         wrote 384 tokens: 190.7 tok/s, 30.90 ms per pass, 5.89 tokens per pass (319 of 908 guesses right)
+
+## bench --draft Q8_0-2
+  weights loaded after 6.4 s (16.92 GiB in VRAM)
+  graphics memory: 24.0 GiB, less 3.0 for other programs (--reserve) and 17.3 for the model and its working memory: 3.7 are left for the chat, 296960 of 1048576 tokens. Every GiB more holds 80000 more
+  ready after 6.8 s: context up to 296960, prompts in chunks of 1024, 20.98 GiB of VRAM in all
+round 1: read 4096 tokens in 2.544 s = 1610 tok/s  (waiting 0.00, planning 0.00, CPU 0.00, end 0.00 s)
+         wrote 384 tokens: 343.4 tok/s, 26.56 ms per pass, 9.12 tokens per pass (342 of 582 guesses right)
+round 2: read 4096 tokens in 2.589 s = 1582 tok/s  (waiting 0.00, planning 0.00, CPU 0.00, end 0.00 s)
+         wrote 384 tokens: 388.5 tok/s, 30.81 ms per pass, 11.97 tokens per pass (352 of 470 guesses right)
+round 3: read 4096 tokens in 2.652 s = 1545 tok/s  (waiting 0.00, planning 0.00, CPU 0.00, end 0.00 s)
+         wrote 384 tokens: 192.8 tok/s, 30.10 ms per pass, 5.80 tokens per pass (318 of 875 guesses right)
+
+## bench --draft off
+  weights loaded after 5.4 s (14.28 GiB in VRAM)
+  graphics memory: 24.0 GiB, less 3.0 for other programs (--reserve) and 14.6 for the model and its working memory: 6.4 are left for the chat, 514048 of 1048576 tokens. Every GiB more holds 80000 more
+  ready after 5.9 s: context up to 514048, prompts in chunks of 1536, 20.98 GiB of VRAM in all
+round 1: read 4096 tokens in 2.683 s = 1527 tok/s  (waiting 0.00, planning 0.00, CPU 0.00, end 0.00 s)
+         wrote 384 tokens: 150.1 tok/s, 21.62 ms per pass, 3.25 tokens per pass (266 of 297 guesses right)
+round 2: read 4096 tokens in 2.641 s = 1551 tok/s  (waiting 0.00, planning 0.00, CPU 0.00, end 0.00 s)
+         wrote 384 tokens: 79.9 tok/s, 21.21 ms per pass, 1.69 tokens per pass (158 of 262 guesses right)
+

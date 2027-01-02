@@ -69,6 +69,19 @@ pub fn big_host(n: usize) -> Result<*mut u8, String> {
     }
     Ok(p)
 }
+/// Registers all `bytes` as one mapped block, if the page-lock limit allows it. One block keeps the GPU view contiguous.
+pub fn lock_whole(p: *mut u8, bytes: usize, spare: usize) -> Option<Ptr> {
+    if let Ok(v) = std::env::var("PYROCLAST_LOCK") {
+        if v.parse::<f64>().map_or(true, |g| ((g * (1u64 << 30) as f64) as usize) < bytes) { return None; }
+    } else if pins::allow(1, bytes) == 0 { return None; } // an earlier start failed with that much: `lock` takes what is left
+    let hold = big_host(spare).ok()?;
+    let held = hip::host_register(hold, spare).is_ok();
+    let out = if held { hip::host_register(p, bytes).ok() } else { None };
+    if held { hip::host_unregister(hold); }
+    free_host(hold, spare);
+    if out.is_some() { pins::LOCKED.fetch_add(bytes, Relaxed); pins::pretend(); }
+    out
+}
 /// Page-locks `parts` pieces of `each` bytes from `p` on, as long as Windows allows it and would allow `spare` bytes more.
 /// Returns how many it got.
 pub fn lock(p: *mut u8, parts: usize, each: usize, spare: usize) -> usize {

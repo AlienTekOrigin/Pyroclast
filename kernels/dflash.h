@@ -17,6 +17,9 @@ KERNEL WG(InPair::GROUP) void f_ffn(MulArgs a) { ffn<Z4T>(a); }
 KERNEL WG(128) void f_mul_k4(MulArgs a) { mul_all<K4T, InQ8>(a, [&](int t, int r, f32 v) { a.y[(i64)(gidy() * 16 + t) * a.stride + r] = v * a.scale; }); }
 KERNEL WG(InDown::GROUP) void f_mul_wide_k4(MulArgs a) { mul_all<K4T, InDown>(a, [&](int t, int r, f32 v) { a.y[(i64)(gidy() * 16 + t) * a.stride + r] = v * a.scale; }); }
 KERNEL WG(InPair::GROUP) void f_ffn_k4(MulArgs a) { ffn<K4T>(a); }
+// Q8_0; its narrow matrices take d_mul_q8.
+KERNEL WG(InDown::GROUP) void f_mul_wide_q8(MulArgs a) { mul_all<Q8T, InDown>(a, [&](int t, int r, f32 v) { a.y[(i64)(gidy() * 16 + t) * a.stride + r] = v * a.scale; }); }
+KERNEL WG(InPair::GROUP) void f_ffn_q8(MulArgs a) { ffn<Q8T>(a); }
 // The big model's head without its bend.
 KERNEL WG(256) void f_head(MulArgs a) { mul_all<Q8T, InHead>(a, [&](int t, int r, f32 v) { a.y[(i64)t * VOCAB_ROW + r] = v * a.scale; }); }
 KERNEL WG(256) void f_head_k4(MulArgs a) { mul_all<K4T, InHead>(a, [&](int t, int r, f32 v) { a.y[(i64)t * VOCAB_ROW + r] = v * a.scale; }); }
@@ -354,6 +357,28 @@ KERNEL WG(256) void f_score(PickArgs a) {
 #pragma unroll
     for (int c = 0; c < 32; ++c) {
         const f32 v = (f32)((i32)(q[(c & 15) >> 2] >> ((c & 3) * 8 + (c >> 4) * 4) & 15) - 8) * sc;
+        m[row][b * 32 + c] = before ? v * a.gate[(i64)t * 256 + b * 32 + c] : v;
+    }
+    barrier();
+    f32 s = 0;
+#pragma unroll 8
+    for (int c = 0; c < 256; ++c) s += m[j][c] * m[PICKS + i][c];
+    a.host_scores[t * 256 + l] = s + a.unary[t * PICKS + j];
+    if (l < PICKS) a.host_ids[t * PICKS + l] = a.cand[t * PICKS + l];
+}
+// f_score with tables in Q8_0: blocks of 32 as [token][8] x 32 bytes, then all their scales.
+KERNEL WG(256) void f_score_q8(PickArgs a) {
+    LDS f32 m[2 * PICKS][256];
+    const int t = gid() + 1, l = tid(), row = l >> 3, b = l & 7, i = l >> 4, j = l & 15;
+    const bool before = row >= PICKS;
+    const u32 id = !before ? a.cand[t * PICKS + row] : t == 1 ? a.ids[0] : a.cand[(t - 1) * PICKS + row - PICKS];
+    const u8* w = before ? a.prev : a.next;
+    const i64 at = (i64)id * 8 + b;
+    const u32x4 q[2] = {((const u32x4*)w)[at * 2], ((const u32x4*)w)[at * 2 + 1]};
+    const f32 sc = (f32)((const f16*)(w + (i64)VOCAB * 256))[at];
+#pragma unroll
+    for (int c = 0; c < 32; ++c) {
+        const f32 v = (f32)((i32)(q[c >> 4][(c & 15) >> 2] << (24 - (c & 3) * 8)) >> 24) * sc;
         m[row][b * 32 + c] = before ? v * a.gate[(i64)t * 256 + b * 32 + c] : v;
     }
     barrier();

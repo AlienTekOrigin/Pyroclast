@@ -172,6 +172,7 @@ impl Seen {
             self.marks.clear();
         }
         self.total = total;
+        if let Some(c) = s.get("chat").and_then(J::num) { self.chat = c as usize; }
         self.learnt = s.get("learnt").and_then(Learnt::of);
         fn numbers<const N: usize>(s: &J, key: &str) -> Option<[f64; N]> { s.get(key).and_then(|v| v.arr().iter().filter_map(J::num).collect::<Vec<_>>().try_into().ok()) }
         (self.storage, self.token_time) = (numbers(s, "storage"), numbers(s, "token_time"));
@@ -192,7 +193,7 @@ impl Seen {
         }).collect());
         let Some(last) = s.get("last").filter(|l| Some(*l) != self.raw.as_ref()) else { return false };
         self.raw = Some(last.clone());
-        self.chat = (n(last, "cache_n") + n(last, "prompt_n") + n(last, "predicted_n")) as usize;
+        if s.get("chat").is_none() { self.chat = (n(last, "cache_n") + n(last, "prompt_n") + n(last, "predicted_n")) as usize; } // an older engine
         let before = self.last.clone();
         self.last.add(last, self.slots < 2);
         self.last != before
@@ -478,6 +479,9 @@ mod tests {
         assert_eq!(s.last.long, 4000.0);
         s.raw = J::parse(last).ok();
         assert_eq!(s.chat, 2400);
+        // the chat grows while it is answered, from engines that say it
+        s.stats(&J::parse(r#"{"active":1,"decoding":1,"slots":1,"agents":[],"chat":2650,"tokens_total":400,"last":null,"now":110.8}"#).unwrap());
+        assert_eq!(s.chat, 2650);
         // a short follow-up leaves the speeds alone
         assert!(!s.stats(&at(111.0, 405, 0, r#"{"cache_n":2400,"prompt_n":5,"prompt_ms":50,"predicted_n":5,"predicted_per_second":90}"#)));
         assert_eq!(Speeds::from(&J::parse(&s.last.json()).unwrap()), s.last);

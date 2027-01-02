@@ -44,10 +44,6 @@ function drawChatState() {
   if ($("chat-title")) put($("chat-title"), chat && chat.title ? chat.title : "New chat");
   $("room").classList.toggle("closed", !sendable || !!writing); // nothing can be asked: no retrying and changing either
   $("room").classList.toggle("empty", !talk.length && (ready || canAutoStart() || (state && state.engine === "none" && !models.some(m => m.ok))));
-  if ($("chat-ctx")) {
-    const showCtx = !!(state && state.engine === "ready" && state.ctx > 0 && state.chat > 0 && talk.length > 0);
-    show($("chat-ctx"), showCtx);
-  }
   if (typeof syncComposerMenus === "function") syncComposerMenus();
   drawChats(); drawNeed(); drawWelcome();
 }
@@ -283,10 +279,11 @@ const web = async (path, body, signal) => {
 };
 /// Does what the model asks for. A call: {id, name, args} from the model, `what` for the reader, `text` for the model, `links`, `came` or `bad`.
 async function lookUp(c, list, signal) {
-  let a = {};
-  try { a = JSON.parse(c.args) || {}; } catch (e) { /* then something is missing, which is said below */ }
+  let a = {}, valid = true;
+  try { a = JSON.parse(c.args) || {}; } catch (e) { valid = false; }
   const words = String(a.query || "").trim(), url = String(a.url || "").trim(), part = Math.max(1, parseInt(a.part, 10) || 1);
   c.what = c.name === "web_search" ? words : url.replace(/^https?:\/\/(www\.)?/i, "").replace(/\/$/, "") + (part > 1 ? `, part ${part}` : "");
+  if (!valid) { c.bad = "Invalid or incomplete tool arguments."; c.text = `Error: ${c.bad}`; return; }
   try {
     if (c.over) { c.came = "enough for one answer"; c.text = "Error: no more lookups for this answer. Answer with what you have."; return; }
     if (c.name === "web_search") {
@@ -621,9 +618,10 @@ async function answer() {
   if (growing) { growing.done = true; drawSaid(growing, performance.now()); }
   growing = a; follow = true;
   drawSaid(a, performance.now()); drawChatState(); saveChat(chat);
+  let model = ""; // the whole answer comes from one, whatever other programs ask for meanwhile
   /// One turn of the model; the calls it ends with.
   const turn = async () => {
-    const body = { stream: true, return_progress: true, messages: [...(sysParts.length ? [{ role: "system", content: sysParts.join("\n\n") }] : []), ...before.flatMap(forModel), ...(a.steps ? forModel(a) : [])] }, calls = [];
+    const body = { model, stream: true, return_progress: true, messages: [...(sysParts.length ? [{ role: "system", content: sysParts.join("\n\n") }] : []), ...before.flatMap(forModel), ...(a.steps ? forModel(a) : [])] }, calls = [];
     if (effort) body.reasoning_effort = effort;
     if (tuned.temperature !== "") body.temperature = Number(tuned.temperature);
     if (tuned.topP !== "") body.top_p = Number(tuned.topP);
@@ -652,8 +650,9 @@ async function answer() {
           if (c.delta.content) { thought(); a.content += c.delta.content; }
           for (const x of c.delta.tool_calls || []) { // an engine may send a call in pieces
             thought();
-            const k = calls[x.index || 0] = calls[x.index || 0] || { id: "", name: "", args: "" }, f = x.function || {};
+            const k = calls[x.index || 0] = calls[x.index || 0] || { id: "", name: "", args: "", end: undefined }, f = x.function || {};
             k.id = x.id || k.id; k.name += f.name || ""; k.args += f.arguments || "";
+            if (x.end !== undefined) k.end = k.end === true || x.end;
           }
         }
         const t = j.timings, long = t ? (t.cache_n || 0) + t.prompt_n + t.predicted_n : 0;
@@ -664,7 +663,9 @@ async function answer() {
     }
     thought();
     if (!ended) throw new Error("The answer ended early. The Status page says whether the model is still running.");
-    return calls.filter(c => c && c.name);
+    // Only execute calls the server marked complete. Older engines do not send
+    // `end`; their whole calls still go through lookUp's JSON validation.
+    return calls.filter(c => c && c.name && c.end !== false);
   };
   try {
     if (!canChat()) {
@@ -691,6 +692,7 @@ async function answer() {
       a.starting = "";
       drawIf(a);
     }
+    model = state ? state.name : "";
     for (let done = 0, extra = 0; ;) {
       const calls = await turn();
       if (!calls.length) break;

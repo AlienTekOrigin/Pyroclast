@@ -224,26 +224,26 @@ pub fn down(e: *const u8, kind: usize) -> Matrix { Matrix { m: unsafe { e.add(DO
 pub unsafe fn layer1(e: *const u8, kind: usize, x: *const f32, r0: usize, r1: usize, mid: *mut f32) {
     let (mut g, mut u) = ([0f32; 32], [0f32; 32]);
     for b in (r0..r1).step_by(32) {
-        rows32::<64>(up(e, kind), pair_row(0, b), x, &mut g);
-        rows32::<64>(up(e, kind), pair_row(1, b), x, &mut u);
+        rows32::<{ H / 32 }>(up(e, kind), pair_row(0, b), x, &mut g);
+        rows32::<{ H / 32 }>(up(e, kind), pair_row(1, b), x, &mut u);
         glu(g.as_ptr(), u.as_ptr(), mid.add(b), 32);
     }
 }
 /// Piece `q` of the second layer.
 pub unsafe fn layer2(e: *const u8, kind: usize, mid: *const f32, q: usize, out: *mut f32) {
-    for b in (q * H / PIECES..(q + 1) * H / PIECES).step_by(32) { rows32::<16>(down(e, kind), b, mid, &mut *(out.add(b) as *mut [f32; 32])); }
+    for b in (q * H / PIECES..(q + 1) * H / PIECES).step_by(32) { rows32::<{ M / 32 }>(down(e, kind), b, mid, &mut *(out.add(b) as *mut [f32; 32])); }
 }
 /// One whole expert for up to 32 tokens. `x[t]` and `out[t]` are 2048 floats each.
 pub unsafe fn expert(e: *const u8, kind: usize, x: &[*const f32], out: &[*mut f32], tmp: &mut Vec<f32>) {
     tmp.resize(x.len() * 3 * M, 0.0);
     let base = tmp.as_mut_ptr();
     let both: Vec<*mut f32> = (0..x.len()).map(|t| base.add(t * 3 * M)).collect(); // gate and up as they lie, then the product
-    gemm::<64>(up(e, kind), x, 2 * M, &both);
+    gemm::<{ H / 32 }>(up(e, kind), x, 2 * M, &both);
     let mid: Vec<*const f32> = both.iter().map(|&b| {
         for r in (0..M).step_by(32) { glu(b.add(pair_row(0, r)), b.add(pair_row(1, r)), b.add(2 * M + r), 32); }
         b.add(2 * M) as *const f32
     }).collect();
-    gemm::<16>(down(e, kind), &mid, H, out);
+    gemm::<{ M / 32 }>(down(e, kind), &mid, H, out);
 }
 
 #[cfg(test)]
@@ -395,12 +395,16 @@ pub mod tests {
             unsafe { expert(e.as_ptr(), kind, &xs.iter().map(|x| x.as_ptr()).collect::<Vec<_>>(), &many.iter_mut().map(|y| y.as_mut_ptr()).collect::<Vec<_>>(), &mut vec![]) };
             for (x, y) in xs.iter().zip(&many) {
                 let row = |w: &[f64], r: usize| (0..H).map(|i| w[r * H + i] * x[i] as f64).sum::<f64>();
-                let mid: Vec<f64> = (0..M).map(|r| { let g = row(&want[0], r); g / (1.0 + (-g).exp()) * row(&want[1], r) }).collect();
+                let mid: Vec<f64> = (0..M).map(|r| {
+                    let (mut g, mut u) = (row(&want[0], r), row(&want[1], r));
+                    if super::super::sizes::CLAMP { g = g.min(10.0); u = u.clamp(-10.0, 10.0); }
+                    g / (1.0 + (-g).exp()) * u
+                }).collect();
                 let out: Vec<f64> = (0..H).map(|r| (0..M).map(|i| want[2][r * M + i] * mid[i]).sum()).collect();
                 let top = out.iter().fold(0f64, |a, b| a.max(b.abs()));
                 assert!(top > 1e-4, "the made-up expert says nothing: {top}");
                 let (mut m, mut one) = (vec![0f32; M], vec![0f32; H]);
-                unsafe { for q in 0..16 { layer1(e.as_ptr(), kind, x.as_ptr(), q * 32, q * 32 + 32, m.as_mut_ptr()); } for q in 0..PIECES { layer2(e.as_ptr(), kind, m.as_ptr(), q, one.as_mut_ptr()); } }
+                unsafe { for q in 0..M / 32 { layer1(e.as_ptr(), kind, x.as_ptr(), q * 32, q * 32 + 32, m.as_mut_ptr()); } for q in 0..PIECES { layer2(e.as_ptr(), kind, m.as_ptr(), q, one.as_mut_ptr()); } }
                 for r in 0..H { assert!((out[r] - y[r] as f64).abs() < top * 4e-6 && (out[r] - one[r] as f64).abs() < top * 4e-6, "types {a} and {d}, {r}: {} {} {}", out[r], y[r], one[r]); }
             }
         }
@@ -422,13 +426,13 @@ pub mod tests {
                 let mut low = vec![[0f32; 32]; H / 32];
                 let (u, w) = (up(e.as_ptr(), kind), down(e.as_ptr(), kind));
                 if wide {
-                    for (i, o) in one.iter_mut().enumerate() { avx512::i_rows32::<64>(u, i * 32, xp[0], o); }
-                    avx512::i_gemm::<64>(u, &xp, 2 * M, &to);
-                    for (i, o) in low.iter_mut().enumerate() { avx512::i_rows32::<16>(w, i * 32, xp[1], o); }
+                    for (i, o) in one.iter_mut().enumerate() { avx512::i_rows32::<{ H / 32 }>(u, i * 32, xp[0], o); }
+                    avx512::i_gemm::<{ H / 32 }>(u, &xp, 2 * M, &to);
+                    for (i, o) in low.iter_mut().enumerate() { avx512::i_rows32::<{ M / 32 }>(w, i * 32, xp[1], o); }
                 } else {
-                    for (i, o) in one.iter_mut().enumerate() { avx2::i_rows32::<64>(u, i * 32, xp[0], o); }
-                    avx2::i_gemm::<64>(u, &xp, 2 * M, &to);
-                    for (i, o) in low.iter_mut().enumerate() { avx2::i_rows32::<16>(w, i * 32, xp[1], o); }
+                    for (i, o) in one.iter_mut().enumerate() { avx2::i_rows32::<{ H / 32 }>(u, i * 32, xp[0], o); }
+                    avx2::i_gemm::<{ H / 32 }>(u, &xp, 2 * M, &to);
+                    for (i, o) in low.iter_mut().enumerate() { avx2::i_rows32::<{ M / 32 }>(w, i * 32, xp[1], o); }
                 }
                 (one.concat(), many.concat(), low.concat())
             };

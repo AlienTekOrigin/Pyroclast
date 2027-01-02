@@ -25,8 +25,24 @@ pub struct Sampling { pub temp: f32, pub top_p: f32, pub min_p: f32, pub top_k: 
 /// `repeat` divides the score of every token among the last `window` ones, the question included; `frequency` (times how often)
 /// and `presence` are subtracted for tokens of the answer.
 #[derive(Clone, Copy, Debug)]
-pub struct Penalty { pub repeat: f32, pub window: usize, pub frequency: f32, pub presence: f32 }
-impl Default for Penalty { fn default() -> Penalty { Penalty { repeat: 1.0, window: 64, frequency: 0.0, presence: 0.0 } } }
+pub struct Penalty { pub repeat: f32, pub window: usize, pub frequency: f32, pub presence: f32, pub bias: Bias }
+impl Default for Penalty { fn default() -> Penalty { Penalty { repeat: 1.0, window: 64, frequency: 0.0, presence: 0.0, bias: Bias::default() } } }
+/// `logit_bias`: added to the scores of these tokens in every pass, said before or not. Each token at most once.
+#[derive(Clone, Copy, Debug)]
+pub struct Bias { n: usize, of: [(u32, f32); Bias::MOST] }
+impl Default for Bias { fn default() -> Bias { Bias { n: 0, of: [(0, 0.0); Bias::MOST] } } }
+impl Bias {
+    pub const MOST: usize = 64;
+    /// False: no room for another token.
+    pub fn set(&mut self, t: u32, by: f32) -> bool {
+        if let Some(e) = self.of[..self.n].iter_mut().find(|e| e.0 == t) { e.1 = by; return true; }
+        if self.n == Bias::MOST { return false; }
+        self.of[self.n] = (t, by); self.n += 1;
+        true
+    }
+    pub fn all(&self) -> &[(u32, f32)] { &self.of[..self.n] }
+    pub fn of(&self, t: u32) -> f32 { self.all().iter().find(|e| e.0 == t).map_or(0.0, |e| e.1) }
+}
 
 /// How keys and values are kept (--kv): as f16, which is exact, or in fewer bits for more context (Qwen4 and Muse;
 /// see src/qwen4/kvq.rs and src/muse/kvq.rs).

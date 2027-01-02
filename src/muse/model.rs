@@ -45,7 +45,7 @@ impl Mats {
 /// A BF16 matrix row by row, as it lies in the draft model's file; the kernel reads it as it is.
 #[derive(Clone, Copy)]
 pub struct Bf16Mat { pub w: Ptr, pub k: usize, pub rows: usize }
-/// A small draft model matrix: Q4_0 or Q4_K as a Mat, or BF16 as it lies in the file.
+/// A small draft model matrix: Q4_0, Q4_K or Q8_0 as a Mat, or BF16 as it lies in the file.
 #[derive(Clone, Copy)]
 pub enum Weight { Mat(Mat), Bf16(Bf16Mat) }
 pub struct Model { pub blocks: Vec<Block>, pub norm: Ptr, pub head: Mat, /// where the GPU sees the token table
@@ -122,10 +122,10 @@ impl<'a> Loader<'a> {
         self.s.sync();
         Ok(Bf16Mat { w: p, k, rows })
     }
-    /// A draft model matrix that is either quantized (Q4_0 or Q4_K) or BF16.
+    /// A draft model matrix that is either quantized (Q4_0, Q4_K or Q8_0) or BF16.
     pub fn weight(&mut self, name: &str, k: usize, rows: usize) -> Result<Weight, String> {
         if self.g.tensor(name)?.ty == crate::gguf::BF16 { return self.bf16(name, k, rows).map(Weight::Bf16); }
-        self.mat(&[(name.to_string(), rows)], false, k, &[Q4_0, Q4_K]).map(Weight::Mat)
+        self.mat(&[(name.to_string(), rows)], false, k, &super::draft::KINDS).map(Weight::Mat)
     }
 }
 

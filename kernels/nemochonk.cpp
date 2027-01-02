@@ -687,7 +687,18 @@ KERNEL WG(256) RDNA3_W8 void p_expert1_wide(ExpertArgs a) {
 #else
     gemm<MX4, 2, 4, 4, 4, 32, FEW_ROWS>(m, g.expert, g.expert + W_NIB, L, r0, I, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
 #endif
-    gemm_out(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * I + r0 + r] = (f16)act(v); });
+    const int n = tid() & 31, rbase = r0 + c.n0 + (n & 15);
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            const int t = mm_token(c.t0 + j * 16, n, q);
+            if (t < (int)g.cnt) {
+                f16* o = a.inter + (i64)(g.off + t) * I + rbase;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) o[i * 16] = (f16)act(c.c[j][i][q]);
+            }
+        }
 }
 KERNEL WG(256) void p_expert2_wide(ExpertArgs a) {
     LDS Tile<128, 256, 64> m;
@@ -705,7 +716,18 @@ KERNEL WG(256) void p_expert2_wide(ExpertArgs a) {
     const u8* w = g.expert + W_NIB + W_SCL;
     gemm<MX4C, 2, 4, 4, 4, 64, FEW_ROWS>(m, w, w + W_NIB, I, r0, L, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
 #endif
-    gemm_out(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * L + r0 + r] = v; });
+    const int n = tid() & 31, rbase = r0 + c.n0 + (n & 15);
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            const int t = mm_token(c.t0 + j * 16, n, q);
+            if (t < (int)g.cnt) {
+                f32* o = a.part + (i64)a.tasks[g.off + t] * L + rbase;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) o[i * 16] = c.c[j][i][q];
+            }
+        }
 }
 
 // on_gpu[task] = 1 where `part` holds a GPU result; the CPU's experts are already summed per token in `cpu`.
@@ -822,7 +844,7 @@ KERNEL WG(32) void p_gdp(PGdpArgs a) {
 #define GB (HEADS * GB_HEAD)
 #define GB_S 4608
 KERNEL WG(64) void p_gdp_blocks(PGdpArgs a) {
-    LDS f32 A[48][48], P[16][48], nks[48], nqs[16], ga[16], be[48], g[16];
+    LDS f32 A[48][48], P[16][48], nks[48], nqs[16], ga[16], be[48], g[16], eg[16][16];
     const int h = gid(), ch = gidy(), l = tid(), n = l & 31, w = l >> 5, r = n & 15, t0 = ch * 16;
     auto token = [&](int t) { return t < a.T ? t : a.T - 1; };         // past the end: beta = 0, decay 1, any finite numbers
     f16* out = (f16*)a.prep + (i64)ch * GB + h * GB_HEAD;
@@ -871,27 +893,25 @@ KERNEL WG(64) void p_gdp_blocks(PGdpArgs a) {
         g[l] = sum;
     }
     barrier();
+    for (int i = l; i < 256; i += 64) eg[i >> 4][i & 15] = __ocml_exp_f32(g[i >> 4] - g[i & 15]);
+    barrier();
     // tile (p, q) of A and tile q of P from the products: component i is row fa_row(n, i), the lane is column r
     auto put_a = [&](int p, int q, f32x8 x) {
         const int i = q * 16 + r;
         const f32 ni = nks[i];
-        const f32 gc = g[i / 3];
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
             const int m = p * 16 + fa_row(n, e);
-            const f32 gm = g[m / 3];
-            A[m][i] = i < m ? be[m] * __ocml_exp_f32(gm - gc) * ni * nks[m] * x[e] : 0.0f;
+            A[m][i] = i < m ? be[m] * eg[m / 3][i / 3] * ni * nks[m] * x[e] : 0.0f;
         }
     };
     auto put_p = [&](int q, f32x8 x) {
         const int i = q * 16 + r;
         const f32 ni = nks[i];
-        const f32 gc = g[i / 3];
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
             const int t = fa_row(n, e);
-            const f32 gt = g[t];
-            P[t][i] = i <= 3 * t + 2 ? __ocml_exp_f32(gt - gc) * ni * nqs[t] * x[e] : 0.0f;
+            P[t][i] = i <= 3 * t + 2 ? eg[t][i / 3] * ni * nqs[t] * x[e] : 0.0f;
         }
     };
     if (w == 0) { put_a(0, 0, x0); put_a(1, 0, x1); put_a(1, 1, x2); put_p(0, y0); put_p(1, y1); }
@@ -907,7 +927,7 @@ KERNEL WG(64) void p_gdp_blocks(PGdpArgs a) {
 #pragma unroll
             for (int i = 0; i < m; ++i) v -= A[m][i] * x[i];           // x[i] is 0 above the diagonal
             x[m] = v;
-            const f32 y = v * __ocml_exp_f32(g[15] - g[m / 3]) * (nks[m] * GT);
+            const f32 y = v * eg[15][m / 3] * (nks[m] * GT);
             const int p = m >> 4;
             if (q <= p) {
                 f16* o = out + (p * (p + 1) / 2 + q) * 512 + (m & 15) * 16 + c;

@@ -1,0 +1,231 @@
+Pyroclast 0.7.7 on AMD Radeon RX 7900 XTX (gfx1100, RDNA 3, 24 GiB), processor with 8 cores, AVX2 | other programs hold 1.2 GiB of VRAM, reserving 4.00
+  page-locked 0.8 GiB of RAM in 0.5 s
+  weights loaded after 11.8 s (4.50 GiB in VRAM)
+  page-locked 46.2 GiB of RAM in 21.7 s
+  ready after 123.6 s: 4309 of 14336 experts in VRAM, context up to 524288, prompts in chunks of 32768, 128 us per expert over PCIe
+  reading prompts: this processor takes 2.0 times as long as a Ryzen 9 9950X3D to fetch an expert from RAM, 8.2 times to calculate, and gets less to do
+chunk of 32768 tokens: GPU 5987.0 ms from first to last stamp, host 5996.0 ms
+  streamed experts                               1500.7 ms  25.1 %
+  linear attention, projection                   1480.4 ms  24.7 %
+  shared expert, up                               444.6 ms   7.4 %
+  attention, softmax and values                   350.9 ms   5.9 %
+  linear attention, recurrence                    345.1 ms   5.8 %
+  dense                                           279.8 ms   4.7 %
+  wide                                            248.7 ms   4.2 %
+  attention, search                               177.7 ms   3.0 %
+  attention, keys                                 173.4 ms   2.9 %
+  shared expert, down                             147.0 ms   2.5 %
+  attention, projections                          131.4 ms   2.2 %
+  linear attention, output                        130.9 ms   2.2 %
+  experts in VRAM                                 129.0 ms   2.2 %
+  attention                                        86.1 ms   1.4 %
+  gate                                             85.8 ms   1.4 %
+  linear attention, convolution                    75.6 ms   1.3 %
+  squeeze for the experts                          54.9 ms   0.9 %
+  up from the experts                              48.5 ms   0.8 %
+  merge                                            43.5 ms   0.7 %
+  waiting for experts from RAM or the SSD          26.7 ms   0.4 %
+  linear attention, norm                           13.4 ms   0.2 %
+  route                                            10.1 ms   0.2 %
+  lists to the GPU                                  1.9 ms   0.0 %
+  waiting for the CPU's experts                     0.4 ms   0.0 %
+  lat_to_ram                                        0.3 ms   0.0 %
+  experts fetched ahead                             0.3 ms   0.0 %
+chunk of 32768 tokens: GPU 6374.9 ms from first to last stamp, host 6381.1 ms
+  linear attention, projection                   1483.2 ms  23.3 %
+  experts in VRAM                                 940.3 ms  14.7 %
+  streamed experts                                684.7 ms  10.7 %
+  attention, search                               445.5 ms   7.0 %
+  shared expert, up                               445.2 ms   7.0 %
+  attention, softmax and values                   383.8 ms   6.0 %
+  linear attention, recurrence                    346.0 ms   5.4 %
+  dense                                           286.4 ms   4.5 %
+  wide                                            252.7 ms   4.0 %
+  attention, keys                                 201.0 ms   3.2 %
+  shared expert, down                             147.4 ms   2.3 %
+  attention, projections                          139.3 ms   2.2 %
+  linear attention, output                        131.6 ms   2.1 %
+  attention                                        92.2 ms   1.4 %
+  gate                                             84.6 ms   1.3 %
+  linear attention, convolution                    75.4 ms   1.2 %
+  waiting for experts from RAM or the SSD          64.8 ms   1.0 %
+  squeeze for the experts                          54.3 ms   0.9 %
+  up from the experts                              47.3 ms   0.7 %
+  merge                                            43.1 ms   0.7 %
+  linear attention, norm                           13.4 ms   0.2 %
+  route                                            10.1 ms   0.2 %
+  lists to the GPU                                  1.9 ms   0.0 %
+  waiting for the CPU's experts                     0.4 ms   0.0 %
+  lat_to_ram                                        0.3 ms   0.0 %
+  experts fetched ahead                             0.3 ms   0.0 %
+chunk of 32768 tokens: GPU 6666.0 ms from first to last stamp, host 6672.2 ms
+  linear attention, projection                   1484.3 ms  22.3 %
+  experts in VRAM                                 979.9 ms  14.7 %
+  attention, search                               715.8 ms  10.7 %
+  streamed experts                                646.1 ms   9.7 %
+  shared expert, up                               444.4 ms   6.7 %
+  attention, softmax and values                   389.0 ms   5.8 %
+  linear attention, recurrence                    344.8 ms   5.2 %
+  dense                                           285.9 ms   4.3 %
+  wide                                            254.3 ms   3.8 %
+  attention, keys                                 207.0 ms   3.1 %
+  shared expert, down                             146.5 ms   2.2 %
+  attention, projections                          140.9 ms   2.1 %
+  linear attention, output                        131.7 ms   2.0 %
+  attention                                        94.0 ms   1.4 %
+  gate                                             84.6 ms   1.3 %
+  linear attention, convolution                    75.2 ms   1.1 %
+  waiting for experts from RAM or the SSD          70.9 ms   1.1 %
+  squeeze for the experts                          54.6 ms   0.8 %
+  up from the experts                              46.8 ms   0.7 %
+  merge                                            43.0 ms   0.6 %
+  linear attention, norm                           13.4 ms   0.2 %
+  route                                            10.0 ms   0.2 %
+  lists to the GPU                                  1.9 ms   0.0 %
+  waiting for the CPU's experts                     0.4 ms   0.0 %
+  experts fetched ahead                             0.3 ms   0.0 %
+  lat_to_ram                                        0.2 ms   0.0 %
+chunk of 32768 tokens: GPU 6966.3 ms from first to last stamp, host 6972.5 ms
+  linear attention, projection                   1490.8 ms  21.4 %
+  attention, search                               992.0 ms  14.2 %
+  experts in VRAM                                 964.4 ms  13.8 %
+  streamed experts                                658.4 ms   9.5 %
+  shared expert, up                               445.9 ms   6.4 %
+  attention, softmax and values                   397.9 ms   5.7 %
+  linear attention, recurrence                    346.7 ms   5.0 %
+  dense                                           287.0 ms   4.1 %
+  wide                                            252.6 ms   3.6 %
+  attention, keys                                 213.5 ms   3.1 %
+  shared expert, down                             147.1 ms   2.1 %
+  attention, projections                          141.8 ms   2.0 %
+  linear attention, output                        131.9 ms   1.9 %
+  attention                                        94.2 ms   1.4 %
+  gate                                             85.1 ms   1.2 %
+  linear attention, convolution                    75.4 ms   1.1 %
+  waiting for experts from RAM or the SSD          70.7 ms   1.0 %
+  squeeze for the experts                          54.6 ms   0.8 %
+  up from the experts                              47.0 ms   0.7 %
+  merge                                            43.0 ms   0.6 %
+  linear attention, norm                           13.4 ms   0.2 %
+  route                                            10.0 ms   0.1 %
+  lists to the GPU                                  1.9 ms   0.0 %
+  waiting for the CPU's experts                     0.4 ms   0.0 %
+  experts fetched ahead                             0.3 ms   0.0 %
+  lat_to_ram                                        0.3 ms   0.0 %
+round 1: read 131072 tokens in 26.050 s = 5032 tok/s  (waiting 20.38, planning 0.26, CPU 3.71, end 1.58 s)
+35 passes
+chunk of 256 tokens: GPU -0.0 ms from first to last stamp, host 1316.7 ms
+         wrote 256 tokens: 205.9 tok/s, 73.5% of experts in VRAM, 74.3 cold per token, CPU 4.23 ms per token, 256 swaps, 7.29 tokens per pass (221 of 226 guesses right)
+chunk of 32768 tokens: GPU 6040.6 ms from first to last stamp, host 6046.9 ms
+  linear attention, projection                   1496.8 ms  24.8 %
+  streamed experts                                866.6 ms  14.3 %
+  experts in VRAM                                 766.9 ms  12.7 %
+  shared expert, up                               447.3 ms   7.4 %
+  attention, softmax and values                   352.5 ms   5.8 %
+  linear attention, recurrence                    347.5 ms   5.8 %
+  dense                                           287.3 ms   4.8 %
+  wide                                            249.4 ms   4.1 %
+  attention, search                               178.7 ms   3.0 %
+  attention, keys                                 174.0 ms   2.9 %
+  shared expert, down                             148.2 ms   2.5 %
+  attention, projections                          132.5 ms   2.2 %
+  linear attention, output                        132.4 ms   2.2 %
+  attention                                        86.9 ms   1.4 %
+  gate                                             85.3 ms   1.4 %
+  linear attention, convolution                    75.6 ms   1.3 %
+  squeeze for the experts                          54.9 ms   0.9 %
+  up from the experts                              48.3 ms   0.8 %
+  merge                                            43.3 ms   0.7 %
+  waiting for experts from RAM or the SSD          40.0 ms   0.7 %
+  linear attention, norm                           13.5 ms   0.2 %
+  route                                            10.0 ms   0.2 %
+  lists to the GPU                                  1.9 ms   0.0 %
+  waiting for the CPU's experts                     0.4 ms   0.0 %
+  experts fetched ahead                             0.3 ms   0.0 %
+  lat_to_ram                                        0.3 ms   0.0 %
+chunk of 32768 tokens: GPU 6398.8 ms from first to last stamp, host 6405.0 ms
+  linear attention, projection                   1489.6 ms  23.3 %
+  experts in VRAM                                 975.7 ms  15.2 %
+  streamed experts                                654.2 ms  10.2 %
+  attention, search                               450.1 ms   7.0 %
+  shared expert, up                               448.3 ms   7.0 %
+  attention, softmax and values                   383.7 ms   6.0 %
+  linear attention, recurrence                    346.8 ms   5.4 %
+  dense                                           286.9 ms   4.5 %
+  wide                                            253.1 ms   4.0 %
+  attention, keys                                 201.9 ms   3.2 %
+  shared expert, down                             148.1 ms   2.3 %
+  attention, projections                          140.5 ms   2.2 %
+  linear attention, output                        132.2 ms   2.1 %
+  attention                                        93.4 ms   1.5 %
+  gate                                             85.5 ms   1.3 %
+  linear attention, convolution                    75.5 ms   1.2 %
+  waiting for experts from RAM or the SSD          61.9 ms   1.0 %
+  squeeze for the experts                          54.5 ms   0.9 %
+  up from the experts                              47.5 ms   0.7 %
+  merge                                            43.1 ms   0.7 %
+  linear attention, norm                           13.5 ms   0.2 %
+  route                                            10.1 ms   0.2 %
+  lists to the GPU                                  1.9 ms   0.0 %
+  waiting for the CPU's experts                     0.4 ms   0.0 %
+  experts fetched ahead                             0.3 ms   0.0 %
+  lat_to_ram                                        0.3 ms   0.0 %
+chunk of 32768 tokens: GPU 6701.2 ms from first to last stamp, host 6707.4 ms
+  linear attention, projection                   1491.3 ms  22.3 %
+  experts in VRAM                                1023.7 ms  15.3 %
+  attention, search                               719.4 ms  10.7 %
+  streamed experts                                608.6 ms   9.1 %
+  shared expert, up                               449.3 ms   6.7 %
+  attention, softmax and values                   393.4 ms   5.9 %
+  linear attention, recurrence                    345.9 ms   5.2 %
+  dense                                           287.7 ms   4.3 %
+  wide                                            253.9 ms   3.8 %
+  attention, keys                                 208.5 ms   3.1 %
+  shared expert, down                             147.8 ms   2.2 %
+  attention, projections                          141.6 ms   2.1 %
+  linear attention, output                        132.3 ms   2.0 %
+  attention                                        94.1 ms   1.4 %
+  gate                                             84.8 ms   1.3 %
+  linear attention, convolution                    75.6 ms   1.1 %
+  waiting for experts from RAM or the SSD          72.8 ms   1.1 %
+  squeeze for the experts                          54.3 ms   0.8 %
+  up from the experts                              46.8 ms   0.7 %
+  merge                                            43.1 ms   0.6 %
+  linear attention, norm                           13.4 ms   0.2 %
+  route                                            10.0 ms   0.1 %
+  lists to the GPU                                  1.9 ms   0.0 %
+  waiting for the CPU's experts                     0.4 ms   0.0 %
+  experts fetched ahead                             0.3 ms   0.0 %
+  lat_to_ram                                        0.3 ms   0.0 %
+chunk of 32768 tokens: GPU 6993.3 ms from first to last stamp, host 6999.5 ms
+  linear attention, projection                   1497.1 ms  21.4 %
+  experts in VRAM                                1009.5 ms  14.4 %
+  attention, search                               995.2 ms  14.2 %
+  streamed experts                                623.0 ms   8.9 %
+  shared expert, up                               447.9 ms   6.4 %
+  attention, softmax and values                   399.9 ms   5.7 %
+  linear attention, recurrence                    347.7 ms   5.0 %
+  dense                                           287.6 ms   4.1 %
+  wide                                            252.1 ms   3.6 %
+  attention, keys                                 213.6 ms   3.1 %
+  shared expert, down                             147.6 ms   2.1 %
+  attention, projections                          142.8 ms   2.0 %
+  linear attention, output                        132.6 ms   1.9 %
+  attention                                        94.5 ms   1.4 %
+  gate                                             85.4 ms   1.2 %
+  linear attention, convolution                    75.6 ms   1.1 %
+  waiting for experts from RAM or the SSD          69.8 ms   1.0 %
+  squeeze for the experts                          55.2 ms   0.8 %
+  up from the experts                              47.2 ms   0.7 %
+  merge                                            43.0 ms   0.6 %
+  linear attention, norm                           13.5 ms   0.2 %
+  route                                            10.1 ms   0.1 %
+  lists to the GPU                                  1.9 ms   0.0 %
+  waiting for the CPU's experts                     0.4 ms   0.0 %
+  experts fetched ahead                             0.3 ms   0.0 %
+  lat_to_ram                                        0.3 ms   0.0 %
+round 2: read 131072 tokens in 26.185 s = 5006 tok/s  (waiting 20.69, planning 0.25, CPU 3.53, end 1.59 s)
+35 passes
+chunk of 256 tokens: GPU -0.0 ms from first to last stamp, host 1405.1 ms
+         wrote 256 tokens: 187.1 tok/s, 69.9% of experts in VRAM, 84.2 cold per token, CPU 4.57 ms per token, 256 swaps, 7.29 tokens per pass (221 of 226 guesses right)
+Warning: Resource leak detected by SharedSignalPool, 101731 Signals leaked.

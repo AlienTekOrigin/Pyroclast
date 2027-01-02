@@ -1,0 +1,40 @@
+date: 2027-01-02T05:09:29+01:00
+Linux 7900xtx 7.0.0-56-generic #56-Ubuntu SMP PREEMPT_DYNAMIC Mon Dec  7 15:38:14 UTC 2026 x86_64 GNU/Linux
+CPU(s):                                  16
+Model name:                              AMD Ryzen 7 3700X 8-Core Processor
+Thread(s) per core:                      2
+Core(s) per socket:                      8
+Socket(s):                               1
+CPU(s) scaling MHz:                      70%
+--- memory
+               total        used        free      shared  buff/cache   available
+Mem:            60Gi        54Gi       2.1Gi       2.3Gi       7.3Gi       6.5Gi
+--- clang
+Ubuntu clang version 21.1.8 (6ubuntu1)
+--- rocm-smi
+
+
+============================ ROCm System Management Interface ============================
+====================================== Product Info ======================================
+--- hip lib
+	libamdhip64.so.7 (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libamdhip64.so.7
+	libamdhip64.so (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libamdhip64.so
+--- rustc/cargo
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+cargo 1.100.0 (3acc79c0c 2026-11-05)
+--- base commit
+82942e4fb2477e46fd1f2fb4f3bb6503605f2f45
+--- text sha256
+5c211268096824f08304e3f54dc12df090c028efed3b2e68992dced2e53d26b4  /home/nicky/Desktop/LocalAI/bench-076/base/fixed-text.txt
+--- fixed ids sha256
+3884ae134ac9506c094320e87e2187069c6f33c6b8ee7046954d7035f861a1c7  /home/nicky/Desktop/LocalAI/Pyroclast-pr-076/docs/bench-results/2027-01-02-nemochonk-prefill-077/fixed-5000.ids
+--- model head 64MiB sha256
+5e73bb8403e679d52df55f49dc05703afe1d0531fd3b6851c38a5d286acafd28  -
+--- draft sha256
+36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19  /home/nicky/Desktop/LocalAI/models/NemoChonk-MTP/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
+--- binaries
+9512125ea1683e80de2880f134652a23e9bc9e1074ee162855785e1a28aa33c9  /tmp/bench077/bins/pyroclast-base
+98d480e81bed6765784ed448bb6e30a421b381e3ea0d891ab0d5be02a1d7ed4b  /tmp/bench077/bins/pyroclast-C
+--- build env
+PYROCLAST_ROCM=/tmp/rocm-compat PYROCLAST_CHIPS=gfx1100 PYROCLAST_KERNELS=<all except hy4> CARGO_TARGET_DIR=/tmp/bench077/target cargo build --release --offline
+note: hy4 kernel excluded locally because bundled clang 21.1.8 fails on kernels/hy4.cpp with 'branch size exceeds simm16' (0.7.7 added hy4; owner/CI toolchain is ROCm 10.2, clang 24). All other 21 kernel variants built, including all NemoChonk variants.

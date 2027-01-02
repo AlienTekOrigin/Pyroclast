@@ -1,0 +1,44 @@
+# 0.7.7 gates and benchmark (base origin/main 82942e4; work dir /home/nicky/Desktop/LocalAI/bench-work/bench077)
+
+Build (21 kernel variants; hy4 excluded locally because clang 21.1.8 fails on kernels/hy4.cpp: branch size exceeds simm16):
+  PYROCLAST_ROCM=/tmp/rocm-compat PYROCLAST_CHIPS=gfx1100 \
+  PYROCLAST_KERNELS=nemochonk,nemochonka,nemochonki,nemochonkm,qwen4,qwen4k,qwen4k3,qwen4km,qwen4n,qwen4i,qwen4f,qwen4a,qwen4g,deepseek,deepseekm,muse,gemma,gemmax,gemmad,gemmadx,probe \
+  CARGO_TARGET_DIR=/home/nicky/Desktop/LocalAI/bench-work/bench077/target cargo build --release --offline
+  # base: clean 82942e4 archive; candidate: 82942e4 + candidate.diff
+
+Gates:
+  cargo test --release --offline                      # 519 passed, 0 failed, 41 ignored
+  for t in tiles-test spill-test kv-test search-test any-test; do "$BIN" "$t"; done
+  "$BIN" check --model "$MODEL" --draft "$DRAFT" --ctx 524288 --reserve 4 --chunk 32768 --text "$TEXT" --at 5000 --n 12 --park 0
+  "$BIN" same  --model "$MODEL" --draft "$DRAFT" --ctx 524288 --reserve 4 --chunk 32768 --text "$TEXT" --at 900 --n 200
+
+Logits (5,000 rows; outputs on real disk, not RAM-backed /tmp; one at a time, deleted after hashing):
+  # wide chunk 32768
+  "$BIN"  logits --model "$MODEL" --draft "$DRAFT" --ctx 524288 --reserve 4 --chunk 32768 --prefill-cpu-cost 1000 --mode prefill --ids "$IDS" --from 0 --out /home/nicky/Desktop/LocalAI/bench-work/logits/cw077
+  "$BASE" logits --model "$MODEL" --draft "$DRAFT" --ctx 524288 --reserve 4 --chunk 32768 --prefill-cpu-cost 1000 --mode prefill --ids "$IDS" --from 0 --out /home/nicky/Desktop/LocalAI/bench-work/logits/bw077
+  # cw == bw == b93b9cd517ecd72eab058954bc5a4f61e2ee8e53a346488884a7ff7f1714684f
+  # normal chunk 2048 (clean memory: page-locked 46.2 GiB, no RAM shortage)
+  "$BASE" logits ... --chunk 2048 ... --out /home/nicky/Desktop/LocalAI/bench-work/logits/bn077
+  "$BIN"  logits ... --chunk 2048 ... --out /home/nicky/Desktop/LocalAI/bench-work/logits/cn2
+  # bn == cn2 == 6f4abacbf4b007faa642afb9758a1d93adcffd1481cd94598c3acb423408aef2
+  # NOTE: an earlier candidate chunk-2048 run under RAM shortage (only 41.2 GiB page-locked, 1728 VRAM-only
+  # experts because old /tmp tmpfs logits dumps filled RAM) gave 46232edb...; clean rerun matches base.
+
+Server test:
+  "$BIN" serve --model "$MODEL" --ctx 131072 --reserve 3 --port 8083,8082 &
+  # wait until GET /health returns 200 (curl -f; 503 while loading)
+  python3 tools/server_test.py    # 49 ok, 0 FAILED, ALL CHECKS PASSED
+
+ABBA bench (two sequences; logs bench-s1-*.log, bench-s2-*.log; order ab-order.log):
+  PYROCLAST_STAMPS=1 <bin> bench --model "$MODEL" --draft "$DRAFT" \
+    --ctx 524288 --reserve 4 --chunk 32768 --text "$TEXT" --pp 131072 --tg 256 \
+    --rounds 2 --temp 0 --seed 1
+  Sequence 1: s1-base1, s1-cand1, s1-cand2, s1-base2
+  Sequence 2: s2-base1, s2-cand1, s2-cand2, s2-base2
+
+Analyze:
+  python3 /home/nicky/Desktop/LocalAI/bench-work/bench077/analyze.py C > analysis.txt
+
+Memory / tmpfs check (after all processes stopped):
+  df -k /tmp sampled every 10 s during gates/bench -> tmpfs-samples.txt (constant 3.06e6 KiB baseline from /tmp/opencode)
+  free -h -> used 4.2 GiB, shared 132 MiB, available 56 GiB; no *.prefill files left in /tmp or bench-work/logits

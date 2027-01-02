@@ -59,11 +59,12 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B, Muse Glimmer
                   [--router]                                         with --ui: no model at the start; every request names one, which is loaded when it is needed
                   [--api-key KEY]                                    only who knows this key may use the API and that page (also as PYROCLAST_API_KEY; default: nobody is asked)
                   [--lan-bind ADDR] [--lan-port N]                   LAN interface (or 0.0.0.0 for all) and port; default all, first server port
-  pyroclast ui [--port 8090] [--browser off] [--models DIR]           a page in the browser: start and stop models, settings, chat (also without the word ui)
+  pyroclast                                                          starts the page in the background, opens the browser and returns to the terminal
+  pyroclast ui [--port 8090] [--browser off] [--models DIR]           a page in the browser, in the foreground: start and stop models, settings, chat
   pyroclast start [NAME] [--model MODEL] [options]                    server in the background: settings.json, logs and run/server.json in the data folder
-  pyroclast stop                                                      stop the background server
-  pyroclast status                                                    what is running, with version, data folder and HIP runtime
-  pyroclast restart [NAME] [--model MODEL] [options]                   start again with the last model and options
+  pyroclast stop                                                      stop the background server and page
+  pyroclast status                                                    what is running (page and engine), with version, data folder and HIP runtime
+  pyroclast restart [NAME] [--model MODEL] [options]                   start again with the last model and options, or the background page
   pyroclast update [--check] [--version TAG]                           update a managed installation from GitHub releases
   pyroclast chat TEXT [--file DOCUMENT] [--picture FILE] [--system TEXT] [--effort none|low|high|max]   one answer, printed as it is written
   pyroclast bench [--pp 4096] [--tg 256] [--rounds 3]                speed of reading and writing
@@ -1014,8 +1015,8 @@ fn main() {
     if std::env::args().nth(1).is_some_and(|a| matches!(a.as_str(), "--version" | "-V" | "version")) { return println!("pyroclast {VERSION}"); }
     if std::env::args().nth(1).is_some_and(|a| matches!(a.as_str(), "--help" | "-h" | "help")) { return println!("{USAGE}"); }
     let raw: Vec<String> = std::env::args().skip(1).collect();
-    if raw.first().is_some_and(|c| matches!(c.as_str(), "start" | "stop" | "status" | "restart" | "update")) {
-        let r = manage::run(&raw);
+    if raw.is_empty() || raw.first().is_some_and(|c| matches!(c.as_str(), "start" | "stop" | "status" | "restart" | "update")) {
+        let r = if raw.is_empty() { manage::launch() } else { manage::run(&raw) };
         if let Err(e) = r { eprintln!("{e}"); std::process::exit(1); }
         std::io::stdout().flush().ok();
         std::process::exit(0);
@@ -1075,7 +1076,7 @@ fn main() {
             println!("{}", v.join(","));
             Ok(())
         }
-        // a double-click on the program
+        // options without a command (for example --port 8091): the page in the foreground
         None => ui::run(&a),
         _ => Err(USAGE.into()),
     });

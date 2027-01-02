@@ -11,6 +11,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const DEFAULT_REPO: &str = "AlienTekOrigin/Pyroclast";
+const UI_PORT: u16 = 8090;
 
 /// Dispatches one of the native management commands.
 pub fn run(argv: &[String]) -> Result<(), String> {
@@ -215,6 +216,7 @@ fn settings_opts(root: &Path, name_key: &str, given: &[String]) -> Vec<String> {
 struct RunState { pid: u32, name: Option<String>, model: Option<String>, host: String, port: u16, args: Vec<String> }
 
 fn run_path() -> PathBuf { data_dir().join("run").join("server.json") }
+fn ui_run_path() -> PathBuf { data_dir().join("run").join("ui.json") }
 
 fn read_run_state() -> Option<RunState> {
     let text = fs::read_to_string(run_path()).ok()?;
@@ -230,6 +232,28 @@ fn read_run_state() -> Option<RunState> {
         port: j.get("port").and_then(J::num).map(|n| n as u16).unwrap_or(8083),
         args,
     })
+}
+
+#[derive(Clone, Debug)]
+struct UiState { pid: u32, host: String, port: u16 }
+
+fn read_ui_state() -> Option<UiState> {
+    let text = fs::read_to_string(ui_run_path()).ok()?;
+    let j = J::parse(text.trim()).ok()?;
+    let pid = j.get("pid").and_then(J::num).map(|n| n as u32)?;
+    Some(UiState {
+        pid,
+        host: j.get("host").and_then(J::str).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| "127.0.0.1".into()),
+        port: j.get("port").and_then(J::num).map(|n| n as u16).unwrap_or(UI_PORT),
+    })
+}
+
+fn run_ui_json(pid: u32, host: &str, port: u16) -> String {
+    format!("{{\"pid\":{},\"host\":{},\"port\":{}}}\n", pid, q(host), port)
+}
+
+fn write_ui_state(pid: u32, host: &str, port: u16) -> Result<(), String> {
+    write_private(&ui_run_path(), &run_ui_json(pid, host, port))
 }
 
 fn write_private(path: &Path, body: &str) -> Result<(), String> {
@@ -260,8 +284,11 @@ fn write_run_state(st: &RunState) -> Result<(), String> {
 #[derive(Clone, Debug)]
 struct Srv { pid: u32, args: Vec<String> }
 
+fn is_serve_cmdline(args: &[String]) -> bool { args.get(1).map(String::as_str) == Some("serve") }
+fn is_ui_cmdline(args: &[String]) -> bool { args.get(1).map(String::as_str) == Some("ui") }
+
 #[cfg(target_os = "linux")]
-fn servers() -> Vec<Srv> {
+fn processes(role: fn(&[String]) -> bool) -> Vec<Srv> {
     let mut out = vec![];
     let me = std::process::id();
     if let Ok(rd) = fs::read_dir("/proc") {
@@ -270,12 +297,17 @@ fn servers() -> Vec<Srv> {
             if pid == me || !pc::is_us(pid) { continue; }
             let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) else { continue };
             let args: Vec<String> = raw.split(|b| *b == 0).filter(|b| !b.is_empty()).map(|b| String::from_utf8_lossy(b).into_owned()).collect();
-            if args.get(1).map(String::as_str) == Some("serve") { out.push(Srv { pid, args }); }
+            if role(&args) { out.push(Srv { pid, args }); }
         }
     }
     out.sort_by_key(|s| s.pid);
     out
 }
+
+#[cfg(target_os = "linux")]
+fn servers() -> Vec<Srv> { processes(is_serve_cmdline) }
+#[cfg(target_os = "linux")]
+fn ui_servers() -> Vec<Srv> { processes(is_ui_cmdline) }
 
 #[cfg(windows)]
 fn split_cmdline(line: &str) -> Vec<String> {
@@ -292,7 +324,7 @@ fn split_cmdline(line: &str) -> Vec<String> {
 }
 
 #[cfg(windows)]
-fn servers() -> Vec<Srv> {
+fn windows_processes() -> Vec<Srv> {
     let mut out = vec![];
     let script = r#"Get-CimInstance Win32_Process -Filter "Name='pyroclast.exe'" | ForEach-Object { $_.ProcessId.ToString() + "`t" + $_.ExecutablePath + "`t" + $_.CommandLine }"#;
     let mut c = Command::new("powershell");
@@ -303,10 +335,15 @@ fn servers() -> Vec<Srv> {
             let (Some(pid), Some(_path), Some(cmd)) = (p.next(), p.next(), p.next()) else { continue };
             let Ok(pid) = pid.trim().parse::<u32>() else { continue };
             if pid == std::process::id() || !pc::is_us(pid) { continue; }
-            let args = split_cmdline(cmd);
-            if args.get(1).map(String::as_str) == Some("serve") { out.push(Srv { pid, args }); }
+            out.push(Srv { pid, args: split_cmdline(cmd) });
         }
     }
+    out
+}
+
+#[cfg(windows)]
+fn servers() -> Vec<Srv> {
+    let mut out: Vec<Srv> = windows_processes().into_iter().filter(|s| is_serve_cmdline(&s.args)).collect();
     if out.is_empty() {
         if let Some(s) = read_run_state() {
             if pc::is_us(s.pid) { out.push(Srv { pid: s.pid, args: s.args }); }
@@ -315,9 +352,25 @@ fn servers() -> Vec<Srv> {
     out
 }
 
+#[cfg(windows)]
+fn ui_servers() -> Vec<Srv> {
+    let mut out: Vec<Srv> = windows_processes().into_iter().filter(|s| is_ui_cmdline(&s.args)).collect();
+    if out.is_empty() {
+        if let Some(s) = read_ui_state() {
+            if pc::is_us(s.pid) { out.push(Srv { pid: s.pid, args: vec![String::new(), "ui".into(), "--port".into(), s.port.to_string()] }); }
+        }
+    }
+    out
+}
+
 #[cfg(not(any(windows, target_os = "linux")))]
 fn servers() -> Vec<Srv> {
     read_run_state().filter(|s| pc::is_us(s.pid)).map(|s| vec![Srv { pid: s.pid, args: s.args }]).unwrap_or_default()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn ui_servers() -> Vec<Srv> {
+    read_ui_state().filter(|s| pc::is_us(s.pid)).map(|s| vec![Srv { pid: s.pid, args: vec![String::new(), "ui".into(), "--port".into(), s.port.to_string()] }]).unwrap_or_default()
 }
 
 #[cfg(unix)]
@@ -378,9 +431,32 @@ fn health(host: &str, port: u16) -> Option<J> {
     (j.get("engine").and_then(J::str) == Some("pyroclast")).then_some(j)
 }
 
+fn ui_port_of(args: &[String]) -> u16 {
+    opt_value(args, "port").and_then(|v| parse_port(&v).ok()).unwrap_or(UI_PORT)
+}
+
+fn is_ui_open_response(body: &str) -> bool { body.trim_start().starts_with("{\"ui\":\"pyroclast\"") }
+
+fn page_disabled() -> bool { std::env::var("PYROCLAST_PAGE").ok().as_deref() == Some("0") }
+
+fn display_available() -> bool {
+    #[cfg(windows)]
+    { true }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+    }
+}
+
+fn should_open_browser(page: Option<&str>, has_display: bool) -> bool { page != Some("0") && has_display }
+
 fn open_page(name: &str, host: &str, port: u16, ui_on: bool, given: &[String]) {
-    if ui_on { say(name, &format!("the page: http://{host}:{port}")); return; }
-    if std::env::var("PYROCLAST_PAGE").ok().as_deref() == Some("0") { return; }
+    if ui_on {
+        say(name, &format!("the page: http://{host}:{port}"));
+        if !page_disabled() { let _ = pc::open(&format!("http://{host}:{port}")); }
+        return;
+    }
+    if page_disabled() { return; }
     let Ok(exe) = std::env::current_exe() else { return };
     let mut c = Command::new(exe);
     c.args(["ui", "--aside", "on"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -388,9 +464,62 @@ fn open_page(name: &str, host: &str, port: u16, ui_on: bool, given: &[String]) {
     detach(&mut c);
     if c.spawn().is_err() { say(name, "the page could not be started"); return; }
     #[cfg(not(windows))]
-    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
-        say(name, "the page: http://127.0.0.1:8090 (from another PC: ssh -L 8090:127.0.0.1:8090)");
+    if !display_available() {
+        say(name, &format!("the page: http://127.0.0.1:{UI_PORT} (from another PC: ssh -L {UI_PORT}:127.0.0.1:{UI_PORT})"));
     }
+}
+
+/// `pyroclast` with no arguments: start the page in the background, open it and return to the terminal.
+pub fn launch() -> Result<(), String> {
+    let port = UI_PORT;
+    let existing = ui_servers().first().map(|s| ui_port_of(&s.args)).or_else(|| {
+        let (code, body) = http_get("127.0.0.1", port, "/api/open")?;
+        (code == 200 && is_ui_open_response(&body)).then_some(port)
+    });
+    if let Some(port) = existing {
+        let url = format!("http://127.0.0.1:{port}");
+        println!("Pyroclast {} is already running: {url}", crate::VERSION);
+        if should_open_browser(std::env::var("PYROCLAST_PAGE").ok().as_deref(), display_available()) { let _ = pc::open(&url); }
+        return Ok(());
+    }
+    let data = data_dir();
+    let logs = data.join("logs");
+    fs::create_dir_all(&logs).map_err(|e| format!("{}: {e}", logs.display()))?;
+    let log_path = logs.join("ui.log");
+    let out = File::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
+    let err = OpenOptions::new().create(true).append(true).open(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let browser = if page_disabled() { "off" } else { "on" };
+    let mut cmd = Command::new(&exe);
+    cmd.args(["ui", "--browser", browser]).stdin(Stdio::null()).stdout(Stdio::from(out)).stderr(Stdio::from(err));
+    detach(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| format!("Pyroclast could not be started: {e}"))?;
+    write_ui_state(child.id(), "127.0.0.1", port)?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            let code = status.code().map_or_else(|| "signal".to_string(), |c| c.to_string());
+            let _ = fs::remove_file(ui_run_path());
+            println!("Pyroclast exited during start (code {code}); see {}", log_path.display());
+            tail(&log_path, 8, &[]);
+            return Err(format!("Pyroclast exited during start (code {code})"));
+        }
+        if let Some((code, body)) = http_get("127.0.0.1", port, "/api/open") {
+            if code == 200 && is_ui_open_response(&body) { break; }
+        }
+        if Instant::now() >= deadline {
+            let _ = fs::remove_file(ui_run_path());
+            println!("Pyroclast did not answer after 15 s; see {}", log_path.display());
+            tail(&log_path, 8, &[]);
+            return Err("Pyroclast was not ready after 15 s".into());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    println!("Pyroclast {} started: http://127.0.0.1:{port}", crate::VERSION);
+    println!("Stop: pyroclast stop   Status: pyroclast status   Restart: pyroclast restart");
+    #[cfg(not(windows))]
+    if !display_available() { println!("(from another PC: ssh -L {port}:127.0.0.1:{port})"); }
+    Ok(())
 }
 
 fn tail(path: &Path, n: usize, given: &[String]) {
@@ -480,45 +609,63 @@ pub fn start(args: &[String]) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn pid_is_serve(pid: u32) -> bool {
+fn pid_has_command(pid: u32, cmd: &str) -> bool {
     fs::read(format!("/proc/{pid}/cmdline")).ok().is_some_and(|raw| {
         let args: Vec<&[u8]> = raw.split(|b| *b == 0).filter(|b| !b.is_empty()).collect();
-        args.get(1).is_some_and(|a| *a == &b"serve"[..])
+        args.get(1).is_some_and(|a| *a == cmd.as_bytes())
     })
 }
 
+#[cfg(target_os = "linux")]
+fn pid_is_serve(pid: u32) -> bool { pid_has_command(pid, "serve") }
+#[cfg(target_os = "linux")]
+fn pid_is_ui(pid: u32) -> bool { pid_has_command(pid, "ui") }
+
 #[cfg(not(target_os = "linux"))]
 fn pid_is_serve(_pid: u32) -> bool { true }
+#[cfg(not(target_os = "linux"))]
+fn pid_is_ui(_pid: u32) -> bool { true }
 
-fn stop_servers() -> Result<(), String> {
-    let mut pids: BTreeSet<u32> = servers().into_iter().map(|s| s.pid).collect();
-    if let Some(st) = read_run_state() {
-        if pc::is_us(st.pid) && pid_is_serve(st.pid) { pids.insert(st.pid); }
-    }
-    let state = run_path();
-    if pids.is_empty() { let _ = fs::remove_file(&state); return Ok(()); }
+fn stop_pids(pids: &BTreeSet<u32>) -> Result<(), String> {
+    if pids.is_empty() { return Ok(()); }
     #[cfg(not(windows))]
     {
-        for &pid in &pids { unsafe { kill(pid as i32, 15); } }
+        for &pid in pids { unsafe { kill(pid as i32, 15); } }
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(30) {
-            if pids.iter().all(|&p| pc::over(p)) { let _ = fs::remove_file(&state); return Ok(()); }
+            if pids.iter().all(|&p| pc::over(p)) { return Ok(()); }
             std::thread::sleep(Duration::from_millis(250));
         }
-        for &pid in &pids { if !pc::over(pid) { unsafe { kill(pid as i32, 9); } } }
+        for &pid in pids { if !pc::over(pid) { unsafe { kill(pid as i32, 9); } } }
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(15) {
-            if pids.iter().all(|&p| pc::over(p)) { let _ = fs::remove_file(&state); return Ok(()); }
+            if pids.iter().all(|&p| pc::over(p)) { return Ok(()); }
             std::thread::sleep(Duration::from_millis(200));
         }
         Err("the running Pyroclast process does not end".into())
     }
     #[cfg(windows)]
     {
-        for &pid in &pids { if !pc::over(pid) { pc::end(pid)?; } }
-        let _ = fs::remove_file(&state);
+        for &pid in pids { if !pc::over(pid) { pc::end(pid)?; } }
         Ok(())
     }
+}
+
+fn stop_servers() -> Result<(), String> {
+    let mut ui_pids: BTreeSet<u32> = ui_servers().into_iter().map(|s| s.pid).collect();
+    if let Some(st) = read_ui_state() {
+        if pc::is_us(st.pid) && pid_is_ui(st.pid) { ui_pids.insert(st.pid); }
+    }
+    // Stop the page first so its keeper cannot restart or fight the engine while it goes.
+    stop_pids(&ui_pids)?;
+    let mut serve_pids: BTreeSet<u32> = servers().into_iter().map(|s| s.pid).collect();
+    if let Some(st) = read_run_state() {
+        if pc::is_us(st.pid) && pid_is_serve(st.pid) { serve_pids.insert(st.pid); }
+    }
+    stop_pids(&serve_pids)?;
+    let _ = fs::remove_file(run_path());
+    let _ = fs::remove_file(ui_run_path());
+    Ok(())
 }
 
 /// `pyroclast stop`
@@ -532,10 +679,19 @@ pub fn status(_args: &[String]) -> Result<(), String> {
         Some(p) => println!("HIP runtime: {}", p.display()),
         None => println!("HIP runtime: not found"),
     }
+    let uis = ui_servers();
     let runs = servers();
-    if runs.is_empty() {
+    if uis.is_empty() && runs.is_empty() {
         println!("nothing is running");
         return Ok(());
+    }
+    let saved = read_ui_state();
+    for u in uis {
+        let mine = saved.as_ref().filter(|s| s.pid == u.pid);
+        let host = mine.map_or("127.0.0.1", |s| s.host.as_str());
+        let port = mine.map_or_else(|| ui_port_of(&u.args), |s| s.port);
+        let ok = http_get(host, port, "/api/open").is_some_and(|(code, body)| code == 200 && is_ui_open_response(&body));
+        println!("ui: http://{host}:{port} ({})", if ok { "ok" } else { "does not answer" });
     }
     for s in runs {
         let (host, port) = address_of(&s.args);
@@ -570,6 +726,10 @@ fn command_options(args: &[String]) -> Vec<String> {
 
 /// `pyroclast restart [NAME] [--model MODEL] [options]`
 pub fn restart(args: &[String]) -> Result<(), String> {
+    if args.is_empty() && !run_path().exists() && servers().is_empty() && (!ui_servers().is_empty() || ui_run_path().exists()) {
+        stop_servers()?;
+        return launch();
+    }
     let p = parse_start_args(args)?;
     let old = read_run_state();
     let mut name = p.name.clone().or_else(|| old.as_ref().and_then(|o| o.name.clone()));
@@ -1008,7 +1168,7 @@ pub fn update(args: &[String]) -> Result<(), String> {
     let new_version = result?;
     let shown_tag = tag.unwrap_or_else(|| with_v(new_version.as_deref().unwrap_or(crate::VERSION)));
     println!("Updated Pyroclast to {shown_tag}.");
-    if !servers().is_empty() { println!("Run: pyroclast restart"); }
+    if !servers().is_empty() || !ui_servers().is_empty() { println!("Run: pyroclast restart"); }
     Ok(())
 }
 
@@ -1132,6 +1292,23 @@ mod tests {
             assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o755);
         }
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn recognizes_ui_helpers() {
+        assert!(is_ui_open_response(r#"{"ui":"pyroclast","open":true}"#));
+        assert!(is_ui_open_response("  {\"ui\":\"pyroclast\",\"open\":false}\n"));
+        assert!(!is_ui_open_response(r#"{"ui":"other","open":true}"#));
+        assert!(!is_ui_open_response(r#"{"error":"not found"}"#));
+        assert!(is_ui_cmdline(&s(&["pyroclast", "ui", "--browser", "on"])));
+        assert!(!is_ui_cmdline(&s(&["pyroclast", "serve", "--ui"])));
+        assert!(is_serve_cmdline(&s(&["pyroclast", "serve", "--model", "muse"])));
+        assert_eq!(ui_port_of(&s(&["pyroclast", "ui"])), 8090);
+        assert_eq!(ui_port_of(&s(&["pyroclast", "ui", "--port", "18090"])), 18090);
+        assert_eq!(ui_port_of(&s(&["pyroclast", "ui", "--port=18091"])), 18091);
+        assert!(should_open_browser(Some("1"), true) && should_open_browser(None, true));
+        assert!(!should_open_browser(Some("0"), true) && !should_open_browser(None, false));
+        assert_eq!(run_ui_json(1234, "127.0.0.1", 8090), "{\"pid\":1234,\"host\":\"127.0.0.1\",\"port\":8090}\n");
     }
 
     #[test]

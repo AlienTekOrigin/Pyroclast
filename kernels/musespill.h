@@ -5,7 +5,7 @@ KERNEL_OF(64, a_flash_s, AttnArgsS) {
     constexpr int KV = KIND;
     constexpr int FA_W = 2;
     constexpr int FA_S = HD / FA_W / 16;
-    LDS f32 ex[2][FA_W][32][8];
+    LDS f32 ex[2][FA_W][8][32];
     const int g = gid() & 3, sp = gid() >> 2, t = gidy(), l = tid(), w = l >> 5, n = l & 31, r = n & 15, half = n >> 4;
     const bool tree = a.tree.on;
     const u64 way = tree ? a.tree.way[t] : 0;
@@ -22,10 +22,10 @@ KERNEL_OF(64, a_flash_s, AttnArgsS) {
 #if RDNA4
     big = __builtin_fmaxf(big, as_f32(swap16(as_u32(big))));
 #endif
-    ex[0][w][n][0] = big;                                  // one exponent for the whole head: its waves' sums are added as they are
+    ex[0][w][0][n] = big;                                  // one exponent for the whole head: its waves' sums are added as they are
     barrier();
 #pragma unroll
-    for (int v = 0; v < FA_W; ++v) big = __builtin_fmaxf(big, ex[0][v][n][0]);
+    for (int v = 0; v < FA_W; ++v) big = __builtin_fmaxf(big, ex[0][v][0][n]);
     barrier();
     const int ex2 = (int)((as_u32(big) >> 23) & 255) - 126;
     int e = big > 0 ? 15 - ex2 : 0;
@@ -91,16 +91,17 @@ KERNEL_OF(64, a_flash_s, AttnArgsS) {
 #pragma unroll
                     for (int s2 = 0; s2 < FA_S; ++s2) if constexpr (KV == KV_F16) v4[s2][q4][k] = one[s2 * 16 * 4]; else v4[s2][q4][k] = kq_values<KV>(qv_rec<KV>(a.v, z, g >> 1), d0 + r + s2 * 16)[z & 3];
                 }
-        f32* mine = ex[st & 1][w][n];
+        f32* mine = &ex[st & 1][w][0][n];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) mine[i] = sc[i];
+        for (int i = 0; i < 8; ++i) mine[i * 32] = sc[i];
         barrier();
         f32 s[8], mx = -3.4e38f;
+        const f32* read0 = &ex[st & 1][0][0][n];
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            f32 h = ex[st & 1][0][n][i];
+            f32 h = read0[i * 32];
 #pragma unroll
-            for (int v = 1; v < FA_W; ++v) h += ex[st & 1][v][n][i];
+            for (int v = 1; v < FA_W; ++v) h += read0[v * 256 + i * 32];
             s[i] = whole_score(h + as_f32(xmask<8>(as_u32(h))), down);
         }
         const bool tail = i0 + 16 > nk;

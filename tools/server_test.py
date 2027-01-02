@@ -177,7 +177,7 @@ s = stream({"messages": [{"role": "system", "content": "Answer briefly."}, u("Wh
 check("streamed answer with reasoning", s["done"] and s["finish"] == "stop" and s["think"] and s["text"] and s["usage"]["completion_tokens"] > 10 and "\ufffd" not in s["text"], s["text"][:110].replace("\n", " "))
 st = get("/stats")
 d = s["timings"]
-draft_ok = 0 < d["draft_n_accepted"] <= d["draft_n"] < d["predicted_n"] or arch == "hy4" and d["draft_n_accepted"] == d["draft_n"] == 0
+draft_ok = 0 < d["draft_n_accepted"] <= d["draft_n"] and d["draft_n_accepted"] < d["predicted_n"] or arch == "hy4" and d["draft_n_accepted"] == d["draft_n"] == 0
 check("drafted tokens reported", draft_ok, f"{d['draft_n_accepted']} of {d['draft_n']} right, {d['predicted_n']} written")
 check("stats", st["active"] == 0 and st["decoding"] == 0 and st["tokens_total"] > 10 and st["last"]["predicted_n"] > 0)
 

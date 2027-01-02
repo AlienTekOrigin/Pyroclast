@@ -49,7 +49,7 @@ template <int F, class Books> DEV Operand mix_operand(const MixRaw& r, u32 signs
 #if FA_OP == 16
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const u32 own = __builtin_bit_cast(u32, p[i]), its = __builtin_amdgcn_permlanex16(0u, own, 0x76543210u, 0xFEDCBA98u, true, false);
+        const u32 own = __builtin_bit_cast(u32, p[i]), its = permlanex16(0u, own, 0x76543210u, 0xFEDCBA98u);
         p[i] = __builtin_bit_cast(f16x2, half ? its : own);
         p[4 + i] = __builtin_bit_cast(f16x2, half ? own : its);
     }

@@ -959,7 +959,7 @@ template <int T> DEV bool front_layer(u64 args, u32* room, bool* on, int g, int 
 }
 #include "hy4guess.h"
 template <int T, bool GUESS = false> DEV void front(u64 list) {
-    LDS alignas(16) u32 room[14400];
+    alignas(16) LDS u32 room[14400];
     static_assert(FOURS_BYTES <= (int)sizeof(room));
     LDS bool on;
     LDS u32 number, all, fourths;

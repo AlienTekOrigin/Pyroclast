@@ -73,6 +73,8 @@ template <int F, class Books> DEV Operand whole_operand(const MixRaw& r, u32 sig
     __builtin_memcpy(&o, p, sizeof o);
     return o;
 }
+// Passes of up to 8 tokens keep 8 sums a row on RDNA 2, not 16: a group then takes 32 KB of its pair of units' 128 KB, not 48, and a third one fits.
+template <int EIGHTS> constexpr int ACROSS = RDNA2 && EIGHTS == 1 ? 8 : 16;
 #ifndef WIDE_EIGHTS
 #define WIDE_EIGHTS (RDNA4 ? 0 : 2)
 #endif
@@ -83,7 +85,7 @@ template <int F, int EIGHTS> DEV Operand mix_part(const MixRaw& r, u32 signs, in
 template <bool A, class X, class Y> struct Either { typedef X T; };
 template <class X, class Y> struct Either<false, X, Y> { typedef Y T; };
 #endif
-template <int F, int ROWS16, int EIGHTS> DEV void mix16(const u8* w, i64 N, const FormatArgs& a, int row0, f32 (&part)[MIX_WAVES][ROWS16 * 16][16], u32x4 (&words)[BOOKS]) {
+template <int F, int ROWS16, int EIGHTS> DEV void mix16(const u8* w, i64 N, const FormatArgs& a, int row0, f32 (&part)[MIX_WAVES][ROWS16 * 16][ACROSS<EIGHTS>], u32x4 (&words)[BOOKS]) {
     constexpr bool NARROW = EIGHTS > 0;
     constexpr int EACH = NARROW ? 32 : 16, Q = ROWS16 * 16 / EACH, G = NARROW ? EIGHTS : 1;   // rows that a product gives; products with the same weights
     const Book book{words};
@@ -190,14 +192,15 @@ template <int F, int ROWS16, int EIGHTS> DEV void mix16(const u8* w, i64 N, cons
 #pragma unroll
         for (int i = 0; i < 8; ++i) part[c][q % Q * EACH + r][NARROW ? q / Q * 8 + i : mm_token(0, n, i)] = acc[q / Q][q % Q][i];
 }
-template <int Q> DEV f32 mix_sum(const f32 (&part)[MIX_WAVES][Q * 16][16], int row, int t) {
+template <int Q, int W> DEV f32 mix_sum(const f32 (&part)[MIX_WAVES][Q * 16][W], int row, int t) {
     f32 v = part[0][row][t];
 #pragma unroll
     for (int c = 1; c < MIX_WAVES; ++c) v += part[c][row][t];
     return v;
 }
 template <int EIGHTS> DEV void mix_pass(const FormatArgs& a) {
-    LDS f32 part[MIX_WAVES][MIX_Q * 16][16];
+    constexpr int W = ACROSS<EIGHTS>, LOG = W == 8 ? 3 : 4;
+    LDS f32 part[MIX_WAVES][MIX_Q * 16][W];
     LDS u32x4 book[BOOKS];
     const int first = same(gid()) * MIX_Q * 16;
     int row = first;
@@ -206,18 +209,19 @@ template <int EIGHTS> DEV void mix_pass(const FormatArgs& a) {
     with_format(m.fmt, [&](auto f) { mix16<decltype(f)::FMT, MIX_Q, EIGHTS>(m.w, (i64)m.rows * a.K, a, row, part, book); });
     barrier();
 #pragma unroll
-    for (int j = tid(); j < MIX_Q * 256; j += MIX_WAVES * 32) {
-        const int t = j & 15, r = j >> 4;
-        const f32 v = mix_sum<MIX_Q>(part, r, t) * a.scale;
+    for (int j = tid(); j < MIX_Q * 16 * W; j += MIX_WAVES * 32) {
+        const int t = j & (W - 1), r = j >> LOG;
+        const f32 v = mix_sum<MIX_Q, W>(part, r, t) * a.scale;
         if (t < a.T && first + r < a.limit) a.y[(i64)(gidy() * 16 + t) * a.stride + first + r] = a.bend ? bend(v) : v;
     }
 }
 // MIX_ACT(gate) * up as the next input. m: gate, up.
 template <int EIGHTS> DEV void mix_pass_ffn(const FormatArgs& a) {
-    LDS f32 part[MIX_WAVES][MIX_Q * 16][16];
+    constexpr int W = ACROSS<EIGHTS>, LOG = W == 8 ? 3 : 4;
+    LDS f32 part[MIX_WAVES][MIX_Q * 16][W];
     LDS u32x4 book[BOOKS];
     const int first = same(gid()) * MIX_Q * 16;
-    constexpr int MINE = (MIX_Q * 256 + MIX_WAVES * 32 - 1) / (MIX_WAVES * 32);
+    constexpr int MINE = (MIX_Q * 16 * W + MIX_WAVES * 32 - 1) / (MIX_WAVES * 32);
     f32 gate[MINE];
 #pragma unroll
     for (int k = 0; k < 2; ++k) {
@@ -225,9 +229,9 @@ template <int EIGHTS> DEV void mix_pass_ffn(const FormatArgs& a) {
         barrier();
 #pragma unroll
         for (int e = 0; e < MINE; ++e) {
-            const int j = tid() + e * MIX_WAVES * 32, t = j & 15, r = j >> 4;
-            if (j >= MIX_Q * 256) break;
-            const f32 v = mix_sum<MIX_Q>(part, r, t);
+            const int j = tid() + e * MIX_WAVES * 32, t = j & (W - 1), r = j >> LOG;
+            if (j >= MIX_Q * 16 * W) break;
+            const f32 v = mix_sum<MIX_Q, W>(part, r, t);
             if (k == 0) gate[e] = v;
 #ifdef MIX_SUMS
             else {
@@ -249,7 +253,7 @@ template <int EIGHTS> DEV void mix_pass_ffn(const FormatArgs& a) {
         barrier();
         if ((l & 31) < 16) part[l >> 5][0][t] = v;
         barrier();
-        if (l < 16) a.sums[(i64)(first >> 5) * 16 + t] = mix_sum<MIX_Q>(part, 0, t);
+        if (l < 16) a.sums[(i64)(first >> 5) * 16 + t] = mix_sum<MIX_Q, W>(part, 0, t);
     }
 #endif
 }

@@ -163,6 +163,31 @@ What it does:
 - **Other users of the same PC** can see what follows a command. `PYROCLAST_API_KEY=KEY pyroclast serve ...` keeps it out of there.
 - **`pyroclast ui`** asks for no key, because only this PC can open it. For a server that was started with `--api-key`, give it the same: `pyroclast ui --api-key KEY`.
 
+### New versions
+
+Once a day, while the page is open, Pyroclast asks GitHub for the list of its versions. The request says nothing about you or your PC, not even which version you have. If there is a newer one, **"0.8.1 is out"** appears at the bottom left. A click shows what changed since your version, and these choices:
+
+- **Update now** loads the new version, checks it against the checksum of the release, and goes on as the new one. The page comes back by itself, and a model that was running is started again.
+- **Remind me in a week**, **Skip this version** and **Never tell me** hide the notice. The switch **Look for new versions once a day** on the Setup page brings it back or ends the daily look, and **Check now** looks at once.
+- **The version before** stays on your PC and can be brought back in the same place.
+
+The button is there if Pyroclast was installed with [the one command](../README.md#getting-started) and the page runs as `pyroclast ui`. Otherwise (Docker, `serve --ui`, built by yourself, a package) the page shows the command that brings yours up to date.
+
+### Start and stop from a terminal
+
+| | |
+| --- | --- |
+| `pyroclast` | starts the page in the background and opens it |
+| `pyroclast start --model FILE --port 8080` | starts a model in the background and waits until it is ready. Any name from the list of models and any [option](#start-options) can follow |
+| `pyroclast status` | the version, what is running, where, and whether it answers |
+| `pyroclast restart` | the same model with the same options once more; options that you name take the place of the old ones |
+| `pyroclast stop` | stops model and page |
+| `pyroclast update`, `update --check` | installs the newest version, or only says whether there is one |
+
+An API key that follows `start` does not show in the list of processes, and it is not kept: `restart` asks for it again, unless it is [saved on the page](#a-key-for-page-and-api).
+
+**Logs:** while a server runs, every line has date, time and level. `PYROCLAST_LOG_LEVEL` is `error`, `warn`, `info` (default) or `debug`.
+
 ### Good to know
 
 - **Closing its window stops the model.** The window that `pyroclast ui` runs in belongs to the page, and the model that was started there ends with it. Closing only the browser stops nothing.

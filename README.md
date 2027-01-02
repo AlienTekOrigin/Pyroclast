@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.7.9-257de0" alt="Version 0.7.9"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.8.0-257de0" alt="Version 0.8.0"></a>
   <a href="docs/HARDWARE.md"><img src="https://img.shields.io/badge/GPU-RDNA%203%20%7C%20RDNA%202%20and%204%20(experimental)-ED1C24?logo=amd" alt="GPU: Radeon RDNA 3; RDNA 2 and 4 experimental"></a>
   <a href="docs/HARDWARE.md#ram-and-system"><img src="https://img.shields.io/badge/OS-Windows%2011%20%7C%20Linux-0078D4" alt="Windows 11 and Linux"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License: MIT"></a>
@@ -94,7 +94,7 @@ curl -fsSL https://raw.githubusercontent.com/AlienTekOrigin/Pyroclast/main/insta
 
 The page opens in your browser and leads through the rest: it checks your PC, shows which models fit, downloads the one you choose and starts it. Close programs that use a lot of graphics memory first. Then use the page's own chat, or connect your app to `http://127.0.0.1:8083/v1`, with any API key.
 
-The same command brings Pyroclast up to date; models, chats and settings stay. Prefer to load the files yourself? They are under [Releases](https://github.com/AlienTekOrigin/Pyroclast/releases). There is also [Docker](docs/DOCKER.md).
+The page tells you when there is a new version and installs it; models, chats and settings stay. The same command does that too. Prefer to load the files yourself? They are under [Releases](https://github.com/AlienTekOrigin/Pyroclast/releases). There is also [Docker](docs/DOCKER.md).
 
 [More about the page](docs/USAGE.md#page-in-the-browser) · [set up opencode](docs/USAGE.md#opencode) · [several agents at once](docs/USAGE.md#several-agents-at-once) · [API](docs/USAGE.md#api)
 

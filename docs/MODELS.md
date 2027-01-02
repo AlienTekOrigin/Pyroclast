@@ -323,12 +323,17 @@ hf download Preyazz/Agnes-3.1-Flash-GGUF Agnes-3.1-Flash-Q4_K_M.gguf mmproj-Agne
 target\release\pyroclast.exe serve --model models\Agnes-3.1-Flash-GGUF\Agnes-3.1-Flash-Q4_K_M.gguf
 ```
 
-Tested with two files, on one PC with an RX 7900 XTX and 64 GB of RAM ([results](bench-results/2027-01-01-agnes-flash/README.md)):
+Smaller, and all of its experts fit on a card with 24 GB: `Agnes-3.1-Flash-IQ2_XXS.gguf` from the same place, 24 GiB. It writes 264 tokens per second on an RX 7900 XTX and reads up to 6,873 ([results](bench-results/v0.8.0/README.md)).
+With so few bits it makes mistakes a larger file does not: asked for a list but held to JSON by `response_format`, it lost its way in 2 of 60 answers. Name JSON in the question too, and set `max_tokens`.
+
+Tools, several agents at once (`--slots`) and pictures work. Pictures need the file `mmproj-...gguf` beside the model.
+
+Also tested, on another PC with an RX 7900 XTX and 64 GB of RAM ([results](bench-results/2027-01-01-agnes-flash/README.md)):
 
 - `Agnes-3.1-Flash-Q4_K_M` from [Preyazz](https://huggingface.co/Preyazz/Agnes-3.1-Flash-GGUF), 36 GiB.
 - `Agnes-3.1-Flash-Plato-v1-Heretic-Q4_K_M` from [smoothovalrock](https://huggingface.co/smoothovalrock/Agnes-3.1-Flash-42B-A4B-Plato-v1-Heretic-Uncensored-GGUF), 36 GiB. Its refusals were removed, and it has a licence of its own.
 
-Other files in the common formats should load, but nobody has tried. `--kv-spill` does not work with it, and Agnes 3.1 Pro is another model that does not run.
+Other files in the common formats should load, but nobody has tried. `--kv-spill` does not work with Agnes, and Agnes 3.1 Pro is another model that does not run.
 
 ## A chat in fewer bits
 

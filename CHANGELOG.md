@@ -2,6 +2,27 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.8.0 - 2027-01-03
+
+**New**
+- **Agnes 3.1 Flash**, a relative of Qwen4 with 48 layers, by [ppkrol](https://github.com/ppkrol) (#239, #240). The 2-bit file writes **264** tok/s here and reads up to **6,873**, with all experts on a 24 GB card. [More](docs/MODELS.md#agnes-31-flash) · [Numbers](docs/bench-results/v0.8.0/README.md)
+- **The page tells you about new versions,** shows what changed and installs them with one click. A model that runs is started again afterwards, and the version before can be brought back. You can postpone a notice, skip a version, or switch the daily look at GitHub off. [More](docs/USAGE.md#new-versions)
+- **`pyroclast start`, `stop`, `status`, `restart` and `update`** work from any terminal, by [PaulichP](https://github.com/PaulichP) (#267, #212). `pyroclast` alone opens the page. [More](docs/USAGE.md#start-and-stop-from-a-terminal)
+- **A model that nobody uses can give the card back:** `serve --ui --unload-after 15` unloads it after 15 minutes without a request, and the next request loads it again. Asked for by [thigger](https://github.com/thigger) (#275).
+- **Log lines with date, time and level** while a server runs, and `PYROCLAST_LOG_LEVEL` for more or fewer of them, by [epic0421](https://github.com/epic0421) (#266).
+- **`--system-append FILE`** adds a text of yours to the system message of every request, by [eri-ku](https://github.com/eri-ku) (#272, #237).
+- **`serve` takes `--min-p` and `--top-k`** for requests that name none, as it did `--temp` and `--top-p`. Asked for by [tannisroot](https://github.com/tannisroot) (#282).
+
+**Faster**
+- **Qwen4 files with 2 or 3 bits** that fit none of the kernels made for one kind of file keep their experts as tight as in the file, and so does Agnes. Before, they were unpacked to 4 bits. Far more of them fit in graphics memory now: with Agnes in 2 bits all 12,288 on 24 GB instead of 9,505, which made a step of writing about 9% shorter together with leaner kernels. The results are the same.
+- **Hy4.1 Flash keeps other chats in RAM,** as the other models do. A new chat with instructions it has read before starts at once: 13 tokens to read instead of 2,731 in the test.
+
+**Fixed**
+- **Gemma 4 no longer stops on RX 6000 cards** when it guesses ahead. A kernel read behind the end of its weights there. Found by [drittich](https://github.com/drittich) (#276). Tested here with the kernels for these cards on an RX 7900 XTX, not on one of them.
+- **A connection could break off while Pyroclast started another program.** On Windows that program inherited the connection if it came in at the same moment.
+- **The body of a request is never taken for the next request,** and unclear lengths are refused, by [sonjek](https://github.com/sonjek) (#273).
+- **Requests to save or restore a chat end when their client leaves,** instead of holding a connection and being done later all the same, by [sonjek](https://github.com/sonjek) (#278).
+
 ## 0.7.9 - 2027-01-02
 
 **New**

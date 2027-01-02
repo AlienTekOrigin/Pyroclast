@@ -252,6 +252,8 @@ struct Near {
     soon: Vec<(NearWords, Arc<Fetched>)>, // token triples whose rows are cached or on their way
     now: RefCell<Vec<u32>>,              // the token ids of the next pass
     next: Vec<u32>,                      // the tokens after the chunk that comes
+    all: bool,                           // the results of all its tokens are wanted
+    after: usize,                        // how many tokens the next block's experts get
     was: Vec<u32>,                       // the tokens the chunk rows on their way are for
     pending: Option<(Vec<u32>, Vec<u32>, Vec<[f32; ENGRAM_COLS]>)>, // next chunk's tokens, row ids and valid flags
     crew: Crew,
@@ -264,7 +266,7 @@ impl Near {
         let bytes = m.rows.row() * ROWS_PER_TOKEN;
         let each = (IN_ROWS + VT * bytes).next_multiple_of(4096);
         let (ring, b0, b1) = (hip::host_alloc(NEAR * each, true) as usize, hip::host_alloc(slots * bytes, true) as usize, hip::host_alloc(slots * bytes, true) as usize);
-        Near { ring, each, big: [b0, b1], asked: [None, None], here: None, turn: 0, soon: Vec::new(), now: RefCell::new(vec![]), next: Vec::new(), was: Vec::new(), pending: None, crew: Crew::default(), told: hip::host_alloc(2 * DFLY_QMAX * 4, true) as usize }
+        Near { ring, each, big: [b0, b1], asked: [None, None], here: None, turn: 0, soon: Vec::new(), now: RefCell::new(vec![]), next: Vec::new(), all: true, after: 0, was: Vec::new(), pending: None, crew: Crew::default(), told: hip::host_alloc(2 * DFLY_QMAX * 4, true) as usize }
     }
 }
 impl Drop for Near {
@@ -309,7 +311,17 @@ impl Engine {
         }
     }
     fn near_over(&mut self) { let n = self.near.soon.len(); if n > 24 { self.near.soon.drain(..n - 12); } }
-    fn near_next(&mut self, ids: &[u32], _: Option<usize>) { self.near.next = ids[..ids.len().min(self.opt.chunk)].to_vec(); }
+    fn near_next(&mut self, ids: &[u32], more: Option<usize>) {
+        self.near.next = ids[..ids.len().min(self.opt.chunk)].to_vec();
+        self.near.all = more.is_none() || matches!(self.m.draft, Some(draft::Drafter::Nextn(_))); // that guesser reads what comes out at the end
+    }
+    /// From which token on a chunk of `n` goes all the way through the last block. What comes out of it is only needed for the token after a prompt,
+    /// which a pass of its own calculates: so the block leaves its keys and no more. But which experts the end of a prompt uses tells which the answer
+    /// will need, so the last `ENDING` tokens take part.
+    fn whole_from(&self, n: usize) -> usize {
+        const ENDING: usize = 2 * ASLICE;
+        if self.near.all { 0 } else if self.last_chunk { n.saturating_sub(ENDING).next_multiple_of(ASLICE).min(n) } else { n }
+    }
     /// The token at position `i`, from the committed tokens or the given future tokens.
     fn near_word(&self, more: &[u32], i: isize) -> Option<u32> {
         if i < 0 { return None; }
@@ -380,7 +392,7 @@ impl Engine {
     fn to_card(&self, dst: Ptr, src: usize, n: usize) { #[repr(C)] #[derive(Clone, Copy)] struct Cp { dst: Ptr, src: Ptr } self.main.launch(self.k.d_copy, (groups(n, 4096), 1), 256, &Cp { dst, src: p(src as *mut u8) }); }
     fn complete(&self) -> bool { true }
     fn inside(&self, _: usize) -> Option<(usize, Ptr)> { None }
-    fn tokens_after(&self, t: usize) -> usize { t }
+    fn tokens_after(&self, _: usize) -> usize { self.near.after }
     /// Tokens of a chunk from position `now` on, at most `t`: only Gemma must not cut a picture.
     fn uncut(&self, _: usize, t: usize) -> usize { t }
     /// For checks: makes the chat's context hold no numbers. Hy4 has no recurrent state: f16 NaN goes into the last written row
@@ -1427,8 +1439,10 @@ impl Engine {
             s.copy_h2d(sc.chunk_start, start_host.as_ptr() as _, n * 4);
         }
         let engram_kind = model.table_ty as i32;
+        let last_whole = if decode { 0 } else { self.whole_from(n) };
         for b in 0..BLOCKS {
             if decode { self.hand_over(b); }
+            let whole = if b + 1 < BLOCKS { 0 } else { last_whole }; // the tokens before this one only leave their keys
             let blk = &model.blocks[b];
             let sparse = model::is_sparse(b);
             let mut todo = ATTENTION | if matches!(blk.ffn, Ffn::Moe(_)) { ROUTING | if model::Model::is_any_kind(model.kinds[b - 1]) { EXPERTS_TOO } else { 0 } } else { 0 } | if b > model::MOE_START { END } else { 0 };
@@ -1502,28 +1516,33 @@ impl Engine {
                 s.launch(k.d_ihc_pre, (sn as u32, 1), 256, &IhcPreArgs { h: st_s, f: hc.func, scale: hc.scale, base: hc.base, cur: cur_s, mix: mix_s, n: H as i32, t: sn as i32 });
                 s.launch(k.d_rms_norm, (sn as u32, 1), 256, &RmsArgs { x: cur_s, w: att.norm, y: xn_s, n: H as i32, rows: sn as i32, eps: NORM_EPS as f32 });
                 self.stamp("attention: streams in");
-                pproj(&att.q_a, xn_s, sc.qr_raw, 0, H, QR);
-                s.launch(k.d_rms_norm, (sn as u32, 1), 256, &RmsArgs { x: sc.qr_raw, w: att.q_a_norm, y: sc.qr, n: QR as i32, rows: sn as i32, eps: NORM_EPS as f32 });
-                let qrows = heads * KEY_MLA;
-                pproj(&att.q_b, sc.qr, sc.qraw, 0, QR, qrows);
-                self.stamp("attention: q_a, q_b");
-                s.launch(k.p_rope, (sn as u32, 1), 32, &PRopeArgs { x: sc.qraw, turns, pos: cpos_s, p0: 0, p1: 0, p2: 0, n: heads as i32, stride: KEY_MLA as i32, off: NOPE as i32, mrope, t: sn as i32 });
-                if att.k_b.fmt == 0 {
-                    if decode && sn == 1 {
-                        s.launch(k.d_absorb_q, ((heads * (KVR / 8)) as u32, 1), 256, &AbsorbArgs { qraw: sc.qraw, qcur: sc.qcur, kw: att.k_b.w, ks: att.k_b.s, heads: heads as i32 });
-                    } else if sn <= VT {
-                        s.launch(k.p_absorb_q, ((heads * (KVR / 8)) as u32, sn.div_ceil(4) as u32), 256, &PAbsorbArgs { qraw: sc.qraw, qcur: sc.qcur, kw: att.k_b.w, ks: att.k_b.s, heads: heads as i32, t: sn as i32 });
+                let results = t0 >= whole;
+                if results {
+                    pproj(&att.q_a, xn_s, sc.qr_raw, 0, H, QR);
+                    s.launch(k.d_rms_norm, (sn as u32, 1), 256, &RmsArgs { x: sc.qr_raw, w: att.q_a_norm, y: sc.qr, n: QR as i32, rows: sn as i32, eps: NORM_EPS as f32 });
+                    let qrows = heads * KEY_MLA;
+                    pproj(&att.q_b, sc.qr, sc.qraw, 0, QR, qrows);
+                    self.stamp("attention: q_a, q_b");
+                    s.launch(k.p_rope, (sn as u32, 1), 32, &PRopeArgs { x: sc.qraw, turns, pos: cpos_s, p0: 0, p1: 0, p2: 0, n: heads as i32, stride: KEY_MLA as i32, off: NOPE as i32, mrope, t: sn as i32 });
+                    if att.k_b.fmt == 0 {
+                        if decode && sn == 1 {
+                            s.launch(k.d_absorb_q, ((heads * (KVR / 8)) as u32, 1), 256, &AbsorbArgs { qraw: sc.qraw, qcur: sc.qcur, kw: att.k_b.w, ks: att.k_b.s, heads: heads as i32 });
+                        } else if sn <= VT {
+                            s.launch(k.p_absorb_q, ((heads * (KVR / 8)) as u32, sn.div_ceil(4) as u32), 256, &PAbsorbArgs { qraw: sc.qraw, qcur: sc.qcur, kw: att.k_b.w, ks: att.k_b.s, heads: heads as i32, t: sn as i32 });
+                        } else {
+                            s.launch(k.p_absorb_q_wmma, ((heads * (KVR / 256)) as u32, sn.div_ceil(128) as u32), 256, &PAbsorbArgs { qraw: sc.qraw, qcur: sc.qcur, kw: att.k_b.w, ks: att.k_b.s, heads: heads as i32, t: sn as i32 });
+                        }
                     } else {
-                        s.launch(k.p_absorb_q_wmma, ((heads * (KVR / 256)) as u32, sn.div_ceil(128) as u32), 256, &PAbsorbArgs { qraw: sc.qraw, qcur: sc.qcur, kw: att.k_b.w, ks: att.k_b.s, heads: heads as i32, t: sn as i32 });
+                        s.launch(k.p_absorb_q_any, ((heads * (KVR / 8)) as u32, sn as u32), 256, &PAbsorbAnyArgs { qraw: sc.qraw, qcur: sc.qcur, kw: att.k_b.w, ks: att.k_b.s, heads: heads as i32, t: sn as i32, kfmt: att.k_b.fmt });
                     }
-                } else {
-                    s.launch(k.p_absorb_q_any, ((heads * (KVR / 8)) as u32, sn as u32), 256, &PAbsorbAnyArgs { qraw: sc.qraw, qcur: sc.qcur, kw: att.k_b.w, ks: att.k_b.s, heads: heads as i32, t: sn as i32, kfmt: att.k_b.fmt });
+                    self.stamp("attention: k_b");
                 }
-                self.stamp("attention: k_b");
                 pproj(&att.kv_a_mqa, xn_s, sc.kvraw, 0, H, KEY_LEN);
                 s.launch(k.d_mla_kv, (sn as u32, 1), 256, &MlaKvArgs { raw: sc.kvraw, norm: att.kv_a_norm, out: sc.kv_chunk, turns, pos: cpos_s, p0: 0, p1: 0, p2: 0, n: sn as i32, mrope });
                 self.stamp("attention: kv_a");
-                if !sparse {
+                if !results && !sparse {
+                    s.launch(k.p_kv_store, (((sn * KEY_LEN) as u32).div_ceil(256), 1), 256, &PKvStoreArgs { src: sc.kv_chunk, dst: self.kv_base(b), pos0: spos as i32, n: sn as i32, slots: 0 });
+                } else if !sparse {
                     let base = self.kv_base(b);
                     let total = (sn * KEY_LEN) as u32;
                     let mut stored = false;
@@ -1551,8 +1570,8 @@ impl Engine {
                     let ix = att.indexer.as_ref().expect("sparse block has an indexer");
                     let sidx = sparse_index(b).unwrap();
                     let (ibase, sbase) = (self.idx_base(sidx), self.kv_base(b));
-                    pproj(&ix.attn_q_b, sc.qr, sc.idx_q, 0, QR, INDEXER_HEADS * INDEXER_KEY);
-                    s.launch(k.p_rope, (sn as u32, 1), 32, &PRopeArgs { x: sc.idx_q, turns, pos: cpos_s, p0: 0, p1: 0, p2: 0, n: INDEXER_HEADS as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope, t: sn as i32 });
+                    if results { pproj(&ix.attn_q_b, sc.qr, sc.idx_q, 0, QR, INDEXER_HEADS * INDEXER_KEY); }
+                    if results { s.launch(k.p_rope, (sn as u32, 1), 32, &PRopeArgs { x: sc.idx_q, turns, pos: cpos_s, p0: 0, p1: 0, p2: 0, n: INDEXER_HEADS as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope, t: sn as i32 }); }
                     pproj(&ix.attn_k, xn_s, sc.idx_ik_raw, 0, H, INDEXER_KEY);
                     s.launch(k.d_rms_norm, (sn as u32, 1), 256, &RmsArgs { x: sc.idx_ik_raw, w: ix.k_norm, y: sc.idx_ik, n: INDEXER_KEY as i32, rows: sn as i32, eps: NORM_EPS as f32 });
                     if decode && sn == 1 {
@@ -1563,7 +1582,7 @@ impl Engine {
                     let iw_scale = 1.0f32 / ((INDEXER_KEY * INDEXER_HEADS) as f32).sqrt();
                     if decode && sn == 1 {
                         s.launch(k.d_indexer_weights, (1, 1), 256, &IdxWArgs { w: ix.proj, x: xn_s, out: sc.idx_w, scale: iw_scale });
-                    } else {
+                    } else if results {
                         s.launch(k.p_indexer_weights, (1, sn as u32), 256, &PIdxWArgs { w: ix.proj, x: xn_s, out: sc.idx_w, scale: iw_scale, t: sn as i32 });
                     }
                     self.stamp("indexer: projections");
@@ -1572,13 +1591,14 @@ impl Engine {
                     let max_pool = sc.ctx.div_ceil(KPOOL).max(1) + 1;
                     let (old, _) = self.new_pools(self.cur, sidx, spos, sn);
                     self.fill_pools(self.first_block(), &self.pictures, sidx, ix, old, max_sel, mrope);
-                    if max_sel > 0 {
+                    if max_sel > 0 && results {
                         s.launch(k.p_indexer_score, ((max_sel as u32).div_ceil(256), sn as u32), 256, &IdxScoreArgs { q: sc.idx_q, keys: self.pool_base(sidx), w: sc.idx_w, mask: sc.pool_mask, out: sc.scores, n: max_sel as i32, pos0: spos as i32, t: sn as i32, stride: max_pool as i32 });
                     }
-                    s.launch(k.d_indexer_topk, (1, sn as u32), 256, &TopkArgs { scores: sc.scores, pools: sc.pool_cells, tail: sc.tail + (t0 * 4 * 4) as Ptr, out: cells, n: max_sel as i32, pos0: spos as i32, t: sn as i32, stride: max_pool as i32 });
+                    if results { s.launch(k.d_indexer_topk, (1, sn as u32), 256, &TopkArgs { scores: sc.scores, pools: sc.pool_cells, tail: sc.tail + (t0 * 4 * 4) as Ptr, out: cells, n: max_sel as i32, pos0: spos as i32, t: sn as i32, stride: max_pool as i32 }); }
                     let total = (sn * KEY_LEN) as u32;
                     s.launch(k.p_kv_store, (total.div_ceil(256), 1), 256, &PKvStoreArgs { src: sc.kv_chunk, dst: sbase, pos0: spos as i32, n: sn as i32, slots: 0 });
-                    if att.v_b.fmt == 0 {
+                    if !results {
+                    } else if att.v_b.fmt == 0 {
                         if decode && sn == 1 {
                             s.launch(k.d_attn_sparse, (HEADS_SPARSE as u32, 1), 1024, &AttnSparseArgs { q: sc.qcur, cache: sbase, cells, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32 });
                         } else {
@@ -1591,6 +1611,7 @@ impl Engine {
                     }
                 }
                 self.stamp(if sparse { "attention: sparse layers" } else { "attention: window layers" });
+                if !results { continue; }
                 pproj(&att.gate, xn_s, sc.gate_logits, 0, H, vdim);
                 let flat = vdim * sn;
                 s.launch(k.d_gate_mul, (flat.div_ceil(256) as u32, 1), 256, &GateArgs { a: sc.attn_lat, g: sc.gate_logits, n: flat as i32 });
@@ -1599,8 +1620,10 @@ impl Engine {
                 self.stamp("attention: gate, output, streams");
             }
             let hf = &blk.hc_ffn;
+            if whole >= n { break; }
+            let (n, st) = (n - whole, sc.st + (whole * 4 * H * 4) as Ptr);
             if front.is_none() {
-                s.launch(k.d_ihc_pre, (n as u32, 1), 256, &IhcPreArgs { h: sc.st, f: hf.func, scale: hf.scale, base: hf.base, cur: sc.cur2, mix: sc.mix2, n: H as i32, t: n as i32 });
+                s.launch(k.d_ihc_pre, (n as u32, 1), 256, &IhcPreArgs { h: st, f: hf.func, scale: hf.scale, base: hf.base, cur: sc.cur2, mix: sc.mix2, n: H as i32, t: n as i32 });
                 s.launch(k.d_rms_norm, (n as u32, 1), 256, &RmsArgs { x: sc.cur2, w: blk.ffn_norm, y: sc.xn, n: H as i32, rows: n as i32, eps: NORM_EPS as f32 });
             }
             let ffn_src;
@@ -1661,6 +1684,7 @@ impl Engine {
                         glu(&moe.shared_gate, &moe.shared_up, sc.xn, sc.shared_mid, H, M, n);
                         proj(&moe.shared_down, sc.shared_mid, sc.shared_out, 0, M, H, n);
                         self.stamp("shared expert");
+                        self.near.after = if b + 2 == BLOCKS { n - last_whole } else { n };
                         let cpu = self.experts(mi, n, seq);
                         self.stamp("waiting for the CPU's experts");
                         s.launch(k.p_merge_shared, (LATENT.div_ceil(256) as u32, n as u32), 256, &PMergeSArgs { wts: self.h_wts as Ptr, on: self.h_on as Ptr, part: sc.part, cpu: if cpu { self.h_cpu as Ptr } else { 0 }, y: sc.lat_out });
@@ -1671,7 +1695,7 @@ impl Engine {
                     ffn_src = sc.routed_full;
                 }
             }
-            s.launch(k.p_sandwich, (n as u32, 1), 256, &PSandwichArgs { x: ffn_src, w: blk.post_ffw_norm, st: sc.st, mix: sc.mix2, n: H as i32, t: n as i32 });
+            s.launch(k.p_sandwich, (n as u32, 1), 256, &PSandwichArgs { x: ffn_src, w: blk.post_ffw_norm, st, mix: sc.mix2, n: H as i32, t: n as i32 });
             self.stamp("ffn end");
             if decode && b > 0 && front.is_none() { self.foresee(b - 1, n, seq_of(self.step, b - 1)); self.stamp("look ahead"); }
         }

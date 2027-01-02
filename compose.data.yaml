@@ -1,0 +1,9 @@
+# Optional: use an existing host folder for /data instead of the named data volume.
+# Set DATA and include this file in COMPOSE_FILE; see docs/DOCKER.md.
+services:
+  pyroclast:
+    volumes:
+      - type: bind
+        source: ${DATA:?set DATA to an existing host folder}
+        target: /data
+        bind: { create_host_path: false }

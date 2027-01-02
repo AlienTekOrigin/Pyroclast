@@ -610,6 +610,8 @@ impl Engine {
                 // otherwise the rarest experts stay on the SSD
                 let ssd = |wishes: &[(usize, usize)]| if opt.ssd == Some(false) { None } else { wishes.iter().find_map(|&(ctx, least)| cuts(least).filter(|&c| allow_ssd_chunk(c, opt.chunk_asked)).find_map(|c| {
                     let (vram, places) = (slots(c, ctx), fit(c));
+                    // the largest chunks need their room too, or a long prompt would push some of these out (#253)
+                    let vram = if long && c == USUAL_CHUNK { vram.min(sizes.fit(arena_len.saturating_sub(buffers(LONG_CHUNK) + kv_vram(ctx.min(opt.ctx).div_ceil(KV_POS)))).saturating_sub((PARTS + 1) * STAGE)) } else { vram };
                     let held = vram + places.saturating_sub(sizes.spare());
                     // a class of few layers has few of the places, and a pass may miss that many experts of a layer at once
                     let each = (0..sizes.classes() as u8).all(|k| seats_at(c).count(k, places) >= sizes.spare_of().max(VT * KX));
@@ -1012,6 +1014,7 @@ impl Engine {
         let svc = self.svc.clone();
         let mut g = svc.cache.lock().unwrap();
         let c = &mut g.0;
+        debug_assert!(n >= c.lone.end || c.lone.is_empty(), "{n} slots are left for experts, but {} hold the only copy of one", c.lone.end);
         if n < c.slots.len() {
             for s in n..c.slots.len() {
                 match c.slots[s] {
@@ -1135,7 +1138,7 @@ impl Engine {
             for ((hot, e), (cold, s)) in pairs(want, have, &self.sizes, |e| self.m.class(e)) {
                 if hot < cold * 1.25 + 0.008 { continue; }
                 // with experts on the SSD, no slot's expert has a copy for long
-                if c.lone.contains(&s) || self.m.store.on_ssd && c.slots[s] >= 0 {
+                if c.slots[s] >= 0 && (self.m.store.on_ssd || c.lone.contains(&s)) {
                     let old = c.slots[s] as usize;
                     if self.m.store.has(old) { self.leaving.retain(|x| x.1 != old); } // it came in just now: its copy is still there
                     else {
@@ -2580,8 +2583,12 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
     /// The largest chunk for the next `left` tokens of a prompt: a long one if that leaves enough room for experts beside the chat.
     fn chunk_now(&self, left: usize) -> usize {
         if left <= self.opt.chunk || self.longest_chunk <= self.opt.chunk { return self.opt.chunk; }
-        let kv = (self.tokens.len() + left.min(self.longest_chunk)).div_ceil(KV_POS) * self.kvb;
-        if self.small.size(self.longest_chunk) + lent(&self.sizes, self.longest_chunk) + kv <= long_room(self.arena_len) { self.longest_chunk } else { self.opt.chunk }
+        let blocks = (self.tokens.len() + left.min(self.longest_chunk)).div_ceil(KV_POS);
+        let more = self.small.size(self.longest_chunk) + lent(&self.sizes, self.longest_chunk);
+        // never at the cost of experts that VRAM alone has: they would be lost (#253)
+        let lone = self.svc.cache.lock().unwrap().0.lone.end;
+        let fits = self.sizes.fit(self.arena_len.saturating_sub(more + self.kv_bytes(blocks + self.others()))) >= lone + STAGE;
+        if fits && more + blocks * self.kvb <= long_room(self.arena_len) { self.longest_chunk } else { self.opt.chunk }
     }
     /// Whether a prompt chunk of `t` tokens leaves the CPU out: PCIe brings every missing expert, most of them ahead of time (`FULL_PARTS`: how
     /// many parts the staging ring has for that, 0: never), and the experts' inputs stay in VRAM. For slow processors, which can take few

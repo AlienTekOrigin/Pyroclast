@@ -224,7 +224,7 @@ kernels! {
     d_few d_wide p_wide p_wide_peek p_wide_both d_embed d_route d_table
     d_merge d_merge_ahead d_gdp p_gemm p_gemm_act p_gate p_route p_expert1 p_expert2 p_expert1_wide p_expert2_wide p_merge p_conv p_gdp p_gdp_blocks p_gdp_scan p_gdp_exact p_attn_exact p_gdp_norm d_attn_prep p_attn_prep d_idx_norm
     p_idx_norm p_idx_score p_idx_tiles p_sift_few p_sift_floor p_sift p_sift_best p_dot_tiles t_row t_row_many t_row_more a_dot a_soft a_soft_short a_val p_val d_attn_sum p_attn_sum t_hist t_pick t_count t_emit v_put s_adjust s_max s_gum s_sum s_pick d_token
-    d_copy d_flag d_stamp m_norm m_norm_many m_norm_half m_sum m_pick d_planes d_signs d_finalists d_draw_final
+    d_copy p_send d_flag d_stamp m_norm m_norm_many m_norm_half m_sum m_pick d_planes d_signs d_finalists d_draw_final
     c_gdp c_attn_prep c_dot c_soft c_soft_short c_val c_attn_sum
     d_attn_prep_i8 p_attn_prep_i8 a_dot_i8 a_val_i8 p_dot_tiles_i8 p_attn_exact_i8
     d_attn_prep_k6 p_attn_prep_k6 a_dot_k6 a_val_k6 p_dot_tiles_k6 p_attn_exact_k6
@@ -1664,6 +1664,7 @@ impl Engine {
     fn complete(&self) -> bool { true }
     /// The newest state inside the chunk of `t` tokens that was just read, and how many tokens before the end it belongs.
     /// The recurrence leaves one after every SUB tokens, for all layers, until the ring comes round again.
+    fn inputs_sent(&self) -> bool { false }
     fn inside(&self, t: usize) -> Option<(usize, Ptr)> {
         let subs = t.div_ceil(SUB);
         let j = (1..subs).rev().find(|j| t - j * SUB >= 64)?;
@@ -2254,8 +2255,6 @@ impl Engine {
                 self.stamp("squeeze for the experts");
                 s.launch(k.p_route, (t as u32, 1), 32, &PRoute { logits: sc.logits, bias: q.bias, ids: p(self.h_route), wts: p(self.h_wts) });
                 self.stamp("route");
-                self.lat_to_ram(t);
-                self.stamp("lat_to_ram");
                 seq = self.signal();
                 self.flush();
             }

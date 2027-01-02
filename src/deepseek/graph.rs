@@ -85,7 +85,7 @@ struct SpillKernels;
 impl SpillKernels { fn new(_: &Module) -> SpillKernels { SpillKernels } }
 
 kernels! {
-    d_table d_token d_copy d_flag d_stamp s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit m_sum m_pick
+    d_table d_token d_copy p_send d_flag d_stamp s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit m_sum m_pick
     d_embed d_wide d_fin d_engram d_near d_prep d_latent d_find_q d_score d_blocks k_row b_row d_attn d_route d_look d_ffn1 d_ffn2 d_merge
     g_tap g_norm g_qb g_outa g_outb g_attn g_gates g_route g_ffn1 g_meet g_ffn2 g_merge g_markov g_best
     p_wide p_fin p_near p_prep p_ring p_attn p_attn_mm p_mul_q8 p_mul_b p_mul_k p_outa p_route p_shared1 p_expert1 p_expert2 p_merge
@@ -209,6 +209,7 @@ impl Engine {
     /// Whether the state has all that the next tokens need.
     fn complete(&self) -> bool { !self.near.holes }
     /// The newest state inside the chunk of `t` tokens that was just read, and how many tokens before the end it belongs.
+    fn inputs_sent(&self) -> bool { false }
     fn inside(&self, _: usize) -> Option<(usize, Ptr)> { None }
     fn tokens_after(&self, _: usize) -> usize { self.near.after }
     /// Begins to fetch the rows of a chunk: those of the first layer, those of the second.
@@ -543,7 +544,6 @@ impl Engine {
                 s.launch(k.p_route, (run.len() as u32, 1), 32, &PRouteArgs { logits: sc.logits + (o * EXPERTS * 4) as Ptr, bias, ids: p(self.h_route) + at, wts: p(self.h_wts) + at });
                 o += run.len();
             }
-            self.lat_to_ram(n);
             self.stamp("router, route");
             let seq = self.signal();
             self.flush();

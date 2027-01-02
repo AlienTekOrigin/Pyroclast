@@ -82,7 +82,7 @@ impl SpillKernels { fn new(_: &Module) -> SpillKernels { SpillKernels } }
 fn touch(m: &Model, e: usize, p: usize, j: usize) { maths::touch(m.weights(e).kind, p, j) }
 
 kernels! {
-    d_table d_token d_copy d_flag d_stamp s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit m_sum m_pick
+    d_table d_token d_copy p_send d_flag d_stamp s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit m_sum m_pick
     d_rms_norm d_q8 p_q8 p_q8_wmma d_rope p_rope d_add d_ihc_pre d_ihc_post d_ihc_head d_sandwich p_sandwich
     d_q8_glu p_q8_glu p_q8_glu_up_wmma p_q8_glu_wmma d_routed_up d_routed_down d_f32_rows p_f32_rows p_f32_rows_wmma d_gate_mul
     d_absorb_q p_absorb_q p_absorb_q_wmma d_mla_kv d_attn_swa d_attn_swa_ref p_attn_swa p_attn_swa_wide p_attn_swa_64 p_swa_tiles d_attn_sparse p_attn_sparse p_attn_sparse_wide p_attn_v_wmma
@@ -391,6 +391,7 @@ impl Engine {
     /// Copies page-locked RAM to the card with a kernel, which does not hold up the queue as the driver's own copies do; whole KiB.
     fn to_card(&self, dst: Ptr, src: usize, n: usize) { #[repr(C)] #[derive(Clone, Copy)] struct Cp { dst: Ptr, src: Ptr } self.main.launch(self.k.d_copy, (groups(n, 4096), 1), 256, &Cp { dst, src: p(src as *mut u8) }); }
     fn complete(&self) -> bool { true }
+    fn inputs_sent(&self) -> bool { false }
     fn inside(&self, _: usize) -> Option<(usize, Ptr)> { None }
     fn tokens_after(&self, _: usize) -> usize { self.near.after }
     /// Tokens of a chunk from position `now` on, at most `t`: only Gemma must not cut a picture.
@@ -1677,7 +1678,6 @@ impl Engine {
                     } else {
                         s.launch(k.p_route_shared, (n as u32, 1), 32, &PRouteSArgs { logits: sc.route_logits, bias: moe.bias, ids: self.h_route as Ptr, wts: self.h_wts as Ptr });
                         s.launch(k.p_half, ((n * LATENT).div_ceil(2048) as u32, 1), 256, &PHalfArgs { x: sc.latf, y: sc.lat16, n: (n * LATENT) as i32 });
-                        self.lat_to_ram(n);
                         let seq = self.signal();
                         self.flush();
                         self.stamp("router, route");

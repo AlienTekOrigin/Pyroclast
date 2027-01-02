@@ -397,7 +397,6 @@ pub struct Engine {
     ahead_done: Relay,
     // the inputs of a prompt's experts go to RAM (for the CPU's share) on a queue of their own: the main one goes on meanwhile
     back: Stream,
-    lat_ready: Event,
     lat_copied: Event,
     full: bool, // the prompt chunk at work leaves the CPU out, see `gpu_only`
     // prefill host buffers
@@ -405,6 +404,7 @@ pub struct Engine {
     h_route: *mut u32,
     h_wts: *mut f32,
     h_lat: *mut u16,
+    h_send: *mut u32, // which of its rows are wanted, see `inputs_to_ram`
     h_on: *mut u8,
     h_cpu: *mut f32,
     h_groups: *mut Group,
@@ -705,8 +705,8 @@ impl Engine {
         let mut e = Engine {
             own, habit, fault: None, sizes, lent: 0, k, kt, sk, states, small: sc, look: Lookup::default(), pace: PACE, rest: 0, refused: None, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, kvkvb, kv_layer, kv_stage, kv_idxb, stage: 0, win_base: if plan.win > 0 { arena + arena_len as Ptr - (plan.win * kvkvb) as Ptr } else { 0 }, win: plan.win, win_mask: plan.win_mask, first: 0, spill_host, spill_dev, spill_blocks: plan.spill_blocks, spill_src: Relay::new(), spill_dst: Relay::new(), spill_copy: Stream::new(), stage_bufs: [0; 2], stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], passing: 0, chats: std::iter::once((0, Own::default())).chain(more).zip(shown).map(|((s, o), h)| Chat::new(s, o, kv_top, h)).collect(), cur: 0, ids_at: 0, pays: std::array::from_fn(Pays::new), pause: None, lead: None, splits: vec![], ending: false, clock: 0, cancel: Arc::new(AtomicBool::new(false)), progress: None, progress_cache: 0,
             svc, pool: Pool::new(opt.threads), helper: crate::cpu::Helper::new(), mails: co((MOE + 1) * VT * MAIL) as _, share: None, replies: co((MOE + 1) * VT * XO * 4) as _, reply_flags: co((MOE + 2) * 64) as _, outs: co(8192) as _,
-            step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS.max(FULL_PARTS)).map(|_| Relay::new()).collect(), belt: vec![], lanes: vec![], leaving: VecDeque::new(), refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS.max(FULL_PARTS)).map(|_| Relay::new()).collect(), early: vec![], turn: 0, from_ssd: FromSsd { read: vec![0; ALL], ..Default::default() }, coming: vec![], ahead_ready: Relay::new(), ahead_done: Relay::new(), back: Stream::new(), lat_ready: Event::new(), lat_copied: Event::new(), full: false,
-            h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * LAT) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
+            step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS.max(FULL_PARTS)).map(|_| Relay::new()).collect(), belt: vec![], lanes: vec![], leaving: VecDeque::new(), refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS.max(FULL_PARTS)).map(|_| Relay::new()).collect(), early: vec![], turn: 0, from_ssd: FromSsd { read: vec![0; ALL], ..Default::default() }, coming: vec![], ahead_ready: Relay::new(), ahead_done: Relay::new(), back: Stream::new(), lat_copied: Event::new(), full: false,
+            h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * LAT) as _, h_send: co(c * 4) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
             h_groups: co(1 << 20) as _, h_tasks: co(c * KX * 4 + 4096) as _, h_table: co(ALL * 4) as _, flag: co(4096) as _, flag_seq: 0,
             h_adjust: std::ptr::null_mut(), adjust: [0; VT], usual: 0..VOCAB as u32, pictures: vec![], eyes: None, placed: (0, 0, 0),
             cpu_part: vec![0.0; CPU_TASKS * XO], cpu_lat: vec![0.0; c * XI], longest_chunk: c, opt, pcie: 0.0, ram: 0.0, sent: AtomicU64::new(0), came: AtomicU64::new(0), times: [0.0; 6], near: Near::new(&m, c), m: Arc::new(m),
@@ -2561,14 +2561,20 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
     /// Before block `b` of a pass. Queued work reaches the GPU only when it is handed over: if the GPU has nothing else to do, it
     /// gets the first blocks at once instead of waiting until the last one is queued.
     fn hand_over(&self, b: usize) { if self.eager && matches!(b, 1 | 4 | 12) { self.flush(); } }
-    /// After the router: the experts' inputs of `t` tokens (sc.lat) to RAM beside the main queue. The CPU waits for them in
-    /// `experts`; nothing writes sc.lat before the layer has taken the CPU's results.
-    fn lat_to_ram(&self, t: usize) {
-        self.main.record(self.lat_ready);
-        self.back.wait_event(self.lat_ready);
-        self.back.copy_d2h(self.h_lat as *mut u8, self.sc.lat, t * XI * LAT);
-        self.came.fetch_add((t * XI * LAT) as u64, Relaxed);
-        self.back.record(self.lat_copied);
+    /// The inputs of the experts that the CPU calculates to RAM: of the tokens that have one of them, which are few in most layers. The CPU waits for
+    /// `lat_copied`; nothing writes sc.lat before the layer has taken the CPU's results.
+    fn inputs_to_ram(&self, share: &CpuShare) {
+        const BYTES: usize = XI * LAT;
+        const { assert!(BYTES % 16 == 0) };
+        let mut has = vec![false; share.t];
+        for &e in &share.cold { for &i in share.of(e) { has[i as usize / KX] = true; } }
+        let mut n = 0;
+        for x in (0..share.t).filter(|&x| has[x]) { unsafe { *self.h_send.add(n) = x as u32; } n += 1; }
+        #[repr(C)] #[derive(Clone, Copy)] struct Send { src: Ptr, dst: Ptr, list: Ptr, bytes: u32, pad: u32 }
+        self.main.launch(self.k.p_send, (n as u32, 1), 256, &Send { src: self.sc.lat, dst: p(self.h_lat), list: p(self.h_send), bytes: BYTES as u32, pad: 0 });
+        self.came.fetch_add((n * BYTES) as u64, Relaxed);
+        self.main.record(self.lat_copied);
+        self.flush();
     }
 
     /// The largest chunk for the next `left` tokens of a prompt: a long one if that leaves enough room for experts beside the chat.
@@ -2921,6 +2927,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             pool: self.pool.clone(), m: self.m.clone(), lat_copied: self.lat_copied, on: self.h_on as usize, hl: self.h_lat as usize, cl: self.cpu_lat.as_mut_ptr() as usize, cp: self.cpu_part.as_mut_ptr() as usize,
             hc: self.h_cpu as usize, wts: self.h_wts as usize, t, lay, cold, start, tasks,
         });
+        if !share.cold.is_empty() && !self.inputs_sent() { self.inputs_to_ram(&share); }
         let of = |e: usize| share.of(e);
         for &e in &hot { w.add(of(e), self.slot(c.table[lay + e] as usize), e, None); }
         w.close(None);
@@ -3077,7 +3084,7 @@ impl CpuShare {
         self.pool.hot(true);
         self.lat_copied.wait();
         self.pool.run(t.div_ceil(64), &|j| unsafe {
-            for x in j * 64..((j + 1) * 64).min(t) { // most tokens have all their experts in VRAM; some kernels send only the others (p_route_send)
+            for x in j * 64..((j + 1) * 64).min(t) { // only these rows were sent: `inputs_to_ram`, p_route_send
                 if at[x * KX..(x + 1) * KX].iter().all(|&n| n == u32::MAX) { continue; }
                 let to = (cl as *mut f32).add(x * XI);
                 if LAT_F32 { std::ptr::copy_nonoverlapping((hl as *const f32).add(x * XI), to, XI); } else { cpu::half_to_f32((hl as *const u16).add(x * XI), to, XI); }

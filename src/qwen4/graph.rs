@@ -142,7 +142,7 @@ const LAT_F32: bool = false;
 #[repr(C)] #[derive(Clone, Copy)] struct AttnAS { x: Ptr, kv: Ptr, q: Ptr, iq: Ptr, nq: Ptr, nk: Ptr, niq: Ptr, nik: Ptr, rot: Ptr, y: Ptr, score: Ptr, blocks: Ptr, list: Ptr, dots: Ptr, part: Ptr, layer: i32, pos: i32, t: i32, chunk: i32, stride: i32, eps: f32, placed: i32, shift: i32, place: Ptr, win_base: Ptr, spill: Ptr, win_mask: u32, first: u32, stage: Ptr }
 
 kernels! {
-    d_table d_token d_copy d_flag s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit b_hist b_pick b_count b_emit
+    d_table d_token d_copy p_send d_flag s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit b_hist b_pick b_count b_emit
     d_enter p_enter d_enter_moe p_enter_moe d_embed d_ple_rows p_ple_rows d_ple_here p_ple_here d_ple p_ple p_ple_conv d_gdn p_conv p_gdn_prep p_gdn p_gdn_blocks p_gdn_scan p_gdn_norm
     d_ple_rows_q8 p_ple_rows_q8 d_ple_here_q8 p_ple_here_q8 d_ple_rows_bf16 p_ple_rows_bf16 d_ple_here_bf16 p_ple_here_bf16
     d_route d_route_share d_look d_ffn1 d_ffn1_both p_mul_q8 p_low1 p_lowh1 p_low2 p_mul p_mix p_router p_route p_shared1 p_expert1 p_expert2
@@ -224,6 +224,8 @@ impl Engine {
     /// The tokens after the chunk that is read next.
     fn complete(&self) -> bool { true }
     /// The newest state inside the chunk of `t` tokens that was just read, and how many tokens before the end it belongs.
+    /// Whether the router has sent the CPU its inputs already.
+    fn inputs_sent(&self) -> bool { self.k.p_route_send.is_some() }
     fn inside(&self, _: usize) -> Option<(usize, Ptr)> { None }
     fn tokens_after(&self, t: usize) -> usize { t }
     fn near_next(&mut self, ids: &[u32], _: Option<usize>) { if self.near.on { self.near.next = ids[..ids.len().min(self.longest_chunk)].to_vec(); } }
@@ -2683,7 +2685,6 @@ impl Engine {
                 s.launch(send, (t as u32, 1), 32, &PRouteSend { r: route, x: sc.lat, to: if self.full { 0 } else { p(self.h_lat) }, here });
             } else {
                 s.launch(k.p_route, (t as u32, 1), 32, &route);
-                self.lat_to_ram(t);
             }
             self.stamp("router, route");
             let seq = self.signal();
@@ -2694,7 +2695,7 @@ impl Engine {
             self.stamp("shared expert");
             self.flush();
             let cpu = self.experts(b, t, seq);
-            if k.p_route_send.is_some() && !self.full { // the bytes it sent, as `lat_to_ram` counts its own
+            if k.p_route_send.is_some() && !self.full { // the bytes it sent, as `inputs_to_ram` counts its own
                 let route = unsafe { std::slice::from_raw_parts(self.h_route, t * KX) };
                 let sent = route.chunks_exact(KX).filter(|r| r.iter().any(|&e| here[e as usize / 32] >> (e % 32) & 1 == 0)).count();
                 self.came.fetch_add((sent * XI * 2) as u64, Relaxed);

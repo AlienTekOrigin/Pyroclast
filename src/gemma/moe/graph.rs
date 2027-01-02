@@ -86,7 +86,7 @@ impl SpillKernels { fn new(_: &Module) -> SpillKernels { SpillKernels } }
 #[repr(C)] #[derive(Clone, Copy)] struct RingA { from: Ptr, to: Ptr, fring: i32, tring: i32, pos: i32, words: i32 }
 
 kernels! {
-    d_table d_token d_copy d_flag d_stamp s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit m_sum m_pick
+    d_table d_token d_copy p_send d_flag d_stamp s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit m_sum m_pick
     a_prep_near a_near a_join_near a_join_near_f a_prep_far a_prep_far_i8 a_prep_far_k6 a_prep_far_q4 a_far a_far_i8 a_far_k6 a_far_q4 p_far p_far_i8 p_far_k6 p_far_q4 a_join_far a_join_far_back a_join_far_f a_join_far_back_f
     c_prep_near c_near c_join_near c_prep_far c_prep_far_i8 c_prep_far_k6 c_prep_far_q4 c_far c_far_i8 c_far_k6 c_far_q4 c_join_far c_join_far_back
     g_words p_router d_split p_split d_route d_half_own d_ffn2 d_close p_close d_enter p_enter p_mul p_mul_wide p_dense1 p_route p_expert1 p_expert2 p_ring
@@ -149,6 +149,7 @@ impl Engine {
     fn near_next(&mut self, _: &[u32], _: Option<usize>) {}
     fn complete(&self) -> bool { true }
     /// The newest state inside the chunk of `t` tokens that was just read, and how many tokens before the end it belongs.
+    fn inputs_sent(&self) -> bool { false }
     fn inside(&self, _: usize) -> Option<(usize, Ptr)> { None }
     fn tokens_after(&self, t: usize) -> usize { t }
     fn for_draft(&self) -> Ptr { self.sc.xa }
@@ -380,7 +381,6 @@ impl Engine {
             if !f { self.rings(b, pos + t, false); }
             let sc = &self.sc;
             s.launch(k.p_route, (t as u32, 1), 32, &PRouteA { logits: sc.logits, scale: blk.factors, ids: p(self.h_route), wts: p(self.h_wts) });
-            self.lat_to_ram(t);
             let seq = self.signal();
             self.flush();
             let cpu = self.experts(b, t, seq);

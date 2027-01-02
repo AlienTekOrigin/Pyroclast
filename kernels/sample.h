@@ -396,6 +396,13 @@ KERNEL WG(256) void d_copy(CopyArgs a) {
     const u64 i = (u64)gid() * 256 + tid();
     ((u32x4*)a.dst)[i] = ((const u32x4*)a.src)[i];
 }
+// The rows of `list` from src to the same places of dst, in RAM; a row has `bytes`, a multiple of 16.
+struct SendArgs { const u8* src; u8* dst; const u32* list; u32 bytes, pad; };
+KERNEL WG(256) void p_send(SendArgs a) {
+    const u64 row = (u64)a.list[gid()] * a.bytes;
+#pragma unroll 1
+    for (u32 i = tid() * 16; i < a.bytes; i += 4096) *(u32x4*)(a.dst + row + i) = *(const u32x4*)(a.src + row + i);
+}
 struct FlagArgs { u32* flag; u32 v; };
 struct StampArgs { u64* out; };
 KERNEL WG(1) void d_stamp(StampArgs a) { *(volatile u64*)a.out = __builtin_readsteadycounter(); }

@@ -33,19 +33,27 @@ pub fn connect(port: u16) -> Option<TcpStream> { TcpStream::connect_timeout(&Soc
 
 /// Asks the running engine to open or close LAN access. Only the UI process on this PC can call this.
 pub fn set_lan(ui: &Ui, way: Option<Way>) -> Result<(), String> {
+    tell(ui, "lan", &way.map_or("{\"on\":false}".into(), |w| format!("{{\"on\":true,\"bind\":\"{}\",\"port\":{}}}", w.ip, w.port.map_or("null".into(), |p| p.to_string()))))?;
+    let mut s = ui.seen.lock().unwrap();
+    (s.lan, s.way, s.switched) = (way.is_some(), way.unwrap_or(s.way), s.switched + 1);
+    Ok(())
+}
+/// Gives the running engine another key, or none.
+pub fn set_key(ui: &Ui, key: &str) -> Result<(), String> { tell(ui, "key", &format!("{{\"key\":{}}}", q(key))) }
+/// What only programs on this PC may tell an engine.
+fn tell(ui: &Ui, what: &str, body: &str) -> Result<(), String> {
     let port = ui.engine[0];
-    let mut s = connect(port).ok_or("No model is running.")?;
+    let mut s = connect(port).ok_or("The model does not answer yet. Try again in a moment.")?;
     s.set_read_timeout(Some(Duration::from_secs(3))).ok();
     s.set_write_timeout(Some(Duration::from_secs(3))).ok();
-    let body = way.map_or("{\"on\":false}".into(), |w| format!("{{\"on\":true,\"bind\":\"{}\",\"port\":{}}}", w.ip, w.port.map_or("null".into(), |p| p.to_string())));
-    s.write_all(format!("POST /_pyroclast/lan HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", ui.pass(), body.len()).as_bytes()).map_err(|e| e.to_string())?;
+    s.write_all(format!("POST /_pyroclast/{what} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", ui.pass(), body.len()).as_bytes()).map_err(|e| e.to_string())?;
     let mut b = vec![];
     let _ = s.take(1 << 20).read_to_end(&mut b);
     let text = String::from_utf8_lossy(&b);
     let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
     let code = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).and_then(|x| x.parse::<u16>().ok()).unwrap_or(0);
-    if code == 200 { let mut s = ui.seen.lock().unwrap(); (s.lan, s.way, s.switched) = (way.is_some(), way.unwrap_or(s.way), s.switched + 1); return Ok(()); }
-    let why = J::parse(body).ok().and_then(|j| j.get("error").and_then(|e| e.get("message")).and_then(J::str).map(|x| x.to_string())).unwrap_or_else(|| format!("LAN access could not be switched ({code})."));
+    if code == 200 { return Ok(()); }
+    let why = J::parse(body).ok().and_then(|j| j.get("error").and_then(|e| e.get("message")).and_then(J::str).map(|x| x.to_string())).unwrap_or_else(|| format!("The running model did not take this ({code})."));
     Err(why)
 }
 
@@ -266,8 +274,8 @@ pub fn run(ui: &Ui) {
     since(Instant::now());
     let (mut n, mut sensed) = (0usize, None::<Instant>);
     let mut sensors = Sensors::new(ui.card.as_ref());
-    let pass = ui.pass();
     loop {
+        let pass = ui.pass();
         let watched = ui.asked.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(5));
         let (serial, own_pid) = { let o = ui.own.lock().unwrap(); (o.serial, matches!(o.phase, Phase::Loading | Phase::Ready).then_some(o.pid)) };
         let (ready, up, known, switched) = { let s = ui.seen.lock().unwrap(); (s.ready, s.up, s.pid, s.switched) };
@@ -354,8 +362,8 @@ pub fn state(ui: &Ui) -> String {
     let stage = s.log.stage.unwrap_or("Starting");
     // with `serve --ui` it is about our own address, whatever the engine does
     let (port, lan, control, way) = match ui.front() { Some(f) => (f.ports[0], f.open.load(SeqCst), f.lan.is_some(), f.lan.as_ref().map_or(Default::default(), |l| l.lock().unwrap().way)), None => (ui.engine[0], live && s.lan, live && s.lan_control, s.way) };
-    let way = way.json(port);
-    let mut o = format!("{{\"ui\":\"pyroclast\",\"files\":\"{:x}\",\"version\":{},\"port\":{port},\"served\":{},\"login\":{},\"lan\":{lan},\"lan_control\":{control},{way},\"engine\":\"{engine}\",\"own\":{},\"id\":{},\"name\":{},", super::files(), q(crate::VERSION), ui.served(), ui.front().is_some_and(|f| f.login.is_some()), ours || s.theirs().is_some(), q(&id), q(&name));
+    let (way, key) = (way.json(port), ui.key.get().is_some());
+    let mut o = format!("{{\"ui\":\"pyroclast\",\"files\":\"{:x}\",\"version\":{},\"port\":{port},\"served\":{},\"login\":{},\"key\":{},\"key_typed\":{},\"lan\":{lan},\"lan_control\":{control},{way},\"engine\":\"{engine}\",\"own\":{},\"id\":{},\"name\":{},", super::files(), q(crate::VERSION), ui.served(), ui.served() && key, key, ui.key.typed, ours || s.theirs().is_some(), q(&id), q(&name));
     o += &format!("\"since\":{},\"stage\":{},\"why\":{},\"note\":{},\"log\":[{}],", if ours { secs(Some(own.since)) } else { "null".into() }, if engine == "loading" { q(stage) } else { "null".into() },
         q(if crashed { &own.why } else { "" }), q(if ours || crashed { &own.note } else { "" }), if crashed { lines(keeper::last_words(&ui.root)) } else { String::new() });
     o += &format!("\"engine_version\":{},\"pictures\":{},\"ctx\":{},\"fit\":{},\"experts\":{},", q(if live { &s.version } else { "" }), live && s.sees, if live { some(s.ctx) } else { "null".into() }, s.fit, s.experts);

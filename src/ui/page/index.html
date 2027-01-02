@@ -263,6 +263,12 @@
               <p class="dim lan-warn" id="lan-about">With LAN access, every device in your network can use the model without a password or encryption. Your firewall may ask once whether to allow it.</p>
             </div>
           </div>
+          <div id="key-panel">
+            <div class="lan-head"><label for="key-text">API key</label><span id="key-state" class="lan-state">Not set</span></div>
+            <p class="dim">Who uses the model has to send this key. It counts at once, also for a model that is running, and for every later start.</p>
+            <div class="row key-row"><input id="key-text" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Type a key, or make one"><button type="button" id="key-make" class="small">Make one</button><button type="button" id="key-copy" class="small ghost" hidden>Copy</button></div>
+            <div class="row lan-actions"><button type="button" id="key-save" class="main small">Save key</button><button type="button" id="key-remove" class="small" hidden>Remove key</button><span id="key-note" class="dim" role="status"></span></div>
+          </div>
           <p class="connect-foot dim" id="api-about">OpenAI-compatible API. No API key needed.</p>
         </div>
         <div class="panel checks-panel">

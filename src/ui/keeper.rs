@@ -1,6 +1,7 @@
 // The engine as a child process: one thread starts it, notices when it ends and stops it. An engine that
 // somebody else started it only touches if that is this very program too (pyroclast.ps1, opencode). The logs go where pyroclast.ps1 puts them.
 use super::{insight, settings, watch, Typed, Ui};
+use crate::key::Key;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -19,7 +20,7 @@ impl Default for Own { fn default() -> Own { Own { phase: Phase::None, what: Sta
 /// page. `undo`: the settings before, if new ones are being tried. `again`: the second try after the graphics driver gave up.
 #[derive(Clone, Default)]
 pub struct Start { pub id: String, pub name: String, pub model: String, pub key: String, pub typed: bool, pub undo: Option<settings::Chosen>, pub again: bool }
-pub enum Do { Start(Box<Start>, Sender<Result<(), String>>), Stop(Sender<Result<(), String>>) }
+pub enum Do { Start(Box<Start>, Sender<Result<(), String>>), Stop(Sender<Result<(), String>>), Key(Option<Key>, Sender<Result<(), String>>) }
 
 const LAST: usize = 14; // lines of the log that are shown when it has crashed
 
@@ -63,6 +64,7 @@ pub fn run(ui: &Ui, todo: Receiver<Do>) {
                 stop(&mut child);
                 let _ = tell.send(r);
             }
+            Ok(Do::Key(k, tell)) => { let _ = tell.send(ui.change_key(k)); }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return stop(&mut child),
         }
@@ -118,7 +120,7 @@ fn start(ui: &Ui, what: Start, note: String, child: &mut Option<Child>, told: &m
     let mut c = if other.is_empty() { Command::new(std::env::current_exe().map_err(|e| e.to_string())?) } else { let mut w = other.split('|'); let mut c = Command::new(w.next().unwrap_or_default()); c.args(w); c };
     let mut chosen = settings::load(&ui.root, &what.key);
     if ui.served() { chosen.retain(|c| !settings::LAN.contains(&c.0.as_str())); c.env(crate::server::BEHIND, "1"); } // the network is our business then
-    if let Some(k) = &ui.key { c.env("PYROCLAST_API_KEY", k.text()); } // not among the options, which every user of this PC can see
+    if let Some(k) = ui.key.get() { c.env("PYROCLAST_API_KEY", k.text()); } // not among the options, which every user of this PC can see
     let args = arguments(&ui.typed, &what, &chosen);
     // the other parts of a split model may lie in any folder of the page, unless it was said where
     let places = std::env::join_paths(ui.folders()).ok().filter(|_| !args.iter().any(|a| a == "--parts"));

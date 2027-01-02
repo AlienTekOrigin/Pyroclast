@@ -191,7 +191,7 @@ mod tests {
             let (tx, todo) = channel();
             let key = key.map(|k| crate::key::Key::new(k.into()).unwrap());
             let list = vec![found("a", true), found("b", true), found("broken", true), found("other", false)];
-            let served = Served::new(vec![], None, &[port], false, key.is_some());
+            let served = Served::new(vec![], None, &[port], false);
             let ui = Arc::new(Ui { keeper: Mutex::new(tx), scan: Mutex::new(Scan { list, ..Scan::default() }), router: Some(Router::default()), ..bare(Door::Served(served), inner, key) });
             let starts = Arc::new(Mutex::new(vec![]));
             let (u, log) = (ui.clone(), starts.clone());
@@ -205,6 +205,7 @@ mod tests {
                         let u = u.clone();
                         spawn(move || { sleep(Duration::from_millis(200)); let mut o = u.own.lock().unwrap(); if o.serial == serial && o.phase == Phase::Loading { (o.phase, o.why) = if broken { (Phase::Crashed, "no room".into()) } else { (Phase::Ready, String::new()) }; } });
                     }
+                    Do::Key(..) => {}
                     Do::Stop(tell) => { u.own.lock().unwrap().phase = Phase::None; let _ = tell.send(Ok(())); }
                 }
             });

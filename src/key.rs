@@ -1,6 +1,7 @@
-// The key of --api-key. With it the API answers only requests that carry it, and the page of `serve --ui` asks for it first (ui/login.rs).
+// The key of --api-key, or the one saved on the Setup page. With it the API answers only requests that carry it, and the page of `serve --ui` asks for it first (ui/login.rs).
 // Without it nobody is asked for anything.
 use crate::server::Request;
+use std::sync::{Arc, RwLock};
 
 pub struct Key(String);
 impl Key {
@@ -14,6 +15,8 @@ impl Key {
         if k.is_empty() || !k.bytes().all(|b| b.is_ascii_graphic()) { return Err("a key is made of letters, digits and signs, without spaces".into()); }
         Ok(Key(k))
     }
+    /// What the page sends: an empty one means none.
+    pub fn or_none(k: String) -> Result<Option<Key>, String> { if k.is_empty() { Ok(None) } else { Key::new(k).map(Some) } }
     pub fn warn(&self) { if self.0.len() < 12 { eprintln!("  warning: this key is short, so it can be guessed; 20 characters or more are better"); } }
     pub fn is(&self, said: &str) -> bool { same(&self.0, said) }
     /// Whether a request carries it as OpenAI's programs send it: Authorization: Bearer KEY.
@@ -21,6 +24,21 @@ impl Key {
     /// The line for a request of our own.
     pub fn line(&self) -> String { format!("Authorization: Bearer {}\r\n", self.0) }
     pub fn text(&self) -> &str { &self.0 }
+}
+/// The key that counts now: every request looks here, so a new one holds from the next request on. `typed`: it followed the command or stands in
+/// PYROCLAST_API_KEY. Then the page does not change it.
+#[derive(Default)]
+pub struct Held { now: RwLock<Option<Arc<Key>>>, pub typed: bool }
+impl Held {
+    /// What was typed, else what was saved on the page. That holds for every start of this Pyroclast, not only for those from the page: a model
+    /// that a script starts must not stand open either.
+    pub fn of(a: &crate::Args) -> Result<Held, String> {
+        if let Some(k) = Key::of(a)? { return Ok(Held { typed: true, ..Held::new(Some(k)) }); }
+        Ok(Held::new(crate::ui::saved_key()?))
+    }
+    pub fn new(k: Option<Key>) -> Held { Held { now: RwLock::new(k.map(Arc::new)), typed: false } }
+    pub fn get(&self) -> Option<Arc<Key>> { self.now.read().unwrap().clone() }
+    pub fn set(&self, k: Option<Key>) { *self.now.write().unwrap() = k.map(Arc::new); }
 }
 /// Takes as long wherever the first difference is, so the time does not say how much of a guess was right.
 pub fn same(a: &str, b: &str) -> bool { a.len() == b.len() && std::hint::black_box(a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y))) == 0 }

@@ -29,7 +29,7 @@ mod web;
 pub use pc::lan_ips;
 
 use crate::json::{q, J};
-use crate::key::Key;
+use crate::key::{Held, Key};
 use crate::server::{self, at_home, gone, read_head, reason, Request};
 use keeper::{Do, Own, Phase, Start};
 use std::io::{BufReader, Read, Write};
@@ -56,9 +56,9 @@ fn files() -> u64 {
         h.finish()
     })
 }
-/// What the page remembers: a folder with models that the user named, the mirror that models come from (empty: Hugging Face), and the model that ran last (id and name). In ui.json.
+/// What the page remembers: a folder with models that the user named, the mirror that models come from (empty: Hugging Face), the API key that was saved there, and the model that ran last (id and name). In ui.json.
 #[derive(Default, Clone, PartialEq)]
-struct Kept { folder: String, mirror: String, last: (String, String) }
+struct Kept { folder: String, mirror: String, key: String, last: (String, String) }
 /// The models that were found, and where was looked.
 #[derive(Default)]
 struct Scan { busy: bool, folders: Vec<PathBuf>, list: Vec<models::Found> }
@@ -66,11 +66,11 @@ struct Scan { busy: bool, folders: Vec<PathBuf>, list: Vec<models::Found> }
 /// Who may open the page. `Here`: only this PC, on this port. `Served`: whoever reaches the server (serve --ui).
 enum Door { Here(u16), Served(Served) }
 /// The page on the server's address: under an address, a name that the user trusts (--hosts) or the one from Tailscale. `lan`, `open`: as in the server
-/// itself, whose own doors stay shut here, or there would be a way past this program. `login`: only with --api-key.
-struct Served { hosts: Vec<String>, https: Option<String>, ports: Vec<u16>, open: AtomicBool, lan: Option<Mutex<server::Lan>>, login: Option<login::Login> }
+/// itself, whose own doors stay shut here, or there would be a way past this program. `login`: only asked for while there is a key.
+struct Served { hosts: Vec<String>, https: Option<String>, ports: Vec<u16>, open: AtomicBool, lan: Option<Mutex<server::Lan>>, login: login::Login }
 impl Served {
-    fn new(hosts: Vec<String>, https: Option<String>, ports: &[u16], open: bool, key: bool) -> Served {
-        Served { hosts, https, ports: ports.to_vec(), open: AtomicBool::new(open), lan: (!open).then(Mutex::default), login: key.then(|| login::Login::new(ports[0])) }
+    fn new(hosts: Vec<String>, https: Option<String>, ports: &[u16], open: bool) -> Served {
+        Served { hosts, https, ports: ports.to_vec(), open: AtomicBool::new(open), lan: (!open).then(Mutex::default), login: login::Login::new(ports[0]) }
     }
 }
 /// What others can do on this address.
@@ -85,8 +85,8 @@ pub struct Ui {
     engine: Vec<u16>,
     /// Where other programs on this PC find it: host and port.
     api: String,
-    /// --api-key: what the engine wants to see, and with `serve --ui` this program too.
-    key: Option<Key>,
+    /// What the engine wants to see, and with `serve --ui` this program too.
+    key: Held,
     typed: Typed,
     /// The folder of pyroclast.ps1 and pyroclast.sh, with settings.json and logs.
     root: PathBuf,
@@ -132,7 +132,7 @@ pub fn run(a: &crate::Args) -> Result<(), String> {
         Err(e) => return Err(format!("port {port}: {e}\nAnother program uses it. Choose another one with --port N")),
     };
     let api = format!("127.0.0.1:{}", engine[0]);
-    let ui = begin(Door::Here(port), engine, api, Key::of(a)?, Typed::default(), extra, None, false)?;
+    let ui = begin(Door::Here(port), engine, api, Held::of(a)?, Typed::default(), extra, None, false)?;
     if aside { let u = ui.clone(); go("aside", move || leave(&u))?; }
     println!("Pyroclast {}: {url}", crate::VERSION);
     if !aside { println!("This window belongs to the page. Closing it (or Ctrl+C) also stops the model that was started there."); }
@@ -142,8 +142,8 @@ pub fn run(a: &crate::Args) -> Result<(), String> {
 }
 
 /// `pyroclast serve --ui`: the page and the engine's API on the same address and ports.
-pub fn front(a: &crate::Args, ports: &[u16], hosts: Vec<String>, lan: bool, way: server::Way, key: Option<Key>) -> Result<(), String> {
-    let ip = server::address(a.str("bind").unwrap_or("127.0.0.1"), CAN, key.is_some())?;
+pub fn front(a: &crate::Args, ports: &[u16], hosts: Vec<String>, lan: bool, way: server::Way, key: Held) -> Result<(), String> {
+    let ip = server::address(a.str("bind").unwrap_or("127.0.0.1"), CAN, key.get().is_some())?;
     let (extra, https) = (extra(a)?, crate::tailscale_host(a.str("tailscale"))?);
     let router = a.str("router") == Some("on");
     if router { alone(a)?; }
@@ -169,11 +169,11 @@ pub fn front(a: &crate::Args, ports: &[u16], hosts: Vec<String>, lan: bool, way:
     }
     // 0.0.0.0 is every address of this PC, and no address to go to
     let api = SocketAddr::new(if ip.is_unspecified() { IpAddr::V4(Ipv4Addr::LOCALHOST) } else { ip }, ports[0]).to_string();
-    let mut served = Served::new(hosts, https, ports, !ip.is_loopback(), key.is_some());
+    let mut served = Served::new(hosts, https, ports, !ip.is_loopback());
     if let Some(l) = &mut served.lan { l.get_mut().unwrap().way = way; }
     let door = Door::Served(served);
     let ui = begin(door, vec![inner], api, key, typed, extra, beside, router)?;
-    println!("Pyroclast {}: the page http://{}, for other programs http://{1}/v1{}", crate::VERSION, ui.api, if ui.key.is_some() { ", both with your key" } else { "" });
+    println!("Pyroclast {}: the page http://{}, for other programs http://{1}/v1{}", crate::VERSION, ui.api, if ui.key.get().is_some() { ", both with your key" } else { "" });
     match first { Some(s) => ui.tell(|t| Do::Start(Box::new(s), t))?, None if router => println!("Every request names its model, which is loaded when it is needed: http://{}/v1/models lists them.", ui.api), None => println!("No model was named with --model: choose one on the page.") }
     if lan { if let Err(why) = switch_lan(&ui, Some(way)) { eprintln!("  no LAN access: {why}"); } }
     let main = open.remove(0);
@@ -197,15 +197,25 @@ fn go(name: &str, f: impl FnOnce() + Send + 'static) -> Result<(), String> { std
 /// PYROCLAST_DATA: the folder for what belongs to the page (settings, chats, logs, downloads) and for saved chats, if that cannot lie beside the
 /// program: in a container it would be gone with it.
 pub fn data() -> Option<PathBuf> { std::env::var_os("PYROCLAST_DATA").filter(|d| !d.is_empty()).map(PathBuf::from) }
-/// Everything behind the page: who looks after the engine, who watches it, the downloads and the first look for models.
-fn begin(door: Door, engine: Vec<u16>, api: String, key: Option<Key>, typed: Typed, extra: Option<PathBuf>, beside: Option<PathBuf>, router: bool) -> Result<Arc<Ui>, String> {
+/// That folder, or else the one with the start scripts or the program.
+fn root() -> Result<PathBuf, String> {
+    if let Some(d) = data() { return Ok(d); }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let named = data();
+    Ok(exe.ancestors().find(|d| d.join("pyroclast.ps1").is_file() || d.join("pyroclast.sh").is_file()).or(exe.parent()).unwrap_or(&exe).to_path_buf())
+}
+/// The key that was saved on the page. A file that is there but cannot be read is an error: without one, everybody would be let in.
+pub fn saved_key() -> Result<Option<Key>, String> { key_in(&root()?) }
+fn key_in(root: &std::path::Path) -> Result<Option<Key>, String> {
+    let file = root.join("ui.json");
+    let wrong = |e: String| format!("{}, which may hold your API key: {e}", file.display());
+    let text = match std::fs::read_to_string(&file) { Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None), r => r.map_err(|e| wrong(e.to_string()))? };
+    Key::or_none(J::parse(&text).map_err(wrong)?.get("key").and_then(J::str).unwrap_or("").into()).map_err(wrong)
+}
+/// Everything behind the page: who looks after the engine, who watches it, the downloads and the first look for models.
+fn begin(door: Door, engine: Vec<u16>, api: String, key: Held, typed: Typed, extra: Option<PathBuf>, beside: Option<PathBuf>, router: bool) -> Result<Arc<Ui>, String> {
+    let (named, root) = (data(), root()?);
     let downloads = named.as_ref().map(|d| d.join("downloads"));
-    let root = match named {
-        Some(d) => { std::fs::create_dir_all(&d).map_err(|e| format!("PYROCLAST_DATA={}: {e}", d.display()))?; d }
-        None => exe.ancestors().find(|d| d.join("pyroclast.ps1").is_file() || d.join("pyroclast.sh").is_file()).or(exe.parent()).unwrap_or(&exe).to_path_buf(),
-    };
+    if let Some(d) = &named { std::fs::create_dir_all(d).map_err(|e| format!("PYROCLAST_DATA={}: {e}", d.display()))?; }
     if let Some(d) = &downloads {
         if let Err(e) = std::fs::create_dir_all(d) {
             eprintln!("Could not create downloads folder {}: {e}; using the existing model folders", d.display());
@@ -238,7 +248,7 @@ fn meet(ui: &Arc<Ui>, s: TcpStream) {
 /// Opens the page and the API to this PC's network, or closes them again: --lan, and the switch on the page.
 fn switch_lan(ui: &Arc<Ui>, way: Option<server::Way>) -> Result<(), String> {
     let (Some(f), u) = (ui.front(), ui.clone()) else { return Err("this is not the server".into()) };
-    server::switch_ports(&f.lan, &f.open, &f.ports, way, lan_ips, &server::others(CAN, ui.key.is_some()), move |s| meet(&u, s))
+    server::switch_ports(&f.lan, &f.open, &f.ports, way, lan_ips, &server::others(CAN, ui.key.get().is_some()), move |s| meet(&u, s))
 }
 
 /// What our page on a port says, also one from before it knew /api/open.
@@ -263,20 +273,37 @@ impl Kept {
     fn load(root: &std::path::Path) -> Kept {
         let j = std::fs::read_to_string(root.join("ui.json")).ok().and_then(|t| J::parse(&t).ok()).unwrap_or(J::Null);
         let s = |k: &str| j.get(k).and_then(J::str).unwrap_or("").to_string();
-        Kept { folder: s("folder"), mirror: s("mirror"), last: (s("last_id"), s("last_name")) }
+        Kept { folder: s("folder"), mirror: s("mirror"), key: s("key"), last: (s("last_id"), s("last_name")) }
     }
-    fn json(&self) -> String { format!("{{\n  \"folder\": {},\n  \"mirror\": {},\n  \"last_id\": {},\n  \"last_name\": {}\n}}", q(&self.folder), q(&self.mirror), q(&self.last.0), q(&self.last.1)) }
+    fn json(&self) -> String { format!("{{\n  \"folder\": {},\n  \"mirror\": {},\n  \"key\": {},\n  \"last_id\": {},\n  \"last_name\": {}\n}}", q(&self.folder), q(&self.mirror), q(&self.key), q(&self.last.0), q(&self.last.1)) }
 }
 impl Ui {
     fn front(&self) -> Option<&Served> { match &self.door { Door::Served(f) => Some(f), Door::Here(_) => None } }
     fn served(&self) -> bool { self.front().is_some() }
     /// The line by which the engine knows us.
-    fn pass(&self) -> String { self.key.as_ref().map_or(String::new(), Key::line) }
+    fn pass(&self) -> String { self.key.get().map_or(String::new(), |k| k.line()) }
+    /// Another key, or none, for the page, for the model that runs and for all that start later. The keeper calls this, so no model starts meanwhile.
+    fn change_key(&self, new: Option<Key>) -> Result<(), String> {
+        if self.key.typed { return Err("Pyroclast was started with an API key, which decides this.".into()); }
+        let ours = matches!(self.own.lock().unwrap().phase, Phase::Loading | Phase::Ready);
+        let (up, theirs) = { let s = self.seen.lock().unwrap(); (s.up, s.theirs().is_some()) };
+        if up && !ours && !theirs { return Err("This model was started by another program.".into()); }
+        let text = new.as_ref().map_or(String::new(), |k| k.text().into());
+        let old = std::mem::replace(&mut self.kept.lock().unwrap().key, text.clone());
+        let done = self.save().and_then(|_| if ours || up { watch::set_key(self, &text) } else { Ok(()) });
+        if done.is_err() { self.kept.lock().unwrap().key = old; let _ = self.save(); return done; }
+        self.key.set(new);
+        if let Some(f) = self.front() { f.login.forget(); }
+        Ok(())
+    }
+    fn save(&self) -> Result<(), String> { settings::replace_private(&self.root.join("ui.json"), &self.kept.lock().unwrap().json()) }
     fn remember(&self, change: impl FnOnce(&mut Kept)) {
         let mut k = self.kept.lock().unwrap();
         let before = k.clone();
         change(&mut k);
-        if *k != before { let _ = settings::replace(&self.root.join("ui.json"), &k.json()); }
+        let new = *k != before;
+        drop(k);
+        if new { let _ = self.save(); }
     }
     fn folders(&self) -> Vec<PathBuf> {
         let picked = self.kept.lock().unwrap().folder.clone();
@@ -446,8 +473,8 @@ fn requests(mut s: TcpStream, seat: &server::Seat, ui: &Arc<Ui>) -> std::io::Res
         // the body only of what will not be refused below
         let keep = file.is_none() && match ui.front() {
             Some(f) if !local && !f.open.load(SeqCst) => false,
-            Some(f) if !rq.path.starts_with("/api/") => server::heard(&rq, &f.hosts, f.https.as_deref(), ui.key.as_ref()),
-            f => ui.door.allowed(&rq).is_ok() && f.and_then(|f| f.login.as_ref()).is_none_or(|l| l.hears(&rq, body.len)),
+            Some(f) if !rq.path.starts_with("/api/") => server::heard(&rq, &f.hosts, f.https.as_deref(), ui.key.get().as_deref()),
+            f => ui.door.allowed(&rq).is_ok() && f.is_none_or(|f| ui.key.get().is_none() || f.login.hears(&rq, body.len)),
         };
         body.read(&mut r, &mut rq, keep)?;
         if !seat.served() { return Ok(()); }
@@ -457,10 +484,10 @@ fn requests(mut s: TcpStream, seat: &server::Seat, ui: &Arc<Ui>) -> std::io::Res
             if file.is_none() && !rq.path.starts_with("/api/") { rq.keep = false; return forward(&mut s, &rq, ui, f); }
         }
         if let Err(why) = ui.door.allowed(&rq) { return reply(&mut s, 403, "text/plain", &why, false); }
-        if let Some((l, key)) = ui.front().and_then(|f| f.login.as_ref()).zip(ui.key.as_ref()) {
-            if l.gate(&mut s, &rq, key)? { if rq.keep { continue; } return Ok(()); }
+        if let Some((f, key)) = ui.front().zip(ui.key.get()) {
+            if f.login.gate(&mut s, &rq, &key)? { if rq.keep { continue; } return Ok(()); }
         }
-        if ui.served() && matches!(rq.path.as_str(), "/api/lan" | "/api/mirror") && !at_home(local, &rq) { return reply(&mut s, 400, "application/json", "{\"error\":\"This can only be switched on the PC that Pyroclast runs on.\"}", false); }
+        if ui.served() && matches!(rq.path.as_str(), "/api/lan" | "/api/mirror" | "/api/key") && !at_home(local, &rq) { return reply(&mut s, 400, "application/json", "{\"error\":\"This can only be switched on the PC that Pyroclast runs on.\"}", false); }
         match (rq.method.as_str(), file) {
             ("GET", Some((kind, text))) => reply(&mut s, 200, kind, text, rq.keep)?,
             ("POST", _) if rq.path == "/api/chat" => return chat(&mut s, &rq.body, ui),
@@ -557,6 +584,12 @@ fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<
             }
             settings::set_lan(&ui.root, f.key(), on, way)
         })),
+        ("POST", "/api/key") => done(sent().and_then(|b| {
+            let new = Key::or_none(b.get("key").and_then(J::str).ok_or("There is no key in this request.")?.trim().into())?;
+            ui.tell(|t| Do::Key(new, t))?;
+            connect::sync(ui); // opencode has to send it too
+            Ok(())
+        })),
         _ => return None,
     })
 }
@@ -575,7 +608,7 @@ fn chat(s: &mut TcpStream, body: &[u8], ui: &Ui) -> std::io::Result<()> {
 fn forward(s: &mut TcpStream, q: &Request, ui: &Ui, f: &Served) -> std::io::Result<()> {
     // the engine refuses other web pages itself; what is answered here must not reach them either
     if let Err(why) = server::welcome(&q.host, q.origin.as_deref(), &f.hosts, f.https.as_deref()) { return server::reply(s, None, 403, &server::fail("forbidden", &why)); }
-    if !server::knows(s, q, ui.key.as_ref())? { return Ok(()); }
+    if !server::knows(s, q, ui.key.get().as_deref())? { return Ok(()); }
     let path = q.path.strip_prefix("/v1").unwrap_or(&q.path); // as the engine reads it
     // what is only for programs on this PC: to the engine everybody would seem to be one
     if path.starts_with("/_pyroclast/") { return server::reply(s, Some(q), 404, &server::fail("not_found", "not found")); }
@@ -648,7 +681,7 @@ mod tests {
     }
     /// Without anything behind it.
     pub(super) fn bare(door: Door, engine: u16, key: Option<Key>) -> Ui {
-        Ui { door, engine: vec![engine], api: "127.0.0.1:1".into(), key, typed: Typed::default(), root: std::env::temp_dir().join(format!("pyroclast-ui-{}-bare", std::process::id())), downloads: None, extra: None, beside: None, card: None, keeper: Mutex::new(channel().0), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::default(), asked: Mutex::default(), connections: Default::default(), hub: Default::default(), jobs: Default::default(), link: Mutex::default(), router: None }
+        Ui { door, engine: vec![engine], api: "127.0.0.1:1".into(), key: Held::new(key), typed: Typed::default(), root: std::env::temp_dir().join(format!("pyroclast-ui-{}-bare", std::process::id())), downloads: None, extra: None, beside: None, card: None, keeper: Mutex::new(channel().0), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::default(), asked: Mutex::default(), connections: Default::default(), hub: Default::default(), jobs: Default::default(), link: Mutex::default(), router: None }
     }
     fn download_fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
         let root = std::env::temp_dir().join(format!("pyroclast-ui-{}-{}", name, std::process::id()));
@@ -683,7 +716,7 @@ mod tests {
         let (root, downloads, models) = download_fixture("ui-folder");
         let picked = root.join("picked");
         std::fs::create_dir_all(&picked).unwrap();
-        let kept = Kept { folder: picked.to_string_lossy().into_owned(), mirror: String::new(), last: (String::new(), String::new()) };
+        let kept = Kept { folder: picked.to_string_lossy().into_owned(), ..Kept::default() };
         let ui = Ui { root: root.clone(), downloads: Some(downloads), kept: Mutex::new(kept), beside: Some(models.clone()), ..bare(Door::Here(1), 1, None) };
         assert_eq!(ui.store_with(vec![models]), picked);
         let _ = std::fs::remove_dir_all(root);
@@ -700,7 +733,7 @@ mod tests {
         });
         let port = listen.local_addr().unwrap().port();
         let key = key.map(|k| Key::new(k.into()).unwrap());
-        let ui = Arc::new(bare(Door::Served(Served::new(vec![], None, &[port], open, key.is_some())), inner, key));
+        let ui = Arc::new(bare(Door::Served(Served::new(vec![], None, &[port], open)), inner, key));
         std::thread::spawn(move || accept(&ui, listen));
         move |method, path, more, body| {
             let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -753,6 +786,27 @@ mod tests {
         for p in ["/_pyroclast/lan", "/v1/_pyroclast/lan"] { let (code, text) = ask("POST", p, key, "{\"on\":true}"); assert!(code == 404 && !text.contains("ENGINE"), "{p}"); }
         assert_eq!(ask("POST", "/api/logout", &cookie, "").0, 200);
         assert!(page(&cookie).1.contains("id=\"login\"") && ask("GET", "/api/state", &cookie, "").0 == 401);
+    }
+    #[test] fn a_key_can_be_saved_and_changed() {
+        let root = std::env::temp_dir().join(format!("pyroclast-ui-{}-key", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let ui = |typed: bool| { let mut u = Ui { root: root.clone(), ..bare(Door::Served(Served::new(vec![], None, &[1], false)), 1, None) }; u.key.typed = typed; u };
+        let key = |k: &str| Key::or_none(k.into()).unwrap();
+        let (one, saved) = (ui(false), || key_in(&root).unwrap().map(|k| k.text().to_string()));
+        assert_eq!(saved(), None);
+        one.change_key(key("the-first-key")).unwrap();
+        assert!(one.key.get().unwrap().is("the-first-key") && saved().as_deref() == Some("the-first-key") && Kept::load(&root).key == "the-first-key");
+        // a model runs, but does not take the new key: everything stays as it was
+        one.own.lock().unwrap().phase = Phase::Ready;
+        assert!(one.change_key(key("the-second-key")).is_err() && one.key.get().unwrap().is("the-first-key") && saved().as_deref() == Some("the-first-key"));
+        one.own.lock().unwrap().phase = Phase::None;
+        one.remember(|k| k.folder = "x".into());
+        assert_eq!(saved().as_deref(), Some("the-first-key")); // other changes leave it alone
+        assert!(ui(true).change_key(None).is_err()); // typed: that one counts
+        one.change_key(None).unwrap();
+        assert!(one.key.get().is_none() && saved().is_none());
+        for bad in ["{", "{\"key\":\"two words\"}"] { std::fs::write(root.join("ui.json"), bad).unwrap(); assert!(key_in(&root).is_err(), "{bad}"); }
+        let _ = std::fs::remove_dir_all(root);
     }
     #[test] fn without_a_key_nobody_is_asked() {
         for open in [false, true] {

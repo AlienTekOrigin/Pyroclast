@@ -770,10 +770,13 @@ button.danger {
 #learnt-there .old i { background: var(--rust); }
 .learnt-help { margin-top: 12px; font-size: 12.5px; line-height: 1.5; }
 
-#lan-panel { display: flex; flex-direction: column; gap: 10px; }
+#lan-panel, #key-panel { display: flex; flex-direction: column; gap: 10px; }
+#key-panel { margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--border); }
+.key-row { gap: 8px; }
+.key-row input { flex: 1 1 260px; font-family: var(--mono, monospace); }
 .lan-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; color: var(--foreground); font-size: 13.5px; font-weight: 500; }
 .lan-state { font: 500 12px/1 var(--mono); color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
-#lan-panel.live .lan-state { color: var(--flame); }
+#lan-panel.live .lan-state, #key-panel.live .lan-state { color: var(--flame); }
 .lan-body { display: flex; flex-direction: column; gap: 10px; }
 .lan-label { margin: 0; font-size: 12px; color: var(--muted-foreground); }
 #lan-address-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; font: 13px/1.45 var(--mono); }

@@ -137,6 +137,16 @@ pub fn replace(file: &Path, text: &str) -> Result<(), String> {
     let new = file.with_extension("json.new");
     std::fs::write(&new, text).and_then(|_| std::fs::rename(&new, file)).map_err(|e| format!("{}: {e}", file.display()))
 }
+/// The same for what other users of this PC must not read. On Windows the user's folders are closed to them anyway.
+pub fn replace_private(file: &Path, text: &str) -> Result<(), String> {
+    #[cfg(unix)] {
+        use std::os::unix::fs::OpenOptionsExt;
+        let new = file.with_extension("json.new");
+        let _ = std::fs::remove_file(&new); // one that is there would keep its own rights
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new).map_err(|e| format!("{}: {e}", new.display()))?;
+    }
+    replace(file, text)
+}
 /// Two spaces for each level.
 fn pretty(j: &J, deep: usize) -> String {
     match j {

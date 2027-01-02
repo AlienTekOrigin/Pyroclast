@@ -1,5 +1,5 @@
 "use strict";
-// Asks for the key of `pyroclast serve --ui --api-key KEY`. For the right one the server sets a cookie, which no script can read, and shows the page itself.
+// Asks for the key of `pyroclast serve --ui`, if it has one. For the right one the server sets a cookie, which no script can read, and shows the page itself.
 const $ = id => document.getElementById(id);
 $("where").textContent = location.host;
 

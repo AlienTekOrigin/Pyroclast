@@ -279,7 +279,7 @@ fn section(old: Option<&J>, add: &[Entry], wrote: &[String], url: &str) -> Resul
     set(&mut o, "models", J::Obj(models));
     Ok(Some(J::Obj(o)))
 }
-/// The same with the key of --api-key, which opencode has to send. Without one nothing changes.
+/// The same with the API key, which opencode has to send. Without one nothing changes.
 fn with_key(j: Option<J>, key: Option<&str>) -> Option<J> {
     let (Some(J::Obj(mut o)), Some(k)) = (j.clone(), key) else { return j };
     let mut s = match o.iter().find(|x| x.0 == "settings") { Some((_, J::Obj(s))) => s.clone(), _ => vec![] };
@@ -321,7 +321,7 @@ fn write(ui: &Ui, l: &mut Link, dir: &Path, on: bool) -> Result<(), String> {
         add = all.into_iter().filter(|e| !there.iter().any(|t| t.1.eq_ignore_ascii_case(&e.name))).collect();
     }
     let old = says.iter().find_map(mine);
-    let new = with_key(section(old, &add, &l.wrote, &url)?, ui.key.as_ref().filter(|_| !add.is_empty()).map(|k| k.text()));
+    let new = with_key(section(old, &add, &l.wrote, &url)?, ui.key.get().filter(|_| !add.is_empty()).as_ref().map(|k| k.text()));
     let names: Vec<String> = add.into_iter().map(|e| e.name).collect();
     if new.as_ref() != old {
         let to = put(text.as_deref().unwrap_or(""), new.as_ref()).map_err(|e| format!("{} was not changed: {e}", file.display()))?;
@@ -378,7 +378,7 @@ pub fn state(ui: &Ui) -> String {
     let at = |e: &Entry| there.iter().find(|t| t.1.eq_ignore_ascii_case(&e.name)).map(|t| t.0.clone());
     let list: Vec<String> = all.iter().flatten().map(|e| format!("{{\"family\":{},\"short\":{},\"ctx\":{},\"by\":{}}}", q(e.family), q(if e.short.is_empty() { e.family } else { &e.short }), l.ctx.get(&e.name).map_or("null".into(), |c| c.to_string()), at(e).map_or("null".into(), |t| q(&t)))).collect();
     let new: Vec<Entry> = all.iter().flatten().filter(|e| at(e).is_none()).cloned().collect();
-    let text = with_key(section(None, &new, &[], &url).ok().flatten(), ui.key.as_ref().map(|k| k.text())).map_or(String::new(), |j| Look { line: "\n", step: "  ".into() }.json(&obj(vec![("providers", J::Obj(vec![(ID.into(), j)]))]), 0));
+    let text = with_key(section(None, &new, &[], &url).ok().flatten(), ui.key.get().as_ref().map(|k| k.text())).map_or(String::new(), |j| Look { line: "\n", step: "  ".into() }.json(&obj(vec![("providers", J::Obj(vec![(ID.into(), j)]))]), 0));
     let trouble = if l.trouble.is_empty() { &bad } else { &l.trouble };
     let copy = copy_of(&file);
     format!("{{\"found\":{},\"on\":{},\"busy\":{},\"file\":{},\"copy\":{},\"trouble\":{},\"models\":[{}],\"text\":{}}}", installed(&dir), l.on, all.is_none(), q(&file.to_string_lossy()), if copy.is_file() { q(&copy.to_string_lossy()) } else { "null".into() }, q(trouble), list.join(","), q(&text))

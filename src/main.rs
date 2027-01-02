@@ -1057,8 +1057,8 @@ fn serve(a: &Args) -> Result<(), String> {
     let progress = progress_interval(a)?;
     let lan = match a.str("lan") { None | Some("off") => false, Some("on") => true, Some(x) => return Err(format!("--lan {x}: it is on or off")) };
     let way = server::Way::new(a.str("lan-bind").unwrap_or("0.0.0.0"), a.str("lan-port").map(|_| a.num("lan-port", 0.0f64)).transpose()?, ports[0])?;
-    let key = key::Key::of(a)?;
-    if let Some(k) = key.as_ref().filter(|_| !server::behind()) { k.warn(); }
+    let key = key::Held::of(a)?;
+    if let Some(k) = key.get().filter(|_| !server::behind()) { k.warn(); }
     if a.str("router") == Some("on") && a.str("ui") != Some("on") { return Err("--router needs the page as well: serve --ui --router".into()); }
     if a.str("ui") == Some("on") { return ui::front(a, &ports, hosts, lan, way, key); }
     let s = server::Server::open(&ports, { model_dir(a)?; family_guess(a).0 }, served_name(a)?, hosts, tailscale_host(a.str("tailscale"))?, a.str("bind").unwrap_or("127.0.0.1"), lan, way, key, drawn(a)?)?;

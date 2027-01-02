@@ -4,7 +4,7 @@ use crate::run::{Bias, Engine, Pen, Penalty, ProgressCallback, Sampling, Told};
 use crate::grammar::{Rules, Words};
 use crate::json::{q, J};
 use crate::keep::{Ask, Keeper};
-use crate::key::Key;
+use crate::key::{Held, Key};
 use crate::picture::{Album, Kind, Picture};
 use crate::prompt::{self, Answer, Piece};
 use crate::tok::{Family, Tokenizer};
@@ -89,11 +89,11 @@ pub struct Shared {
     ports: Vec<u16>,
     open: AtomicBool,        // whether devices other than this PC may use the server
     lan: Option<Mutex<Lan>>, // the doors to the network, which the page opens and closes; None: --bind has decided
-    key: Option<Key>, // --api-key
+    key: Held, // --api-key, or the one saved on the page
 }
 impl Shared {
     fn new(name: String, kind: usize, hosts: Vec<String>, https_host: Option<String>, ports: Vec<u16>, open: bool, drawn: Drawn) -> Shared {
-        Shared { drawn, ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), read_tokens: AtomicU64::new(0), read_us: AtomicU64::new(0), wrote_tokens: AtomicU64::new(0), wrote_us: AtomicU64::new(0), cached: AtomicU64::new(0), just_read: AtomicU64::new(0), just_wrote: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: Default::default(), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host, ports, open: AtomicBool::new(open), lan: (!open).then(Mutex::default), key: None, storage: Mutex::default(), time_per_token: Mutex::default(), work: Mutex::default(), paths: Mutex::default() }
+        Shared { drawn, ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), read_tokens: AtomicU64::new(0), read_us: AtomicU64::new(0), wrote_tokens: AtomicU64::new(0), wrote_us: AtomicU64::new(0), cached: AtomicU64::new(0), just_read: AtomicU64::new(0), just_wrote: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: Default::default(), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host, ports, open: AtomicBool::new(open), lan: (!open).then(Mutex::default), key: Held::default(), storage: Mutex::default(), time_per_token: Mutex::default(), work: Mutex::default(), paths: Mutex::default() }
     }
     fn timing(&self, elapsed: f64, before: crate::run::Stats, after: crate::run::Stats, tokens: u64) {
         if tokens == 0 { return; }
@@ -198,7 +198,7 @@ pub fn address(bind: &str, can: &str, key: bool) -> Result<std::net::IpAddr, Str
 }
 /// What those in the network can do, and what stands in their way.
 pub fn others(can: &str, key: bool) -> String {
-    if key { format!(" can {can} if it knows the key; there is no encryption, so the key can be read on the way") } else { format!(" can {can}; there is no password (--api-key KEY sets one) and no encryption") }
+    if key { format!(" can {can} if it knows the key; there is no encryption, so the key can be read on the way") } else { format!(" can {can}; there is no password (--api-key KEY sets one, and so does the Setup page) and no encryption") }
 }
 const CAN: &str = "use the model and read its answers";
 /// Whether this is the engine behind `serve --ui`. Then that program alone decides who gets in: this one is for this PC, and nobody can open it to the network.
@@ -209,8 +209,8 @@ pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job> }
 
 impl Server {
     /// Takes the ports. Requests that come in while the model is loading wait for it.
-    pub fn open(ports: &[u16], family: Family, name: String, hosts: Vec<String>, https_host: Option<String>, bind: &str, lan: bool, way: Way, key: Option<Key>, drawn: Drawn) -> Result<Server, String> {
-        let ip = address(bind, CAN, key.is_some())?;
+    pub fn open(ports: &[u16], family: Family, name: String, hosts: Vec<String>, https_host: Option<String>, bind: &str, lan: bool, way: Way, key: Held, drawn: Drawn) -> Result<Server, String> {
+        let ip = address(bind, CAN, key.get().is_some())?;
         let mut shared = Shared::new(name, kind(family), hosts, https_host, ports.to_vec(), !ip.is_loopback(), drawn);
         shared.key = key;
         shared.lan = shared.lan.map(|_| Mutex::new(Lan { way, ..Lan::default() }));
@@ -654,7 +654,7 @@ pub fn heard(q: &Request, hosts: &[String], https_host: Option<&str>, key: Optio
 pub fn knows(s: &mut TcpStream, q: &Request, key: Option<&Key>) -> std::io::Result<bool> {
     if free(q) || key.is_none_or(|k| k.sent(q)) { return Ok(true); }
     if q.bearer.is_some() { std::thread::sleep(WRONG); }
-    reply(s, Some(q), 401, &fail("authentication_error", if q.bearer.is_some() { "this is not the key that Pyroclast was started with (--api-key)" } else { "Pyroclast was started with --api-key: send that key as the API key (Authorization: Bearer KEY)" })).map(|_| false)
+    reply(s, Some(q), 401, &fail("authentication_error", if q.bearer.is_some() { "this is not the API key of this Pyroclast" } else { "this Pyroclast has an API key: send it with every request (Authorization: Bearer KEY)" })).map(|_| false)
 }
 /// How long a wrong key waits for its answer.
 pub const WRONG: Duration = Duration::from_secs(1);
@@ -759,7 +759,7 @@ pub struct Lan { doors: Vec<Door>, pub way: Way }
 fn switch_lan(sh: &Arc<Shared>, tx: &Sender<Job>, way: Option<Way>) -> Result<(), String> { switch_doors(sh, tx, way, crate::ui::lan_ips) }
 fn switch_doors(sh: &Arc<Shared>, tx: &Sender<Job>, way: Option<Way>, ips: impl Fn() -> Vec<std::net::Ipv4Addr>) -> Result<(), String> {
     let (to, jobs) = (sh.clone(), tx.clone());
-    switch_ports(&sh.lan, &sh.open, &sh.ports, way, ips, &others(CAN, sh.key.is_some()), move |s| meet(s, &to, &jobs))
+    switch_ports(&sh.lan, &sh.open, &sh.ports, way, ips, &others(CAN, sh.key.get().is_some()), move |s| meet(s, &to, &jobs))
 }
 /// The same for whoever has such doors. `way`: where they are to be, None closes them; `open` says whether they are, `told` what that means,
 /// and `to` gets those who come through them.
@@ -810,12 +810,12 @@ fn serve(mut s: TcpStream, seat: &Seat, sh: &Arc<Shared>, jobs: &Sender<Job>) ->
     loop {
         seat.waits();
         let (mut rq, body) = match read_head(&mut r)? { Ok(x) => x, Err((code, why)) => return reply(&mut s, None, code, &fail("invalid_request_error", why)) };
-        let keep = (local || sh.open.load(SeqCst)) && heard(&rq, &sh.hosts, sh.https_host.as_deref(), sh.key.as_ref());
+        let keep = (local || sh.open.load(SeqCst)) && heard(&rq, &sh.hosts, sh.https_host.as_deref(), sh.key.get().as_deref());
         body.read(&mut r, &mut rq, keep)?;
         if !seat.served() { return Ok(()); }
         if !local && !sh.open.load(SeqCst) { return reply(&mut s, None, 403, &fail("forbidden", CLOSED)); }
         if let Err(why) = welcome(&rq.host, rq.origin.as_deref(), &sh.hosts, sh.https_host.as_deref()) { return reply(&mut s, None, 403, &fail("forbidden", &why)); }
-        if !knows(&mut s, &rq, sh.key.as_ref())? { if rq.keep { continue; } return Ok(()); }
+        if !knows(&mut s, &rq, sh.key.get().as_deref())? { if rq.keep { continue; } return Ok(()); }
         let path = rq.path.strip_prefix("/v1").unwrap_or(&rq.path);
         match (rq.method.as_str(), path) {
             ("OPTIONS", _) => reply(&mut s, Some(&rq), 204, "")?,
@@ -831,6 +831,15 @@ fn serve(mut s: TcpStream, seat: &Seat, sh: &Arc<Shared>, jobs: &Sender<Job>) ->
                         Ok(()) => reply(&mut s, Some(&rq), 200, &format!("{{\"lan\":{on}}}"))?,
                         Err(why) => reply(&mut s, Some(&rq), 503, &fail("server_error", &format!("LAN access could not be switched: {why}")))?,
                     },
+                }
+            }
+            // the page has a new key, or none any more; to get here it had to know the one before
+            ("POST", "/_pyroclast/key") => {
+                let said = std::str::from_utf8(&rq.body).ok().and_then(|t| J::parse(t).ok()).and_then(|b| b.get("key").and_then(J::str).map(String::from));
+                match said.ok_or("body must be {\"key\": \"...\"}, empty for none".to_string()).and_then(Key::or_none) {
+                    _ if !at_home(local, &rq) || rq.origin.is_some() => reply(&mut s, Some(&rq), 403, &fail("forbidden", "only the page on this PC can change the key"))?,
+                    Err(why) => reply(&mut s, Some(&rq), 400, &fail("invalid_request_error", &why))?,
+                    Ok(k) => { sh.key.set(k); reply(&mut s, Some(&rq), 200, "{}")? }
                 }
             }
             ("GET", "/health") => {
@@ -1476,7 +1485,7 @@ mod tests {
         let at = l.local_addr().unwrap();
         let (tx, _rx) = channel();
         let mut sh = Shared::new("x".into(), 0, vec![], None, vec![at.port()], false, Default::default());
-        sh.key = Some(crate::key::Key::new("the-right-key".into()).unwrap());
+        sh.key = crate::key::Held::new(Some(crate::key::Key::new("the-right-key".into()).unwrap()));
         super::listen(l, Arc::new(sh), tx, None).unwrap();
         let ask = |method: &str, path: &str, more: &str| {
             let mut s = std::net::TcpStream::connect(at).unwrap();
@@ -1491,6 +1500,18 @@ mod tests {
         }
         for x in ["Authorization: Bearer the-wrong-key\r\n", "Authorization: Basic the-right-key\r\n", "Cookie: key=the-right-key\r\n"] { assert_eq!(ask("POST", "/v1/chat/completions", x), 401, "{x}"); }
         assert_eq!((ask("GET", "/health", ""), ask("OPTIONS", "/v1/chat/completions", "Origin: http://localhost:3000\r\n")), (503, 204)); // it is still loading
+        // a new key while it runs: only for who knows the old one, not for other web pages, and from the next request on
+        let change = |more: &str, body: &str| {
+            let mut s = std::net::TcpStream::connect(at).unwrap();
+            write!(s, "POST /_pyroclast/key HTTP/1.1\r\nHost: 127.0.0.1\r\n{more}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            let mut t = String::new();
+            s.read_to_string(&mut t).unwrap();
+            t[9..12].parse::<u16>().unwrap()
+        };
+        let (new, next) = ("{\"key\":\"the-new-key\"}", "Authorization: Bearer the-new-key\r\n");
+        assert_eq!((change("", new), change(next, new), change(&format!("{right}Origin: http://localhost:3000\r\n"), new), change(right, "{}"), change(right, "{\"key\":\"two words\"}")), (401, 401, 403, 400, 400));
+        assert_eq!((change(right, new), ask("GET", "/stats", right), ask("GET", "/stats", next)), (200, 401, 200));
+        assert_eq!((change(next, "{\"key\":\"\"}"), ask("GET", "/stats", "")), (200, 200)); // none any more
     }
     #[test]
     fn who_is_refused_fills_no_memory() {

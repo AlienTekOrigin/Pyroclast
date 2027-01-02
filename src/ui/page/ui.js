@@ -542,7 +542,7 @@ function drawConnect(s) {
   $("lan-panel").classList.toggle("live", on);
   put($("lan-state"), on ? "On" : "Off");
   drawWay(m, ips, bind, port, canSwitch, on);
-  put($("api-about"), s.login ? "OpenAI-compatible API. Programs need the key that you logged in with." : "OpenAI-compatible API. No API key needed.");
+  put($("api-about"), s.key ? "OpenAI-compatible API. Programs need your API key." : "OpenAI-compatible API. No API key needed.");
   showAddresses(s.served && !s.lan_control ? [`${location.origin}/v1`] : on ? (bind === "0.0.0.0" ? ips : [bind]).map(ip => `http://${ip}:${port}/v1`) : [`http://127.0.0.1:${s.port}/v1`]);
   const off = on && can;
   $("lan-toggle").disabled = !canSwitch;
@@ -552,8 +552,35 @@ function drawConnect(s) {
     : s.served ? (!atHome ? "Only the PC that Pyroclast runs on can switch this." : on ? "Until Pyroclast ends. To have it on from the start: --lan on" : "Only this PC can use the model and this page.")
     : loading ? "Wait for the model to finish loading." : on && live && !ips.length ? "This PC has no network address." : on ? "Other devices on your network can use the model." : live ? "Only this PC can use the model." : "Applied the next time the model starts.");
   if (s.served) put($("lan-about"), s.login ? "With LAN access, every device in your network can use the model and this page if it knows the key. Nothing is encrypted. Your firewall may ask once whether to allow it."
-    : "With LAN access, every device in your network can use the model and this page, without password or encryption: it can also delete models and read your chats. To ask for a key first, start Pyroclast with --api-key. Your firewall may ask once whether to allow it.");
+    : "With LAN access, every device in your network can use the model and this page, without password or encryption: it can also delete models and read your chats. To ask for a key first, set one below. Your firewall may ask once whether to allow it.");
+  else put($("lan-about"), `With LAN access, every device in your network can use the model${s.key ? " if it knows the key. Nothing is encrypted." : ", without a password or encryption. A key below changes that."} Your firewall may ask once whether to allow it.`);
+  drawKey(s);
 }
+/// The key that programs have to send. The page never gets to see the one that is saved.
+function drawKey(s) {
+  const text = $("key-text").value.trim(), can = !s.key_typed && (!s.served || atHome) && !(s.engine === "loading") && !foreign();
+  $("key-panel").classList.toggle("live", !!s.key);
+  put($("key-state"), s.key ? "Set" : "Not set");
+  $("key-text").placeholder = s.key ? "Another key in its place" : "Type a key, or make one";
+  for (const x of ["key-text", "key-make", "key-remove"]) $(x).disabled = !can;
+  $("key-save").disabled = !can || !text;
+  show($("key-remove"), !!s.key && !s.key_typed);
+  show($("key-copy"), !!text);
+  put($("key-note"), s.key_typed ? "Given when Pyroclast was started, which decides this." : s.served && !atHome ? "Only the PC that Pyroclast runs on can change this." : foreign() ? "This model was started in another way."
+    : s.engine === "loading" ? "Wait for the model to finish loading." : !text ? "" : text.length < 12 ? "This is short, so it can be guessed: 20 characters or more are better." : s.served ? "Copy it first: this page will ask for it." : "Copy it for your programs: it is not shown again.");
+}
+$("key-text").oninput = () => drawKey(state);
+$("key-make").onclick = () => { $("key-text").value = [...crypto.getRandomValues(new Uint8Array(24))].map(x => x.toString(16).padStart(2, "0")).join(""); drawKey(state); };
+$("key-copy").onclick = async () => { if (await copyText($("key-text").value.trim())) toast("Key copied"); else complain("The browser does not let this page copy. Mark the text and press Ctrl+C."); };
+async function changeKey(key) {
+  await post("/api/key", { key });
+  if (state.served) return location.reload(); // with a key it asks for it now
+  $("key-text").value = "";
+  await look();
+  toast(key ? "API key saved" : "API key removed");
+}
+$("key-save").onclick = () => act($("key-save"), () => changeKey($("key-text").value.trim()));
+$("key-remove").onclick = () => act($("key-remove"), () => changeKey(""));
 /// The address and the port for other devices. What is being chosen stays there until it is applied, or until another model is shown.
 let choosing = null;
 function drawWay(m, ips, bind, port, can, on) {

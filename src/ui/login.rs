@@ -1,4 +1,4 @@
-// Who has logged in to the page of `serve --ui --api-key KEY`. The key is asked for once; after that a cookie stands for it, a random word
+// Who has logged in to the page of `serve --ui`, if there is a key (key.rs). The key is asked for once; after that a cookie stands for it, a random word
 // that is worth nothing elsewhere. The words are only in memory: when this program ends, everybody has to log in again.
 use super::{reply, reply_with};
 use crate::json::{q, J};
@@ -30,6 +30,8 @@ impl Login {
         l.push((new.clone(), Instant::now()));
         new
     }
+    /// With a new key everybody has to log in again.
+    pub fn forget(&self) { self.list.lock().unwrap().clear(); }
     fn leave(&self, cookies: &str) { if let Some(w) = self.word(cookies) { self.list.lock().unwrap().retain(|x| !same(&x.0, w)); } }
     /// No script can read it, and pages from elsewhere cannot make the browser send it along with what changes something.
     fn header(&self, word: &str, seconds: u64, rq: &Request) -> String {

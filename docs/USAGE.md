@@ -88,6 +88,7 @@ The search looks on Hugging Face for the models that Pyroclast runs and for thei
 - **Before the download** of anything large, the first megabytes of a file are read, and the same check as at a start says whether it can run. A draft model and a picture reader
   come along if the file has none and there is none on the PC.
 - **Downloads** can be paused, go on after a crash or a restart, and are compared with the checksum on Hugging Face. They need the program `curl`, which is part of Windows 10 and 11.
+  Set `PYROCLAST_DOWNLOADS` to override the default downloads directory; an explicitly chosen folder or `--models` still takes precedence.
   Files that ask for a login are not supported.
 - **Where models come from:** Hugging Face. Where it cannot be reached, **Download from** below the search takes the address of a mirror of your own choice, such as `https://mirror.example`; **Back to Hugging Face** undoes that.
   Search, checks and downloads then all go there and never quietly to another site. Use only a mirror that you trust: the checksums come from it too. It has to be `https://`, except for a program on the same PC, and no login is sent to it.

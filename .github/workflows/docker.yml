@@ -55,7 +55,7 @@ jobs:
           http.server.HTTPServer(("127.0.0.1", 8083), Fake).serve_forever()
           EOF
           # compose prints every $ twice
-          check=$(docker compose config --format json | jq -r '.services.pyroclast.healthcheck.test[3]' | sed 's/\$\$/$/g')
+          check=$(docker compose config --format json | jq -r '.services.pyroclast.healthcheck.test[1]' | sed 's/\$\$/$/g')
           echo "$check"
           if bash -c "$check"; then echo "ready without a server"; exit 1; fi
           for pair in "503 waiting" "200 ready"; do

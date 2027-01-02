@@ -93,7 +93,7 @@ pub struct Ui {
     typed: Typed,
     /// The folder of pyroclast.ps1 and pyroclast.sh, with settings.json and logs.
     root: PathBuf,
-    /// Downloads below an explicitly named data root. Without it, keep the native fallback.
+    /// PYROCLAST_DOWNLOADS, or downloads below an explicitly named data root. Without either, keep the native fallback.
     downloads: Option<PathBuf>,
     /// --models
     extra: Option<PathBuf>,
@@ -214,6 +214,10 @@ fn go(name: &str, f: impl FnOnce() + Send + 'static) -> Result<(), String> { std
 /// PYROCLAST_DATA: the folder for what belongs to the page (settings, chats, logs, downloads) and for saved chats, if that cannot lie beside the
 /// program: in a container it would be gone with it.
 pub fn data() -> Option<PathBuf> { std::env::var_os("PYROCLAST_DATA").filter(|d| !d.is_empty()).map(PathBuf::from) }
+/// PYROCLAST_DOWNLOADS overrides the data root's downloads folder. Without it, use DATA/downloads.
+fn download_path(named: Option<&PathBuf>, dedicated: Option<PathBuf>) -> Option<PathBuf> {
+    dedicated.or_else(|| named.map(|d| d.join("downloads")))
+}
 /// That folder, or else the one with the start scripts or the program.
 fn root() -> Result<PathBuf, String> {
     if let Some(d) = data() { return Ok(d); }
@@ -231,7 +235,7 @@ fn key_in(root: &std::path::Path) -> Result<Option<Key>, String> {
 /// Everything behind the page: who looks after the engine, who watches it, the downloads and the first look for models.
 fn begin(door: Door, engine: Vec<u16>, api: String, key: Held, typed: Typed, extra: Option<PathBuf>, beside: Option<PathBuf>, router: bool, rest: Option<Duration>) -> Result<Arc<Ui>, String> {
     let (named, root) = (data(), root()?);
-    let downloads = named.as_ref().map(|d| d.join("downloads"));
+    let downloads = download_path(named.as_ref(), std::env::var_os("PYROCLAST_DOWNLOADS").filter(|d| !d.is_empty()).map(PathBuf::from));
     if let Some(d) = &named { std::fs::create_dir_all(d).map_err(|e| format!("PYROCLAST_DATA={}: {e}", d.display()))?; }
     if let Some(d) = &downloads {
         if let Err(e) = std::fs::create_dir_all(d) {
@@ -334,7 +338,7 @@ impl Ui {
         }
         all
     }
-    /// Where downloads go: the folder the user named, else --models, else the downloads folder below an explicitly named data root,
+    /// Where downloads go: the folder the user named, else --models, else PYROCLAST_DOWNLOADS, else the downloads folder below an explicitly named data root,
     /// else the first of the usual ones, else a new one: beside Pyroclast's folder, as in the docs, or in it if it holds nothing but the program.
     fn store(&self) -> PathBuf { self.store_with(models::usual()) }
     fn store_with(&self, usual: Vec<PathBuf>) -> PathBuf {
@@ -739,6 +743,19 @@ mod tests {
         std::fs::create_dir_all(&models).unwrap();
         (root, downloads, models)
     }
+    #[test] fn dedicated_download_path_overrides_data_root() {
+        let (root, downloads, models) = download_fixture("dedicated-downloads");
+        let dedicated = root.join("dedicated");
+        std::fs::create_dir_all(&dedicated).unwrap();
+        assert_eq!(download_path(Some(&root), Some(dedicated.clone())), Some(dedicated.clone()));
+        assert_eq!(download_path(Some(&root), None), Some(downloads));
+        assert_eq!(download_path(None, None), None);
+        let ui = Ui { root: root.clone(), downloads: Some(dedicated.clone()), beside: Some(models.clone()), ..bare(Door::Here(1), 1, None) };
+        assert_eq!(ui.store_with(vec![models]), dedicated.clone());
+        assert!(ui.folders().contains(&dedicated));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test] fn downloads_use_the_data_root_before_model_folders() {
         let (root, downloads, models) = download_fixture("data-downloads");
         let ui = Ui { root: root.clone(), downloads: Some(downloads.clone()), beside: Some(models.clone()), ..bare(Door::Here(1), 1, None) };

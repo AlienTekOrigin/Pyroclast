@@ -65,6 +65,19 @@ DEV void barrier() {
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
+// For what a group writes to VRAM and then reads itself. The compiler puts the wait of a release fence behind the barrier, where each wave waits
+// for its own writes only: the other half of the group, which has a first-level cache of its own, may then read before they are there. So the
+// wait is written out. Seen on RDNA 2 and 3: now and then `search-test` found wrong blocks.
+DEV void barrier_vram() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "global");
+#if defined(__GFX12__)
+    __asm__ volatile("s_wait_storecnt 0x0" ::: "memory");
+#else
+    __asm__ volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
+#endif
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "global");
+}
 
 DEV u32 as_u32(f32 x) { return __builtin_bit_cast(u32, x); }
 DEV f32 as_f32(u32 x) { return __builtin_bit_cast(f32, x); }

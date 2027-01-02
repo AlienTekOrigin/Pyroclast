@@ -2827,16 +2827,6 @@ template <int KV> DEV void among(const AttnArgs& a) {
     }
     if (l < len % 4) out[TOPB * 4 + l] = n * 4 + l;
 }
-// For what a group writes to VRAM and then reads itself. The compiler puts the wait of a release fence behind the barrier: on RDNA 2 the other
-// half of the group, which has a first-level cache of its own, then reads before the writes are there. So the wait is written out.
-DEV void barrier_vram() {
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
-#if RDNA2
-    __asm__ volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
-#endif
-    barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
-}
 // Tokens with too many blocks near the 512th (many equal scores): all blocks scored exactly, then sorted.
 template <int KV> DEV void rest(const AttnArgs& a) {
     const int t = gid(), l = tid(), len = a.pos + t + 1, n = len / 4;

@@ -20,13 +20,6 @@ static constexpr int INDEXER_HEADS = 16, INDEXER_KEY = 128, KPOOL = 4, TOP_K_CEL
 static constexpr f32 NORM_EPS = 1e-5f, HC_EPS = 1e-6f, HC_MAG = 2.0f, ENGRAM_EPS = 1.1920929e-7f;
 static constexpr f32 NORM_CLAMP = 6.103515625e-5f, EXPERT_SCALE = 3.998f, CLAMP = 10.0f;
 
-// The SWA score buffer in global memory crosses waves: release stores, synchronize, then invalidate L1.
-DEV void barrier_global() {
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "global");
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "global");
-}
-
 // ================================================================ what a chat leaves behind
 // It lies in blocks of KV_POS positions, each below the one before. From its lowest address on a block has the latent keys of all layers and of
 // the guesser that some files have, then the indexer's rows of the sparse layers and the guesser, then their pooled keys; see graph.rs.
@@ -1968,7 +1961,7 @@ KERNEL WG(256) void d_attn_swa_ref(AttnSwaArgs a) {
         acc = lane_sum<32>(acc) * KQ_SCALE;
         if (lane == 0) logits[i] = acc;
     }
-    barrier_global();
+    barrier_vram();
     f32 mx = -__builtin_inff();
     for (int i = l; i < n; i += 256) { const f32 v = logits[i]; if (v > mx) mx = v; }
     mx = block_max(mx, red, lane, wave);
@@ -1976,7 +1969,7 @@ KERNEL WG(256) void d_attn_swa_ref(AttnSwaArgs a) {
     if (sk > mx) mx = sk;
     f32 ss = 0;
     for (int i = l; i < n; i += 256) { const f32 w = __ocml_exp_f32(logits[i] - mx); logits[i] = w; ss += w; }
-    barrier_global();
+    barrier_vram();
     ss = block_sum(ss, red, lane, wave) + __ocml_exp_f32(sk - mx);
     barrier();
     const f32 invz = 1.0f / ss;

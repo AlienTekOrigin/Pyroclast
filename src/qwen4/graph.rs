@@ -989,7 +989,9 @@ pub fn search_test(pos: usize, kind: Kv) -> Result<(), String> {
         };
         let (l0, _) = get(&|| { scores(); choice(); });
         let (l1, c) = get(&|| { find(); among(); rest(); });
-        let wrong = l0.iter().zip(&l1).filter(|(a, b)| a != b).count();
+        let mut wrong = l0.iter().zip(&l1).filter(|(a, b)| a != b).count();
+        // where p_rest decides: a group that reads its own scores before they are there does so only now and then
+        if data == 4 { for _ in 0..300 { let (l, _) = get(&|| { find(); among(); rest(); }); wrong += l0.iter().zip(&l).filter(|(a, b)| a != b).count(); } }
         bad += wrong;
         told += &format!(" {}..{}{}", c.iter().min().unwrap(), c.iter().max().unwrap(), if wrong > 0 { format!(" ({wrong} WRONG)") } else { String::new() });
         if data == 0 {

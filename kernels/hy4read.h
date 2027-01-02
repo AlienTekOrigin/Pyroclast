@@ -156,7 +156,7 @@ template <int HEADS, class R> DEV void wide_heads(WideLds<HEADS>& m, f32* q, con
                 }
     };
     if (side == 0) put(false);
-    barrier_global();
+    barrier_vram();
     if (side == 1) put(true);
 }
 // The heads of a layer with chosen cells, token x.

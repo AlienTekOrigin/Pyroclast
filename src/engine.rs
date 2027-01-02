@@ -373,6 +373,7 @@ pub struct Engine {
     progress_cache: usize,
     svc: Arc<Service>,
     pool: Pool,
+    helper: crate::cpu::Helper,
     mails: *mut Mail,
     share: Option<Share>,
     replies: *mut f32,
@@ -703,7 +704,7 @@ impl Engine {
         let kv_top = arena + arena_len as Ptr;
         let mut e = Engine {
             own, habit, fault: None, sizes, lent: 0, k, kt, sk, states, small: sc, look: Lookup::default(), pace: PACE, rest: 0, refused: None, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, kvkvb, kv_layer, kv_stage, kv_idxb, stage: 0, win_base: if plan.win > 0 { arena + arena_len as Ptr - (plan.win * kvkvb) as Ptr } else { 0 }, win: plan.win, win_mask: plan.win_mask, first: 0, spill_host, spill_dev, spill_blocks: plan.spill_blocks, spill_src: Relay::new(), spill_dst: Relay::new(), spill_copy: Stream::new(), stage_bufs: [0; 2], stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], passing: 0, chats: std::iter::once((0, Own::default())).chain(more).zip(shown).map(|((s, o), h)| Chat::new(s, o, kv_top, h)).collect(), cur: 0, ids_at: 0, pays: std::array::from_fn(Pays::new), pause: None, lead: None, splits: vec![], ending: false, clock: 0, cancel: Arc::new(AtomicBool::new(false)), progress: None, progress_cache: 0,
-            svc, pool: Pool::new(opt.threads), mails: co((MOE + 1) * VT * MAIL) as _, share: None, replies: co((MOE + 1) * VT * XO * 4) as _, reply_flags: co((MOE + 2) * 64) as _, outs: co(8192) as _,
+            svc, pool: Pool::new(opt.threads), helper: crate::cpu::Helper::new(), mails: co((MOE + 1) * VT * MAIL) as _, share: None, replies: co((MOE + 1) * VT * XO * 4) as _, reply_flags: co((MOE + 2) * 64) as _, outs: co(8192) as _,
             step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS.max(FULL_PARTS)).map(|_| Relay::new()).collect(), belt: vec![], lanes: vec![], leaving: VecDeque::new(), refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS.max(FULL_PARTS)).map(|_| Relay::new()).collect(), early: vec![], turn: 0, from_ssd: FromSsd { read: vec![0; ALL], ..Default::default() }, coming: vec![], ahead_ready: Relay::new(), ahead_done: Relay::new(), back: Stream::new(), lat_ready: Event::new(), lat_copied: Event::new(), full: false,
             h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * LAT) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
             h_groups: co(1 << 20) as _, h_tasks: co(c * KX * 4 + 4096) as _, h_table: co(ALL * 4) as _, flag: co(4096) as _, flag_seq: 0,
@@ -2815,49 +2816,6 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         if self.svc.fetch.stuck(t, 60) { panic!("the drive with the model file has delivered nothing for a minute.{}", self.svc.fetch.why()); }
         std::thread::yield_now();
     }
-    /// The CPU's share of a layer's experts, largest first.
-    fn cpu_share(&mut self, t: usize, lay: usize, cold: &[usize], start: &[u32; EXPERTS + 1], tasks: &[u32]) {
-        if cold.is_empty() { return; }
-        self.sent.fetch_add((t * XO * 4) as u64, Relaxed);
-        let of = |e: usize| &tasks[start[e] as usize..start[e + 1] as usize];
-        let on = unsafe { std::slice::from_raw_parts_mut(self.h_on, t * KX) };
-        let mut at = vec![u32::MAX; t * KX]; // pair -> its output in cpu_part
-        let mut n = 0u32;
-        for &e in cold { for &i in of(e) { at[i as usize] = n; on[i as usize] = 0; n += 1; } }
-        let (hl, cl, cp, hc) = (self.h_lat as usize, self.cpu_lat.as_mut_ptr() as usize, self.cpu_part.as_mut_ptr() as usize, self.h_cpu as usize);
-        let wts = self.h_wts as usize;
-        let m = &self.m;
-        self.pool.hot(true);
-        self.lat_copied.wait();
-        self.pool.run(t.div_ceil(64), &|j| unsafe {
-            for x in j * 64..((j + 1) * 64).min(t) { // most tokens have all their experts in VRAM; some kernels send only the others (p_route_send)
-                if at[x * KX..(x + 1) * KX].iter().all(|&n| n == u32::MAX) { continue; }
-                let to = (cl as *mut f32).add(x * XI);
-                if LAT_F32 { std::ptr::copy_nonoverlapping((hl as *const f32).add(x * XI), to, XI); } else { cpu::half_to_f32((hl as *const u16).add(x * XI), to, XI); }
-            }
-        });
-        self.pool.run(cold.len(), &|j| unsafe {
-            thread_local! { static TMP: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) }; }
-            let e = cold[cold.len() - 1 - j];
-            for part in of(e).chunks(32) {
-                let x: Vec<*const f32> = part.iter().map(|&i| (cl as *const f32).add(i as usize / KX * XI)).collect();
-                let y: Vec<*mut f32> = part.iter().map(|&i| (cp as *mut f32).add(at[i as usize] as usize * XO)).collect();
-                TMP.with(|tmp| maths::expert(m.weights(lay + e), &x, &y, &mut tmp.borrow_mut()));
-            }
-        });
-        self.pool.run(t.div_ceil(32), &|j| unsafe {
-            let mut sum = [0f32; XO];
-            for x in j * 32..((j + 1) * 32).min(t) {
-                if at[x * KX..(x + 1) * KX].iter().all(|&n| n == u32::MAX) { continue; } // the GPU does not read this row
-                sum.fill(0.0);
-                for i in x * KX..(x + 1) * KX {
-                    if at[i] != u32::MAX { cpu::axpy(*(wts as *const f32).add(i), (cp as *const f32).add(at[i] as usize * XO), sum.as_mut_ptr(), XO); }
-                }
-                std::ptr::copy_nonoverlapping(sum.as_ptr(), (hc as *mut f32).add(x * XO), XO);
-            }
-        });
-        self.pool.hot(false);
-    }
     /// Routed experts of one layer pass. Returns whether the CPU computed any.
     fn experts(&mut self, mi: usize, t: usize, seq: u32) -> bool {
         let t0 = Instant::now();
@@ -2958,7 +2916,12 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         let ring = c.stage.len();
         hot.sort_by_key(|&e| c.table[lay + e]);
         let mut w = Lists { hg: self.h_groups, ht: self.h_tasks, ng: 0, nt: 0, g0: 0, t0: 0, cap: TASKS, per: shape.0, mark: self.m.mark(), batches: vec![] };
-        let of = |e: usize| &tasks[start[e] as usize..start[e + 1] as usize];
+        if !cold.is_empty() { self.sent.fetch_add((t * XO * 4) as u64, Relaxed); }
+        let share = Arc::new(CpuShare {
+            pool: self.pool.clone(), m: self.m.clone(), lat_copied: self.lat_copied, on: self.h_on as usize, hl: self.h_lat as usize, cl: self.cpu_lat.as_mut_ptr() as usize, cp: self.cpu_part.as_mut_ptr() as usize,
+            hc: self.h_cpu as usize, wts: self.h_wts as usize, t, lay, cold, start, tasks,
+        });
+        let of = |e: usize| share.of(e);
         for &e in &hot { w.add(of(e), self.slot(c.table[lay + e] as usize), e, None); }
         w.close(None);
         for (j, &e) in coming.iter().enumerate() { w.add(of(e - lay), self.slot(c.ahead[j] as usize), e - lay, Some(usize::MAX)); }
@@ -2973,6 +2936,10 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             for (j, &e) in part.iter().enumerate() { w.add(of(e), self.slot(c.stage[*h][j] as usize), e, Some(i)); }
             w.close(Some(i));
         }
+        // Handing the card hundreds of copies takes as long as the CPU's share: both at once.
+        let beside = !share.cold.is_empty() && parts.len() > 1;
+        if beside { let s = share.clone(); self.helper.start(move || { hip::bind_thread(); s.run() }); }
+        let mut calculated = share.cold.is_empty();
         let (k, main, copy) = (self.k, self.main, self.copy);
         #[repr(C)] #[derive(Clone, Copy)] struct Cp { dst: Ptr, src: Ptr }
         main.launch(k.d_copy, (groups(w.ng * 16, 4096), 1), 256, &Cp { dst: self.sc.groups, src: p(self.h_groups) });
@@ -2991,13 +2958,12 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             self.flush();
         }
         self.stamp("experts fetched ahead");
-        let mut calculated = false;
         if hip::one_queue() && !self.m.store.on_ssd { for (h, _) in &parts[..sent] { self.part_ready[*h].record(&copy); } } // see early_from_ram
         for (i, (h, part)) in parts.iter().enumerate() {
             let h = *h;
             if i >= near {
                 self.flush();
-                if !calculated { calculated = true; self.cpu_share(t, lay, &cold, &start, &tasks); }
+                if !std::mem::replace(&mut calculated, true) { if beside { self.helper.wait(); } else { share.run(); } }
                 let t = Instant::now();
                 while part.iter().any(|&e| !self.m.store.has(lay + e)) {
                     // An expert classified at the start of the layer may have lost its place since (making room evicts RAM experts):
@@ -3081,14 +3047,58 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
 
         let t2 = Instant::now();
 
-        if !calculated { self.cpu_share(t, lay, &cold, &start, &tasks); }
+        if !calculated { if beside { self.helper.wait(); } else { share.run(); } }
 
         let t3 = Instant::now();
         for (i, d) in [t1 - t0, t2 - t1, t3 - t2].iter().enumerate() { self.times[i] += d.as_secs_f64(); }
-        !cold.is_empty()
+        !share.cold.is_empty()
     }
 }
 
+/// The CPU's share of a layer's experts while a prompt of `t` tokens is read: what it is, and where its numbers come from and go to.
+struct CpuShare { pool: Pool, m: Arc<Model>, lat_copied: Event, on: usize, hl: usize, cl: usize, cp: usize, hc: usize, wts: usize, t: usize, lay: usize, cold: Vec<usize>, start: [u32; EXPERTS + 1], tasks: Vec<u32> }
+impl CpuShare {
+    fn of(&self, e: usize) -> &[u32] { &self.tasks[self.start[e] as usize..self.start[e + 1] as usize] }
+    /// Largest experts first. Only one at a time: the buffers are the engine's.
+    fn run(&self) {
+        let t = self.t;
+        let on = unsafe { std::slice::from_raw_parts_mut(self.on as *mut u8, t * KX) };
+        let mut at = vec![u32::MAX; t * KX]; // pair -> its output in cpu_part
+        let mut n = 0u32;
+        for &e in &self.cold { for &i in self.of(e) { at[i as usize] = n; on[i as usize] = 0; n += 1; } }
+        let CpuShare { hl, cl, cp, hc, wts, ref m, .. } = *self;
+        self.pool.hot(true);
+        self.lat_copied.wait();
+        self.pool.run(t.div_ceil(64), &|j| unsafe {
+            for x in j * 64..((j + 1) * 64).min(t) { // most tokens have all their experts in VRAM; some kernels send only the others (p_route_send)
+                if at[x * KX..(x + 1) * KX].iter().all(|&n| n == u32::MAX) { continue; }
+                let to = (cl as *mut f32).add(x * XI);
+                if LAT_F32 { std::ptr::copy_nonoverlapping((hl as *const f32).add(x * XI), to, XI); } else { cpu::half_to_f32((hl as *const u16).add(x * XI), to, XI); }
+            }
+        });
+        self.pool.run(self.cold.len(), &|j| unsafe {
+            thread_local! { static TMP: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) }; }
+            let e = self.cold[self.cold.len() - 1 - j];
+            for part in self.of(e).chunks(32) {
+                let x: Vec<*const f32> = part.iter().map(|&i| (cl as *const f32).add(i as usize / KX * XI)).collect();
+                let y: Vec<*mut f32> = part.iter().map(|&i| (cp as *mut f32).add(at[i as usize] as usize * XO)).collect();
+                TMP.with(|tmp| maths::expert(m.weights(self.lay + e), &x, &y, &mut tmp.borrow_mut()));
+            }
+        });
+        self.pool.run(t.div_ceil(32), &|j| unsafe {
+            let mut sum = [0f32; XO];
+            for x in j * 32..((j + 1) * 32).min(t) {
+                if at[x * KX..(x + 1) * KX].iter().all(|&n| n == u32::MAX) { continue; } // the GPU does not read this row
+                sum.fill(0.0);
+                for i in x * KX..(x + 1) * KX {
+                    if at[i] != u32::MAX { cpu::axpy(*(wts as *const f32).add(i), (cp as *const f32).add(at[i] as usize * XO), sum.as_mut_ptr(), XO); }
+                }
+                std::ptr::copy_nonoverlapping(sum.as_ptr(), (hc as *mut f32).add(x * XO), XO);
+            }
+        });
+        self.pool.hot(false);
+    }
+}
 /// Whether writing with guesses takes longer per token than without.
 fn slower(pace: [(f32, f32); 2]) -> bool { pace[1].1 / pace[1].0 > pace[0].1 * 1.02 }
 /// What guessing starts with after a rest: the usual numbers, but better than a pass without guesses is now (`plain`, in ms). On a card that is

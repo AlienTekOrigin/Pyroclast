@@ -238,6 +238,19 @@ impl Pool {
         while s.done.load(Acquire) < n { _mm_pause(); }
     }
 }
+/// A thread that does one thing at a time while its owner goes on with something else.
+pub struct Helper { jobs: std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>, done: std::sync::mpsc::Receiver<()> }
+impl Helper {
+    pub fn new() -> Helper {
+        let (jobs, todo) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let (tell, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || for job in todo { job(); if tell.send(()).is_err() { return; } });
+        Helper { jobs, done }
+    }
+    pub fn start(&self, job: impl FnOnce() + Send + 'static) { self.jobs.send(Box::new(job)).expect("the helper thread has ended"); }
+    /// Waits for what `start` was given; once for each.
+    pub fn wait(&self) { self.done.recv().expect("the helper thread has ended"); }
+}
 fn work(s: &Shared, g: u64, job: Job, n: usize) {
     loop {
         let v = s.next.load(Acquire);

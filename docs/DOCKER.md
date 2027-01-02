@@ -82,6 +82,8 @@ Then run `docker compose up -d --build`. The picture reader needs up to its own 
 
 **Pyroclast has no encryption, and no password unless you set one.** Everyone who can reach its port can use the model. As it comes, only programs on your PC can. With `API_KEY=` and a long key in `.env`, programs have to send [that key](USAGE.md#a-key-for-page-and-api).
 
+With the default host networking, another machine can reach the API at `http://HOST_IP:8083/v1` when `BIND=0.0.0.0`, `PORT=8083`, and the host firewall allows that port. With `UI=on`, the UI is also available at `http://HOST_IP:8083/`. `PUBLISH` is not used with host networking; configure the host firewall instead. Set a long `API_KEY` before exposing either address.
+
 To give the container a network of its own, for example so that other containers can reach it, add this to `.env` and run `docker compose up -d` again:
 
 ```sh

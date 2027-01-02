@@ -31,6 +31,7 @@ mod imp {
         fn TerminateProcess(p: H, code: u32) -> i32;
         fn WaitForSingleObject(h: H, ms: u32) -> u32;
         fn CloseHandle(h: H) -> i32;
+        fn GetConsoleWindow() -> isize;
     }
     /// MEMORYSTATUSEX
     #[repr(C)]
@@ -119,6 +120,8 @@ mod imp {
         }
     }
     pub fn is_us(pid: u32) -> bool { with_us(pid, 0, |_| ()).is_some() }
+    /// Whether this program has a window of the console that somebody can close.
+    pub fn has_window() -> bool { unsafe { GetConsoleWindow() != 0 } }
     /// Whether no thread of a process is left: the process handle can be waited for and is not running any more.
     pub fn over(pid: u32) -> bool {
         unsafe {
@@ -244,6 +247,8 @@ mod imp {
     }
 }
 pub use imp::{end, is_us, leash, open, other_runtime, over, prepare, room, sent_away, total_ram, who_ends_like_that};
+#[cfg(windows)]
+pub use imp::has_window;
 
 /// The IPv4 addresses of this PC in its networks. UDP connect only selects a route; it sends nothing.
 pub fn lan_ips() -> Vec<std::net::Ipv4Addr> {

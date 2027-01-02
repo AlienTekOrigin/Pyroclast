@@ -18,6 +18,7 @@ mod jobs;
 mod keeper;
 mod login;
 mod models;
+mod news;
 pub(crate) mod pc;
 pub use pc::room;
 mod remove;
@@ -53,13 +54,13 @@ fn files() -> u64 {
     *MARK.get_or_init(|| {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut h = DefaultHasher::new();
-        [include_str!("page/index.html"), include_str!("page/ui.css"), include_str!("page/ui.js"), include_str!("page/get.js"), include_str!("page/chat.js")].hash(&mut h);
+        [include_str!("page/index.html"), include_str!("page/ui.css"), include_str!("page/ui.js"), include_str!("page/get.js"), include_str!("page/chat.js"), include_str!("page/news.js")].hash(&mut h);
         h.finish()
     })
 }
-/// What the page remembers: a folder with models that the user named, the mirror that models come from (empty: Hugging Face), the API key that was saved there, and the model that ran last (id and name). In ui.json.
+/// What the page remembers: a folder with models that the user named, the mirror that models come from (empty: Hugging Face), the API key that was saved there, the model that ran last (id and name), and what the user wants to hear of new versions. In ui.json.
 #[derive(Default, Clone, PartialEq)]
-struct Kept { folder: String, mirror: String, key: String, last: (String, String) }
+struct Kept { folder: String, mirror: String, key: String, last: (String, String), news: news::Choice }
 /// The models that were found, and where was looked.
 #[derive(Default)]
 struct Scan { busy: bool, folders: Vec<PathBuf>, list: Vec<models::Found> }
@@ -111,6 +112,9 @@ pub struct Ui {
     link: Mutex<connect::Link>,
     /// --router
     router: Option<router::Router>,
+    news: news::News,
+    /// Set when this program is to go on as another version: the model that is to start again, or nothing.
+    closing: Mutex<Option<String>>,
 }
 
 pub fn run(a: &crate::Args) -> Result<(), String> {
@@ -121,6 +125,11 @@ pub fn run(a: &crate::Args) -> Result<(), String> {
     let aside = match a.str("aside").unwrap_or("off") { "on" => true, "off" => false, x => return Err(format!("--aside {x}: it is on or off")) };
     let extra = extra(a)?;
     let url = format!("http://127.0.0.1:{port}");
+    // started by the version before, which may still be closing its port
+    let resume = std::env::var(crate::manage::RESUME).ok();
+    std::env::remove_var(crate::manage::RESUME);
+    let mut tries = if resume.is_some() { 40 } else { 0 };
+    while tries > 0 && TcpListener::bind(("127.0.0.1", port)).is_err() { tries -= 1; std::thread::sleep(Duration::from_millis(250)); }
     let listen = match TcpListener::bind(("127.0.0.1", port)) {
         Ok(l) => l,
         // started a second time: show the page that is there
@@ -138,8 +147,11 @@ pub fn run(a: &crate::Args) -> Result<(), String> {
     logging::info(format!("Pyroclast {}: {url}", crate::VERSION));
     if !aside { logging::info("This window belongs to the page. Closing it (or Ctrl+C) also stops the model that was started there."); }
     if browser && !pc::open(&url) { logging::warn("No browser could be opened. Open the address above yourself."); }
+    if let Some(id) = resume.filter(|id| !id.is_empty()) { let u = ui.clone(); go("resume", move || start_again(&u, &id))?; }
     accept(&ui, listen);
-    Ok(())
+    ui.connections.clear();
+    let model = ui.closing.lock().unwrap().take().unwrap_or_default();
+    crate::manage::again(&model)
 }
 
 /// `pyroclast serve --ui`: the page and the engine's API on the same address and ports.
@@ -222,21 +234,23 @@ fn begin(door: Door, engine: Vec<u16>, api: String, key: Held, typed: Typed, ext
             eprintln!("Could not create downloads folder {}: {e}; using the existing model folders", d.display());
         }
     }
-    let (kept, link) = (Kept::load(&root), connect::Link::load(&root));
+    let (kept, link, news) = (Kept::load(&root), connect::Link::load(&root), news::News::load(&root));
     hub::use_mirror(mirror(&kept)?);
     let (tx, rx) = channel();
-    let ui = Arc::new(Ui { door, engine, api, key, typed, root, downloads, extra, beside, card: pc::card(), keeper: Mutex::new(tx), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::new(kept), asked: Mutex::default(), connections: Default::default(), hub: Default::default(), jobs: Default::default(), link: Mutex::new(link), router: router.then(Default::default) });
+    let ui = Arc::new(Ui { door, engine, api, key, typed, root, downloads, extra, beside, card: pc::card(), keeper: Mutex::new(tx), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::new(kept), asked: Mutex::default(), connections: Default::default(), hub: Default::default(), jobs: Default::default(), link: Mutex::new(link), router: router.then(Default::default), news, closing: Mutex::default() });
     ui.jobs.load(&ui.root);
     let u = ui.clone(); go("keeper", move || keeper::run(&u, rx))?;
     let u = ui.clone(); go("watch", move || watch::run(&u))?;
     let u = ui.clone(); go("downloads", move || jobs::Jobs::run(&u))?;
+    let u = ui.clone(); go("news", move || news::run(&u))?;
     rescan(&ui);
     Ok(ui)
 }
 
-/// Serves whoever comes, for as long as the program runs.
+/// Serves whoever comes, until `Ui::close`.
 fn accept(ui: &Arc<Ui>, listen: TcpListener) {
     for s in listen.incoming() {
+        if ui.closing.lock().unwrap().is_some() { return; }
         let Ok(s) = s else { std::thread::sleep(Duration::from_millis(50)); continue };
         meet(ui, s);
     }
@@ -274,9 +288,9 @@ impl Kept {
     fn load(root: &std::path::Path) -> Kept {
         let j = std::fs::read_to_string(root.join("ui.json")).ok().and_then(|t| J::parse(&t).ok()).unwrap_or(J::Null);
         let s = |k: &str| j.get(k).and_then(J::str).unwrap_or("").to_string();
-        Kept { folder: s("folder"), mirror: s("mirror"), key: s("key"), last: (s("last_id"), s("last_name")) }
+        Kept { folder: s("folder"), mirror: s("mirror"), key: s("key"), last: (s("last_id"), s("last_name")), news: news::Choice::load(&j) }
     }
-    fn json(&self) -> String { format!("{{\n  \"folder\": {},\n  \"mirror\": {},\n  \"key\": {},\n  \"last_id\": {},\n  \"last_name\": {}\n}}", q(&self.folder), q(&self.mirror), q(&self.key), q(&self.last.0), q(&self.last.1)) }
+    fn json(&self) -> String { format!("{{\n  \"folder\": {},\n  \"mirror\": {},\n  \"key\": {},\n  \"last_id\": {},\n  \"last_name\": {},\n  {}\n}}", q(&self.folder), q(&self.mirror), q(&self.key), q(&self.last.0), q(&self.last.1), self.news.json()) }
 }
 impl Ui {
     fn front(&self) -> Option<&Served> { match &self.door { Door::Served(f) => Some(f), Door::Here(_) => None } }
@@ -369,6 +383,11 @@ impl Ui {
         self.keeper.lock().unwrap().send(what(tx)).map_err(|_| dead(()))?;
         rx.recv().map_err(|_| dead(()))?
     }
+    /// Lets `accept` return. `model`: what runs again afterwards, or nothing.
+    fn close(&self, model: String) {
+        *self.closing.lock().unwrap() = Some(model);
+        if let Door::Here(port) = self.door { let _ = TcpStream::connect(("127.0.0.1", port)); }
+    }
     fn stop(&self) -> Result<(), String> {
         if let Some(r) = &self.router { r.stopped(); }
         self.tell(Do::Stop)
@@ -380,6 +399,12 @@ impl Ui {
     }
 }
 
+/// Starts the model that ran before an update, as soon as it has been found.
+fn start_again(ui: &Arc<Ui>, id: &str) {
+    while ui.scan.lock().unwrap().busy { std::thread::sleep(Duration::from_millis(200)); }
+    let f = ui.scan.lock().unwrap().list.iter().find(|f| f.id == id).cloned();
+    if let Some(f) = f { if let Err(why) = ui.start(&f, None) { logging::warn(format!("{} did not start again: {why}", f.name)); } }
+}
 /// Looks for models in the background. A second one while the first is busy does nothing.
 fn rescan(ui: &Arc<Ui>) {
     { let mut s = ui.scan.lock().unwrap(); if s.busy { return; } s.busy = true; }
@@ -460,6 +485,7 @@ fn requests(mut s: TcpStream, seat: &server::Seat, ui: &Arc<Ui>) -> std::io::Res
             "/ui.css" => Some(("text/css", include_str!("page/ui.css"))),
             "/ui.js" => Some(("text/javascript", include_str!("page/ui.js"))),
             "/get.js" => Some(("text/javascript", include_str!("page/get.js"))),
+            "/news.js" => Some(("text/javascript", include_str!("page/news.js"))),
             "/chat.js" => Some(("text/javascript", include_str!("page/chat.js"))),
             "/login.js" => Some(("text/javascript", include_str!("page/login.js"))),
             "/icon.svg" => Some(("image/svg+xml", include_str!("page/icon.svg"))),
@@ -488,7 +514,7 @@ fn requests(mut s: TcpStream, seat: &server::Seat, ui: &Arc<Ui>) -> std::io::Res
         if let Some((f, key)) = ui.front().zip(ui.key.get()) {
             if f.login.gate(&mut s, &rq, &key)? { if rq.keep { continue; } return Ok(()); }
         }
-        if ui.served() && matches!(rq.path.as_str(), "/api/lan" | "/api/mirror" | "/api/key") && !at_home(local, &rq) { return reply(&mut s, 400, "application/json", "{\"error\":\"This can only be switched on the PC that Pyroclast runs on.\"}", false); }
+        if ui.served() && matches!(rq.path.as_str(), "/api/lan" | "/api/mirror" | "/api/key" | "/api/news/choose" | "/api/news/install") && !at_home(local, &rq) { return reply(&mut s, 400, "application/json", "{\"error\":\"This can only be switched on the PC that Pyroclast runs on.\"}", false); }
         match (rq.method.as_str(), file) {
             ("GET", Some((kind, text))) => reply(&mut s, 200, kind, text, rq.keep)?,
             ("POST", _) if rq.path == "/api/chat" => return chat(&mut s, &rq.body, ui),
@@ -550,6 +576,9 @@ fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<
         ("POST", "/api/chats/delete") => done(sent().and_then(|b| chats::delete(&ui.root, &b))),
         ("POST", "/api/start") => done(sent().and_then(|b| ui.found(&b)).and_then(|f| ui.start(&f, None))),
         ("POST", "/api/stop") => done(ui.stop()),
+        ("GET", "/api/news") => Ok(news::json(ui)),
+        ("POST", "/api/news/choose") => done(sent().and_then(|b| news::choose(ui, &b))),
+        ("POST", "/api/news/install") => done(sent().and_then(|b| news::install(ui, &b))),
         ("POST", "/api/models/look") => sent().and_then(|b| ui.found(&b)).map(|f| ui.look(&f).json(ui.runs(&f))),
         ("POST", "/api/models/delete") => done(sent().and_then(|b| { let r = ui.delete(&b); rescan(ui); r })),
         ("POST", "/api/scan") => { rescan(ui); Ok("{}".into()) }
@@ -682,7 +711,7 @@ mod tests {
     }
     /// Without anything behind it.
     pub(super) fn bare(door: Door, engine: u16, key: Option<Key>) -> Ui {
-        Ui { door, engine: vec![engine], api: "127.0.0.1:1".into(), key: Held::new(key), typed: Typed::default(), root: std::env::temp_dir().join(format!("pyroclast-ui-{}-bare", std::process::id())), downloads: None, extra: None, beside: None, card: None, keeper: Mutex::new(channel().0), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::default(), asked: Mutex::default(), connections: Default::default(), hub: Default::default(), jobs: Default::default(), link: Mutex::default(), router: None }
+        Ui { door, engine: vec![engine], api: "127.0.0.1:1".into(), key: Held::new(key), typed: Typed::default(), root: std::env::temp_dir().join(format!("pyroclast-ui-{}-bare", std::process::id())), downloads: None, extra: None, beside: None, card: None, keeper: Mutex::new(channel().0), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::default(), asked: Mutex::default(), connections: Default::default(), hub: Default::default(), jobs: Default::default(), link: Mutex::default(), router: None, news: Default::default(), closing: Mutex::default() }
     }
     fn download_fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
         let root = std::env::temp_dir().join(format!("pyroclast-ui-{}-{}", name, std::process::id()));
@@ -744,6 +773,26 @@ mod tests {
             s.read_to_string(&mut t).unwrap();
             (t[9..12].parse().unwrap(), t)
         }
+    }
+    /// The scripts of the page share their names: one that is declared twice stops the whole second file.
+    #[test] fn no_name_stands_in_two_scripts() {
+        let mut all = std::collections::HashMap::new();
+        for (file, text) in [("ui.js", include_str!("page/ui.js")), ("get.js", include_str!("page/get.js")), ("chat.js", include_str!("page/chat.js")), ("news.js", include_str!("page/news.js"))] {
+            for l in text.lines() {
+                let l = l.strip_prefix("async ").unwrap_or(l);
+                // `let a = f(x, y), b = 2;` declares a and b: what stands in brackets or quotes does not count
+                let (mut deep, mut quote, mut bare) = (0, None, String::new());
+                let Some(rest) = ["function ", "let ", "const "].iter().find_map(|k| l.strip_prefix(k)) else { continue };
+                for c in rest.chars() {
+                    if let Some(x) = quote { if c == x { quote = None; } continue; }
+                    match c { '"' | '`' | '\'' => quote = Some(c), '(' | '[' | '{' => deep += 1, ')' | ']' | '}' => deep -= 1, ';' if deep == 0 => break, _ if deep == 0 => bare.push(c), _ => {} }
+                }
+                for n in bare.split(',').filter_map(|x| x.split_whitespace().next()).filter(|n| n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
+                    if let Some(other) = all.insert(n.to_string(), file) { assert_eq!(other, file, "{n} stands in {other} and {file}"); }
+                }
+            }
+        }
+        assert!(all.len() > 100);
     }
     #[test] fn slow_clients_keep_nobody_from_the_page() {
         let listen = TcpListener::bind("127.0.0.1:0").unwrap();

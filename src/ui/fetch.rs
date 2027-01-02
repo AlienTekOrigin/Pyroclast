@@ -68,9 +68,15 @@ fn explain(code: Option<i32>, said: &str) -> (String, bool) {
 }
 
 /// A small text, such as a list of files.
-pub fn text(url: &str) -> Result<String, String> {
-    const MOST: u64 = 32 << 20;
+pub fn text(url: &str) -> Result<String, String> { small(url, curl_for(url)) }
+/// The same without saying which version asks.
+pub fn unnamed(url: &str) -> Result<String, String> {
     let mut c = curl_for(url);
+    c.args(["-A", "pyroclast"]);
+    small(url, c)
+}
+fn small(url: &str, mut c: Command) -> Result<String, String> {
+    const MOST: u64 = 32 << 20;
     c.args(["--max-time", "40", "--", url]);
     let b = run(c, MOST)?;
     if b.len() as u64 >= MOST { return Err("The answer is too long.".into()); }

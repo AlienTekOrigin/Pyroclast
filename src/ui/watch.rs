@@ -346,6 +346,8 @@ pub fn state(ui: &Ui) -> String {
     *ui.asked.lock().unwrap() = Some(Instant::now());
     let own = ui.own.lock().unwrap().clone();
     let (last_id, last_name) = ui.kept.lock().unwrap().last.clone();
+    let choice = ui.kept.lock().unwrap().news.clone();
+    let news = ui.news.told(&choice).map_or("null".into(), |v| q(&v));
     let mut s = ui.seen.lock().unwrap();
     let ours = matches!(own.phase, Phase::Loading | Phase::Ready);
     let engine = match own.phase { Phase::Loading => "loading", Phase::Ready => "ready", _ if s.up => if s.ready { "ready" } else { "loading" }, Phase::Crashed => "crashed", Phase::None => "none" };
@@ -363,7 +365,7 @@ pub fn state(ui: &Ui) -> String {
     // with `serve --ui` it is about our own address, whatever the engine does
     let (port, lan, control, way) = match ui.front() { Some(f) => (f.ports[0], f.open.load(SeqCst), f.lan.is_some(), f.lan.as_ref().map_or(Default::default(), |l| l.lock().unwrap().way)), None => (ui.engine[0], live && s.lan, live && s.lan_control, s.way) };
     let (way, key) = (way.json(port), ui.key.get().is_some());
-    let mut o = format!("{{\"ui\":\"pyroclast\",\"files\":\"{:x}\",\"version\":{},\"port\":{port},\"served\":{},\"login\":{},\"key\":{},\"key_typed\":{},\"lan\":{lan},\"lan_control\":{control},{way},\"engine\":\"{engine}\",\"own\":{},\"id\":{},\"name\":{},", super::files(), q(crate::VERSION), ui.served(), ui.served() && key, key, ui.key.typed, ours || s.theirs().is_some(), q(&id), q(&name));
+    let mut o = format!("{{\"ui\":\"pyroclast\",\"files\":\"{:x}\",\"version\":{},\"news\":{news},\"port\":{port},\"served\":{},\"login\":{},\"key\":{},\"key_typed\":{},\"lan\":{lan},\"lan_control\":{control},{way},\"engine\":\"{engine}\",\"own\":{},\"id\":{},\"name\":{},", super::files(), q(crate::VERSION), ui.served(), ui.served() && key, key, ui.key.typed, ours || s.theirs().is_some(), q(&id), q(&name));
     o += &format!("\"since\":{},\"stage\":{},\"why\":{},\"note\":{},\"log\":[{}],", if ours { secs(Some(own.since)) } else { "null".into() }, if engine == "loading" { q(stage) } else { "null".into() },
         q(if crashed { &own.why } else { "" }), q(if ours || crashed { &own.note } else { "" }), if crashed { lines(keeper::last_words(&ui.root)) } else { String::new() });
     o += &format!("\"engine_version\":{},\"pictures\":{},\"ctx\":{},\"fit\":{},\"experts\":{},", q(if live { &s.version } else { "" }), live && s.sees, if live { some(s.ctx) } else { "null".into() }, s.fit, s.experts);

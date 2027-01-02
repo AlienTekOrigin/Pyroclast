@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 
 const DEFAULT_REPO: &str = "AlienTekOrigin/Pyroclast";
 const UI_PORT: u16 = 8090;
+/// The download for this system, and the program in it.
+pub(crate) const ASSET: &str = if cfg!(windows) { "pyroclast-windows-x64.zip" } else { "pyroclast-linux-x64.tar.gz" };
+const PROGRAM: &str = if cfg!(windows) { "pyroclast.exe" } else { "pyroclast" };
 
 /// Dispatches one of the native management commands.
 pub fn run(argv: &[String]) -> Result<(), String> {
@@ -796,7 +799,7 @@ fn version_parts(v: &str) -> Vec<u64> {
 }
 
 /// Compares dotted version numbers, ignoring a leading v and missing trailing zeroes.
-fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let (pa, pb) = (version_parts(a), version_parts(b));
     for i in 0..pa.len().max(pb.len()) {
         let x = pa.get(i).copied().unwrap_or(0);
@@ -804,6 +807,20 @@ fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
         if x != y { return x.cmp(&y); }
     }
     std::cmp::Ordering::Equal
+}
+
+/// How this Pyroclast gets a new version. `Button`: by itself, because the installer put it there.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Way { Button, Command(&'static str), Words(&'static str) }
+pub(crate) fn way() -> Way {
+    if managed() { Way::Button }
+    else if container() { Way::Command("docker compose pull; docker compose up -d") }
+    else if source_checkout() { Way::Command("git pull; cargo build --release") }
+    else { Way::Words("It was installed by a package manager or by hand, so it is updated there.") }
+}
+/// Where the list of releases comes from. PYROCLAST_FEED, a folder of one's own with releases, has it as releases.json.
+pub(crate) fn releases_url() -> String {
+    env_text("PYROCLAST_FEED").map_or_else(|| format!("https://api.github.com/repos/{}/releases?per_page=20", default_repo()), |f| format!("{}/releases.json", f.trim_end_matches('/')))
 }
 
 fn github_latest_tag() -> Result<String, String> {
@@ -952,6 +969,8 @@ fn download_checked(url: &str, dest: &Path, expected: &str) -> Result<(), String
     check_sha256(dest, name, &expected)
 }
 
+/// Where the version before lies.
+fn previous(target: &Path) -> PathBuf { target.with_file_name(format!("{}.old", target.file_name().unwrap_or_default().to_string_lossy())) }
 /// Puts `staged` in the place of `target`. The version before stays beside it as `.old`.
 fn install_atomic(staged: &Path, target: &Path) -> Result<(), String> {
     let dir = target.parent().ok_or_else(|| format!("{}: no folder", target.display()))?;
@@ -967,8 +986,12 @@ fn install_atomic(staged: &Path, target: &Path) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        let old = dir.join(format!("{name}.old"));
-        let _ = fs::remove_file(&old);
+        // one that still runs, such as the one this program was started anew from, can be renamed but not deleted
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() { if e.file_name().to_string_lossy().starts_with(&format!("{name}.old-")) { let _ = fs::remove_file(e.path()); } }
+        let old = previous(target);
+        if old.exists() && fs::remove_file(&old).is_err() {
+            fs::rename(&old, dir.join(format!("{name}.old-{}", std::process::id()))).map_err(|e| format!("{}: {e}", old.display()))?;
+        }
         if target.exists() { fs::rename(target, &old).map_err(|e| format!("{}: {e}", target.display()))?; }
         if let Err(e) = fs::rename(&tmp, target) {
             let _ = fs::rename(&old, target);
@@ -978,7 +1001,7 @@ fn install_atomic(staged: &Path, target: &Path) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        if target.exists() { fs::copy(target, dir.join(format!("{name}.old"))).map_err(|e| format!("{}: {e}", target.display()))?; }
+        if target.exists() { fs::copy(target, previous(target)).map_err(|e| format!("{}: {e}", target.display()))?; }
         fs::rename(&tmp, target).map_err(|e| format!("{}: {e}", target.display()))?;
         Ok(())
     }
@@ -1071,11 +1094,7 @@ fn install_update(work: &Path, home: &Path, feed: &str, asset: &str, sha: &str, 
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).map_err(|e| format!("{}: {e}", staged.display()))?;
     }
-    let smoke = Command::new(&staged).arg("--version").stdin(Stdio::null()).output().map_err(|e| format!("the downloaded {} could not be run: {e}", staged.display()))?;
-    if !smoke.status.success() {
-        return Err(format!("the downloaded executable failed its --version check: {}", String::from_utf8_lossy(&smoke.stderr).trim()));
-    }
-    let new_version = parse_version_output(&String::from_utf8_lossy(&smoke.stdout));
+    let new_version = version_in(&staged)?;
     is_wanted(new_version.as_deref(), want)?;
     let target = home.join(bin_name);
     install_atomic(&staged, &target)?;
@@ -1094,6 +1113,88 @@ fn install_update(work: &Path, home: &Path, feed: &str, asset: &str, sha: &str, 
         }
     }
     Ok(new_version)
+}
+
+/// Downloads a release and puts it in the place of this one. `tag`: what it has to be, if that is known.
+fn install_from(feed: &str, sums: &[(String, String)], tag: Option<&str>) -> Result<Option<String>, String> {
+    let sha = sha_for(sums, ASSET).ok_or_else(|| format!("{ASSET} was not listed in {feed}/SHA256SUMS.txt"))?;
+    let (home, work) = (install_home(), work_dir());
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+    let result = install_update(&work, &home, feed, ASSET, &sha, sums, tag);
+    let _ = fs::remove_dir_all(&work);
+    result
+}
+fn work_dir() -> PathBuf { install_home().join(".tmp").join(format!("update-{}", std::process::id())) }
+fn sums_of(feed: &str) -> Result<Vec<(String, String)>, String> {
+    let url = format!("{feed}/SHA256SUMS.txt");
+    crate::ui::fetch::text(&url).map(|t| parse_sha256sums(&t)).map_err(|e| format!("could not read {url}: {e}"))
+}
+
+// ---------------------------------------------------------------- for the page
+/// Installs this version. The program that runs stays as it is until `again`.
+pub(crate) fn install_release(version: &str) -> Result<(), String> {
+    if !managed() { return Err("This Pyroclast cannot replace itself.".into()); }
+    let feed = feed_url_for(version);
+    ensure_safe_url(&feed, "PYROCLAST_FEED")?;
+    install_from(&feed, &sums_of(&feed)?, Some(version)).map(|_| ())
+}
+/// Bytes of the download that are there.
+pub(crate) fn arrived() -> u64 { fs::metadata(work_dir().join(ASSET)).map_or(0, |m| m.len()) }
+pub(crate) fn has_previous() -> bool { previous(&install_home().join(PROGRAM)).is_file() }
+/// Back to the version before the last update, which then counts as the one before.
+pub(crate) fn install_previous(version: &str) -> Result<(), String> {
+    if !managed() { return Err("This Pyroclast cannot replace itself.".into()); }
+    let (target, work) = (install_home().join(PROGRAM), work_dir());
+    fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+    let staged = work.join(PROGRAM);
+    let done = fs::copy(previous(&target), &staged).map_err(|e| format!("{}: {e}", previous(&target).display()))
+        .and_then(|_| is_wanted(version_in(&staged)?.as_deref(), Some(version))).and_then(|_| install_atomic(&staged, &target));
+    let _ = fs::remove_dir_all(&work);
+    done
+}
+/// What a program says its version is.
+fn version_in(program: &Path) -> Result<Option<String>, String> {
+    let mut c = Command::new(program);
+    pc::prepare(&mut c);
+    let said = c.arg("--version").stdin(Stdio::null()).output().map_err(|e| format!("the new {} could not be run: {e}", program.display()))?;
+    if !said.status.success() { return Err(format!("the new program failed its --version check: {}", String::from_utf8_lossy(&said.stderr).trim())); }
+    Ok(parse_version_output(&String::from_utf8_lossy(&said.stdout)))
+}
+/// For the page that is started anew: the model it is to start again, or nothing.
+pub(crate) const RESUME: &str = "PYROCLAST_RESUME";
+/// The same command line, without a second window of the browser.
+fn again_args(args: impl Iterator<Item = String>) -> Vec<String> {
+    let (mut out, mut skip) = (vec![], false);
+    for a in args {
+        if std::mem::take(&mut skip) || a.starts_with("--browser=") { continue; }
+        if a == "--browser" { skip = true; continue; }
+        out.push(a);
+    }
+    if out.is_empty() { out.push("ui".into()); }
+    out.extend(["--browser".into(), "off".into()]);
+    out
+}
+/// Goes on as the program that lies there now. Comes back only if that did not work.
+pub(crate) fn again(model: &str) -> Result<(), String> {
+    let exe = install_home().join(PROGRAM);
+    let mut c = Command::new(&exe);
+    c.args(again_args(std::env::args().skip(1))).env(RESUME, model);
+    let wrong = |e: std::io::Error| format!("{} could not be started: {e}", exe.display());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(wrong(c.exec())) // the same process, so a terminal or a service notices nothing
+    }
+    #[cfg(not(unix))]
+    {
+        // in a window of its own this program stays until the new one ends, or the window would close
+        if pc::has_window() { let s = c.status().map_err(wrong)?; std::process::exit(s.code().unwrap_or(1)); }
+        detach(&mut c);
+        let child = c.stdin(Stdio::null()).spawn().map_err(wrong)?;
+        if let Some(s) = read_ui_state().filter(|s| s.pid == std::process::id()) { let _ = write_ui_state(child.id(), &s.host, s.port); }
+        std::process::exit(0);
+    }
 }
 
 /// `pyroclast update [--check] [--version TAG]`
@@ -1127,9 +1228,7 @@ pub fn update(args: &[String]) -> Result<(), String> {
     let mut fetched: Option<Vec<(String, String)>> = None;
     let (tag, feed) = if let Some(feed) = env_feed.clone() {
         ensure_safe_url(&feed, "PYROCLAST_FEED")?;
-        let sums_url = format!("{feed}/SHA256SUMS.txt");
-        let text = crate::ui::fetch::text(&sums_url).map_err(|e| format!("could not read {sums_url}: {e}"))?;
-        fetched = Some(parse_sha256sums(&text));
+        fetched = Some(sums_of(&feed)?);
         (explicit_version.as_ref().map(|v| with_v(v)), feed)
     } else if let Some(v) = &explicit_version {
         let tag = with_v(v);
@@ -1164,22 +1263,9 @@ pub fn update(args: &[String]) -> Result<(), String> {
     }
     let sums = match fetched {
         Some(s) => s,
-        None => {
-            let url = format!("{feed}/SHA256SUMS.txt");
-            let text = crate::ui::fetch::text(&url).map_err(|e| format!("could not read {url}: {e}"))?;
-            parse_sha256sums(&text)
-        }
+        None => sums_of(&feed)?,
     };
-    let asset = if cfg!(windows) { "pyroclast-windows-x64.zip" } else { "pyroclast-linux-x64.tar.gz" };
-    let sha = sha_for(&sums, asset).ok_or_else(|| format!("{asset} was not listed in {feed}/SHA256SUMS.txt"))?;
-    let home = install_home();
-    let tmp = home.join(".tmp");
-    let work = tmp.join(format!("update-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&work);
-    fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
-    let result = install_update(&work, &home, &feed, asset, &sha, &sums, tag.as_deref());
-    let _ = fs::remove_dir_all(&work);
-    let new_version = result?;
+    let new_version = install_from(&feed, &sums, tag.as_deref())?;
     let shown_tag = tag.unwrap_or_else(|| with_v(new_version.as_deref().unwrap_or(crate::VERSION)));
     println!("Updated Pyroclast to {shown_tag}.");
     if !servers().is_empty() || !ui_servers().is_empty() { println!("Run: pyroclast restart"); }
@@ -1281,6 +1367,15 @@ mod tests {
     fn installs_only_the_announced_version() {
         assert!(is_wanted(Some("0.8.0"), Some("v0.8.0")).is_ok() && is_wanted(Some("0.8.0"), None).is_ok());
         assert!(is_wanted(Some("0.7.9"), Some("v0.8.0")).is_err() && is_wanted(None, Some("v0.8.0")).is_err());
+    }
+
+    #[test]
+    fn starts_anew_with_the_same_command() {
+        let again = |a: &[&str]| again_args(s(a).into_iter()).join(" ");
+        assert_eq!(again(&["ui", "--browser", "on", "--port", "8091"]), "ui --port 8091 --browser off");
+        assert_eq!(again(&["ui", "--browser=on", "--aside", "on"]), "ui --aside on --browser off");
+        assert_eq!(again(&[]), "ui --browser off");
+        assert_eq!(previous(Path::new("a/pyroclast.exe")), Path::new("a/pyroclast.exe.old"));
     }
 
     #[test]

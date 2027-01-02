@@ -208,12 +208,19 @@ body.chatting #shell { height: 100dvh; overflow: hidden; }
 .strip-meta:has(span:empty):has(span:last-child:empty) { display: none; }
 
 #rail footer {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  height: 16px;
   padding: 0;
-  font: 11px/1.4 var(--mono);
+  font: 11px/16px var(--mono);
   font-variant-numeric: tabular-nums;
   color: var(--muted-foreground);
-  opacity: 0.7;
 }
+#version { opacity: 0.7; white-space: nowrap; }
+#news-open { padding: 0; min-height: 0; font: inherit; color: var(--flame); white-space: nowrap; }
+#news-open:hover { text-decoration: underline; }
 
 /* ---------------------------------------------------------------- workspace */
 #workspace {
@@ -1995,7 +2002,7 @@ th:last-child, td:last-child { padding-right: 0; }
 
 /* ---------------------------------------------------------------- dialog & toast */
 @keyframes in { from { opacity: 0; transform: translateY(4px); } }
-dialog#delete-dialog {
+#delete-dialog, #news-dialog {
   max-width: 520px;
   width: calc(100% - 24px);
   padding: 0;
@@ -2005,14 +2012,31 @@ dialog#delete-dialog {
   color: var(--foreground);
   overscroll-behavior: contain;
 }
-dialog#delete-dialog[open], #toast { animation: in 180ms var(--ease-out); }
-dialog#delete-dialog::backdrop { background: rgb(10 7 6 / 0.72); }
+#delete-dialog[open], #news-dialog[open], #toast { animation: in 180ms var(--ease-out); }
+#delete-dialog::backdrop, #news-dialog::backdrop { background: rgb(10 7 6 / 0.72); }
 .dialog-body { padding: 20px; display: flex; flex-direction: column; gap: 12px; }
 .dialog-body h2 { font-size: 18px; line-height: 1.3; color: var(--card-foreground); font-weight: 600; }
 .dialog-files { list-style: none; border-top: 1px solid var(--hairline-subtle); border-bottom: 1px solid var(--hairline-subtle); max-height: 224px; overflow: auto; overscroll-behavior: contain; }
 .dialog-files li { display: grid; grid-template-columns: minmax(0, 1fr) max-content; gap: 12px; padding: 8px 0; border-top: 1px solid var(--hairline-subtle); font: 12.5px/1.4 var(--mono); overflow-wrap: anywhere; }
 .dialog-files li:first-child { border-top: 0; }
 .dialog-actions { justify-content: flex-end; margin-top: 4px; }
+
+#news-dialog { max-width: 680px; }
+#news-list { max-height: min(52vh, 460px); overflow: auto; overscroll-behavior: contain; padding: 2px 12px 2px 0; border-top: 1px solid var(--hairline-subtle); border-bottom: 1px solid var(--hairline-subtle); font-size: 13.5px; line-height: 1.5; overflow-wrap: anywhere; }
+#news-list section { padding: 12px 0; }
+#news-list section + section { border-top: 1px solid var(--hairline-subtle); }
+#news-list h3 { display: flex; justify-content: space-between; gap: 12px; margin: 0 0 8px; font-size: 14px; }
+#news-list h3 span { font: 12px/1.6 var(--mono); color: var(--muted-foreground); }
+#news-list p { margin: 8px 0 4px; }
+#news-list ul { margin: 0; padding-left: 18px; }
+#news-list li { margin: 4px 0; }
+#news-command code { flex: 1 1 200px; padding: 7px 10px; background: var(--surface-code); border-radius: var(--radius-control); overflow-wrap: anywhere; }
+#news-quiet { margin-right: auto; gap: 2px; }
+#news-work .bar { margin-bottom: 8px; }
+.news-top { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.news-on { display: flex; align-items: center; gap: 8px; margin: 12px 0 6px; font-size: 13.5px; }
+.news-on input { accent-color: var(--flame); }
+#news-back { margin-top: 12px; }
 
 #toast {
   position: fixed;

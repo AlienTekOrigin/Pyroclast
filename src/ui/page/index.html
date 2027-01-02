@@ -10,6 +10,7 @@
 <script src="/ui.js" defer></script>
 <script src="/get.js" defer></script>
 <script src="/chat.js" defer></script>
+<script src="/news.js" defer></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -36,7 +37,7 @@
         <div class="strip-meta"><span id="strip-live"></span><span id="strip-hw"></span></div>
       </div>
       <button type="button" id="logout" class="ghost small" hidden>Log out</button>
-      <footer class="dim"><span id="version"></span></footer>
+      <footer><span id="version"></span><button type="button" id="news-open" class="bare" hidden></button></footer>
     </div>
   </aside>
 
@@ -271,6 +272,12 @@
           </div>
           <p class="connect-foot dim" id="api-about">OpenAI-compatible API. No API key needed.</p>
         </div>
+        <div class="panel" id="news-panel"><h2>Updates</h2>
+          <div class="news-top"><div><p class="state"><strong id="news-state" role="status">Pyroclast</strong></p><p id="news-when" class="dim"></p></div><div class="row"><button type="button" class="small" id="news-ask">Check now</button><button type="button" class="main small" id="news-show" hidden>What is new</button></div></div>
+          <label class="news-on"><input type="checkbox" id="news-on"> Look for new versions once a day</label>
+          <p class="dim lan-warn">Only while this page is open. Pyroclast asks GitHub for its list of versions and says nothing about you or this PC; GitHub sees your network address, as every website does.</p>
+          <p class="row" id="news-back" hidden><button type="button" class="small" id="news-back-go"></button><span class="dim">if the new version gives you trouble</span></p>
+        </div>
         <div class="panel checks-panel">
           <div class="panel-head-row"><h2>System check</h2><div class="row"><span class="dim" id="check-text" role="status">Read-only diagnostics.</span><button type="button" class="small" id="recheck">Check again</button></div></div>
           <ul id="checks"></ul>
@@ -280,6 +287,10 @@
   </div>
 </div>
 <dialog id="delete-dialog" aria-labelledby="delete-title"><form method="dialog" class="dialog-body"><h2 id="delete-title">Delete model?</h2><ul id="delete-files" class="dialog-files"></ul><p id="delete-stays" class="dim" hidden></p><p id="delete-warn" class="off"></p><p class="buttons dialog-actions"><button type="submit" value="cancel" id="delete-cancel">Keep it</button><button type="button" class="danger" id="delete-confirm">Delete</button></p></form></dialog>
+<dialog id="news-dialog" aria-labelledby="news-title"><div class="dialog-body"><h2 id="news-title"></h2><p id="news-have" class="dim"></p><div id="news-list" tabindex="0"></div>
+<p id="news-how" class="dim" hidden></p><p id="news-command" class="row" hidden><code></code><button type="button" class="small" id="news-copy">Copy</button></p>
+<div id="news-work" hidden><div class="bar"><i></i></div><p id="news-work-text" class="dim" role="status"></p></div><p id="news-failed" class="bad" role="alert" hidden></p>
+<div class="buttons dialog-actions"><span id="news-quiet" class="row"><button type="button" class="ghost small" id="news-later">Remind me in a week</button><button type="button" class="ghost small" id="news-skip">Skip this version</button><button type="button" class="ghost small" id="news-never">Never tell me</button></span><button type="button" id="news-close">Close</button><button type="button" class="main" id="news-go" hidden>Update now</button></div></div></dialog>
 <div id="toast" role="status" aria-live="polite" hidden></div>
 <noscript>This page needs JavaScript.</noscript>
 </body>

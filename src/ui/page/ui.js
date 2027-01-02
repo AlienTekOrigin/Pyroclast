@@ -72,6 +72,7 @@ const PAGES = ["status", "chat", "models", "get", "settings", "setup"];
 let page = "", slim = false;
 function turn() {
   if ($("delete-dialog") && $("delete-dialog").open) { partingReturn = null; $("delete-dialog").close(); }
+  if ($("news-dialog").open && !updating) $("news-dialog").close();
   const want = location.hash.slice(1);
   page = PAGES.includes(want) ? want : "status";
   for (const p of PAGES) show($(p), p === page);
@@ -85,7 +86,7 @@ function turn() {
   if (page === "models") loadModels();
   if (page === "get") loadModels().then(loadShop).then(watchJobs);
   if (page === "settings") loadModels().then(drawSettings);
-  if (page === "setup") { check(); drawLink(); loadModels().then(loadShop).then(watchJobs); }
+  if (page === "setup") { check(); drawLink(); loadNews(); loadModels().then(loadShop).then(watchJobs); }
   draw();
 }
 addEventListener("hashchange", turn);
@@ -463,6 +464,7 @@ function draw() {
   const s = state, l = s.last, writing = s.doing === "writing", reading = s.doing === "reading";
   if ($("state-word")) $("state-word").className = `state-${s.engine}`;
   put($("version"), `Pyroclast ${s.version}`);
+  drawNotice(s);
   show($("logout"), !!s.login);
   document.title = s.engine === "ready" ? (writing ? `${speed(s.speed)} tokens/s - Pyroclast` : "Pyroclast") : s.engine === "none" ? "Pyroclast" : `${WORDS[s.engine]} - Pyroclast`;
   put($("strip-name"), s.engine === "none" ? "No model" : nameNow());
@@ -672,14 +674,14 @@ async function look() {
   try {
     const news = await get("/api/state");
     // the program was updated while this page was open: its new answers need the new page. Not while somebody is writing here.
-    if (state && state.files !== news.files && !$("text").value && !files.length && !document.activeElement.matches("input, textarea")) return location.reload();
+    if (state && state.files !== news.files && (updating || !$("text").value && !files.length && !document.activeElement.matches("input, textarea"))) return location.reload();
     state = news;
     const o = state.clock - performance.now() / 1000;
     offset = offset == null || Math.abs(o - offset) > 1 ? o : offset + (o - offset) * .1;
     if (lost > 1) complain("");
     lost = 0;
     draw();
-  } catch (e) { if (++lost === 2) complain(lostIt()); }
+  } catch (e) { if (++lost === (updating ? 120 : 2)) complain(lostIt()); }
   looking = false;
 }
 

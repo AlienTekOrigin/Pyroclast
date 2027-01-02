@@ -704,6 +704,8 @@ impl Seats {
         t.list.push(Sitter { id, waits: Some(id), s });
         Some(Seat { of: self.clone(), id })
     }
+    /// Ends every connection, answered or not: another program takes over the port, and whoever was connected has to find that one.
+    pub fn clear(&self) { for x in self.0.lock().unwrap().list.drain(..) { let _ = x.s.shutdown(std::net::Shutdown::Both); } }
 }
 impl Seat {
     /// From here on it waits for the next request.

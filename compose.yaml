@@ -8,6 +8,7 @@ services:
       args:
         CHIPS: ${CHIPS:-}
     image: ${IMAGE:-pyroclast:local}
+    container_name: pyroclast
     restart: unless-stopped
     # Pyroclast does not handle SIGTERM, and as process 1 it would ignore it: without this,
     # stopping waits 10 seconds and then kills it.

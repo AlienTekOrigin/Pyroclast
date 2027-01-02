@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 const LASTS: Duration = Duration::from_secs(30 * 24 * 3600);
 const MOST: usize = 200; // logins; the oldest gives way
+const LONGEST: usize = 64 << 10; // of what is sent to log in
 
 pub struct Login { cookie: String, list: Mutex<Vec<(String, Instant)>> }
 impl Login {
@@ -35,6 +36,8 @@ impl Login {
         let https = rq.origin.as_deref().is_some_and(|o| o.to_ascii_lowercase().starts_with("https://"));
         format!("Set-Cookie: {}={word}; Path=/; Max-Age={seconds}; HttpOnly; SameSite=Lax{}\r\n", self.cookie, if https { "; Secure" } else { "" })
     }
+    /// Whether the body of a request is worth keeping: from who is not logged in only what may be a key.
+    pub fn hears(&self, rq: &Request, len: usize) -> bool { if rq.path == "/api/login" { len <= LONGEST } else { self.inside(&rq.cookie) } }
     /// What comes before the page: true if the request has been answered here, false if whoever asks is logged in, or asks for what the login page is made of.
     pub fn gate(&self, s: &mut TcpStream, rq: &Request, key: &Key) -> std::io::Result<bool> {
         let json = "application/json";
@@ -79,6 +82,12 @@ mod tests {
         assert!(!l.inside(&format!("pyroclast-8080={a}")) && l.inside(&format!("pyroclast-8080={b}")));
         for _ in 0..MOST { l.enter(); }
         assert!(!l.inside(&format!("pyroclast-8080={b}")) && l.list.lock().unwrap().len() == MOST);
+    }
+    #[test] fn before_the_login_only_a_key_is_read() {
+        let l = Login::new(8080);
+        let ask = |path: &str, cookie: String, len| l.hears(&Request { method: "POST".into(), path: path.into(), query: String::new(), origin: None, host: String::new(), bearer: None, cookie, keep: true, body: vec![] }, len);
+        assert!(ask("/api/login", String::new(), 30) && !ask("/api/login", String::new(), LONGEST + 1));
+        assert!(!ask("/api/chats/save", String::new(), 30) && ask("/api/chats/save", format!("pyroclast-8080={}", l.enter()), 100 << 20));
     }
     #[test] fn the_login_page_has_the_name_and_nothing_of_the_page() {
         let p = page();

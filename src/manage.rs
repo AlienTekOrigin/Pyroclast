@@ -127,6 +127,32 @@ fn extract_api_key(args: &[String]) -> Option<String> {
     None
 }
 
+/// The options without the key, which goes to the server another way: whoever uses this PC can read command lines.
+fn without_key(args: &[String]) -> Vec<String> {
+    let (mut out, mut skip) = (vec![], false);
+    for a in args {
+        if std::mem::take(&mut skip) || a.starts_with("--api-key=") { continue; }
+        if a == "--api-key" { skip = true; continue; }
+        out.push(a.clone());
+    }
+    out
+}
+/// Whether `args`, as they are kept, belong to a server with a key. The key itself is not kept.
+fn had_key(args: &[String]) -> bool { args.iter().any(|a| a == "--api-key" || a.starts_with("--api-key=")) }
+
+/// The options after `restart`: new ones replace the `old` ones, but a key alone only joins them, because it is the one thing that is not kept.
+fn options_again(given: &[String], old: &[String]) -> Vec<String> {
+    if !without_key(given).is_empty() { return given.to_vec(); }
+    let mut all = clean_restart_args(old);
+    all.extend_from_slice(given);
+    all
+}
+/// A server that asked for a key must not come back open to everybody. `given`: the options it starts with.
+fn keeps_its_key(given: &[String], asked: bool) -> Result<(), String> {
+    if !asked || extract_api_key(given).is_some() || env_text("PYROCLAST_API_KEY").is_some() || crate::ui::saved_key()?.is_some() { return Ok(()); }
+    Err("This server was started with an API key, which is not kept. Name it again with --api-key KEY, for example pyroclast restart --api-key KEY. To go on without a key: pyroclast stop, then pyroclast start".into())
+}
+
 fn clean_restart_args(args: &[String]) -> Vec<String> {
     let mut out = vec![];
     let mut i = 0;
@@ -396,6 +422,20 @@ fn detach(cmd: &mut Command) {
     use std::os::windows::process::CommandExt;
     // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     cmd.creation_flags(0x0000_0008 | 0x0000_0200);
+    keep_own_output();
+}
+/// A program that is started inherits every handle that allows it, also the pipe that our own output goes to. A server that stays would keep that pipe
+/// open, and whoever reads what `pyroclast start` says would wait for its end forever. What `cmd` itself names as its output is not touched by this.
+#[cfg(windows)]
+fn keep_own_output() {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    #[link(name = "kernel32")]
+    extern "system" { fn SetHandleInformation(h: RawHandle, mask: u32, flags: u32) -> i32; }
+    const INHERIT: u32 = 1;
+    for h in [std::io::stdin().as_raw_handle(), std::io::stdout().as_raw_handle(), std::io::stderr().as_raw_handle()] {
+        // without a console there is none, and a console's own handle may refuse: both are harmless
+        if !h.is_null() { unsafe { SetHandleInformation(h, INHERIT, 0); } }
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -543,6 +583,8 @@ fn tail(path: &Path, n: usize, given: &[String]) {
 
 fn settings_and_start(name: &str, model: &str, given: &[String], again: bool) -> Result<(), String> {
     let data = data_dir();
+    let (typed, key) = (given, extract_api_key(given));
+    let given = &without_key(given)[..];
     let opts = settings_opts(&data, name, given);
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut line = vec![exe.to_string_lossy().into_owned(), "serve".into(), "--model".into(), model.to_string()];
@@ -551,7 +593,7 @@ fn settings_and_start(name: &str, model: &str, given: &[String], again: bool) ->
     let (host, port) = address_of(&line);
     let ui_on = ui_enabled(&line);
     if !again && servers().iter().any(|s| s.args == line) {
-        open_page(name, &host, port, ui_on, given);
+        open_page(name, &host, port, ui_on, typed);
         say(name, "already running");
         return Ok(());
     }
@@ -570,23 +612,24 @@ fn settings_and_start(name: &str, model: &str, given: &[String], again: bool) ->
     let out = File::create(logs.join("server.log")).map_err(|e| format!("{}: {e}", logs.join("server.log").display()))?;
     let err = File::create(logs.join("engine.log")).map_err(|e| format!("{}: {e}", logs.join("engine.log").display()))?;
     let mut shown_args = opts.clone();
-    shown_args.extend(given.iter().cloned());
+    shown_args.extend(typed.iter().cloned());
     say(name, &format!("starting Pyroclast ({model}) on http://{host}:{port}/v1{}", if shown_args.is_empty() { String::new() } else { format!(", options: {}", shown(&shown_args)) }));
     let mut cmd = Command::new(&exe);
     cmd.args(["serve", "--model", model]).args(&opts).args(given);
+    if let Some(k) = &key { cmd.env("PYROCLAST_API_KEY", k); }
     cmd.stdin(Stdio::null()).stdout(Stdio::from(out)).stderr(Stdio::from(err));
     detach(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| format!("Pyroclast could not be started: {e}"))?;
     let pid = child.id();
-    let state = RunState { pid, name: Some(name.to_string()), model: Some(model.to_string()), host: host.clone(), port, args: redact(given) };
+    let state = RunState { pid, name: Some(name.to_string()), model: Some(model.to_string()), host: host.clone(), port, args: redact(typed) };
     write_run_state(&state)?;
-    open_page(name, &host, port, ui_on, given);
+    open_page(name, &host, port, ui_on, typed);
     for i in 1..=300 {
         std::thread::sleep(Duration::from_secs(1));
         if let Ok(Some(status)) = child.try_wait() {
             let code = status.code().map_or_else(|| "signal".to_string(), |c| c.to_string());
             say(name, &format!("exited during start (code {code}); see {}", logs.join("engine.log").display()));
-            tail(&logs.join("engine.log"), 8, given);
+            tail(&logs.join("engine.log"), 8, typed);
             return Err(format!("Pyroclast exited during start (code {code})"));
         }
         if let Some(h) = health(&host, port) {
@@ -650,7 +693,14 @@ fn stop_pids(pids: &BTreeSet<u32>) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        for &pid in pids { if !pc::over(pid) { pc::end(pid)?; } }
+        for &pid in pids {
+            if pc::over(pid) { continue; }
+            // a model ends with its page: then it is on its way out already and cannot be ended once more, only waited for
+            if let Err(e) = pc::end(pid) {
+                let start = Instant::now();
+                while !pc::over(pid) { if start.elapsed() > Duration::from_secs(30) { return Err(e); } std::thread::sleep(Duration::from_millis(100)); }
+            }
+        }
         Ok(())
     }
 }
@@ -745,16 +795,19 @@ pub fn restart(args: &[String]) -> Result<(), String> {
         (None, None, None) => "nemochonk".into(),
     };
     if name.is_none() { name = Some(model.clone()); }
-    let mut given = if !p.given.is_empty() { p.given.clone() } else { old.as_ref().map(|o| clean_restart_args(&o.args)).unwrap_or_default() };
+    let mut given = options_again(&p.given, old.as_ref().map_or(&[], |o| &o.args));
     // If there is no run/server.json (for example a server started by the page), recover from its command line.
     if old.is_none() && p.model.is_none() && p.name.is_none() && p.given.is_empty() {
         if let Some(s) = servers().into_iter().next() {
             if let Some(m) = opt_value(&s.args, "model") {
                 given = clean_restart_args(&command_options(&s.args));
+                let port = opt_value(&s.args, "port").and_then(|p| p.split(',').next()?.trim().parse().ok()).unwrap_or(8083);
+                keeps_its_key(&given, http_get("127.0.0.1", port, "/v1/models").is_some_and(|a| a.0 == 401))?;
                 return settings_and_start(&m, &m, &given, true);
             }
         }
     }
+    keeps_its_key(&given, old.as_ref().is_some_and(|o| had_key(&o.args)))?;
     settings_and_start(name.as_deref().unwrap_or(&model), &model, &given, true)
 }
 
@@ -1376,6 +1429,21 @@ mod tests {
         assert_eq!(again(&["ui", "--browser=on", "--aside", "on"]), "ui --aside on --browser off");
         assert_eq!(again(&[]), "ui --browser off");
         assert_eq!(previous(Path::new("a/pyroclast.exe")), Path::new("a/pyroclast.exe.old"));
+    }
+
+    #[test]
+    fn a_key_stays_off_the_command_line() {
+        assert_eq!(without_key(&s(&["--ctx", "9", "--api-key", "secret", "--api-key=secret", "--slots", "2"])), s(&["--ctx", "9", "--slots", "2"]));
+        assert!(had_key(&redact(&s(&["--api-key", "secret"]))) && had_key(&redact(&s(&["--api-key=secret"]))) && !had_key(&s(&["--ctx", "9"])));
+    }
+
+    #[test]
+    fn a_restart_keeps_options_and_key() {
+        let old = s(&["--port", "8094", "--api-key", "..."]);
+        assert_eq!(options_again(&[], &old), s(&["--port", "8094"]));
+        assert_eq!(options_again(&s(&["--api-key", "k"]), &old), s(&["--port", "8094", "--api-key", "k"]));
+        assert_eq!(options_again(&s(&["--ctx", "9"]), &old), s(&["--ctx", "9"]));
+        assert!(keeps_its_key(&s(&["--api-key", "k"]), true).is_ok() && keeps_its_key(&[], false).is_ok());
     }
 
     #[test]

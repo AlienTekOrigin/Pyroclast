@@ -129,8 +129,8 @@ struct Entry { file: PathBuf, ours: bool, head: Head, all: u64, used: SystemTime
 pub struct Keeper { who: String, dir: PathBuf, most: u64, asked: Option<PathBuf>, idle: Duration, list: Vec<Entry>, /// chats that cannot be saved, and whether none can
     skip: Vec<u64>, full: bool }
 
-/// A request to save or restore the chat of a slot; the answer is JSON, or an HTTP code and what is wrong.
-pub struct Ask { pub slot: usize, pub save: bool, pub name: String, pub to: Sender<Answer> }
+/// A request to save or restore the chat of a slot; the answer is JSON, or an HTTP code and what is wrong. `id`: by which it can be taken back.
+pub struct Ask { pub id: u64, pub slot: usize, pub save: bool, pub name: String, pub to: Sender<Answer> }
 pub type Answer = Result<String, (u16, String)>;
 
 /// Only a name, and none with a meaning of its own on some system.

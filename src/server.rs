@@ -42,9 +42,9 @@ const IDLE: usize = 0;
 const READS: usize = 1;
 const WRITES: usize = 2;
 const WAITS: usize = 3;
-/// How words are drawn if a request does not say: --temp and --top-p, or None for what suits the model.
+/// How words are drawn if a request does not say: --temp, --top-p, --min-p and --top-k, or None for what suits the model.
 #[derive(Clone, Copy, Default)]
-pub struct Drawn { pub temp: Option<f64>, pub top_p: Option<f64> }
+pub struct Drawn { pub temp: Option<f64>, pub top_p: Option<f64>, pub min_p: Option<f64>, pub top_k: Option<f64> }
 /// What the connections know about the engine.
 pub struct Shared {
     drawn: Drawn,
@@ -889,7 +889,7 @@ fn serve(mut s: TcpStream, seat: &Seat, sh: &Arc<Shared>, jobs: &Sender<Job>) ->
             }
             ("POST", "/chat/completions") => match chat(&mut s, &rq, sh, jobs, false)? { true => {} false => return Ok(()) },
             ("POST", "/responses") => match chat(&mut s, &rq, sh, jobs, true)? { true => {} false => return Ok(()) },
-            ("POST", p) if p.starts_with("/slots/") => match slot(&rq, &p[7..], sh) { Ok(b) => reply(&mut s, Some(&rq), 200, &b)?, Err((code, why)) => reply(&mut s, Some(&rq), code, &fail("invalid_request_error", &why))? },
+            ("POST", p) if p.starts_with("/slots/") => match slot(&s, &rq, &p[7..], sh) { Some(Ok(b)) => reply(&mut s, Some(&rq), 200, &b)?, Some(Err((code, why))) => reply(&mut s, Some(&rq), code, &fail("invalid_request_error", &why))?, None => return Ok(()) },
             (_, "/health" | "/stats" | "/status" | "/metrics" | "/models" | "/context" | "/props" | "/chat/completions" | "/responses") => reply(&mut s, Some(&rq), 405, &fail("invalid_request_error", "wrong method"))?,
             _ => reply(&mut s, Some(&rq), 404, &fail("not_found", "not found"))?,
         }
@@ -897,8 +897,13 @@ fn serve(mut s: TcpStream, seat: &Seat, sh: &Arc<Shared>, jobs: &Sender<Job>) ->
     }
 }
 
-/// POST /slots/0?action=save or restore, with {"filename":"chat1.bin"}: the engine's thread does it when the slot is free.
-fn slot(rq: &Request, id: &str, sh: &Shared) -> crate::keep::Answer {
+/// POST /slots/0?action=save or restore, with {"filename":"chat1.bin"}: the engine's thread does it when the slot is free. None: the client has gone.
+fn slot(s: &TcpStream, rq: &Request, id: &str, sh: &Shared) -> Option<crate::keep::Answer> {
+    let (slot, save, name) = match slot_asked(rq, id, sh) { Ok(x) => x, Err(x) => return Some(Err(x)) };
+    slot_answer(s, sh, slot, save, name, Duration::from_secs(900))
+}
+/// The slot, whether to save it, and the file.
+fn slot_asked(rq: &Request, id: &str, sh: &Shared) -> Result<(usize, bool, String), (u16, String)> {
     let bad = |x: &str| (400, x.to_string());
     if sh.ready.get().is_none() { return Err((503, "the model is still being loaded".into())); }
     if !sh.files.load(SeqCst) { return Err((501, "start Pyroclast with --slot-save-path DIR for this".into())); }
@@ -906,9 +911,23 @@ fn slot(rq: &Request, id: &str, sh: &Shared) -> crate::keep::Answer {
     let save = match rq.query.split('&').find_map(|x| x.strip_prefix("action=")) { Some("save") => true, Some("restore") => false, _ => return Err(bad("action is save or restore")) };
     let b = std::str::from_utf8(&rq.body).ok().and_then(|t| J::parse(t).ok()).ok_or_else(|| bad("the body is no JSON"))?;
     let name = b.get("filename").and_then(|n| n.str()).filter(|n| crate::keep::plain(n)).ok_or_else(|| bad("'filename' must be a plain file name, without a folder"))?.to_string();
-    let (to, back) = channel();
-    sh.asks.lock().unwrap().push(Ask { slot, save, name, to });
-    back.recv_timeout(Duration::from_secs(900)).unwrap_or_else(|_| Err((503, "the slot was at work for too long".into())))
+    Ok((slot, save, name))
+}
+/// Waits for the slot, at most as long as `most`. What nobody waits for any more is not done later either: it could replace a chat that has come since.
+fn slot_answer(s: &TcpStream, sh: &Shared, slot: usize, save: bool, name: String, most: Duration) -> Option<crate::keep::Answer> {
+    let (id, since, (to, back)) = (sh.serial.fetch_add(1, SeqCst), Instant::now(), channel());
+    sh.asks.lock().unwrap().push(Ask { id, slot, save, name, to });
+    let late = || Some(Err((503, "the slot was at work for too long".into())));
+    loop {
+        match back.recv_timeout(Duration::from_millis(250)) { Ok(a) => return Some(a), Err(RecvTimeoutError::Timeout) => {} Err(_) => return late() }
+        let left = gone(s);
+        if !left && since.elapsed() < most { continue; }
+        let mut all = sh.asks.lock().unwrap();
+        let n = all.len();
+        all.retain(|a| a.id != id);
+        if left { return None; }
+        if all.len() < n { return late(); } // otherwise it is being done just now
+    }
 }
 
 fn number(b: &J, key: &str, d: f64, min: f64, max: f64) -> Result<f64, String> {
@@ -971,7 +990,7 @@ fn sampling(b: &J, family: Family, thinks: bool, drawn: Drawn) -> Result<Samplin
     };
     let fresh = now().to_bits() ^ 0x5DEE_CE66_D1CE_4E5B;
     let (temp, top_p, min_p, top_k) = prompt::advised(family, thinks);
-    let (temp, top_p) = (drawn.temp.unwrap_or(temp), drawn.top_p.unwrap_or(top_p));
+    let (temp, top_p, min_p, top_k) = (drawn.temp.unwrap_or(temp), drawn.top_p.unwrap_or(top_p), drawn.min_p.unwrap_or(min_p), drawn.top_k.unwrap_or(top_k));
     Ok(Sampling {
         temp: number(b, "temperature", temp, 0.0, 10.0)? as f32, top_p: number(b, "top_p", top_p, 0.0, 1.0)?.max(1e-6) as f32,
         min_p: number(b, "min_p", min_p, 0.0, 1.0)? as f32, top_k: number(b, "top_k", top_k, -1.0, 1e9)?.max(0.0) as i32,
@@ -1295,8 +1314,10 @@ mod tests {
         use super::{sampling, Family, J};
         let with = |b: &str, f, thinks, drawn| { let s = sampling(&J::parse(b).unwrap(), f, thinks, drawn).unwrap(); (s.temp, s.top_p, s.min_p, s.top_k) };
         let ask = |b: &str, f, thinks| with(b, f, thinks, Default::default());
-        // --temp and --top-p take the place of a model's own values, not of what a request says
-        let mine = super::Drawn { temp: Some(1.0), top_p: Some(1.0) };
+        // --temp and the others take the place of a model's own values, not of what a request says
+        let mine = super::Drawn { temp: Some(1.0), top_p: Some(1.0), ..Default::default() };
+        let all = super::Drawn { temp: Some(1.0), top_p: Some(1.0), min_p: Some(0.25), top_k: Some(9.0) };
+        assert_eq!((with("{}", Family::Qwen, true, all), with(r#"{"min_p":0,"top_k":3}"#, Family::Qwen, true, all)), ((1.0, 1.0, 0.25, 9), (1.0, 1.0, 0.0, 3)));
         let (own, given) = (with("{}", Family::Tekken, true, mine), with(r#"{"temperature":0.25,"top_p":0.5}"#, Family::Tekken, true, mine));
         assert_eq!((own.0, own.1, given.0, given.1), (1.0, 1.0, 0.25, 0.5));
         assert_eq!((own.2, own.3), { let a = ask("{}", Family::Tekken, true); (a.2, a.3) });
@@ -1692,5 +1713,31 @@ mod tests {
         // the last of two counts, as everywhere
         is(&format!(r#"{{"messages":[],"messages":[{user}]}}"#), &format!(r#"{{"messages":[],"messages":[{{"role":"system","content":"MORE"}},{user}]}}"#));
         for same in [r#"{"messages":[]}"#, r#"{"model":"x"}"#, r#""text""#, r#"{"messages":[{"role":"system","content":42}]}"#] { is(same, same); }
+    }
+    #[test]
+    fn a_slot_request_nobody_waits_for_is_taken_back() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // `most` in ms; the request is in the line when this returns
+        let ask = |most: u64| {
+            let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let (s, sh) = (l.accept().unwrap().0, Arc::new(Shared::new("x".into(), 0, vec![], None, vec![1], false, Default::default())));
+            let (its, (to, answer)) = (sh.clone(), channel());
+            std::thread::spawn(move || to.send(super::slot_answer(&s, &its, 0, false, "x.bin".into(), Duration::from_millis(most))));
+            while sh.asks.lock().unwrap().is_empty() { std::thread::sleep(Duration::from_millis(5)); }
+            (c, sh, answer)
+        };
+        let soon = Duration::from_secs(5);
+        let (c, sh, answer) = ask(900_000);
+        assert!(answer.recv_timeout(Duration::from_millis(600)).is_err()); // it waits as long as the client does
+        drop(c);
+        assert_eq!((answer.recv_timeout(soon), sh.asks.lock().unwrap().len()), (Ok(None), 0), "the client has gone");
+        let (_c, sh, answer) = ask(300);
+        assert_eq!((answer.recv_timeout(soon).unwrap().unwrap().unwrap_err().0, sh.asks.lock().unwrap().len()), (503, 0), "it took too long");
+        // what has begun is waited for
+        let (_c, sh, answer) = ask(300);
+        let begun = sh.asks.lock().unwrap().remove(0);
+        assert!(answer.recv_timeout(Duration::from_millis(800)).is_err());
+        begun.to.send(Ok("{}".into())).unwrap();
+        assert_eq!(answer.recv_timeout(soon), Ok(Some(Ok("{}".into()))));
     }
 }

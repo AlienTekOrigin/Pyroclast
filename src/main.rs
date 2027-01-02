@@ -93,7 +93,7 @@ Prefill: --prefill-cpu-cost 1  [--prefill-cpu-cost-1k N]            CPU cost rel
         --kv f16|int8|nvfp4|q4_0 (Qwen4: keys and values of the context in 16 bits, or in 8 or 4: not exact, 1.7 or 2.6 times as many tokens fit; Muse and Gemma: f16|int8|k6v4|q4_0, not exact, 1.9, 2.9 or 3.6 times as many)
         --kv-spill GIB (stream old KV blocks to page-locked RAM, default 0 = off)  --kv-window N (blocks of 4096 positions kept in VRAM, default auto)
         --picture-tokens 70|140|280|560|1120 (Gemma: how closely it looks at a picture, default 280)
-Sampling: --n 2048  --temp, --top-p, --min-p, --top-k (chat: values for each model, see docs/USAGE.md; bench: --temp 0)  --seed N  --repeat 1.0 --window 64  --frequency 0  --presence 0";
+Sampling: --n 2048  --temp, --top-p, --min-p, --top-k (chat, and serve for requests that name none: values for each model, see docs/USAGE.md; bench: --temp 0)  --seed N  --repeat 1.0 --window 64  --frequency 0  --presence 0";
 
 const KNOWN_OPTIONS: &[&str] = &[
     "api-key", "aside", "at", "bar", "belt", "bind", "browser", "card",
@@ -1030,10 +1030,10 @@ fn tailscale_discovery() {
     assert!(tailscale_name(r#"{"BackendState":"Running"}"#).is_err());
 }
 
-/// --temp and --top-p: how words are drawn if a request does not say.
+/// --temp, --top-p, --min-p and --top-k: how words are drawn if a request does not say.
 fn drawn(a: &Args) -> Result<server::Drawn, String> {
     let one = |k: &str, most: f64| a.str(k).map(|_| a.num(k, 0.0f64).and_then(|x| if (0.0..=most).contains(&x) { Ok(x) } else { Err(format!("--{k} {x}: it is a number from 0 to {most}")) })).transpose();
-    Ok(server::Drawn { temp: one("temp", 10.0)?, top_p: one("top-p", 1.0)? })
+    Ok(server::Drawn { temp: one("temp", 10.0)?, top_p: one("top-p", 1.0)?, min_p: one("min-p", 1.0)?, top_k: one("top-k", 1e9)? })
 }
 #[test]
 fn ui_may_stand_alone() {

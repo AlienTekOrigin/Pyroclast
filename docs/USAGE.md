@@ -296,7 +296,7 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | `--belt` | auto | how many batches of experts move between RAM and the graphics card at once. More than 1 also lets the card calculate some experts straight from RAM (Qwen4 only). `auto` is 4 where few experts fit on the card, otherwise 1. The answers are as good either way |
 | `--port` | 8083,8082 | ports to listen on |
 | `--bind` | 127.0.0.1 | address to listen on. `0.0.0.0` opens Pyroclast to your network: **every device there can use it, without encryption, and without password unless you set `--api-key`** |
-| `--temp`, `--top-p` | what suits the model | temperature and top-p for requests that name none. [More](#how-words-are-chosen) |
+| `--temp`, `--top-p`, `--min-p`, `--top-k` | what suits the model | temperature, top-p, min-p and top-k for requests that name none. [More](#how-words-are-chosen) |
 | `--parts` | none | another folder in which parts of a split model may lie, for example on another drive; several as in `PATH`. The page looks in all its folders by itself |
 | `--lan` | off | `on`: other devices in this PC's network can use the model too, **without encryption, and without password unless you set `--api-key`**. The Setup page switches it while the model runs. While it is off, Pyroclast does not listen on the network at all |
 | `--lan-bind` | 0.0.0.0 | with `--lan on`: the address of this PC through which other devices reach it. `0.0.0.0`: all of them. The Setup page has a list |
@@ -441,7 +441,7 @@ Clients reading the stream line by line should ignore lines starting with `:`. T
 Muse Glimmer also takes `medium` and `xhigh` as `reasoning_effort`; without it, it thinks at `xhigh`, as its own template does.
 
 <a id="how-words-are-chosen"></a>
-**How words are chosen** if your program does not say it. These are the values from the model cards, except for NemoChonk. What your program sends always counts instead, each value by itself. To change temperature and top-p for programs that send none, use the Settings page or `--temp` and `--top-p`.
+**How words are chosen** if your program does not say it. These are the values from the model cards, except for NemoChonk. What your program sends always counts instead, each value by itself. To change temperature and top-p for programs that send none, use the Settings page or `--temp` and `--top-p`; `--min-p` and `--top-k` exist as options only.
 
 | Model | `temperature` | `top_p` | `min_p` | `top_k` |
 | --- | ---: | ---: | ---: | ---: |

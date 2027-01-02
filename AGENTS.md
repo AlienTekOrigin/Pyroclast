@@ -28,6 +28,8 @@ Layout:
   table takes 19.6 GiB of RAM, so with 32 GB most of their experts live in VRAM alone (`src/store.rs`): they are loaded like any others.
   `src/qwen4/kvq.rs` keys and values of the context in 8 or 4 bits (`--kv int8|nvfp4|q4_0`), the same rounding as the kernels, and its tests
 `src/muse/kvq.rs` what the codes of `--kv int8|k6v4|q4_0` stand for in Muse and NemoChonk (`kernels/kvq.h`, `kvless.h`, `musefar.h`, `musespill.h`); `kv-test` checks the kernels against it
+- `src/nemochonk/fore.rs` while NemoChonk writes, a second queue reads the matrices of the next launches into the Infinity Cache (`d_fore`). Launches tell it how far they are (`Tell`): one that moves to another
+  place in the pass needs its stage in `Model::in_order` too, or its matrix is read too late. `PYROCLAST_FORE=0` is without it: the numbers must stay the same (compare `logits` files)
 - `src/nemochonk/iq.rs` NemoChonk files with experts in i-quants (GSQ-RCO of ISTA-DASLab, other formats in every layer): the experts on the CPU, with AVX2, and
   in IQ2_XXS, IQ2_S, IQ3_XXS and IQ3_S with AVX-512 where there are VBMI and GFNI (`iq512.rs`: other last bits). An expert is its two matrices in the order of
   `src/muse/mixed.rs`, row after row, in RAM and in VRAM: at most 4% more than in the file, nothing rounded. The large matrices keep the formats of the file too (`Loader::few_mat`); what the file has in 16 bits becomes Q8_0 as ever. The layers' experts differ in

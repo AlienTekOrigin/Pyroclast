@@ -4,7 +4,7 @@ use crate::gguf::{self, f32_to_f16, Aligned, Gguf};
 use crate::hip::{self, Ptr, Stream};
 pub use crate::mem::Vram;
 use crate::mem::{self, gpu_host};
-use super::{any as mix, iq};
+use super::{any as mix, fore, iq};
 use crate::muse::mixed;
 use crate::qwen4::{any, kq};
 use crate::store::{Sizes, Store};
@@ -65,6 +65,9 @@ pub struct Gdp { pub proj: Mat, pub out: Mat, pub conv: Ptr, pub a: Ptr, pub dt:
 pub struct Attn { pub layer: usize, pub proj: Mat, pub qb: Mat, pub out: Mat, pub kw: Ptr, pub kb: Ptr, pub qw: Ptr, pub qb_b: Ptr }
 #[derive(Clone, Copy, Default)]
 pub struct Moe { pub mi: usize, pub gate: Ptr, pub bias: Ptr, pub down: Mat, pub up: Mat, pub s1: Mat, pub s2: Mat, pub norm: Ptr, pub read: ReadOp }
+
+/// The router's gate as a matrix with as many bytes: it has four per weight, Q8_0 34 for 32.
+fn gate(q: &Moe) -> Mat { Mat { w: q.gate, s: 0, k: 4 * H / 34 * 32, n: EXPERTS } }
 
 pub enum Mixer { Gdp(Gdp), Attn(Attn) }
 pub enum Ffn { None, Dense(Mat, Mat), Moe(Moe) }
@@ -446,6 +449,35 @@ impl Model {
         let own = |t: &gguf::Tensor| t.name.starts_with("blk.") || t.name == "output.weight";
         if g.tensors.values().any(|t| own(t) && iq::FORMS.contains(&t.ty) && !any::fits(t.ty)) { return Way::Iq; }
         if compare() || Self::other(g) { Way::Any } else { Way::Own }
+    }
+    /// What `d_fore` reads in a pass, and between which stages: in files whose matrices are all Q8_0 and whose experts are MXFP4.
+    pub fn in_order(&self) -> Vec<fore::Item> {
+        let mut out = vec![];
+        let mut add = |m: &Mat, open: u32, close: u32| out.push(fore::Item::new(m.w, m.bytes(), open, close));
+        for (b, x) in self.blocks.iter().enumerate() {
+            // while the second half of the block before runs, if it has one
+            let before = if b == 0 { 0 } else { fore::stage(b - 1, if matches!(self.blocks[b - 1].ffn, Ffn::None) { 0 } else { 3 }) };
+            let (begins, chosen, mixes, half, end) = (fore::stage(b, 0), fore::stage(b, 1), fore::stage(b, 2), fore::stage(b, 3), fore::stage(b + 1, 0));
+            let (first, last) = match &x.mixer { Mixer::Gdp(g) => (&g.proj, &g.out), Mixer::Attn(a) => (&a.proj, &a.out) };
+            if let Ffn::Moe(q) = &x.ffn { add(&gate(q), before, begins); add(&q.down, before, begins); }
+            add(first, before, begins);
+            match &x.ffn {
+                Ffn::Moe(q) => {
+                    add(&Mat { w: fore::FIRST, ..Mat::default() }, chosen, mixes);
+                    for m in [last, &q.s1, &q.s2, &q.up] { add(m, mixes, half); }
+                    add(&Mat { w: fore::SECOND, ..Mat::default() }, half, end);
+                }
+                Ffn::Dense(up, down) => for m in [last, up, down] { add(m, begins, half); },
+                Ffn::None => {}
+            }
+        }
+        out
+    }
+    /// What it reads beside a guess of the draft head.
+    pub fn in_order_of_guess(&self) -> Vec<fore::Item> {
+        let Some(d) = &self.draft else { return vec![] };
+        let q = &d.moe;
+        [d.attn.proj, d.attn.out, gate(q), q.down, q.s1, q.s2, q.up].iter().map(|m| fore::Item::new(m.w, m.bytes(), 0, 1)).collect()
     }
     /// Whether a file has matrices or words in formats that the kernels for Q8_0 do not take, or experts in others than MXFP4.
     fn other(g: &Gguf) -> bool {

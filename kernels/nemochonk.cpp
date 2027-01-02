@@ -75,9 +75,13 @@ PER_T(GEMVS)
 
 // ================================================================ wide residual
 // Optionally adds an update to the three streams, then produces one or two normalized reads of them.
+// How far a pass is, for `d_fore`, which runs beside it. `at` is null where nobody wants to know.
+struct Tell { u32* at; u32 stage, pad; };
+DEV void tell(const Tell& t) { if (t.at && tid() == 0) __atomic_store_n(t.at, t.stage, __ATOMIC_RELAXED); }
 template <class F> struct WideArgs {
     f32* st; const F* u1; const F* u2; const f32* n1; F* o1; const f32* n2; F* o2;
     f32 wr[3], rt[3], r1[3], r2[3]; f32 eps;
+    Tell to;
 };
 // What a prompt's block does to the streams first can wait: PEEK reads what they would be then and leaves them as they are, and BOTH makes up for
 // it (`was`) together with the second update. The same numbers, with half the writing.
@@ -152,7 +156,7 @@ template <int WHEN = ALONE, class F> DEV void wide(const WideArgs<F>& a, const U
         if (a.o2) a.o2[(i64)t * H + h] = (F)(m2[i] * s2 * n2[i]);
     }
 }
-KERNEL WG(256) void d_wide(WideArgs<f32> a) { wide(a); }
+KERNEL WG(256) void d_wide(WideArgs<f32> a) { if (gid() == 0) tell(a.to); wide(a); }
 KERNEL WG(256) void p_wide(WideArgs<f16> a) { wide(a); }
 KERNEL WG(256) void p_wide_peek(WideArgs<f16> a) { wide<PEEK>(a); }
 struct WideBothArgs { WideArgs<f16> a; Update was; };
@@ -303,7 +307,7 @@ DEV void route_one(const RouteArgs& a, int t) {
     __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "");
     if (lane == 0) host_store(&mail->seq, a.seq);
 }
-struct ChooseArgs { RouterArgs r; RouteArgs o; GemvArgs g; u32* done; };
+struct ChooseArgs { RouterArgs r; RouteArgs o; GemvArgs g; u32* done; Tell to; };
 #define CHOOSERS 320
 template <int T> DEV void choose(const ChooseArgs& a) {
     const int g = gid();
@@ -322,6 +326,10 @@ template <int T> DEV void choose(const ChooseArgs& a) {
 #pragma unroll 1
     for (int t = tid() >> 5; t < T; t += 3) route_one(a.o, t);
     if (tid() == 0) __atomic_store_n(a.done, 0, __ATOMIC_RELAXED);
+    if (!a.to.at) return;
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");     // `d_fore` reads the experts that were chosen
+    barrier();
+    tell(a.to);
 }
 #define CHOOSE(T) KERNEL WG(96) void d_choose_t##T(ChooseArgs a) { choose<T>(a); }
 PER_T(CHOOSE)
@@ -334,6 +342,7 @@ PER_T(CHOOSE)
 struct FfnArgs {
     const u8* sw; const u8* ss; const f32* sx; f32* sy;    // shared expert
     const u8* arena; const Route* route; const f32* ex; f32* ey;
+    Tell to;
 };
 // Experts of token t: route[t], input ex + t * columns, output ey[t][expert][rows]. Every wave of a group has its own rows.
 template <int T> DEV void ffn1(const FfnArgs& a) {
@@ -460,6 +469,72 @@ template <int T> DEV void ffn2_col4(const FfnArgs& a) {        // columns by fou
     KERNEL WG(512) void d_ffn2_col4_t##T(FfnArgs a) { ffn2_col4<T>(a); }
 PER_T(FFN2_IQ)
 #endif
+
+// Runs beside a whole pass and reads what its next launches will need, see fore.rs. Every wave is on its own and takes each `groups`th round of
+// an item, from the stage on that opens it until the pass begins to read it itself.
+// `at` 0: the first matrices of the experts that were chosen, 2: the columns of their second ones whose input is not zero.
+struct ForeItem { const u8* at; u32 rounds; u16 open, close; };
+struct ForeArgs { const ForeItem* items; const u32* tell; const Route* route; const u8* arena; const f32* ey; u32 base, n, groups, batch; };
+KERNEL WG(32) void d_fore(ForeArgs a) {
+    constexpr int LINE = 64, MANY = 8, ROUND = 32 * LINE * MANY, PER = (W_NIB + W_SCL) / ROUND;
+    static_assert(PER * ROUND == W_NIB + W_SCL);
+    const int lane = tid();
+    auto now = [&]() { return (i32)(__builtin_amdgcn_readfirstlane(__atomic_load_n(a.tell, __ATOMIC_RELAXED)) - a.base); };
+    int idle = 1 << 18;                                    // a pass that never comes must not hang the card
+#pragma unroll 1
+    for (u32 i = 0; i < a.n; ++i) {
+        const ForeItem it = a.items[i];
+        i32 at = now();
+        while (at < (i32)it.open) { if (--idle < 0) return; __builtin_amdgcn_s_sleep(4); at = now(); }
+        if (at >= (i32)it.close) continue;
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent"); // the experts that were chosen
+        if ((u64)it.at == 2) {                             // second matrices: a quarter of an expert's columns at a time, those with an input
+            constexpr int PART = I / 4, QS = L / 128;
+#pragma unroll 1
+            for (u32 c = gid(); c < a.batch * KX * 4; c += a.groups) {
+                const u32 e = c / 4, from = c % 4 * PART;
+                const i32 slot = a.route[e / KX].slots[e % KX];
+                if (slot < 0) continue;
+                const u8* w = a.arena + (u64)(u32)slot * SLOT_BYTES + W_NIB + W_SCL;
+                const f32* x = a.ey + (u64)e * I + from + lane;
+                u32 s = 0;
+#pragma unroll
+                for (int q = 0; q < QS * 2; ++q) s ^= *(const u32*)(w + W_NIB + q / 2 * (I / 32 * 128) + from / 32 * 128 + (q % 2 * 32 + lane) * LINE);
+#pragma unroll 1
+                for (int i = 0; i < PART; i += 32 * 8) {
+                    f32 v[8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) v[j] = x[i + j * 32];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const u64 col = v[j] != 0.0f ? (u64)(from + i + j * 32 + lane) * 64 : 0;
+#pragma unroll
+                        for (int q = 0; q < QS; ++q) s ^= *(const u32*)(w + q * (I * 64) + col);
+                    }
+                }
+                __asm__ volatile("" :: "v"(s));
+                if (now() >= (i32)it.close) break;
+            }
+            continue;
+        }
+        const u32 rounds = it.at ? it.rounds : a.batch * KX * PER;
+#pragma unroll 1
+        for (u32 c = gid(); c < rounds; c += a.groups) {
+            const u8* p = it.at + (u64)c * ROUND;
+            if (!it.at) {
+                const u32 e = c / PER;
+                const i32 slot = a.route[e / KX].slots[e % KX];
+                if (slot < 0) continue;
+                p = a.arena + (u64)(u32)slot * SLOT_BYTES + c % PER * ROUND;
+            }
+            u32 x = 0;
+#pragma unroll
+            for (int q = 0; q < MANY; ++q) x ^= *(const u32*)(p + lane * LINE + q * 32 * LINE);   // not volatile: see `read_ahead`
+            __asm__ volatile("" :: "v"(x));
+            if (now() >= (i32)it.close) break;
+        }
+    }
+}
 
 // Sums the experts in rank order (no atomics: the same result every run). If some were cold, waits here, on the GPU,
 // for the CPU's sum; nothing else in the pipeline ever waits for the host.
@@ -1172,6 +1247,7 @@ KERNEL WG(256) void c_attn_prep(AttnChatsArgs a) { attn_prep<f32>(of_row(a, gid(
 // its launches that would leave most of the GPU idle: GDP (24 groups) and the attention's preparation (one per token).
 // Groups from `first` on, every wave with 64 rows of its own.
 template <int T> DEV void beside(const FfnArgs& a, int first) {
+    if (gid() == first) tell(a.to);
     const int unit = (gid() - first) * 8 + (tid() >> 5), e = unit / 64, t = e / KX, k = e % KX;
     if (t >= T) return;
     const i32 slot = a.route[t].slots[k];

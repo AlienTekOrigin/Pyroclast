@@ -99,6 +99,10 @@ fn reads_ahead() -> bool {
     let (g, gib) = (hip::gpu(), hip::gpu().total as f64 / (1u64 << 30) as f64);
     g.chip == "gfx1100" && ((18.0..28.0).contains(&gib) || gib > 40.0)
 }
+use super::fore;
+/// Where the launches of a pass tell `d_fore` how far they are, and the pass's own first stage.
+#[derive(Clone, Copy)] struct Told(Option<(Ptr, u32)>);
+impl Told { fn to(&self, block: usize, part: usize) -> Tell { self.0.map_or(Tell::default(), |(at, base)| Tell { at, stage: base.wrapping_add(fore::stage(block, part)), pad: 0 }) } }
 const CONV: usize = 16896 * 3 * 4;
 const SSM: usize = 24 * 64 * 128 * 4;
 const STATE: usize = 32 * (CONV + SSM);
@@ -109,14 +113,16 @@ const LAT_F32: bool = false;
 #[repr(C)] #[derive(Clone, Copy)] struct SiftSigns { s: Signs, look: Ptr, best: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct Finalists { best: Ptr, ids: Ptr, x: Ptr, y: Ptr, head: Ptr, scales: Ptr, n: i32, all: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct DrawFinal { v: Ptr, best: Ptr, ids: Ptr, token: Ptr, host: Ptr, n: i32, own: i32, inv_temp: f32, top_p: f32, u: f32, top_k: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct Wide { st: Ptr, u1: Ptr, u2: Ptr, n1: Ptr, o1: Ptr, n2: Ptr, o2: Ptr, wr: [f32; 3], rt: [f32; 3], r1: [f32; 3], r2: [f32; 3], eps: f32 }
+/// How far a pass is, for `d_fore`. Nobody is told if `at` is 0.
+#[repr(C)] #[derive(Clone, Copy, Default)] struct Tell { at: Ptr, stage: u32, pad: u32 }
+#[repr(C)] #[derive(Clone, Copy)] struct Wide { st: Ptr, u1: Ptr, u2: Ptr, n1: Ptr, o1: Ptr, n2: Ptr, o2: Ptr, wr: [f32; 3], rt: [f32; 3], r1: [f32; 3], r2: [f32; 3], eps: f32, to: Tell }
 #[repr(C)] #[derive(Clone, Copy)] struct WideBoth { a: Wide, u: Ptr, wr: [f32; 3], rt: [f32; 3] }
 #[repr(C)] #[derive(Clone, Copy)] struct Embed { table: Ptr, ids: Ptr, st: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct Router { gate: Ptr, dw: Ptr, ds: Ptr, x: Ptr, logits: Ptr, lat: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct RouteA { logits: Ptr, bias: Ptr, lat: Ptr, table: Ptr, route: Ptr, mail: Ptr, seq: u32, batch: u32 }
-#[repr(C)] #[derive(Clone, Copy)] struct Choose { r: Router, o: RouteA, g: Gemv, done: Ptr }
+#[repr(C)] #[derive(Clone, Copy)] struct Choose { r: Router, o: RouteA, g: Gemv, done: Ptr, to: Tell }
 const CHOOSERS: u32 = 320; // groups of d_choose before the projection's
-#[repr(C)] #[derive(Clone, Copy)] struct FfnA { sw: Ptr, ss: Ptr, sx: Ptr, sy: Ptr, arena: Ptr, route: Ptr, ex: Ptr, ey: Ptr }
+#[repr(C)] #[derive(Clone, Copy)] struct FfnA { sw: Ptr, ss: Ptr, sx: Ptr, sy: Ptr, arena: Ptr, route: Ptr, ex: Ptr, ey: Ptr, to: Tell }
 #[repr(C)] #[derive(Clone, Copy)] struct Merge { route: Ptr, part: Ptr, flag: Ptr, cpu: Ptr, norm: Ptr, out: Ptr, seq: u32, eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct MergeAhead { m: Merge, w: Ptr, s: Ptr, stop: Ptr, rows: i32, batch: u32, groups: u32, pad: u32 }
 #[repr(C)] #[derive(Clone, Copy)] struct GdpA { x: Ptr, conv: Ptr, a: Ptr, dt: Ptr, norm: Ptr, out: Ptr, st: [Ptr; RING], c: Ptr, s: Ptr, ring: i32, t: i32, eps: f32 }
@@ -221,7 +227,7 @@ impl SpillKernels {
 #[repr(C)] #[derive(Clone, Copy)] struct Norm { x: Ptr, u1: Ptr, u2: Ptr, n1: Ptr, o1: Ptr, n2: Ptr, o2: Ptr, xs: i32, os: i32, eps: f32 }
 
 kernels! {
-    d_few d_wide p_wide p_wide_peek p_wide_both d_embed d_route d_table
+    d_few d_wide d_fore p_wide p_wide_peek p_wide_both d_embed d_route d_table
     d_merge d_merge_ahead d_gdp p_gemm p_gemm_act p_gate p_route p_expert1 p_expert2 p_expert1_wide p_expert2_wide p_merge p_conv p_gdp p_gdp_blocks p_gdp_scan p_gdp_exact p_attn_exact p_gdp_norm d_attn_prep p_attn_prep d_idx_norm
     p_idx_norm p_idx_score p_idx_tiles p_sift_few p_sift_floor p_sift p_sift_best p_dot_tiles t_row t_row_many t_row_more a_dot a_soft a_soft_short a_val p_val d_attn_sum p_attn_sum t_hist t_pick t_count t_emit v_put s_adjust s_max s_gum s_sum s_pick d_token
     d_copy p_send d_flag d_stamp m_norm m_norm_many m_norm_half m_sum m_pick d_planes d_signs d_finalists d_draw_final
@@ -486,7 +492,7 @@ fn any_experts(s: &Stream, module: &Module, told: &mut dyn FnMut(&str, &[f32], &
             let route: Vec<u32> = (0..t).flat_map(|t| { let mut r = [0u32; 31]; for k in 0..KX { let e = of(t, k); r[21 + k] = if e < 0 { u32::MAX } else { (e as usize * size / 4096) as u32 }; } r }).collect();
             let route = up(route.as_ptr() as _, route.len() * 4);
             s.zero(mid, VT * KX * I * 4); s.zero(part, VT * KX * L * 4);
-            let f = FfnA { sw: s1.w, ss: s1.s, sx, sy, arena: arena + kind as Ptr, route, ex: dxf, ey: mid };
+            let f = FfnA { sw: s1.w, ss: s1.s, sx, sy, arena: arena + kind as Ptr, route, ex: dxf, ey: mid, to: Tell::default() };
             s.launch(module.get(&format!("d_ffn1_t{t}")), (1024 + groups(t * 640, 3), 1), 96, &f);
             s.launch(module.get(&format!("d_ffn2_t{t}")), (768 + t as u32 * 60, 1), 128, &FfnA { sw: s2.w, ss: s2.s, sx: sy, sy: su, ex: mid, ey: part, ..f });
             let (m, o) = (down(mid, t * KX * I), down(part, t * KX * L));
@@ -566,7 +572,7 @@ fn expert_speed(s: &Stream, module: &Module) -> Result<(), String> {
         for second in [false, true] { for t in [1, 4] {
             let k = module.get(&format!("d_ffn{}_t{t}", 1 + second as usize));
             line += &format!(" {:6.1}", time(&|i| {
-                let f = FfnA { sw: a.w, ss: a.s, sx: x, sy, arena: arena + kind as Ptr, route: routes[i % 8], ex: if second { dm } else { x }, ey };
+                let f = FfnA { sw: a.w, ss: a.s, sx: x, sy, arena: arena + kind as Ptr, route: routes[i % 8], ex: if second { dm } else { x }, ey, to: Tell::default() };
                 if second { s.launch(k, (768 + t as u32 * 60, 1), 128, &FfnA { sw: b.w, ss: b.s, ..f }) } else { s.launch(k, (1024 + groups(t * 640, 3), 1), 96, &f) }
             }));
         } }
@@ -741,7 +747,7 @@ fn together_test() -> Result<(), String> {
                     let o = RouteA { logits, bias: db, lat, table: dt, route, mail: p(mail), seq: 7 + i as u32, batch: t as u32 };
                     let g = Gemv { w: dw, s: ds, x: dx + (i * H * 4) as Ptr, y, rows: ROWS as i32 };
                     let t0 = Instant::now();
-                    if new { s.launch(module.get(&format!("d_choose_t{t}")), (CHOOSERS + groups(ROWS, 4), 1), 96, &Choose { r, o, g, done }); }
+                    if new { s.launch(module.get(&format!("d_choose_t{t}")), (CHOOSERS + groups(ROWS, 4), 1), 96, &Choose { r, o, g, done, to: Tell::default() }); }
                     else {
                         s.launch(module.get(&format!("d_router_t{t}")), (CHOOSERS, 1), 96, &r);
                         s.launch(module.get("d_route"), (t as u32, 1), 32, &o);
@@ -806,7 +812,7 @@ fn beside_of(kind: Option<usize>) -> Result<(), String> {
                     s.sync();
                     let (t0, rounds) = (Instant::now(), 24);
                     for r in 0..rounds {
-                        let f = FfnA { sw: dw, ss: ds, sx: df, sy, arena: da, route: routes[r % routes.len()], ex: df, ey };
+                        let f = FfnA { sw: dw, ss: ds, sx: df, sy, arena: da, route: routes[r % routes.len()], ex: df, ey, to: Tell::default() };
                         let g = GdpA { x: df, conv: df, a: db, dt: df, norm: df, out: o, st, c: 0, s: CONV as Ptr, ring: 0, t: t as i32, eps: 1e-6 };
                         let a = AttnA { x: df, kv: kv + KV_BLOCK as Ptr, /* its end: positions count down from there */ q, iw, nw: df, nb: df, y: o, score: 0, list: 0, dots: 0, part: 0, layer: 0, pos: 5, t: t as i32, chunk: 32, stride: 0, eps: 1e-6 };
                         let more = t as u32 * 80;
@@ -1009,7 +1015,7 @@ fn iq_test_of(more: bool) -> Result<(), String> {
         let r = up(route.as_ptr() as _, route.len() * 4);
         let mut alone: Vec<Vec<u32>> = vec![];
         for t in [1usize, 3, VT] {
-            let f = FfnA { sw: dq, ss: dsc, sx: dxs, sy, arena: arena + k as Ptr, route: r, ex: dxf, ey };
+            let f = FfnA { sw: dq, ss: dsc, sx: dxs, sy, arena: arena + k as Ptr, route: r, ex: dxf, ey, to: Tell::default() };
             s.zero(ey, VT * KX * I * 4); s.zero(part, VT * KX * L * 4);
             s.launch(module.get(&format!("d_ffn1_t{t}")), (groups(I, few_rows(true)) + groups(t * 640, 3), 1), 96, &f);
             s.sync();
@@ -1113,7 +1119,7 @@ fn iq_test_of(more: bool) -> Result<(), String> {
             // every kernel for second matrices calculates the shared expert's too
             let ways = if first { vec![kinds[0]] } else { vec![kinds[0], kinds[2], iq::kind([MXFP4; 2]).unwrap()] };
             for (kind, t) in ways.into_iter().flat_map(|kind| [(kind, 1usize), (kind, VT)]) {
-                let f = FfnA { sw: m.w, ss: m.s, sx: dxw, sy: y, arena: kind as Ptr, route: none, ex: 0, ey: 0 };
+                let f = FfnA { sw: m.w, ss: m.s, sx: dxw, sy: y, arena: kind as Ptr, route: none, ex: 0, ey: 0, to: Tell::default() };
                 s.zero(y, t * rows * 4);
                 if first { s.launch(module.get(&format!("d_ffn1_t{t}")), (groups(I, few_rows(true)), 1), 96, &f); } else { second(kind, t, &f); }
                 s.sync();
@@ -1403,7 +1409,7 @@ pub fn spill_test() -> Result<(), String> {
     let mut route_host = vec![0u8; 8 * 124];
     for t in 0..8 { for k in 0..10 { let o = t * 124 + 84 + k * 4; route_host[o..o + 4].copy_from_slice(&(-1i32).to_le_bytes()); } }
     let droute = up(route_host.as_ptr(), route_host.len());
-    let ffn = FfnA { sw: 0, ss: 0, sx: 0, sy: 0, arena: 0, route: droute, ex: 0, ey: 0 };
+    let ffn = FfnA { sw: 0, ss: 0, sx: 0, sy: 0, arena: 0, route: droute, ex: 0, ey: 0, to: Tell::default() };
     for pos in [7usize, KV_POS + 7, 2 * KV_POS + 7] {
         let na = AttnA { x: dxf, kv: norm_end, q: dq, iw: diw, nw: dnw, nb: dnb, y: 0, score: 0, list: 0, dots: 0, part: 0, layer: 3, pos: pos as i32, t: 1, chunk: 32, stride: (pos + 1) as i32, eps: 1e-6 };
         let sa = AttnAS { x: dxf, kv: norm_end, q: dq, iw: diw, nw: dnw, nb: dnb, y: 0, score: 0, list: 0, dots: 0, part: 0, layer: 3, pos: pos as i32, t: 1, chunk: 32, stride: (pos + 1) as i32, eps: 1e-6, win_base, spill, win_mask: mask, first: first as u32, stage: 0 };
@@ -1717,8 +1723,12 @@ impl Engine {
         let (a, b) = (o1.map_or(ReadOp::default(), |x| *x.1), o2.map_or(ReadOp::default(), |x| *x.1));
         Wide {
             st: self.sc.st, u1: up.map_or(0, |u| u.0), u2: up.map_or(0, |u| u.1), n1: a.norm, o1: o1.map_or(0, |x| x.0), n2: b.norm, o2: o2.map_or(0, |x| x.0),
-            wr: w.wr, rt: w.rt, r1: a.r, r2: b.r, eps: self.m.eps,
+            wr: w.wr, rt: w.rt, r1: a.r, r2: b.r, eps: self.m.eps, to: Tell::default(),
         }
+    }
+    /// `d_wide` in a pass, which tells `d_fore` by it what it has come to.
+    fn wide_told(&self, t: usize, up: Option<(Ptr, Ptr, &WriteOp)>, o1: Option<(Ptr, &ReadOp)>, o2: Option<(Ptr, &ReadOp)>, to: Tell) {
+        self.main.launch(self.k.d_wide, (t as u32, 1), 256, &Wide { to, ..self.wide_args(up, o1, o2) });
     }
     /// The end of a prompt's block after `p_wide_peek`: the update from the mixer, which that one did not store, and then `up`.
     fn wide_both(&self, t: usize, was: &WriteOp, up: (Ptr, Ptr, &WriteOp), o1: Option<(Ptr, &ReadOp)>, o2: Option<(Ptr, &ReadOp)>) {
@@ -1760,23 +1770,24 @@ impl Engine {
         let (step, eps, i, tn) = (self.step, m.eps, n - 1, n as u32);
         s.launch(k.d_embed, (tn, 1), 96, &Embed { table: m.embed_dev, ids, st: sc.st });
         let (r1, r2) = self.next_reads(&m, 0);
-        self.wide(k.d_wide, n, None, r1, r2);
+        let fore = Told(fore::get(|| (!m.any && reads_ahead()).then(|| (m.in_order(), m.in_order_of_guess()))).map(|f| f.start(k.d_fore, step as u32, sc.route, self.arena, sc.hid + (VT * I * 4) as Ptr, n)));
+        self.wide_told(n, None, r1, r2, fore.to(0, 0));
         let mut gi = 0;
         // the routed experts' first layers run in the mixer's launches, see `beside` in nemochonk.cpp
-        let mut beside = FfnA { sw: 0, ss: 0, sx: 0, sy: 0, arena: self.arena, route: sc.route, ex: sc.lat, ey: sc.hid + (VT * I * 4) as Ptr };
+        let mut beside = FfnA { sw: 0, ss: 0, sx: 0, sy: 0, arena: self.arena, route: sc.route, ex: sc.lat, ey: sc.hid + (VT * I * 4) as Ptr, to: Tell::default() };
         let chats = rows.map(|r| ChatsA { first: std::array::from_fn(|i| r.first.get(i).copied().unwrap_or(n) as i32), chats: r.chats() as i32, from: std::array::from_fn(|i| r.from.get(i).copied().unwrap_or(0)), to: r.to });
         for (b, blk) in m.blocks.iter().enumerate() {
             self.hand_over(b);
             let moe = matches!(blk.ffn, Ffn::Moe(_));
             if let Ffn::Moe(q) = &blk.ffn {
-                beside.arena = self.arena_of(q.mi);
+                (beside.arena, beside.to) = (self.arena_of(q.mi), fore.to(b, 2));
                 let r = Router { gate: q.gate, dw: q.down.w, ds: q.down.s, x: sc.xr, logits: sc.logits, lat: sc.lat };
                 let o = RouteA {
                     logits: sc.logits, bias: q.bias, lat: sc.lat, table: self.table + (q.mi * EXPERTS * 4) as Ptr, route: sc.route,
                     mail: p(self.mails) + (q.mi * VT * 4096) as Ptr, seq: seq_of(step, q.mi), batch: tn,
                 };
                 let w = match &blk.mixer { Mixer::Gdp(g) => &g.proj, Mixer::Attn(a) => &a.proj };
-                s.launch(kt.d_choose[i], (CHOOSERS + groups(w.n, few_rows(m.iq)), 1), 96, &Choose { r, o, g: Gemv { w: w.w, s: w.s, x: sc.xa, y: sc.proj, rows: w.n as i32 }, done: sc.token + 200 });
+                s.launch(kt.d_choose[i], (CHOOSERS + groups(w.n, few_rows(m.iq)), 1), 96, &Choose { r, o, g: Gemv { w: w.w, s: w.s, x: sc.xa, y: sc.proj, rows: w.n as i32 }, done: sc.token + 200, to: fore.to(b, 1) });
             }
             match &blk.mixer {
                 Mixer::Gdp(g) => {
@@ -1797,7 +1808,7 @@ impl Engine {
                         self.attend(r, a, t, moe.then_some(beside));
                         self.gemv(&a.out, sc.o, sc.um, n);
                         let (r1, r2) = self.next_reads(&m, b + 1);
-                        self.rest(&m, b, n, r1, r2);
+                        self.rest(&m, b, n, r1, r2, fore);
                         continue;
                     }
                     let less = k.less(self.opt.kv);
@@ -1844,7 +1855,7 @@ impl Engine {
                 }
             }
             let (r1, r2) = self.next_reads(&m, b + 1);
-            self.rest(&m, b, n, r1, r2);
+            self.rest(&m, b, n, r1, r2, fore);
         }
     }
     /// The second matrices of the experts of layer `mi` for `t` tokens, and of the shared expert.
@@ -1855,22 +1866,22 @@ impl Engine {
         self.main.launch(k[t - 1], (n, 1), threads, f);
     }
     /// Block `b` from the mixer's output on: the experts, and what the next block reads.
-    fn rest(&self, m: &Model, b: usize, n: usize, r1: Option<(Ptr, &ReadOp)>, r2: Option<(Ptr, &ReadOp)>) {
+    fn rest(&self, m: &Model, b: usize, n: usize, r1: Option<(Ptr, &ReadOp)>, r2: Option<(Ptr, &ReadOp)>, fore: Told) {
         let (k, kt, s, sc, blk) = (self.k, self.kt, self.main, &self.sc, &m.blocks[b]);
         let (step, eps, i, tn, moe) = (self.step, m.eps, n - 1, n as u32, matches!(blk.ffn, Ffn::Moe(_)));
-        let xf = sc.xr;
+        let (xf, mid, end) = (sc.xr, fore.to(b, 3), fore.to(b + 1, 0));
         match &blk.ffn {
-            Ffn::None => self.wide(k.d_wide, n, Some((sc.um, 0, &blk.awrite)), r1, r2),
+            Ffn::None => self.wide_told(n, Some((sc.um, 0, &blk.awrite)), r1, r2, end),
             Ffn::Dense(up, down) => {
-                self.wide(k.d_wide, n, Some((sc.um, 0, &blk.awrite)), Some((xf, &blk.fread)), None);
+                self.wide_told(n, Some((sc.um, 0, &blk.awrite)), Some((xf, &blk.fread)), None, mid);
                 s.launch(kt.d_gemv_3072_act[i], (groups(up.n, 4), 1), 96, &Gemv { w: up.w, s: up.s, x: xf, y: sc.hid, rows: up.n as i32 });
                 self.gemv(down, sc.hid, sc.us, n);
-                self.wide(k.d_wide, n, Some((sc.us, 0, &blk.fwrite)), r1, r2);
+                self.wide_told(n, Some((sc.us, 0, &blk.fwrite)), r1, r2, end);
             }
             Ffn::Moe(q) => {
-                self.wide(k.d_wide, n, Some((sc.um, 0, &blk.awrite)), Some((xf, &blk.fread)), None);
+                self.wide_told(n, Some((sc.um, 0, &blk.awrite)), Some((xf, &blk.fread)), None, mid);
                 let eh = sc.hid + (VT * I * 4) as Ptr;
-                let f = FfnA { sw: q.s1.w, ss: q.s1.s, sx: xf, sy: sc.hid, arena: self.arena_of(q.mi), route: sc.route, ex: sc.lat, ey: eh };
+                let f = FfnA { sw: q.s1.w, ss: q.s1.s, sx: xf, sy: sc.hid, arena: self.arena_of(q.mi), route: sc.route, ex: sc.lat, ey: eh, to: Tell::default() };
                 s.launch(kt.d_ffn1[i], (groups(I, few_rows(m.iq)) + if moe { 0 } else { groups(n * 640, 3) }, 1), 96, &f);
                 self.second(q.mi, n, &FfnA { sw: q.s2.w, ss: q.s2.s, sx: sc.hid, sy: sc.us, ex: eh, ey: sc.part, ..f });
                 let seq = seq_of(step, q.mi);
@@ -1882,7 +1893,7 @@ impl Engine {
                     _ => s.launch(k.d_merge, (tn, 1), 256, &merge),
                 }
                 self.gemv(&q.up, sc.conv, sc.uu, n);
-                self.wide(k.d_wide, n, Some((sc.us, sc.uu, &blk.fwrite)), r1, r2);
+                self.wide_told(n, Some((sc.us, sc.uu, &blk.fwrite)), r1, r2, end);
             }
         }
     }
@@ -1946,6 +1957,7 @@ impl Engine {
     /// The hidden state that led to it goes to sc.dh. Nothing here touches the model's own state.
     #[allow(clippy::too_many_arguments)]
     fn draft_step(&self, d: &Draft, ids: Ptr, hs: Ptr, n: usize, at: usize, out: Ptr, host: Ptr, mail: Ptr, luck: Option<(&Sampling, f32)>) {
+        if let Some(f) = fore::now() { f.guess(self.k.d_fore); }
         self.draft_in(d, ids, hs, n, at);
         let (k, s, sc, eps) = (self.k, self.main, &self.sc, self.m.eps);
         let row = |p: Ptr, w: usize| p + ((n - 1) * w * 4) as Ptr;
@@ -1964,7 +1976,7 @@ impl Engine {
         let nm = Norm { x: row(sc.res, H), u1: sc.um, u2: 0, n1: d.ffn_norm, o1: sc.na, n2: 0, o2: 0, xs: H as i32, os: H as i32, eps };
         s.launch(k.m_norm, (1, 1), 256, &nm);
         let eh = sc.hid + (VT * I * 4) as Ptr;
-        let f = FfnA { sw: q.s1.w, ss: q.s1.s, sx: sc.na, sy: sc.hid, arena: self.arena_of(MOE), route: sc.route, ex: sc.lat, ey: eh };
+        let f = FfnA { sw: q.s1.w, ss: q.s1.s, sx: sc.na, sy: sc.hid, arena: self.arena_of(MOE), route: sc.route, ex: sc.lat, ey: eh, to: Tell::default() };
         s.launch(self.kt.d_ffn1[0], (groups(I, few_rows(self.m.iq)) + groups(640, 3), 1), 96, &f);
         self.second(MOE, 1, &FfnA { sw: q.s2.w, ss: q.s2.s, sx: sc.hid, sy: sc.us, ex: eh, ey: sc.part, ..f });
         s.launch(k.d_merge, (1, 1), 256, &Merge { route: sc.route, part: sc.part, flag: 0, cpu: 0, norm: q.norm, out: sc.conv, seq: 0, eps });
@@ -2049,7 +2061,7 @@ impl Engine {
             total += us * per_token as f64;
             println!("{name:28} {us:8.1} us x {per_token:3} = {:7.0} us  {:5.0} GB/s", us * per_token as f64, bytes as f64 / us / 1000.0);
         };
-        let f = FfnA { sw: q.s1.w, ss: q.s1.s, sx: sc.xr, sy: sc.hid, arena: self.arena_of(q.mi), route: sc.route, ex: sc.lat, ey: sc.hid + 16384 };
+        let f = FfnA { sw: q.s1.w, ss: q.s1.s, sx: sc.xr, sy: sc.hid, arena: self.arena_of(q.mi), route: sc.route, ex: sc.lat, ey: sc.hid + 16384, to: Tell::default() };
         let half = m.size(q.mi * EXPERTS) / 2 * KX;
         let at = AttnA { x: sc.proj, kv: self.kv_end, q: sc.aq, iw: sc.aiw, nw: a.kw, nb: a.kb, y: sc.o, score: sc.score, list: 0, dots: sc.dots, part: sc.apart, layer: 0, pos: 4095, t: 1, chunk: 32, stride: 4096, eps: 1e-6 };
         t("wide", 69, 0, &|| self.wide(k.d_wide, 1, Some((sc.um, 0, &gb.awrite)), Some((sc.xa, &gb.aread)), Some((sc.xr, &gb.aread))));
@@ -2483,7 +2495,7 @@ impl Engine {
             self.many_pairs(d, st, t - 1);
             if at + t == ids.len() {
                 let r = &self.m.head_read;
-                self.main.launch(self.k.d_wide, (1, 1), 256, &Wide { st: self.sc.st + ((t - 1) * 3 * H * 4) as Ptr, u1: 0, u2: 0, n1: r.norm, o1: self.small.xa, n2: 0, o2: 0, wr: [0.0; 3], rt: [0.0; 3], r1: r.r, r2: [0.0; 3], eps: self.m.eps });
+                self.main.launch(self.k.d_wide, (1, 1), 256, &Wide { st: self.sc.st + ((t - 1) * 3 * H * 4) as Ptr, u1: 0, u2: 0, n1: r.norm, o1: self.small.xa, n2: 0, o2: 0, wr: [0.0; 3], rt: [0.0; 3], r1: r.r, r2: [0.0; 3], eps: self.m.eps, to: Tell::default() });
                 (self.last_h, self.last_n) = (self.small.xa, 1);
             }
             self.main.sync();

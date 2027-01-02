@@ -2198,22 +2198,29 @@ impl Engine {
         // (first row, rows, position, list of tokens) of each chat
         let own: Vec<(usize, usize, usize, Ptr)> = rows.map_or(vec![(0, n, pos, sc.past)], |r| Self::each(r).map(|(o, n, pos)| (o, n, pos, r.past[o])).collect());
         let chats = rows.map(|r| ChatsA { first: std::array::from_fn(|i| r.first.get(i).copied().unwrap_or(n) as i32), chats: r.chats() as i32, from: std::array::from_fn(|i| r.from.get(i).copied().unwrap_or(0)), to: r.to });
+        self.stamp("between passes");
         for &(o, n, pos, past) in &own { s.launch(k.d_embed, (n as u32, 1), (H / 32) as u32, &Embed { table: m.embed_dev, ids: ids + (o * 4) as Ptr, st: sc.st + (o * WIDE * 4) as Ptr, past: past + (pos * 4) as Ptr }); }
         self.enter(k.d_enter, 0, n, Some(&m.blocks[0].amix), EnterA::default());
+        self.stamp("writing: words");
         let mut gi = 0;
         for (b, blk) in m.blocks.iter().enumerate() {
             self.hand_over(b);
             self.mix(&blk.amix, sc.xa, n);
+            self.stamp("writing: mix");
             match &blk.mixer {
                 Mixer::Gdn(g) => {
                     self.lin(g, n);
+                    self.stamp("writing: linear attention, projection");
                     let x = GdnA { x: sc.proj, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, out: sc.o, st: self.states_from_here(), c: (gi * CONV) as u64, s: (GDNS * CONV + gi * SSM) as u64, ring: 0, t: n as i32, eps };
                     if let Some(c) = chats { s.launch(k.c_gdn, (NV * c.chats as u32, 1), 256, &GdnChats { g: x, c }); } else { s.launch(k.d_gdn, (NV, 1), 256, &x); }
+                    self.stamp("writing: linear attention, recurrence");
                     self.gemv(&g.out, sc.o, sc.um, n);
+                    self.stamp("writing: linear attention, output");
                     gi += 1;
                 }
                 Mixer::Attn(a) => {
                     self.heads(a, n);
+                    self.stamp("writing: attention, projection");
                     if let Some(r) = rows { self.attend(r, a); } else {
                     let mut t = self.attn_args(a, pos, n, 32);
                     let lk = self.look();
@@ -2226,29 +2233,39 @@ impl Engine {
                         self.look_up(&mut t, k.d_attn_sum, SCORED, |t, g| if let Some(long) = long { s.launch(long[i], (g.div_ceil(4), 1), 32, t) } else { s.launch(lk.d_score[i], (g, 1), 32, t) });
                     }
                     }
+                    self.stamp("writing: attention, keys and values");
                     self.gemv(&a.out, sc.o, sc.um, n);
+                    self.stamp("writing: attention, output");
                 }
             }
             self.enter(k.d_enter, 0, n, Some(&blk.fmix), EnterA { u: sc.um, ..EnterA::default() });
+            self.stamp("writing: enter");
             self.mix(&blk.fmix, sc.lat, n);
+            self.stamp("writing: mix");
             let q = &blk.moe;
             let seq = seq_of(step, b);
             let mail = p(self.mails) + (b * VT * MAIL) as Ptr;
             s.launch(kt.d_ffn_a[i], (N_ONE + 2 * tn, 1), HG, &FfnAA { router: q.router.w, sh: q.s1.w, gate: q.gate, x: sc.lat, logits: sc.logits, sy: sc.sy, sg: sc.sg, rscale: q.router.scale, sscale: q.s1.scale, mail });
+            self.stamp("writing: router, shared expert 1");
             let r = RouteA { logits: sc.logits, x: 0, table: self.table + (b * EXPERTS * 4) as Ptr, route: sc.route, mail, seq, batch: tn };
             let f = self.ffn_args(q);
             if let Some(h) = self.share {
                 s.launch(k.d_route_share, (tn, 1), 32, &RouteShareA { r, cpu: h.cpu, gpu: h.gpu, begin: h.begin });
                 self.foresee(b, n, seq);
+                self.stamp("writing: route");
                 let f = FfnBothA { f, ram: h.ram };
                 s.launch(k.d_ffn1_both, (tn * N_X1, 1), GH, &f);
+                self.stamp("writing: experts 1");
                 s.launch(kt.d_ffn2_both[i], (N_S2 + tn * N_X2, 1), G_X, &f);
             } else {
                 s.launch(k.d_route, (tn, 1), 32, &r);
                 self.foresee(b, n, seq);
+                self.stamp("writing: route");
                 s.launch(k.d_ffn1, (tn * N_X1, 1), GH, &f);
+                self.stamp("writing: experts 1");
                 s.launch(kt.d_ffn2[i], (N_S2 + tn * N_X2, 1), G_X, &f);
             }
+            self.stamp("writing: experts 2");
             let e = EnterA { u: sc.us, route: sc.route, part: sc.part, flag: p(self.reply_flags) + (b * 64) as Ptr, cpu: p(self.replies) + (b * VT * XO * 4) as Ptr, seq, ..EnterA::default() };
             let next = m.blocks.get(b + 1).map_or(&m.head_mix, |x| &x.amix);
             if b == 0 {
@@ -2266,8 +2283,10 @@ impl Engine {
                 }
                 self.enter(k.d_enter, 0, n, Some(next), EnterA::default());
             } else { self.enter(k.d_enter_moe, 0, n, Some(next), e); }
+            self.stamp(if b == 0 { "writing: n-gram table" } else { "writing: enter after experts" });
         }
         self.mix(&m.head_mix, sc.xa, n);
+        self.stamp("writing: mix");
     }
     /// Of layer `b`: the usual difference and the guessed values.
     fn foreseen(&self, b: usize) -> (Ptr, Ptr) {

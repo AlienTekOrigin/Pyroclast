@@ -544,7 +544,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         let lora = match (&lora_file, lora_prepared) {
             (Some(file), Some(p)) => {
                 let l = muse::lora::Lora::upload(p)?;
-                eprintln!("  LoRA adapter: {file} (rank {}, scale {:.2})", muse::lora::RANK, l.scale);
+                eprintln!("  LoRA adapter: {file} (rank {}, scale {:.2}, for {})", l.rank, l.scale, l.names());
                 Some(l)
             }
             (Some(file), None) => {

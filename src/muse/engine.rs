@@ -6,7 +6,7 @@
 // Three of four blocks see the last WINDOW tokens only and keep them in a ring; going back further takes a checkpoint in RAM.
 use super::draft::{Draft, BLOCK, DKEYS, QKV, RANK, TAPS};
 use super::kvq::Form;
-use super::lora::Lora;
+use super::lora::{self, Lora};
 use super::model::*;
 use crate::grammar::Rules;
 use crate::hip::{self, Event, Kernel, Module, Ptr, Relay, Stream};
@@ -272,7 +272,7 @@ impl Engine {
         let roomy = left / (FULL_LAYERS * form.both()) >= ROOMY.min(opt.ctx).min(m.ctx);
         let chunk = opt.chunk.clamp(256, if roomy && slots == 1 { LONG_CHUNK } else { CHUNK });
         let get = |n: usize| -> Result<Ptr, String> { let n = n.next_multiple_of(256); own.set(own.get() + n); hip::try_malloc(n).map_err(|e| format!("not enough VRAM: {e}")) };
-        if let Some(l) = &mut lora { l.z = get(chunk * super::lora::RANK * 2)?; }
+        if let Some(l) = &mut lora { l.z = get(chunk * lora::RANK * 2)?; }
         // queries and the attention's result are done with when the middle of the feed-forward is written: they share its memory
         let mid = get(chunk * MIDDLE * 2)?;
         let sc = Scratch {
@@ -468,26 +468,31 @@ impl Engine {
         self.main.launch(if n <= NARROW { self.k.d_mix8_ffn } else { self.k.d_mix_ffn }, (groups(MIDDLE, mix_rows()), 1), 256, &a);
     }
     // the four products of a block; those of the feed-forward's middle and `down` go by sc.mid
-    fn mul_qkgv(&self, b: &Block, sums: bool, n: usize, prompt: bool) {
+    fn mul_qkgv(&self, layer: usize, b: &Block, sums: bool, n: usize, prompt: bool) {
         let sc = &self.sc;
         match &b.mats { Mats::Same { qkgv, .. } => self.mul(qkgv, sc.x, if sums && b.mats.sums() { sc.sx } else { 0 }, sc.y, n, 1.0, prompt), Mats::Mixed { qkgv, v, .. } => {
             self.mix(qkgv, sc.x, sc.y, QKGV, n, 1.0, prompt, false);
             if let Some(v) = v { self.mix(&[*v], sc.x, sc.y + ((QKGV - KEYS) * 4) as Ptr, QKGV, n, 1.0, prompt, false); }
         } }
+        self.lora(layer, lora::QKGV_PLACES, sc.x, n, 1.0);
     }
-    /// Adds the LoRA adapter of block `layer` to y: delta = scale * factor * B A x, with x f16 [n][k] and y f32 [n][H].
-    fn lora(&self, layer: usize, down: bool, x: Ptr, y: Ptr, n: usize, factor: f32) {
+    /// Adds what the LoRA adapter has for these matrices of block `layer` to sc.y: scale * factor * B A x, with x f16 [n][k] and sc.y f32 [n][stride].
+    fn lora(&self, layer: usize, which: std::ops::Range<usize>, x: Ptr, n: usize, factor: f32) {
         let Some(l) = &self.lora else { return; };
         let scale = l.scale * factor;
         if scale == 0.0 || n == 0 { return; }
-        let (p, k) = if down { (l.layers[layer].down, MIDDLE) } else { (l.layers[layer].out, ATT) };
-        self.main.launch(self.k.m_lora_a, (groups(n, 16), 1), 128, &LoraA { x, a: p.a, z: l.z, t: n as i32, k: k as i32 });
-        self.main.launch(self.k.m_lora_b, (groups(H, 64), groups(n, 16)), 128, &LoraB { z: l.z, b: p.b, y, scale, t: n as i32, n: H as i32, stride: H as i32 });
+        for p in which {
+            let to = &lora::PLACES[p];
+            for s in &l.layers[layer][p] {
+                self.main.launch(self.k.m_lora_a, (groups(n, 16), 1), 128, &LoraA { x, a: s.a, z: l.z, t: n as i32, k: to.k as i32 });
+                self.main.launch(self.k.m_lora_b, (groups(to.n, 64), groups(n, 16)), 128, &LoraB { z: l.z, b: s.b, y: self.sc.y + (to.at * 4) as Ptr, scale, t: n as i32, n: to.n as i32, stride: to.stride as i32 });
+            }
+        }
     }
     fn mul_out(&self, layer: usize, b: &Block, sums: bool, n: usize, prompt: bool) {
         let sc = &self.sc;
         match &b.mats { Mats::Same { out, .. } => self.mul(out, sc.att, if sums && out.ty == crate::gguf::Q4_K { sc.sx } else { 0 }, sc.y, n, 1.0, prompt), Mats::Mixed { out, .. } => self.mix(&[*out], sc.att, sc.y, H, n, 1.0, prompt, false) }
-        self.lora(layer, false, sc.att, sc.y, n, 1.0);
+        self.lora(layer, lora::OUT, sc.att, n, 1.0);
     }
     fn mul_pair(&self, b: &Block, n: usize, prompt: bool) {
         let sc = &self.sc;
@@ -499,7 +504,7 @@ impl Engine {
     fn mul_down(&self, layer: usize, b: &Block, n: usize, prompt: bool) {
         let sc = &self.sc;
         match &b.mats { Mats::Same { down, .. } => self.mul(down, sc.mid, sc.sums, sc.y, n, MIDDLE_SCALE, prompt), Mats::Mixed { down, .. } => self.mix(&[*down], sc.mid, sc.y, H, n, MIDDLE_SCALE, prompt, false) }
-        self.lora(layer, true, sc.mid, sc.y, n, MIDDLE_SCALE);
+        self.lora(layer, lora::DOWN, sc.mid, n, MIDDLE_SCALE);
     }
     fn launch_mul(&self, k: Kernel, m: &Mat, a: Mul, prompt: bool) {
         if prompt { // `parts`, of use to the other kernels, is 2 if the groups go along the rows first
@@ -533,7 +538,7 @@ impl Engine {
             // Queued work reaches the GPU only when it is handed over: the first blocks go at once.
             if !prompt && matches!(i, 1 | 6 | 20) { s.hand_over(self.ev[3]); }
             // a_sum and m_turn already leave the block sums of sc.att and sc.x, so Q4_K matmuls take them from there
-            self.mul_qkgv(b, !prompt, n, prompt);
+            self.mul_qkgv(i, b, !prompt, n, prompt);
             mark!("1 queries, keys, values");
             let mut old = 0;
             if full(i) && self.win > 0 {
@@ -1016,7 +1021,7 @@ impl Engine {
                 told.push(if size > 0 { format!("{name} {ms:.2} ms ({:.0} GB/s)", size as f64 / ms / 1e6) } else { format!("{name} {ms:.2} ms") });
             };
             let sum = |i: usize| m.blocks.iter().map(|b| sizes(b)[i]).sum::<usize>();
-            time("QKGV", sum(0), &|| for b in &m.blocks { self.mul_qkgv(b, true, n, false); });
+            time("QKGV", sum(0), &|| for (i, b) in m.blocks.iter().enumerate() { self.mul_qkgv(i, b, true, n, false); });
             time("attention out", sum(1), &|| for (i, b) in m.blocks.iter().enumerate() { self.mul_out(i, b, true, n, false); });
             time("gate and up", sum(2), &|| for b in &m.blocks { self.mul_pair(b, n, false); });
             time("down", sum(3), &|| for (i, b) in m.blocks.iter().enumerate() { self.mul_down(i, b, n, false); });
@@ -1081,7 +1086,7 @@ impl Engine {
             all += ms;
             told.push(if size > 0 { format!("{name} {ms:.1} ms ({:.1} T/s)", (size * n) as f64 / ms / 1e9) } else { format!("{name} {ms:.1} ms") });
         };
-        time("QKGV", LAYERS * QKGV * H, &|| for b in &m.blocks { self.mul_qkgv(b, false, n, true); });
+        time("QKGV", LAYERS * QKGV * H, &|| for (i, b) in m.blocks.iter().enumerate() { self.mul_qkgv(i, b, false, n, true); });
         time("attention out", LAYERS * H * ATT, &|| for (i, b) in m.blocks.iter().enumerate() { self.mul_out(i, b, false, n, true); });
         time("gate and up", LAYERS * 2 * MIDDLE * H, &|| for b in &m.blocks { self.mul_pair(b, n, true); });
         time("down", LAYERS * H * MIDDLE, &|| for (i, b) in m.blocks.iter().enumerate() { self.mul_down(i, b, n, true); });

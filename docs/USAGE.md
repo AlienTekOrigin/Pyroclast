@@ -302,6 +302,7 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | `--lan-port` | first of `--port` | with `--lan on`: the port for other devices. For this PC those of `--port` stay |
 | `--progress` | 0 (off) | print a line in the terminal every so many seconds while a prompt is read and while an answer is written: the speed since the last line and the average. With `--slots`, the lines of an answer carry its slot, and reading is not shown |
 | `--ui` | off | `serve` only: also serves [the page](#page-and-api-on-one-address), on the same address and port |
+| `--unload-after` | off | with `--ui`: minutes without a request after which the model gives back the card and the RAM; the next request for an answer loads it again, which takes as long as a start. For example `--unload-after 15` |
 | `--router` | off | with `--ui`: no model at the start; [every request names one](#several-models-on-one-address), which is loaded when it is needed |
 | `--api-key` | none | `serve` only: the API answers only programs that send this key, and the page of `--ui` [asks for it](#a-key-for-page-and-api) first. Without it nobody is asked. The variable `PYROCLAST_API_KEY` does the same |
 | `--tailscale` | off | `on`: learn this PC's name from Tailscale at the start, so that `tailscale serve --bg 8083`, which you run yourself, can pass requests on. Everyone your tailnet lets in can then use the model |

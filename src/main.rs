@@ -60,6 +60,7 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B, Muse Glimmer
                   [--progress SEC]                                   print the speed every SEC seconds while reading and writing (default 0: only at the end)
                   [--ui]                                             also serves the page in the browser, on the same address and port: http://ADDR:PORT
                   [--router]                                         with --ui: no model at the start; every request names one, which is loaded when it is needed
+                  [--unload-after MIN]                               with --ui: unloads the model after so many minutes without a request; the next one loads it again
                   [--api-key KEY]                                    only who knows this key may use the API and that page (also as PYROCLAST_API_KEY; default: nobody is asked)
                   [--lan-bind ADDR] [--lan-port N]                   LAN interface (or 0.0.0.0 for all) and port; default all, first server port
   pyroclast                                                          starts the page in the background, opens the browser and returns to the terminal
@@ -106,7 +107,7 @@ const KNOWN_OPTIONS: &[&str] = &[
     "save", "save-ids", "seed", "set", "shape", "simd", "slot-save-path",
     "slots", "ssd", "swaps", "system", "table", "tailscale", "temp",
     "text", "tg", "threads", "timeline", "to", "top-k", "top-p", "turns",
-    "ui", "verify", "vram", "window",
+    "ui", "unload-after", "verify", "vram", "window",
 ];
 const UNSIGNED_INTEGER_OPTIONS: &[&str] = &[
     "belt", "checkpoints", "copy", "ctx", "from", "gpu", "guess", "kv-window",
@@ -117,7 +118,7 @@ const FLOAT_OPTIONS: &[&str] = &[
     "bar", "card", "frequency", "keep-chats", "keep-free", "keep-idle",
     "kv-spill", "lan-port", "lora-scale", "memory", "min-p", "park",
     "prefill-cpu-cost", "prefill-cpu-cost-1k", "presence", "progress", "ram",
-    "repeat", "reserve", "temp", "top-p",
+    "repeat", "reserve", "temp", "top-p", "unload-after",
 ];
 
 fn validate_option(k: &str, v: &str) -> Result<(), String> {
@@ -141,6 +142,9 @@ fn validate_option(k: &str, v: &str) -> Result<(), String> {
         }
         if k == "keep-idle" && (!n.is_finite() || n <= 0.0) {
             return Err(format!("--{k} must be a number of seconds above 0"));
+        }
+        if k == "unload-after" && !(n > 0.0 && n <= 1e6) {
+            return Err(format!("--{k} must be a number of minutes above 0"));
         }
         if k == "progress" && (!n.is_finite() || n < 0.0) {
             return Err(format!("--{k} must be a number of seconds, or 0"));
@@ -1040,6 +1044,7 @@ fn ui_may_stand_alone() {
     let a = of("serve --ui --router --port 1");
     assert_eq!((a.str("ui"), a.str("router"), a.str("port")), (Some("on"), Some("on"), Some("1")));
     assert!(serve(&of("serve --router")).unwrap_err().contains("--ui"));
+    assert!(serve(&of("serve --unload-after 5")).unwrap_err().contains("--ui"));
     assert!(Args::parse(["serve".to_string(), "--port".into()].into_iter()).is_err());
 }
 
@@ -1074,6 +1079,7 @@ fn serve(a: &Args) -> Result<(), String> {
     let key = key::Held::of(a)?;
     if let Some(k) = key.get().filter(|_| !server::behind()) { k.warn(); }
     if a.str("router") == Some("on") && a.str("ui") != Some("on") { return Err("--router needs the page as well: serve --ui --router".into()); }
+    if a.str("unload-after").is_some() && a.str("ui") != Some("on") { return Err("--unload-after needs the page as well, which loads the model again: serve --ui --unload-after MINUTES".into()); }
     if a.str("ui") == Some("on") { return ui::front(a, &ports, hosts, lan, way, key); }
     let s = server::Server::open(&ports, { model_dir(a)?; family_guess(a).0 }, served_name(a)?, hosts, tailscale_host(a.str("tailscale"))?, a.str("bind").unwrap_or("127.0.0.1"), lan, way, key, drawn(a)?)?;
     // Without the engine nothing can be answered: if one of its threads fails, the whole program ends and says why.

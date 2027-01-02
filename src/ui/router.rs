@@ -20,7 +20,8 @@ pub struct Router { line: Mutex<Line> }
 #[derive(Default)]
 struct Line { next: u64, waiting: VecDeque<u64>, /// requests that the engine is answering
     busy: usize, /// counts the times that the page has stopped the model
-    stops: u64, /// the model (its id) that did not start, when that was, and why
+    stops: u64, /// the model is about to rest (rest.rs): nobody gets in until that is done
+    shut: bool, /// the model (its id) that did not start, when that was, and why
     failed: Option<(String, Instant, String)> }
 
 /// A place in the line, and after `admitted` one at the engine. Whatever ends the request gives it back.
@@ -49,7 +50,16 @@ impl Router {
     pub fn stopped(&self) { self.line.lock().unwrap().stops += 1; }
 
     /// For what goes to the model that runs, whichever that is.
-    pub fn hold(&self) -> Place<'_> { self.line.lock().unwrap().busy += 1; Place { router: self, id: 0, admitted: true } }
+    pub fn hold(&self) -> Place<'_> {
+        loop {
+            { let mut l = self.line.lock().unwrap(); if !l.shut { l.busy += 1; return Place { router: self, id: 0, admitted: true }; } }
+            std::thread::sleep(LOOK);
+        }
+    }
+    pub fn busy(&self) -> bool { let l = self.line.lock().unwrap(); l.busy > 0 || !l.waiting.is_empty() }
+    /// Keeps everybody out until `reopen`. Not if somebody is there or waits.
+    pub fn shut(&self) -> bool { let mut l = self.line.lock().unwrap(); l.shut = l.busy == 0 && l.waiting.is_empty(); l.shut }
+    pub fn reopen(&self) { self.line.lock().unwrap().shut = false; }
     fn enter(&self) -> Option<(Place<'_>, u64)> {
         let mut l = self.line.lock().unwrap();
         if l.waiting.len() >= MOST { return None; }
@@ -67,7 +77,7 @@ impl Router {
             let what = {
                 let mut l = self.line.lock().unwrap();
                 if l.stops != stops { drop(l); return Err("the model was stopped on Pyroclast's page".into()); }
-                if l.waiting.front() != Some(&place.id) { Next::Wait } else {
+                if l.shut || l.waiting.front() != Some(&place.id) { Next::Wait } else {
                     let failed = l.failed.as_ref().filter(|x| x.0 == f.id && x.1.elapsed() < PAUSE).map(|x| x.2.clone());
                     let what = { let o = ui.own.lock().unwrap(); next(&f.id, (o.phase, &o.what.id, &o.why), l.busy, mine, failed.as_deref()) };
                     if what == Next::Go { l.waiting.pop_front(); l.busy += 1; place.admitted = true; }
@@ -78,7 +88,7 @@ impl Router {
                 Next::Go => return Ok(Some(place)),
                 Next::Wait => std::thread::sleep(LOOK),
                 // only the first in the line comes here, so nobody starts another one meanwhile
-                Next::Start => { mine = true; if let Err(why) = ui.start(f, None) { return Err(self.failed(f, why)); } }
+                Next::Start => { mine = true; if let Err(why) = ui.wake(f) { return Err(self.failed(f, why)); } }
                 Next::Fail(why) => return Err(if mine { self.failed(f, why) } else { why }),
             }
         }
@@ -185,14 +195,15 @@ mod tests {
     /// A router with the models a, b, one that does not start and one that cannot run, before an engine that takes 300 ms for an answer.
     struct World { ui: Arc<Ui>, port: u16, starts: Arc<Mutex<Vec<String>>> }
     impl World {
-        fn new(key: Option<&str>) -> World {
+        fn new(key: Option<&str>) -> World { World::with(key, Some(Router::default()), None) }
+        fn with(key: Option<&str>, router: Option<Router>, rest: Option<super::super::rest::Rest>) -> World {
             let (engine, listen) = (TcpListener::bind("127.0.0.1:0").unwrap(), TcpListener::bind("127.0.0.1:0").unwrap());
             let (inner, port) = (engine.local_addr().unwrap().port(), listen.local_addr().unwrap().port());
             let (tx, todo) = channel();
             let key = key.map(|k| crate::key::Key::new(k.into()).unwrap());
             let list = vec![found("a", true), found("b", true), found("broken", true), found("other", false)];
             let served = Served::new(vec![], None, &[port], false);
-            let ui = Arc::new(Ui { keeper: Mutex::new(tx), scan: Mutex::new(Scan { list, ..Scan::default() }), router: Some(Router::default()), ..bare(Door::Served(served), inner, key) });
+            let ui = Arc::new(Ui { keeper: Mutex::new(tx), scan: Mutex::new(Scan { list, ..Scan::default() }), router, rest, ..bare(Door::Served(served), inner, key) });
             let starts = Arc::new(Mutex::new(vec![]));
             let (u, log) = (ui.clone(), starts.clone());
             spawn(move || for d in todo {
@@ -248,6 +259,35 @@ mod tests {
         assert_eq!(w.started(), "a b a b");
         let l = w.ui.router.as_ref().unwrap().line.lock().unwrap();
         assert!(l.waiting.is_empty() && l.busy == 0);
+    }
+    #[test] fn a_model_rests_and_comes_back() {
+        let after = Duration::from_millis(500);
+        for router in [None, Some(Router::default())] {
+            let alone = router.is_none();
+            let w = World::with(None, router, Some(super::super::rest::Rest::new(after)));
+            let u = w.ui.clone();
+            spawn(move || super::super::rest::run(&u));
+            let phase = || w.ui.own.lock().unwrap().phase;
+            let first = w.ui.scan.lock().unwrap().list[0].clone();
+            w.ui.start(&first, None).unwrap();
+            sleep(Duration::from_millis(250));
+            // answers one after another for longer than it waits: none is cut off, and it is not started again
+            for _ in 0..3 { let (code, t) = read(w.chat("a")); assert!(code == 200 && t.contains("ENGINE a"), "{t}"); }
+            assert_eq!((w.started().as_str(), phase() == Phase::Ready), ("a", true));
+            sleep(after * 2);
+            assert!(phase() == Phase::None && w.ui.rest.as_ref().unwrap().asleep().unwrap().name == "a");
+            // nobody takes it for gone, and only a request for an answer wakes it
+            assert_eq!((w.ask("GET", "/health", "", "").0, w.ask("GET", "/v1/models", "", "").0, w.ask("GET", "/metrics", "", "").0), (200, 200, 503));
+            if alone { assert!(w.ask("GET", "/health", "", "").1.contains("\"asleep\":true")); }
+            assert_eq!(w.started(), "a");
+            let all: Vec<_> = (0..2).map(|_| w.chat("a")).collect();
+            for s in all { let (code, t) = read(s); assert!(code == 200 && t.contains("ENGINE a"), "{t}"); }
+            assert_eq!(w.started(), "a a");
+            // stopped by hand it stays stopped
+            w.ui.stop().unwrap();
+            assert!(w.ui.rest.as_ref().unwrap().asleep().is_none());
+            if alone { read(w.chat("a")); assert_eq!(w.started(), "a a"); }
+        }
     }
     #[test] fn only_a_request_for_an_answer_loads_a_model() {
         let w = World::new(Some("the-key"));

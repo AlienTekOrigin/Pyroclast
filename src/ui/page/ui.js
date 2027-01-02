@@ -510,7 +510,7 @@ function draw() {
     put($("state-time"), s.engine === "loading" && s.since != null ? `${s.stage || "Starting"}, ${time(s.since)}` : s.engine === "ready" && s.doing === "writing" ? `${num(s.tokens)} tokens in ${time(s.busy || 0)}` : s.engine === "ready" && s.doing === "reading" ? `the prompt, for ${time(s.busy || 0)}` : s.engine === "ready" && s.up != null ? `running for ${span(s.up)}${s.answers == null ? "" : `, ${num(s.answers)} answer${s.answers === 1 ? "" : "s"}`}` : "");
   }
   drawModel(s);
-  put($("model-note"), foreign() ? "It was started in another way, so it cannot be stopped here." : s.engine !== "none" ? s.note || "" : s.name ? "This model ran last." : "Choose a model to start.");
+  put($("model-note"), foreign() ? "It was started in another way, so it cannot be stopped here." : s.engine !== "none" ? s.note || "" : s.asleep ? "Unloaded, because nobody used it. The next request loads it again." : s.name ? "This model ran last." : "Choose a model to start.");
   show($("model-note"), !!$("model-note").textContent);
   show($("loading"), s.engine === "loading");
   show($("crash-box"), crashed);

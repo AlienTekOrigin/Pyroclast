@@ -327,6 +327,9 @@ impl Sha {
         self.s.iter().map(|x| format!("{x:08x}")).collect()
     }
 }
+/// The SHA-256 of a byte string, for session tokens that must not be stored in plain text.
+pub(crate) fn sha256_bytes(d: &[u8]) -> String { Sha::new(Sha::can()).end(d) }
+
 /// The SHA-256 of a whole file, for downloads outside the page as well.
 pub(crate) fn sha256_file(p: &Path) -> std::io::Result<String> {
     static NEVER: AtomicBool = AtomicBool::new(false);

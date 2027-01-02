@@ -37,7 +37,7 @@ use crate::server::{self, at_home, gone, read_head, reason, Request};
 use keeper::{Do, Own, Phase, Start};
 use std::io::{BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
@@ -74,6 +74,9 @@ struct Served { hosts: Vec<String>, https: Option<String>, ports: Vec<u16>, open
 impl Served {
     fn new(hosts: Vec<String>, https: Option<String>, ports: &[u16], open: bool) -> Served {
         Served { hosts, https, ports: ports.to_vec(), open: AtomicBool::new(open), lan: (!open).then(Mutex::default), login: login::Login::new(ports[0]) }
+    }
+    fn persistent(hosts: Vec<String>, https: Option<String>, ports: &[u16], open: bool, root: &Path) -> Result<Served, String> {
+        Ok(Served { hosts, https, ports: ports.to_vec(), open: AtomicBool::new(open), lan: (!open).then(Mutex::default), login: login::Login::persistent(ports[0], root)? })
     }
 }
 /// What others can do on this address.
@@ -186,7 +189,11 @@ pub fn front(a: &crate::Args, ports: &[u16], hosts: Vec<String>, lan: bool, way:
     }
     // 0.0.0.0 is every address of this PC, and no address to go to
     let api = SocketAddr::new(if ip.is_unspecified() { IpAddr::V4(Ipv4Addr::LOCALHOST) } else { ip }, ports[0]).to_string();
-    let mut served = Served::new(hosts, https, ports, !ip.is_loopback());
+    let mut served = if key.get().is_some() {
+        Served::persistent(hosts, https, ports, !ip.is_loopback(), &root()?)?
+    } else {
+        Served::new(hosts, https, ports, !ip.is_loopback())
+    };
     if let Some(l) = &mut served.lan { l.get_mut().unwrap().way = way; }
     let door = Door::Served(served);
     let ui = begin(door, vec![inner], api, key, typed, extra, beside, router, rest)?;
@@ -515,7 +522,7 @@ fn requests(mut s: TcpStream, seat: &server::Seat, ui: &Arc<Ui>) -> std::io::Res
         let keep = file.is_none() && match ui.front() {
             Some(f) if !local && !f.open.load(SeqCst) => false,
             Some(f) if !rq.path.starts_with("/api/") => server::heard(&rq, &f.hosts, f.https.as_deref(), ui.key.get().as_deref()),
-            f => ui.door.allowed(&rq).is_ok() && f.is_none_or(|f| ui.key.get().is_none() || f.login.hears(&rq, body.len)),
+            f => ui.door.allowed(&rq).is_ok() && f.is_none_or(|f| ui.key.get().is_none() || f.login.hears(&rq, body.len, ui.key.get().as_deref())),
         };
         body.read(&mut r, &mut rq, keep)?;
         if !seat.served() { return Ok(()); }

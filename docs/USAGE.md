@@ -155,7 +155,7 @@ With a key only those who know it get in. Without one nobody is asked.
 
 What it does:
 
-- **The page** (`--ui`) shows a login that asks for the key. A browser stays logged in for 30 days, until you click **Log out**, or until Pyroclast is started anew or gets another key.
+- **The page** (`--ui`) shows a login that asks for the key. A browser stays logged in for 30 days, until you click **Log out** or get another key. Sessions survive restarts as hashes in `sessions-PORT.json` under the data root; the file is owner-only and contains neither the session token nor the API key.
 - **Programs** send it as their API key, that is as `Authorization: Bearer KEY`. Without it, or with a wrong one, they get error 401. Only `/health` answers everybody: it says whether Pyroclast runs, and with which model.
 - **opencode** gets the key too if you connect it on the page. It is then in opencode's settings file.
 - **Take a long one,** as **Make one** on the page does, or `openssl rand -hex 24`. It may have letters, digits and signs, but no spaces. A wrong key is answered only after a second, so that nobody can try many.

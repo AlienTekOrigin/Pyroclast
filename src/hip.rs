@@ -223,6 +223,8 @@ impl Gpu {
     pub fn hy4(&self) -> &'static [u8] { self.codes().unwrap().22 }
     /// Agnes 3.1 Flash in any of the common formats
     pub fn qwen4h(&self) -> &'static [u8] { self.codes().unwrap().23 }
+    /// Rows that a group of the narrow passes in kernels/mix.h calculates: 16 MIX_Q. Whoever launches more groups than rows / this reads behind the weights (#276).
+    pub fn mix_rows(&self) -> usize { if self.rdna2() { 64 } else { 32 } }
     pub fn probe(&self) -> &'static [u8] { self.codes().unwrap().3 }
 }
 /// The card to use: the wanted one, else the largest supported one, graphics inside a processor last.

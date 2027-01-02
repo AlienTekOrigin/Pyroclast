@@ -44,7 +44,6 @@ const OUT_PARTS: usize = 2; // the same for `out`
 const _: () = assert!((ATT / 32) % (16 * OUT_PARTS) == 0);
 /// Rows per group, waves that share the columns, lanes: InDown and InPair in kernels/muse.cpp.
 pub(super) fn q4_shapes() -> [(usize, usize, u32); 2] { if hip::gpu().rdna2() { [(64, 8, 256); 2] } else { [(32, 16, 512), (64, 16, 512)] } }
-pub(super) fn mix_rows() -> usize { if hip::gpu().rdna2() { 64 } else { 32 } } // 16 MIX_Q in kernels/mix.h
 const UNITS: usize = 64; // most units of a chat in attention: BATCH * PARTS results have room for 16 tokens
 const NARROW: usize = 8; // tokens for which its faster kernels do
 const MIDDLE_SCALE: f32 = 16.0; // 1 / MID in kernels/muse.cpp
@@ -457,7 +456,7 @@ impl Engine {
         let rows = m.iter().map(|m| m.n).sum();
         assert_eq!(m[0].k / 32 % (8 * parts), 0, "columns would be left out");
         if prompt { return self.mix_prompt(self.k.p_mix, self.k.p_mix_tall, rows, n, a); }
-        self.main.launch(if n <= NARROW { self.k.d_mix8 } else { self.k.d_mix }, (groups(rows, mix_rows()), parts as u32), 256, &a);
+        self.main.launch(if n <= NARROW { self.k.d_mix8 } else { self.k.d_mix }, (groups(rows, hip::gpu().mix_rows()), parts as u32), 256, &a);
     }
     #[allow(clippy::too_many_arguments)]
     fn mix_args(&self, m: &[Mat], x: Ptr, y: Ptr, stride: usize, n: usize, scale: f32, parts: usize, bend: bool) -> Formats {
@@ -468,7 +467,7 @@ impl Engine {
     fn mix_ffn(&self, pair: &[Mat; 2], x: Ptr, y: Ptr, n: usize, prompt: bool) {
         let a = self.mix_args(pair, x, y, MIDDLE, n, 1.0, 1, false);
         if prompt { return self.mix_prompt(self.k.p_mix_ffn, self.k.p_mix_ffn_tall, 2 * MIDDLE, n, a); }
-        self.main.launch(if n <= NARROW { self.k.d_mix8_ffn } else { self.k.d_mix_ffn }, (groups(MIDDLE, mix_rows()), 1), 256, &a);
+        self.main.launch(if n <= NARROW { self.k.d_mix8_ffn } else { self.k.d_mix_ffn }, (groups(MIDDLE, hip::gpu().mix_rows()), 1), 256, &a);
     }
     // the four products of a block; those of the feed-forward's middle and `down` go by sc.mid
     fn mul_qkgv(&self, layer: usize, b: &Block, sums: bool, n: usize, prompt: bool) {

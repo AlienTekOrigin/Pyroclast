@@ -29,7 +29,7 @@ template <int F> constexpr bool MIX_GIVEN = (F == F_Q4K || F == F_Q5K) && !RDNA2
 // As `mul16`: weights as the whole numbers of the file, their scales on the FP32 sums; 8 waves share the columns.
 #ifndef MIX_WAVES
 #define MIX_WAVES 8
-#define MIX_Q (RDNA2 ? 4 : 2)                          // MIX_ROWS in src/muse/engine.rs
+#define MIX_Q (RDNA2 ? 4 : 2)                          // Gpu::mix_rows in src/hip.rs
 #endif
 // Steps that a wave holds: one is worked on, the others are on their way from memory. They take turns in the same registers, as moving a
 // value from one to another would mean waiting for it.

@@ -37,7 +37,6 @@ const LOGITS: usize = VOCAB; // floats per row of logits
 const DRAWN: usize = 16; // rows per launch of the drawing kernels
 const PENALIZED: usize = 1 << 16; // ENTRIES in kernels/sample.h
 const DOWN_PARTS: usize = 3; // groups that share the columns of `down`; its 168 groups of rows alone would leave the GPU half idle
-const MIX_ROWS: usize = 32; // 16 MIX_Q in kernels/mix.h
 const NARROW: usize = 8; // tokens for which its faster kernels do
 const READY: f32 = 0.1; // see `draft::Eager`: 0.05 to 0.15 are equally fast
 const MIDDLE_SCALE: f32 = 16.0; // 1 / MID in kernels/gemma.cpp
@@ -305,7 +304,7 @@ impl Engine {
         let rows = m.iter().map(|m| m.n).sum();
         assert_eq!(m[0].k / 32 % (8 * parts), 0, "columns would be left out");
         if prompt && self.exact {
-            for from in (0..n).step_by(WIDEST) { sum(x + (from * m[0].k * 2) as Ptr, (n - from).min(WIDEST)); self.main.launch(self.k.d_mix, (groups(rows, MIX_ROWS), 1), 256, &Formats { x: x + (from * m[0].k * 2) as Ptr, y: y + (from * stride * 4) as Ptr, t: (n - from).min(WIDEST) as i32, ..a }); }
+            for from in (0..n).step_by(WIDEST) { sum(x + (from * m[0].k * 2) as Ptr, (n - from).min(WIDEST)); self.main.launch(self.k.d_mix, (groups(rows, hip::gpu().mix_rows()), 1), 256, &Formats { x: x + (from * m[0].k * 2) as Ptr, y: y + (from * stride * 4) as Ptr, t: (n - from).min(WIDEST) as i32, ..a }); }
             return;
         }
         if prompt {
@@ -320,7 +319,7 @@ impl Engine {
             return;
         }
         if bend && self.unsummed { sum(x, n); }
-        self.main.launch(if n <= NARROW { self.k.d_mix8 } else { self.k.d_mix }, (groups(rows, MIX_ROWS), parts as u32), 256, &a);
+        self.main.launch(if n <= NARROW { self.k.d_mix8 } else { self.k.d_mix }, (groups(rows, hip::gpu().mix_rows()), parts as u32), 256, &a);
     }
     #[allow(clippy::too_many_arguments)]
     fn mix_args(&self, m: &[Mat], x: Ptr, y: Ptr, stride: usize, n: usize, scale: f32, parts: usize, bend: bool) -> Formats {
@@ -335,7 +334,7 @@ impl Engine {
             for from in (0..n).step_by(WIDEST) {
                 let x = x + (from * H * 2) as Ptr;
                 if a.sx != 0 { self.main.launch(self.k.d_sums, ((n - from).min(WIDEST) as u32, 1), 256, &Sums { x, sx: a.sx, k: H as i32, pad: 0 }); }
-                self.main.launch(self.k.d_mix_ffn, (groups(MIDDLE, MIX_ROWS), 1), 256, &Formats { x, y: y + (from * MIDDLE * 2) as Ptr, t: (n - from).min(WIDEST) as i32, sums: 0, ..a });
+                self.main.launch(self.k.d_mix_ffn, (groups(MIDDLE, hip::gpu().mix_rows()), 1), 256, &Formats { x, y: y + (from * MIDDLE * 2) as Ptr, t: (n - from).min(WIDEST) as i32, sums: 0, ..a });
             }
             return;
         }
@@ -344,7 +343,7 @@ impl Engine {
             let (g, first) = hip::tiles_of(n, 2 * MIDDLE, 128, per);
             return self.main.launch(k, g, per as u32, &Formats { parts: 1 + first as i32, ..a });
         }
-        self.main.launch(if n <= NARROW { self.k.d_mix8_ffn } else { self.k.d_mix_ffn }, (groups(MIDDLE, MIX_ROWS), 1), 256, &a);
+        self.main.launch(if n <= NARROW { self.k.d_mix8_ffn } else { self.k.d_mix_ffn }, (groups(MIDDLE, hip::gpu().mix_rows()), 1), 256, &a);
     }
     fn stamp(&self, what: &'static str) { stamps::stamp(&self.main, self.k.d_stamp, what); }
     /// One pass over the `n` tokens whose ids are at `ids`, from position `pos` on. Afterwards sc.x has the input of the output

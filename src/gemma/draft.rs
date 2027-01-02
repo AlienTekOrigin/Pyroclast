@@ -109,7 +109,7 @@ impl Draft {
     }
     fn mul(&self, s: &Stream, m: &Mat, x: Ptr, y: Ptr, scale: f32, parts: usize) {
         debug_assert_eq!(m.k / 32 % (8 * parts), 0);
-        s.launch(self.k.mix, (m.n.div_ceil(32) as u32, parts as u32), 256, &self.args(&[*m], x, y, m.n, scale, parts));
+        s.launch(self.k.mix, (m.n.div_ceil(hip::gpu().mix_rows()) as u32, parts as u32), 256, &self.args(&[*m], x, y, m.n, scale, parts));
     }
     fn args(&self, m: &[Mat], x: Ptr, y: Ptr, stride: usize, scale: f32, parts: usize) -> Formats {
         let mats = std::array::from_fn(|i| m.get(i).map_or(FormatMat { w: 0, rows: 1 << 30, fmt: 0 }, |m| FormatMat { w: m.w, rows: m.n as i32, fmt: mixed::kernel_format(m.ty) as i32 }));
@@ -143,7 +143,7 @@ impl Draft {
             self.mul(s, &b.out, sc.mid, sc.y, 1.0, PARTS);
             turn(sc.y, b.post, b.ffn_norm, 1.0);
             (l.stamp)("draft: out, turn");
-            s.launch(k.ffn, ((MIDDLE / 32) as u32, 1), 256, &self.args(&b.pair, sc.x, sc.mid, MIDDLE, 1.0, 1));
+            s.launch(k.ffn, ((MIDDLE / hip::gpu().mix_rows()) as u32, 1), 256, &self.args(&b.pair, sc.x, sc.mid, MIDDLE, 1.0, 1));
             self.mul(s, &b.down, sc.mid, sc.y, MIDDLE_SCALE, PARTS);
             turn(sc.y, b.ffn_post, self.layers.get(j + 1).map_or(self.norm, |x| x.norm), b.scale);
             (l.stamp)("draft: ffn");

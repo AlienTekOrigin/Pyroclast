@@ -29,7 +29,7 @@ pub fn run(file: Option<&str>) -> Result<(), String> {
     let mut next = move || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed };
     let up = |b: &[u8]| { let p = hip::malloc(b.len()); s.copy_h2d(p, b.as_ptr(), b.len()); s.sync(); p };
     let mut wrong = 0;
-    let groups = |n: usize| (n / super::engine::mix_rows()) as u32;
+    let groups = |n: usize| (n / hip::gpu().mix_rows()) as u32;
     // three matrices one under the other, as queries, gates and keys with values; `parts`, as `down`; both halves of the feed-forward
     for (at, &ty) in mixed::ALL.iter().enumerate() {
         let (ty2, ty3) = (mixed::ALL[(at + 4) % mixed::ALL.len()], mixed::ALL[(at + 9) % mixed::ALL.len()]);
@@ -277,7 +277,7 @@ pub fn speed(file: Option<&str>) -> Result<(), String> {
     let (m, s) = (Module::load(code.as_deref().unwrap_or(hip::gpu().muse()))?, Stream::new());
     let few = std::env::var("MIX_NARROW").is_ok(); // the kernels for up to 8 tokens
     let join: usize = std::env::var("MIX_JOIN").map_or(1, |v| v.parse().unwrap()); // matrices worked on in one go
-    let shape: Vec<u32> = std::env::var("MIX_SHAPE").map_or(vec![super::engine::mix_rows() as u32, 256], |v| v.split(',').map(|x| x.parse().unwrap()).collect());
+    let shape: Vec<u32> = std::env::var("MIX_SHAPE").map_or(vec![hip::gpu().mix_rows() as u32, 256], |v| v.split(',').map(|x| x.parse().unwrap()).collect());
     let tall = hip::gpu().rdna4(); // as the engine: groups of 256 rows for prompts
     const COPIES: usize = 12; // more than the card's caches hold
     let mut seed = 2463534242u32;

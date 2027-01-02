@@ -175,6 +175,122 @@ DEV void window_wide(const PAttnSwaArgs& a) {
         return p >= a.pos0 ? (const f16*)(a.fresh + (i64)(p - a.pos0) * KEY_LEN * 2) : (const f16*)kv_row(a.ring, p);
     });
 }
+// The same for prompts with all heads of a token in one group: what is fetched of a key serves 64 heads and not 16, and the 512 cells of a window are
+// one portion, so nothing has to be scaled afterwards. The latent values come turned around, 16 cells of a dimension side by side, in tiles that
+// begin at positions divisible by 16: see p_swa_tiles.
+constexpr int TILE_BYTES = KVR * 16 * 2, HALF_KEY = KEY_LEN / 2, HALF_SLOTS = 272;  // 33 tiles, if a window begins within one: 17 and 16
+DEV int first_tile(int pos0) { const int p = pos0 - (SWA_WINDOW - 1); return p > 0 ? p >> 4 : 0; }
+DEV const f16* window_row(const PAttnSwaArgs& a, int p) { return p >= a.pos0 ? (const f16*)(a.fresh + (i64)(p - a.pos0) * KEY_LEN * 2) : (const f16*)kv_row(a.ring, p); }
+DEV void swa_tile(const PAttnSwaArgs& a) {                      // one tile a group of 256: a lane turns two dimensions around
+    const int tile = gid(), p0 = (first_tile(a.pos0) + tile) * 16, end = a.pos0 + a.T, l = tid();
+    if (p0 >= end) return;
+    f16x16 v[2];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int p = p0 + i;
+        const f16* r = window_row(a, p < end ? p : end - 1);
+        v[0][i] = r[l]; v[1][i] = r[l + 256];
+    }
+    f16x16* to = (f16x16*)((u8*)a.work + (i64)tile * TILE_BYTES);
+    to[l] = v[0]; to[l + 256] = v[1];
+}
+struct WindowLds {
+    union { f16 q[HEADS_SWA][HALF_KEY]; f16 w[HEADS_SWA][HALF_SLOTS]; };
+    f32 high[HEADS_SWA][32];                                    // of each wave: the highest score, later the sum of its weights
+    f32 top[HEADS_SWA], sum[HEADS_SWA];
+};
+DEV void window_64(const PAttnSwaArgs& a) {
+    LDS WindowLds m;
+    const int l = tid(), lane = l & 31, wave = l >> 5, row = lane & 15, t = gid();
+    if (t >= a.T) return;
+    const int start = a.starts[t], n = a.pos0 + t - start + 1;
+    if (n > SWA_WINDOW) return;
+    f32* q = const_cast<f32*>(a.q) + (i64)t * HEADS_SWA * KEY_LEN;
+    // the scores of 16 cells by each wave
+    const int cell = wave * 16 + row;
+    const bool live = cell < n;
+    const f16* key = window_row(a, start + (live ? cell : 0));
+    f32x8 s[4] = {};
+#pragma unroll 1
+    for (int part = 0; part < 2; ++part) {
+#pragma unroll
+        for (int i = l; i < HEADS_SWA * HALF_KEY; i += GROUP) m.q[i / HALF_KEY][i % HALF_KEY] = (f16)q[i / HALF_KEY * KEY_LEN + part * HALF_KEY + i % HALF_KEY];
+        barrier();
+        if (wave * 16 < n)
+#pragma unroll 1
+        for (int k = 0; k < HALF_KEY; k += 16) {
+            const Operand b = operand_at(key + part * HALF_KEY + k, lane);
+#pragma unroll
+            for (int g = 0; g < 4; ++g) s[g] = mmul(operand_at(&m.q[g * 16 + row][k], lane), b, s[g]);
+        }
+        barrier();
+    }
+#pragma unroll
+    for (int g = 0; g < 4; ++g)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const f32 x = live ? s[g][i] * KQ_SCALE : -__builtin_inff();
+            s[g][i] = x;
+            f32 v = x;
+            v = __builtin_fmaxf(v, as_f32(xmask<1>(as_u32(v)))); v = __builtin_fmaxf(v, as_f32(xmask<2>(as_u32(v))));
+            v = __builtin_fmaxf(v, as_f32(xmask<4>(as_u32(v)))); v = __builtin_fmaxf(v, as_f32(xmask<8>(as_u32(v))));
+            if (row == 0) m.high[mm_token(g * 16, lane, i)][wave] = v;
+        }
+    barrier();
+    if (l < HEADS_SWA) {
+        f32 v = a.sinks[l];
+#pragma unroll
+        for (int i = 0; i < 32; ++i) v = __builtin_fmaxf(v, m.high[l][i]);
+        m.top[l] = v;
+    }
+    barrier();
+    f16x8 w[4];
+#pragma unroll
+    for (int g = 0; g < 4; ++g)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int h = mm_token(g * 16, lane, i);
+            const f16 x = live ? (f16)__ocml_exp_f32(s[g][i] - m.top[h]) : (f16)0;
+            w[g][i] = x;
+            const f32 v = lane_sum<16>((f32)x);
+            if (row == 0) m.high[h][wave] = v;
+        }
+    barrier();
+    if (l < HEADS_SWA) {
+        f32 v = __ocml_exp_f32(a.sinks[l] - m.top[l]);
+#pragma unroll
+        for (int i = 0; i < 32; ++i) v += m.high[l][i];
+        m.sum[l] = v;
+    }
+    // the weights times the latent values: 16 dimensions by each wave
+    const int off = start & 15, dim = wave * 16 + row;
+    const u8* values = (const u8*)a.work + (i64)((start >> 4) - first_tile(a.pos0)) * TILE_BYTES + dim * 32;
+    f32x8 acc[4] = {};
+#pragma unroll 1
+    for (int half = 0; half < 2; ++half) {
+        const int from = half * HALF_SLOTS, slot = cell + off - from;
+        if (half) barrier();
+#pragma unroll
+        for (int i = l; i < HEADS_SWA * HALF_SLOTS; i += GROUP) m.w[i / HALF_SLOTS][i % HALF_SLOTS] = 0;
+        barrier();
+        if (slot >= 0 && slot < HALF_SLOTS)
+#pragma unroll
+            for (int g = 0; g < 4; ++g)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) m.w[mm_token(g * 16, lane, i)][slot] = w[g][i];
+        barrier();
+#pragma unroll 1
+        for (int x = 0; x < HALF_SLOTS && from + x < n + off; x += 16) {
+            const Operand v = operand_at((const f16*)(values + (i64)((from + x) >> 4) * TILE_BYTES), lane);
+#pragma unroll
+            for (int g = 0; g < 4; ++g) acc[g] = mmul(operand_at(&m.w[g * 16 + row][x], lane), v, acc[g]);
+        }
+    }
+#pragma unroll
+    for (int g = 0; g < 4; ++g)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { const int h = mm_token(g * 16, lane, i); q[h * KEY_LEN + dim] = acc[g][i] / m.sum[h]; }
+}
 // Each group stays on one half of a WGP, whose part of the local memory is the nearer one: 20% faster here (an RX 7900 XTX), slower in the other
 // kernels. With up to 96 registers there is a group on both halves. Chips with 1024 registers per SIMD instead of 1536 have too few for that: there a
 // group gets the whole WGP.
@@ -189,6 +305,8 @@ DEV void window_wide(const PAttnSwaArgs& a) {
 #endif
 WIDE_KERNEL WIDE_MODE void p_attn_sparse_wide(PAttnSparseArgs a) { sparse_wide(a); }
 WIDE_KERNEL WIDE_MODE void p_attn_swa_wide(PAttnSwaArgs a) { window_wide(a); }
+WIDE_KERNEL WIDE_MODE void p_attn_swa_64(PAttnSwaArgs a) { window_64(a); }
+KERNEL WG(256) void p_swa_tiles(PAttnSwaArgs a) { swa_tile(a); }
 
 // How well the pools of four positions before token y fit it: for each of 16 heads the product of query and key, if it is above 0, times the head's
 // weight. Pools x * 256 on, 32 per wave, one per lane: so no sums across lanes are needed, and a number of the query is the same for all of them and

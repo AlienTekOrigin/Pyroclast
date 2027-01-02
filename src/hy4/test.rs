@@ -1824,6 +1824,38 @@ fn attn_wmma(l: &mut Lab) {
         l.near(&format!("p_attn_swa_wide at window {w}"), &got, &want, 1e-3);
         for p in [pring, pfresh, pstarts, pq8, pq16] { hip::free(p); }
     }
+    // Several tokens of a prompt whose windows begin at every place of a tile, both kernels against the same in f64.
+    for (pos0, t) in [(0usize, 40usize), (500, 40), (1017, 33), (2000, 1)] {
+        let rows = |n: usize, l: &mut Lab| -> Vec<f32> { (0..n * KEY_LEN).map(|_| f16_to_f32(f32_to_f16(l.num()))).collect() };
+        let keys = rows(pos0 + t, l);
+        let bits: Vec<u16> = keys.iter().map(|&x| f32_to_f16(x)).collect();
+        let (pring, pfresh) = (l.up(&bits[..pos0.max(1) * KEY_LEN]), l.up(&bits[pos0 * KEY_LEN..]));
+        let starts: Vec<i32> = (0..t).map(|i| (pos0 + i).saturating_sub(SWA - 1) as i32).collect();
+        let pstarts = l.up(&starts);
+        let q: Vec<f32> = (0..t * HEADS_SWA * KEY_LEN).map(|_| l.num() * 2.0).collect();
+        let mut want = vec![0f64; t * HEADS_SWA * KVR];
+        for (i, w) in want.chunks_mut(KVR).enumerate() {
+            let (x, h) = (i / HEADS_SWA, i % HEADS_SWA);
+            let cells = starts[x] as usize..pos0 + x + 1;
+            let row = |c: usize| &keys[c * KEY_LEN..][..KEY_LEN];
+            let score: Vec<f64> = cells.clone().map(|c| q[i * KEY_LEN..][..KEY_LEN].iter().zip(row(c)).map(|(&a, &b)| a as f64 * b as f64).sum::<f64>() / 16.0).collect();
+            let top = score.iter().fold(sinks[h] as f64, |a, &b| a.max(b));
+            let sum = (sinks[h] as f64 - top).exp() + score.iter().map(|s| (s - top).exp()).sum::<f64>();
+            for (c, s) in cells.zip(&score) { let p = (s - top).exp() / sum; for (d, o) in w.iter_mut().enumerate() { *o += p * row(c)[d] as f64; } }
+        }
+        let (p64, p32) = (l.up(&q), l.up(&q));
+        let args = |q| PAttnSwaArgs { q, ring: pring, fresh: pfresh, sinks: psinks, vw: psv, vs: psv + sv_total as Ptr, out: pout, work: pwork, starts: pstarts, pos0: pos0 as i32, t: t as i32 };
+        l.run("p_swa_tiles", ((pos0 + t).div_ceil(16) - pos0.saturating_sub(SWA - 1) / 16, 1), 256, &args(p64));
+        l.run("p_attn_swa_64", (t, 1), 1024, &args(p64));
+        l.run("p_attn_swa_wide", (HEADS_SWA / 32, t), 1024, &args(p32));
+        for (name, p) in [("p_attn_swa_64", p64), ("p_attn_swa_wide", p32)] {
+            let all = l.get::<f32>(p, t * HEADS_SWA * KEY_LEN);
+            let got: Vec<f32> = all.chunks(KEY_LEN).flat_map(|r| r[..KVR].to_vec()).collect();
+            let (e, n) = got.iter().zip(&want).fold((0f64, 0f64), |s, (&g, &w)| (s.0 + (g as f64 - w).powi(2), s.1 + w * w));
+            l.near(&format!("{name}: {t} tokens from {pos0} against f64, error {:.2e} of the whole", (e / n).sqrt()), &got, &want, 1e-3);
+        }
+        for p in [pring, pfresh, pstarts, p64, p32] { hip::free(p); }
+    }
     hip::free(psinks); hip::free(psv); hip::free(pout); hip::free(pwork);
     // Sparse: bounded tiles against the unbounded kernel at the pool boundaries.
     let ctx_cells = 64usize;

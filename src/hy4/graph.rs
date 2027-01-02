@@ -85,7 +85,7 @@ kernels! {
     d_table d_token d_copy d_flag d_stamp s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit m_sum m_pick
     d_rms_norm d_q8 p_q8 p_q8_wmma d_rope p_rope d_add d_ihc_pre d_ihc_post d_ihc_head d_sandwich p_sandwich
     d_q8_glu p_q8_glu p_q8_glu_up_wmma p_q8_glu_wmma d_routed_up d_routed_down d_f32_rows p_f32_rows p_f32_rows_wmma d_gate_mul
-    d_absorb_q p_absorb_q p_absorb_q_wmma d_mla_kv d_attn_swa d_attn_swa_ref p_attn_swa p_attn_swa_wide d_attn_sparse p_attn_sparse p_attn_sparse_wide p_attn_v_wmma
+    d_absorb_q p_absorb_q p_absorb_q_wmma d_mla_kv d_attn_swa d_attn_swa_ref p_attn_swa p_attn_swa_wide p_attn_swa_64 p_swa_tiles d_attn_sparse p_attn_sparse p_attn_sparse_wide p_attn_v_wmma
     d_indexer_store p_indexer_store d_indexer_pool d_pool_norm d_indexer_weights p_indexer_weights d_indexer_score p_indexer_score d_indexer_topk
     d_put4 d_embed p_embed d_engram_norm d_engram_kv d_engram_delta d_head_bf16 p_head_bf16 p_kv_store
     d_route_shared d_route_share d_look d_experts_shared1 d_experts_shared2 d_merge_shared
@@ -1529,7 +1529,12 @@ impl Engine {
                             stored = true;
                             s.launch(k.d_attn_swa, (HEADS_SWA as u32, 1), 1024, &AttnSwaArgs { q: sc.qcur, ring: base, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, work: sc.swa_work, pos: spos as i32, start: starts[t0] });
                         } else {
-                            s.launch(k.p_attn_swa_wide, ((HEADS_SWA / 32) as u32, sn as u32), 1024, &args);
+                            if decode {
+                                s.launch(k.p_attn_swa_wide, ((HEADS_SWA / 32) as u32, sn as u32), 1024, &args);
+                            } else {
+                                s.launch(k.p_swa_tiles, (((spos + sn).div_ceil(16) - spos.saturating_sub(model::SWA - 1) / 16) as u32, 1), 256, &args);
+                                s.launch(k.p_attn_swa_64, (sn as u32, 1), 1024, &args);
+                            }
                             s.launch(k.p_attn_v_wmma, (HEADS_SWA as u32, sn.div_ceil(128) as u32), 256, &VProjArgs { lat: sc.qcur, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, heads: HEADS_SWA as i32, t: sn as i32 });
                         }
                     } else {

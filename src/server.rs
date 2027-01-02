@@ -560,7 +560,7 @@ fn line(r: &mut impl BufRead, left: &mut usize) -> std::io::Result<String> {
     r.by_ref().take(*left as u64).read_until(b'\n', &mut b)?;
     *left -= b.len();
     if !b.ends_with(b"\n") { return Err(std::io::ErrorKind::UnexpectedEof.into()); }
-    Ok(String::from_utf8_lossy(&b).trim_end().to_string())
+    Ok(String::from_utf8_lossy(&b).trim_end_matches(['\r', '\n']).to_string())
 }
 /// The body of a request, which has not been read yet.
 pub struct Body { pub len: usize, go_on: bool }
@@ -587,6 +587,8 @@ pub fn read_head(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<(Reques
         let l = line(r, &mut left)?;
         if l.is_empty() { break; }
         let Some((k, v)) = l.split_once(':') else { return Ok(Err((400, "bad header"))) };
+        // a proxy may read "Content-Length : 5" or a folded line as the length: if we did not, the body would be the next request
+        if k.is_empty() || k.contains(char::is_whitespace) { return Ok(Err((400, "bad header"))); }
         let v = v.trim();
         match k.to_ascii_lowercase().as_str() {
             "content-length" => match v.parse() { Ok(n) => len = n, Err(_) => return Ok(Err((400, "bad Content-Length"))) },
@@ -1534,6 +1536,19 @@ mod tests {
             body.read(&mut r, &mut q, keep).unwrap();
             assert_eq!((format!("{} {}", q.method, q.path).as_str(), q.body.as_slice()), (line, if kept { &b"hello"[..] } else { b"" }), "{host} {more}");
         }
+    }
+    /// What is read of a request with these lines in its head: the length of its body, or the code of the refusal.
+    fn length(lines: &str) -> Result<usize, u16> {
+        use std::io::{BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        write!(c, "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\n{lines}\r\nhello").unwrap();
+        super::read_head(&mut BufReader::new(l.accept().unwrap().0)).unwrap().map(|x| x.1.len).map_err(|e| e.0)
+    }
+    #[test]
+    fn a_header_with_a_space_in_its_name_is_refused() {
+        for good in ["Content-Length: 5\r\n", "content-length:5\r\n", "Content-Length: \t5 \r\n", "Content-Length: 5\n", "X:\r\nContent-Length: 5\r\n"] { assert_eq!(length(good), Ok(5), "{good:?}"); }
+        for bad in ["Content-Length : 5\r\n", "Content-Length\t: 5\r\n", " Content-Length: 5\r\n", "X: a\r\n\tContent-Length: 5\r\n", "X: a\r\n \r\nContent-Length: 5\r\n", "Transfer-Encoding : chunked\r\n", ": 5\r\n"] { assert_eq!(length(bad), Err(400), "{bad:?}"); }
     }
     #[test]
     fn slow_clients_keep_nobody_out() {

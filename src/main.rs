@@ -96,7 +96,7 @@ const KNOWN_OPTIONS: &[&str] = &[
     "ple", "port", "pp", "prefill-cpu-cost", "prefill-cpu-cost-1k",
     "presence", "progress", "ram", "repeat", "reserve", "rounds", "router",
     "save", "save-ids", "seed", "set", "shape", "simd", "slot-save-path",
-    "slots", "ssd", "swaps", "system", "table", "tailscale", "temp",
+    "slots", "ssd", "swaps", "system", "system-append", "table", "tailscale", "temp",
     "text", "tg", "threads", "timeline", "to", "top-k", "top-p", "turns",
     "ui", "verify", "vram", "window",
 ];

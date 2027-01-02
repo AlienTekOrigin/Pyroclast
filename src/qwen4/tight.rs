@@ -3,7 +3,7 @@
 // The codebooks know only three to eight sizes. So an entry is kept as 2 or 3 bits per weight, and 64 entries are looked up at once. What comes out
 // are 4 bits per weight, the size's number and the sign, and one more look-up makes 16 numbers of them. The sums are those of avx512.rs, in the same
 // order: the same results to the last bit.
-use super::super::experts::{place_in, tile};
+use super::super::experts::place_in;
 use super::super::iq;
 use super::super::kq::{ask, book_at, by16, ext_of, fours, scales_of, squeezed, tight2_at, Matrix, Scales, AHEAD};
 use crate::gguf::{IQ2_XS, IQ2_XXS};

@@ -196,7 +196,7 @@ pub fn fit(kind: Kind, main: u64, draft: u64, card: f64, ram: f64) -> (Level, St
 struct Remote { path: String, bytes: u64, sha: String }
 /// What is about to be downloaded, after the check. Kept until the page says yes.
 #[derive(Clone)]
-pub struct Plan { pub title: String, pub kind: Kind, pub items: Vec<Item>, roles: Vec<Role>, repo: String, pub first: PathBuf, verdict: Verdict, fit: (Level, String), folder: PathBuf }
+pub struct Plan { pub title: String, pub kind: Kind, pub items: Vec<Item>, roles: Vec<Role>, repo: String, verdict: Verdict, fit: (Level, String), folder: PathBuf }
 #[derive(Default)]
 pub struct Hub { lists: Mutex<HashMap<String, (Instant, Vec<Remote>)>>, judged: Mutex<HashMap<String, (Verdict, bool)>>, plans: Mutex<Vec<(u64, Plan)>>, count: Mutex<u64> }
 
@@ -349,9 +349,8 @@ impl Hub {
         }
         let sum = |r: &[Role]| all.iter().filter(|x| r.contains(&x.1)).map(|x| x.0.bytes).sum::<u64>();
         let fit = fit(o.kind, sum(&[Role::Model, Role::Table]), sum(&[Role::Draft]), card, ram);
-        let first = all[0].0.to.clone();
         let (items, roles) = all.into_iter().unzip();
-        Ok(Plan { title: format!("{}, {}", o.title, o.quant), kind: o.kind, items, roles, repo: o.take[0].repo.into(), first, verdict: Verdict { kind: o.kind, ok: true, why: String::new(), detail: String::new() }, fit, folder: folder.into() })
+        Ok(Plan { title: format!("{}, {}", o.title, o.quant), kind: o.kind, items, roles, repo: o.take[0].repo.into(), verdict: Verdict { kind: o.kind, ok: true, why: String::new(), detail: String::new() }, fit, folder: folder.into() })
     }
 
     /// Any other file of a project: its header says what it is.
@@ -406,7 +405,7 @@ impl Hub {
         all.extend(draft.into_iter().chain(eyes));
         let (items, roles) = all.into_iter().unzip();
         let (title, quant, _) = models::quant(models::part(first.file_name().unwrap().to_string_lossy().as_ref()).0);
-        Ok(Plan { title: if quant.is_empty() { title } else { format!("{title}, {quant}") }, kind: verdict.kind, items, roles, repo: repo.into(), first, verdict, fit, folder: folder.into() })
+        Ok(Plan { title: if quant.is_empty() { title } else { format!("{title}, {quant}") }, kind: verdict.kind, items, roles, repo: repo.into(), verdict, fit, folder: folder.into() })
     }
 
     /// Reads the beginnings of these files, as much as their headers take, and has the models' loaders look at them. The bool: whether the

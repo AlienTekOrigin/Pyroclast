@@ -99,6 +99,8 @@ The search looks on Hugging Face for the models that Pyroclast runs and for thei
 The settings are kept in `settings.json` beside `pyroclast.ps1` and `pyroclast.sh`, for each model. They are the [start options](#start-options) below and count for every start from the page, from these scripts and from opencode, but not for
 `pyroclast serve`. Saving them for the running model restarts it, which takes 10 to 30 seconds. If it does not start with the new ones, the ones before come back. Options that open Pyroclast to a network are not among them: that is the switch **LAN access** under **For other programs** on the Setup page, or the command line.
 
+**LoRA adapter** (Muse Glimmer) lists the adapters that lie in your model folders, and **Strength of the adapter** how much they count. [More](MODELS.md#lora-adapters)
+
 **Names of your proxy** are typed, not chosen: the names under which a proxy on this PC, such as llama-swap, passes requests on, with commas between them. In `settings.json` that is `"hosts": "ai.example.com,my-box"`, without spaces. An address copied from the browser is cut down to its name.
 
 ### Page and API on one address
@@ -144,15 +146,22 @@ pyroclast serve --ui --router --bind 192.168.1.5 --port 8080 --api-key KEY
 
 ### A key for page and API
 
-With `--api-key KEY` only those who know the key get in. Without it nobody is asked for one.
+With a key only those who know it get in. Without one nobody is asked.
 
-- **The page** (`--ui`) shows a login that asks for the key. A browser stays logged in for 30 days, until you click **Log out**, or until Pyroclast is started anew.
+- **On the page:** **Setup**, **For other programs**, **API key**. Type one or let the page make one, copy it, and save it. It counts at once, also for a model that is running. **Remove key** lets everybody in again.
+  It is kept in `ui.json` beside `pyroclast.ps1` and `pyroclast.sh`, readable like a password in a text file, and counts for every start of this Pyroclast: from the page, from the scripts and for `pyroclast serve`.
+- **On the command line:** `--api-key KEY` or `PYROCLAST_API_KEY`. Either counts more than the saved one, and then the page does not change it.
+- **With `serve --ui`** only the PC that Pyroclast runs on can change it, and after a change everybody has to log in again. In Docker set [`API_KEY`](DOCKER.md) instead.
+
+What it does:
+
+- **The page** (`--ui`) shows a login that asks for the key. A browser stays logged in for 30 days, until you click **Log out**, or until Pyroclast is started anew or gets another key.
 - **Programs** send it as their API key, that is as `Authorization: Bearer KEY`. Without it, or with a wrong one, they get error 401. Only `/health` answers everybody: it says whether Pyroclast runs, and with which model.
 - **opencode** gets the key too if you connect it on the page. It is then in opencode's settings file.
-- **Take a long one,** for example from `openssl rand -hex 24`. It may have letters, digits and signs, but no spaces. A wrong key is answered only after a second, so that nobody can try many.
+- **Take a long one,** as **Make one** on the page does, or `openssl rand -hex 24`. It may have letters, digits and signs, but no spaces. A wrong key is answered only after a second, so that nobody can try many.
 - **There is still no encryption.** Who can listen in on your network can read the key and your chats. Over the internet put a proxy with https in front, or use [Tailscale](#start-options).
 - **Other users of the same PC** can see what follows a command. `PYROCLAST_API_KEY=KEY pyroclast serve ...` keeps it out of there.
-- **`pyroclast ui`** asks for no key, because only this PC can open it. For a server that was started with one, give it the same: `pyroclast ui --api-key KEY`.
+- **`pyroclast ui`** asks for no key, because only this PC can open it. For a server that was started with `--api-key`, give it the same: `pyroclast ui --api-key KEY`.
 
 ### Good to know
 
@@ -302,7 +311,7 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | `--kv-spill` | 0 (off) | GiB of page-locked RAM for streaming old KV blocks out of VRAM. Not for Qwen3.8-Flash-Next, DeepSeek and Hy4.1. Rounded down to whole blocks of the selected `--kv` format: 32 MiB for NemoChonk, 52, 27.6, 17.9 or 14.6 MiB for Muse Glimmer `f16`, `int8`, `k6v4` or `q4_0`, and 90, 51.25 or 32.5 MiB for Qwen4 `f16`, `int8` or 4-bit. Prompt reading stages spilled rows ahead in VRAM; Muse also stages them during writing, while NemoChonk and Qwen4 writing reads them directly over PCIe. Muse writing at 262K tokens is slower than without spill with an 8-block window (INT4: 197.5 tok/s off, 128.2 on; the automatic window reaches 199.9; [measurements](bench-results/2026-12-23-muse-kv-spill/README.md)) |
 | `--kv-window` | automatic | blocks of 4,096 positions kept in VRAM for streamed KV; a power of two. Automatic keeps at most 8 blocks for NemoChonk and Qwen4; Muse Glimmer chooses the largest power of two that preserves the most context and fits its two staging buffers. Requires `--kv-spill`; must hold the prompt chunk and at least one open block |
 | `--ple` | off | Qwen4 only: the word table for the layers from a file of its own, instead of the one in the model file. [More](MODELS.md#a-word-table-from-another-file) |
-| `--lora` | off | Muse Glimmer 1.5 only: a GGUF LoRA adapter, rank 16 for `attn_output` and `ffn_down` |
+| `--lora` | off | Muse Glimmer 1.5 only: a GGUF LoRA adapter of any rank up to 256, for `attn_q`, `attn_gate`, `attn_k`, `attn_v`, `attn_output` and `ffn_down`. A path, or the name of a file in the model folders. The Settings page offers those it finds |
 | `--lora-scale` | 1 | strength of `--lora`; 0 turns it off and keeps the base model |
 | `--draft` | found by itself | draft head: a folder for NemoChonk, a file for Qwen4 and Muse, or `off` |
 | `--eyes` | found by itself | picture reader file, or `off` |

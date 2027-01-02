@@ -113,10 +113,7 @@ impl Store {
     /// `direct`: for each expert the VRAM slot it is loaded into and lives in alone, or 0. `parts`: jobs that load one expert.
     /// The first places are page-locked, `group` at a time, as far as Windows allows it.
     /// `on_ssd`: not every expert will be loaded.
-    pub fn new(slot: usize, places: usize, group: usize, parts: u8, direct: Vec<Ptr>, on_ssd: bool) -> Result<Store, String> {
-        Store::sized(Sizes::one(slot), vec![], places, group, parts, direct, on_ssd)
-    }
-    /// The same for experts of several classes; `class`: that of each expert.
+    /// `class`: that of each expert, if they are of several sizes.
     pub fn sized(sizes: Sizes, class: Vec<u8>, places: usize, group: usize, parts: u8, direct: Vec<Ptr>, on_ssd: bool) -> Result<Store, String> {
         Store::sized_with(sizes, class, places, group, parts, direct, on_ssd, true, false)
     }

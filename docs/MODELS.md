@@ -17,7 +17,7 @@ One model runs at a time. Every model needs its own GPU code, so other models do
 | **Qwen4 35B-A3B Unbound** | 577,536 tokens | 32,000 | 31 GiB of RAM | `--model qwen4-unbound` |
 | **Muse Glimmer 1.5 30B** | 80,000 to 100,000 tokens on a 24 GB card | 32,000 | a 24 GB graphics card | `--model muse` |
 | **Muse Glimmer 1.5 30B, INT4** | 369,664 tokens on a 24 GB card, about 57,000 with 20 GB | 59,000 | a 20 GB graphics card | `--model muse-int4` |
-| **Muse Glimmer 1.5 30B, 3-bit** | 761,856 tokens on a 24 GB card, about 127,000 with 16 GB | 59,000 | a 16 GB graphics card | `--model muse-3bit` |
+| **Muse Glimmer 1.5 30B, 3-bit** | 761,856 tokens on a 24 GB card, about 127,000 with 16 GB and the usual reserve; [one owner](https://github.com/AlienTekOrigin/Pyroclast/issues/232) runs 256,000 there | 59,000 | a 16 GB graphics card | `--model muse-3bit` |
 | **Muse Glimmer 1.5 30B, Ora 3.1 bpw** | at least 262,144 tokens | 262,144 | a 24 GB graphics card | `--model muse-ora` |
 | **Qwen3.8-Flash-Next** | 262,144 tokens | 151,045 | 96 GB of RAM, or [64 GB with a smaller file](HARDWARE.md#qwen38-flash-next-and-deepseek-v41-flash), a 24 GB graphics card and an SSD | `--model flash-next` |
 | **DeepSeek V4.1 Flash, 2-bit** | 1,048,576 tokens | 553,455 | 96 GB of RAM, a 24 GB graphics card and a fast SSD with 242 GiB of room | `--model deepseek` |
@@ -396,8 +396,16 @@ Compared with the Unbound file it reads about 5% faster and writes 23% faster on
 With a long prompt it can miss the task: asked to ignore a list of 300 lines and count, it repeats the list, and full precision prefers that too.
 [Numbers and checks](bench-results/2026-12-22-muse-int4/README.md). Support by [noctrex](https://github.com/noctrex).
 
-An Unbound LoRA adapter can be applied to the INT4 base without another model file: `pyroclast serve --model muse-int4 --lora path\to\Muse-Glimmer-1.5-30B-Unbound-rank16-LoRA.gguf` (`--lora-scale 0` turns it off).
-The `rank16` adapter (59.3 MiB, SHA-256 `475e811c5076979bf9c5e79f9d0d43a6966be814afce5609e9a5e027b18ca706`) comes from [jpashazade/Muse-Glimmer-1.5-30B-Unbound-LoRA-GGUF](https://huggingface.co/jpashazade/Muse-Glimmer-1.5-30B-Unbound-LoRA-GGUF), a third-party repository, not from nokeepai. Its author describes it as an SVD extraction of the difference between `nokeepai/Muse-Glimmer-1.5-30B-Unbound` and `meta-models/Muse-Glimmer-1.5-30B`; spot checks of sampled tensors agree (cosine similarity 0.99 on three attention matrices and 0.97 to 0.99 on sampled feed-forward rows; one checked unchanged matrix matched exactly). It carries the upstream Apache-2.0 NOTICE. Like the Unbound model, it removes refusals and needs moderation.
+### LoRA adapters
+
+A LoRA adapter is a small file that changes how a model behaves without replacing it. Muse Glimmer takes them in GGUF, asked for by [264-bit](https://github.com/AlienTekOrigin/Pyroclast/issues/216): put the file into your model folder, choose it on the Settings page under **LoRA adapter**, and save. Or `pyroclast serve --model muse-int4 --lora FILE`.
+
+- **Which:** any rank up to 256, for `attn_q`, `attn_gate`, `attn_k`, `attn_v`, `attn_output` and `ffn_down`. One with other matrices is refused and the message names them.
+- **What it costs:** with a rank-32 adapter for four matrices in all 52 layers a writing step took about a fifth longer on an RX 7900 XTX; reading stayed as fast. Without an adapter nothing changes.
+- **Strength:** `--lora-scale`, 1 is as it was made, 0 turns it off.
+- **Checked** with the rank-32 adapter of that request: the same text with and without guesses. `pyroclast mix-test` compares each of the six matrices alone with the same calculation on the processor.
+
+The `rank16` adapter for Unbound (59.3 MiB, SHA-256 `475e811c5076979bf9c5e79f9d0d43a6966be814afce5609e9a5e027b18ca706`) comes from [jpashazade/Muse-Glimmer-1.5-30B-Unbound-LoRA-GGUF](https://huggingface.co/jpashazade/Muse-Glimmer-1.5-30B-Unbound-LoRA-GGUF), a third-party repository, not from nokeepai. Its author describes it as an SVD extraction of the difference between `nokeepai/Muse-Glimmer-1.5-30B-Unbound` and `meta-models/Muse-Glimmer-1.5-30B`; spot checks of sampled tensors agree (cosine similarity 0.99 on three attention matrices and 0.97 to 0.99 on sampled feed-forward rows; one checked unchanged matrix matched exactly). It carries the upstream Apache-2.0 NOTICE. Like the Unbound model, it removes refusals and needs moderation.
 
 ### Draft models in other formats
 

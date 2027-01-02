@@ -7,7 +7,7 @@ a run behind it does not go in this file or in the README.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="img/models-dark.svg">
-  <img src="img/models-light.svg" width="880" alt="How fast Pyroclast is on an RX 7900 XTX. NemoChonk Nano 95B, Uncensored MXFP4: writes 237 tokens per second, reads 5,694. Qwen4 35B-A3B, UD-Q4_K_XL: writes 312 tokens per second, reads 7,625. Qwen4 35B-A3B, UD-Q8_K_XL: writes 209 tokens per second, reads 6,591. Qwen4 35B-A3B, UD-Q3_K_XL: writes 315 tokens per second, reads 7,695. Qwen3.8-Flash-Next, UD-IQ4_XS: writes 100 tokens per second, reads 3,046. Muse Glimmer 1.5 30B, Unbound Q4_K_M: writes 199 tokens per second, reads 1,666. Muse Glimmer 1.5 30B, GSQ-RCO IQ3_XXS: writes 269 tokens per second, reads 1,530. DeepSeek V4.1 Flash, GSQ-RCO IQ2_XXS: writes 52 tokens per second, reads 1,744. Hy4.1 Flash, IQ2_M: writes 65 tokens per second, reads 1,894. Gemma 4 26B-A4B, QAT UD-Q4_K_XL: writes 404 tokens per second, reads 6,434. Gemma 4 31B, Q4_K_S: writes 176 tokens per second, reads 1,110.">
+  <img src="img/models-light.svg" width="880" alt="How fast Pyroclast is on an RX 7900 XTX. NemoChonk Nano 95B, Uncensored MXFP4: writes 237 tokens per second, reads 5,694. Qwen4 35B-A3B, UD-Q4_K_XL: writes 312 tokens per second, reads 7,625. Qwen4 35B-A3B, UD-Q8_K_XL: writes 209 tokens per second, reads 6,591. Qwen4 35B-A3B, UD-Q3_K_XL: writes 315 tokens per second, reads 7,695. Qwen3.8-Flash-Next, UD-IQ4_XS: writes 100 tokens per second, reads 3,046. Muse Glimmer 1.5 30B, Unbound Q4_K_M: writes 199 tokens per second, reads 1,666. Muse Glimmer 1.5 30B, GSQ-RCO IQ3_XXS: writes 269 tokens per second, reads 1,530. DeepSeek V4.1 Flash, GSQ-RCO IQ2_XXS: writes 52 tokens per second, reads 1,744. Hy4.1 Flash, IQ2_M: writes 65 tokens per second, reads 1,894. Agnes 3.1 Flash, IQ2_XXS: writes 264 tokens per second, reads 6,511. Gemma 4 26B-A4B, QAT UD-Q4_K_XL: writes 404 tokens per second, reads 6,434. Gemma 4 31B, Q4_K_S: writes 176 tokens per second, reads 1,110.">
 </picture>
 
 <!-- summary: filled in by tools/readme_art.py -->
@@ -25,11 +25,12 @@ a run behind it does not go in this file or in the README.
 | [Gemma 4 26B-A4B, 4-bit](benchmarks/gemma.md) | not compared | 404 tok/s | | 7,060 tok/s | | 93 ms |
 | [Gemma 4 31B, 4-bit](benchmarks/gemma.md) | not compared | 176 tok/s | | 1,170 tok/s | | 203 ms |
 | [DeepSeek V4.1 Flash, 2-bit](benchmarks/deepseek.md) | Avalon cannot run it | 52 tok/s | | 2,700 tok/s | | 864 ms |
+| [Agnes 3.1 Flash, 2-bit](benchmarks/agnes.md) | not compared | 264 tok/s | | 6,873 tok/s | | 142 ms |
 | [Hy4.1 Flash, 2-bit](benchmarks/hy4.md) | not compared | 65 tok/s | | 2,218 tok/s | | 390 ms |
 
 <!-- end of summary -->
 
-**Every task and prompt length:** [NemoChonk](benchmarks/nemochonk.md) · [Qwen4](benchmarks/qwen4.md) · [Muse Glimmer](benchmarks/muse.md) · [Qwen3.8-Flash-Next](benchmarks/flash-next.md) · [DeepSeek V4.1 Flash](benchmarks/deepseek.md) · [Hy4.1 Flash](benchmarks/hy4.md) · [Gemma 4](benchmarks/gemma.md)<br>
+**Every task and prompt length:** [NemoChonk](benchmarks/nemochonk.md) · [Qwen4](benchmarks/qwen4.md) · [Muse Glimmer](benchmarks/muse.md) · [Qwen3.8-Flash-Next](benchmarks/flash-next.md) · [DeepSeek V4.1 Flash](benchmarks/deepseek.md) · [Hy4.1 Flash](benchmarks/hy4.md) · [Agnes](benchmarks/agnes.md) · [Gemma 4](benchmarks/gemma.md)<br>
 **On other PCs:** [measured by users](benchmarks/community.md), by model and graphics card<br>
 **Quality:** [against Avalon and Strata](QUALITY.md)<br>
 **Over time:** [from version to version](benchmarks/versions.md) · [older runs](benchmarks/older-runs.md)

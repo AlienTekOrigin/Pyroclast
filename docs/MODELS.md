@@ -2,9 +2,9 @@
 
 [← Start page](../README.md)
 
-[Which one?](#which-one) · [Folders](#folders) · [NemoChonk](#nemochonk-nano-95b) ([finetunes](#nemochonk-finetunes-and-other-files)) · [Qwen4](#qwen4-35b-a3b) ([finetunes](#qwen4-finetunes-and-other-files)) · [Muse Glimmer](#muse-glimmer-15-30b) · [Qwen3.8-Flash-Next](#qwen38-flash-next) ([finetunes](#qwen38-flash-next-finetunes-and-other-files)) · [DeepSeek](#deepseek-v41-flash) · [Hy4.1 Flash](#hy41-flash) · [Gemma 4](#gemma-4) · [Pictures](#pictures)
+[Which one?](#which-one) · [Folders](#folders) · [NemoChonk](#nemochonk-nano-95b) ([finetunes](#nemochonk-finetunes-and-other-files)) · [Qwen4](#qwen4-35b-a3b) ([finetunes](#qwen4-finetunes-and-other-files)) · [Muse Glimmer](#muse-glimmer-15-30b) · [Qwen3.8-Flash-Next](#qwen38-flash-next) ([finetunes](#qwen38-flash-next-finetunes-and-other-files)) · [DeepSeek](#deepseek-v41-flash) · [Hy4.1 Flash](#hy41-flash) · [Agnes](#agnes-31-flash) · [Gemma 4](#gemma-4) · [Pictures](#pictures)
 
-One model runs at a time. Every model needs its own GPU code, so other models do not work. Finetunes do, if they are of [NemoChonk Nano 95B](#nemochonk-finetunes-and-other-files), [Qwen4 35B-A3B](#qwen4-finetunes-and-other-files), [Muse Glimmer 1.5 30B](#muse-finetunes-and-other-files), [Qwen3.8-Flash-Next](#qwen38-flash-next-finetunes-and-other-files), [DeepSeek V4.1 Flash](#deepseek-finetunes-and-other-files), [Hy4.1 Flash](#hy41-flash) or [Gemma 4](#gemma-4) 26B-A4B and 31B.
+One model runs at a time. Every model needs its own GPU code, so other models do not work. Finetunes do, if they are of [NemoChonk Nano 95B](#nemochonk-finetunes-and-other-files), [Qwen4 35B-A3B](#qwen4-finetunes-and-other-files), [Muse Glimmer 1.5 30B](#muse-finetunes-and-other-files), [Qwen3.8-Flash-Next](#qwen38-flash-next-finetunes-and-other-files), [DeepSeek V4.1 Flash](#deepseek-finetunes-and-other-files), [Hy4.1 Flash](#hy41-flash), [Agnes 3.1 Flash](#agnes-31-flash) or [Gemma 4](#gemma-4) 26B-A4B and 31B.
 
 ## Which one?
 
@@ -22,6 +22,7 @@ One model runs at a time. Every model needs its own GPU code, so other models do
 | **Qwen3.8-Flash-Next** | 262,144 tokens | 151,045 | 96 GB of RAM, or [64 GB with a smaller file](HARDWARE.md#qwen38-flash-next-and-deepseek-v41-flash), a 24 GB graphics card and an SSD | `--model flash-next` |
 | **DeepSeek V4.1 Flash, 2-bit** | 1,048,576 tokens | 553,455 | 96 GB of RAM, a 24 GB graphics card and a fast SSD with 242 GiB of room | `--model deepseek` |
 | **Hy4.1 Flash, 2-bit** | 139,264 tokens on a 24 GB card | 32,000 | 96 GB of RAM, a 24 GB graphics card and an SSD with 87 GiB of room | `--model hy4` |
+| **Agnes 3.1 Flash, 2-bit** | 544,768 tokens on a 24 GB card | 41,000 | 22 GiB of RAM, best with a 24 GB graphics card | `--model FILE` |
 | **Gemma 4 26B-A4B, 4-bit** | 262,144 tokens | 32,000 | a 24 GB graphics card | `--model gemma-26b-qat` |
 | **Gemma 4 31B, 4-bit** | 35,840 tokens on a 24 GB card | 32,000 | a 24 GB graphics card | `--model gemma-31b-qat` |
 

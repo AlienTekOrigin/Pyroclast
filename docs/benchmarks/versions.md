@@ -11,6 +11,7 @@
 
 | Version | In short | Speed on this PC |
 | --- | --- | --- |
+| **0.8.0** | [Agnes 3.1 Flash](../MODELS.md#agnes-31-flash), [updates from the page](../USAGE.md#new-versions), [commands for the terminal](../USAGE.md#start-and-stop-from-a-terminal), six pull requests | not measured again except for Agnes: the kernels of the other models did not change, apart from a fix for Gemma 4 on RX 6000 cards |
 | **0.7.9** | [an API key on the page](../USAGE.md#a-key-for-page-and-api), [more LoRA adapters](../MODELS.md#lora-adapters), 15 pull requests | [reads](../bench-results/v0.7.9/README.md) Hy4.1 Flash about a third faster, NemoChonk 2%; writes DeepSeek 8% faster, Hy4.1 Flash 4%, Muse Glimmer 1% |
 | **0.7.8** | Muse Glimmer and Gemma 4 31B answer again: in 0.7.7 both stopped at the first word | not measured again; no kernel was changed |
 | **0.7.7** | [Hy4.1 Flash](../MODELS.md#hy41-flash), installing with one command, Docker images, a way past a stop with experts on the SSD | reads DeepSeek 2.5% faster, and Qwen4 on RDNA 2 by its authors' measurements; the rest the same |
@@ -207,6 +208,12 @@ with the same prompts in direct turn, [old and new are as fast as each other](..
 | 0.5.11 | 47.6 (0%) | 628 (−2%) | 1,449 (+8%) | 1,942 (+13%) | 2,176 (+16%) | 854 ms |
 | 0.5.9 | 47.5 (+5%) | 639 (+3%) | 1,342 (+2%) | 1,715 (+1%) | 1,878 (+1%) | 863 ms |
 | 0.5.7 | 45.2 | 620 | 1,318 | 1,690 | 1,861 | 868 ms |
+
+**Agnes 3.1 Flash**
+
+| Version | Writes | Reads 2K | Reads 8K | Reads 16K | Reads 32K | First token |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **0.8.0** | 263.6 | 5,908 | 6,479 | 6,873 | 6,784 | 142 ms |
 
 **Hy4.1 Flash**
 

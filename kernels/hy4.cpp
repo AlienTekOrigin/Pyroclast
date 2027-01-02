@@ -1223,7 +1223,8 @@ struct PGroupsS1Args { const SGroup* groups; const u32* tasks; const f32* x; f32
 struct PGroupsS2Args { const SGroup* groups; const u32* tasks; const f32* mid; f32* part; i32 kind; };
 struct PGroupsW1Args { const SGroup* groups; const u32* tasks; const f32* x; f16* mid; i32 kind; };
 // Adds a filled tile to the sums of this wave: its tokens times its rows of weights, 16 columns at a time.
-template <int TT, int NN, int KS, int P, int Q> DEV void tile_sums(const Tile<TT, NN, KS>& m, Acc<P, Q>& c) {
+// `cnt`: how many tokens there are; blocks of 16 without any are left out.
+template <int TT, int NN, int KS, int P, int Q> DEV void tile_sums(const Tile<TT, NN, KS>& m, Acc<P, Q>& c, int cnt = TT) {
     const int n = tid() & 15;
 #pragma unroll
     for (int st = 0; st < KS / 16; ++st) {
@@ -1246,8 +1247,9 @@ template <int TT, int NN, int KS, int P, int Q> DEV void tile_sums(const Tile<TT
 #else
 #pragma unroll
         for (int j = 0; j < P; ++j)
+            if (c.t0 + j * 16 < cnt)
 #pragma unroll
-            for (int i = 0; i < Q; ++i) c.c[j][i] = mmul(fa[j], fb[i], c.c[j][i]);
+                for (int i = 0; i < Q; ++i) c.c[j][i] = mmul(fa[j], fb[i], c.c[j][i]);
 #endif
     }
 }
@@ -1386,7 +1388,7 @@ DEV void gemm_f32_any(Tile<TW * P * 16, NW * Q * 16, KS>& m, RowAt rows, int K, 
         });
         barrier();
         if (t0 < cnt) {
-            tile_sums(m, c);
+            tile_sums(m, c, cnt);
         }
         barrier();
     }

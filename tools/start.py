@@ -11,6 +11,7 @@ over settings.json, which holds the settings chosen on the page. Options given t
 Needs nothing but Python.
 """
 import argparse, json, os, re, signal, socket, subprocess, sys, time, urllib.error, urllib.request
+from datetime import datetime, timezone
 
 ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 EXE, LOGS, PORT = os.path.join(ROOT, "target", "release", "pyroclast"), os.path.join(ROOT, "logs"), 8083
@@ -28,8 +29,15 @@ NOTE = os.path.join(LOGS, "start.json")  # the last start: process, those variab
 WEB = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never ask a proxy for our own server
 
 
-def say(name, text):
-    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{name}] {text}"; print(line, flush=True)
+LOG_LEVELS = {"ERROR": 0, "WARN": 1, "INFO": 2, "DEBUG": 3}
+
+
+def say(name, text, level="INFO"):
+    wanted = os.environ.get("PYROCLAST_LOG_LEVEL", "info").lower()
+    threshold = {"error": 0, "warn": 1, "warning": 1, "info": 2, "debug": 3}.get(wanted, 2)
+    if LOG_LEVELS.get(level, 2) > threshold: return
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    line = f"{stamp} {level} [{name}] {text}"; print(line, flush=True)
     with open(os.path.join(LOGS, "start.log"), "a", encoding="utf8") as f: f.write(line + "\n")
 
 
@@ -59,7 +67,7 @@ def chosen(name, given):
         with open(os.path.join(ROOT, "settings.json"), encoding="utf-8-sig") as f: mine = json.load(f).get(name) or {}
         return [x for o, v in mine.items() if o in KNOWN and "--" + o not in have and re.fullmatch(r"\w[\w.-]*(,\w[\w.-]*)*" if o == "hosts" else r"[\w.]+", str(v)) and (o != "kv-window" or mine.get("kv-spill")) for x in ("--" + o, str(v))]
     except FileNotFoundError: return []
-    except (OSError, ValueError, AttributeError): say(name, "settings.json cannot be read and is ignored"); return []
+    except (OSError, ValueError, AttributeError): say(name, "settings.json cannot be read and is ignored", level="WARN"); return []
 
 
 def last():
@@ -117,7 +125,17 @@ def stop():
 
 def shown(args):
     """Options for the log and the terminal, without the key."""
-    return " ".join("..." if i and args[i - 1] == "--api-key" else "--api-key=..." if x.startswith("--api-key=") else x for i, x in enumerate(args))
+    out, key_value = [], False
+    for arg in args:
+        if key_value:
+            out.append("..."); key_value = False
+        elif arg == "--api-key":
+            out.append(arg); key_value = True
+        elif arg.startswith("--api-key="):
+            out.append("--api-key=...")
+        else:
+            out.append(arg)
+    return " ".join(out)
 
 
 def open_page(name, env, line=()):
@@ -131,16 +149,16 @@ def open_page(name, env, line=()):
 
 
 def start(name, model, given, again):
-    if not os.path.exists(EXE): say(name, f"not built: {EXE} (run cargo build --release)"); return 1
+    if not os.path.exists(EXE): say(name, f"not built: {EXE} (run cargo build --release)", level="ERROR"); return 1
     opts = chosen(name, given)
     line = [EXE, "serve", "--model", model, *opts, *given]; host, port = address(line)
     if not again and line in servers().values(): open_page(name, {}, line); say(name, "already running"); return 0
     env = {k: v for k, v in os.environ.items() if KEPT.fullmatch(k)}
     if again: env = {**last().get("env", {}), **env}
-    if not stop(): say(name, "the old Pyroclast process does not end"); return 1
+    if not stop(): say(name, "the old Pyroclast process does not end", level="ERROR"); return 1
     with socket.socket() as s:
         s.settimeout(3)
-        if s.connect_ex((host, port)) == 0: say(name, f"port {port} is used by another program"); return 1
+        if s.connect_ex((host, port)) == 0: say(name, f"port {port} is used by another program", level="ERROR"); return 1
     for f in ("server", "engine"):
         if os.path.exists(f"{LOGS}/{f}.log"): os.replace(f"{LOGS}/{f}.log", f"{LOGS}/{f}.prev.log")
     say(name, f"starting Pyroclast ({MODELS.get(model, model)}) on http://{host}:{port}/v1" + (f", options: {shown(opts + given)}" if opts or given else ""))
@@ -151,13 +169,13 @@ def start(name, model, given, again):
     for i in range(300):
         time.sleep(1)
         if p.poll() is not None:
-            say(name, f"exited during start (code {p.returncode}); see logs/engine.log")
+            say(name, f"exited during start (code {p.returncode}); see logs/engine.log", level="ERROR")
             with open(f"{LOGS}/engine.log", encoding="utf8", errors="replace") as f: print("".join(f.readlines()[-8:]))
             return 1
         h = health(host, port)
         if h and h.get("status") == "ok":
             say(name, f"ready after {i + 1} s (Pyroclast, context {h.get('max_ctx')}" + (f", {h['vram_experts']} of {h['total_experts']} experts in VRAM)" if h.get("total_experts") else ")")); return 0
-    say(name, "not ready after 5 min"); return 1
+    say(name, "not ready after 5 min", level="ERROR"); return 1
 
 
 def parse_args():

@@ -1,5 +1,6 @@
 // The key of --api-key. With it the API answers only requests that carry it, and the page of `serve --ui` asks for it first (ui/login.rs).
 // Without it nobody is asked for anything.
+use crate::logging;
 use crate::server::Request;
 
 pub struct Key(String);
@@ -14,7 +15,7 @@ impl Key {
         if k.is_empty() || !k.bytes().all(|b| b.is_ascii_graphic()) { return Err("a key is made of letters, digits and signs, without spaces".into()); }
         Ok(Key(k))
     }
-    pub fn warn(&self) { if self.0.len() < 12 { eprintln!("  warning: this key is short, so it can be guessed; 20 characters or more are better"); } }
+    pub fn warn(&self) { if self.0.len() < 12 { logging::warn("this key is short, so it can be guessed; 20 characters or more are better"); } }
     pub fn is(&self, said: &str) -> bool { same(&self.0, said) }
     /// Whether a request carries it as OpenAI's programs send it: Authorization: Bearer KEY.
     pub fn sent(&self, q: &Request) -> bool { q.bearer.as_deref().is_some_and(|k| self.is(k)) }

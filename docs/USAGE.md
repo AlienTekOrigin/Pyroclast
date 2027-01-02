@@ -122,7 +122,7 @@ pyroclast serve --model qwen4-4bit --bind 192.168.1.5 --port 8080 --ui --api-key
 - **What you type counts for the model you name:** it starts with exactly these options. If you start it again on the page, the [settings](#settings) you have chosen there come on top, and count more where both say something.
   Other models that you start on the page get their own settings, and of what you typed only `--api-key`, `--gpu`, `--simd`, `--hosts`, `--progress`, `--tailscale` and `--slot-save-path`.
 - **Without `--model`** it starts NemoChonk as `serve` always does; if that is not on the PC, nothing, and you choose a model on the page. `--models DIR` looks for models there too.
-- **The engine is a process of its own,** which listens on a port from 18083 on that only this PC reaches. It ends with the program you started. What it says appears in your terminal, and in the folder `logs`.
+- **The engine is a process of its own,** which listens on a port from 18083 on that only this PC reaches. It ends with the program you started. What it says appears in your terminal, and in the folder `logs`. Runtime log lines use `YYYY-MM-DDTHH:MM:SSZ LEVEL message`; `PYROCLAST_LOG_LEVEL=error`, `warn`, `info` (default), or `debug` controls their verbosity.
 
 ### Several models on one address
 

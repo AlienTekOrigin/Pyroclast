@@ -30,6 +30,7 @@ pub use pc::lan_ips;
 
 use crate::json::{q, J};
 use crate::key::Key;
+use crate::logging;
 use crate::server::{self, at_home, gone, read_request, reason, Request};
 use keeper::{Do, Own, Phase, Start};
 use std::io::{BufReader, Read, Write};
@@ -123,7 +124,7 @@ pub fn run(a: &crate::Args) -> Result<(), String> {
         // started a second time: show the page that is there
         Err(_) if there(port).is_some() => {
             let open = aside && there(port).is_some_and(|s| s.contains("\"open\":true"));
-            println!("The page is there already: {url}");
+            logging::info(format!("The page is there already: {url}"));
             if browser && !open { pc::open(&url); }
             return Ok(());
         }
@@ -132,9 +133,9 @@ pub fn run(a: &crate::Args) -> Result<(), String> {
     let api = format!("127.0.0.1:{}", engine[0]);
     let ui = begin(Door::Here(port), engine, api, Key::of(a)?, Typed::default(), extra, None, false)?;
     if aside { let u = ui.clone(); go("aside", move || leave(&u))?; }
-    println!("Pyroclast {}: {url}", crate::VERSION);
-    if !aside { println!("This window belongs to the page. Closing it (or Ctrl+C) also stops the model that was started there."); }
-    if browser && !pc::open(&url) { println!("No browser could be opened. Open the address above yourself."); }
+    logging::info(format!("Pyroclast {}: {url}", crate::VERSION));
+    if !aside { logging::info("This window belongs to the page. Closing it (or Ctrl+C) also stops the model that was started there."); }
+    if browser && !pc::open(&url) { logging::warn("No browser could be opened. Open the address above yourself."); }
     accept(&ui, listen);
     Ok(())
 }
@@ -171,9 +172,9 @@ pub fn front(a: &crate::Args, ports: &[u16], hosts: Vec<String>, lan: bool, way:
     if let Some(l) = &mut served.lan { l.get_mut().unwrap().way = way; }
     let door = Door::Served(served);
     let ui = begin(door, vec![inner], api, key, typed, extra, beside, router)?;
-    println!("Pyroclast {}: the page http://{}, for other programs http://{1}/v1{}", crate::VERSION, ui.api, if ui.key.is_some() { ", both with your key" } else { "" });
-    match first { Some(s) => ui.tell(|t| Do::Start(Box::new(s), t))?, None if router => println!("Every request names its model, which is loaded when it is needed: http://{}/v1/models lists them.", ui.api), None => println!("No model was named with --model: choose one on the page.") }
-    if lan { if let Err(why) = switch_lan(&ui, Some(way)) { eprintln!("  no LAN access: {why}"); } }
+    logging::info(format!("Pyroclast {}: the page http://{}, for other programs http://{1}/v1{}", crate::VERSION, ui.api, if ui.key.is_some() { ", both with your key" } else { "" }));
+    match first { Some(s) => ui.tell(|t| Do::Start(Box::new(s), t))?, None if router => logging::info(format!("Every request names its model, which is loaded when it is needed: http://{}/v1/models lists them.", ui.api)), None => logging::info("No model was named with --model: choose one on the page.") }
+    if lan { if let Err(why) = switch_lan(&ui, Some(way)) { logging::warn(format!("no LAN access: {why}")); } }
     let main = open.remove(0);
     for l in open { let u = ui.clone(); go("http accept", move || accept(&u, l))?; }
     accept(&ui, main);

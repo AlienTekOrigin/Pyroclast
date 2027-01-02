@@ -18,7 +18,7 @@ mod jobs;
 mod keeper;
 mod login;
 mod models;
-mod pc;
+pub mod pc;
 pub use pc::room;
 mod remove;
 mod router;

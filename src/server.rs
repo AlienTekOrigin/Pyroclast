@@ -582,7 +582,7 @@ pub fn read_head(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<(Reques
     let (method, at) = (w.next().unwrap_or("").to_string(), w.next().unwrap_or(""));
     let (path, query) = at.split_once('?').map_or((at.to_string(), String::new()), |x| (x.0.into(), x.1.into()));
     let mut q = Request { method, path, query, origin: None, host: String::new(), bearer: None, cookie: String::new(), keep: !first.ends_with("HTTP/1.0"), body: vec![] };
-    let (mut len, mut go_on) = (0usize, false);
+    let (mut len, mut go_on) = (None, false);
     loop {
         let l = line(r, &mut left)?;
         if l.is_empty() { break; }
@@ -591,7 +591,8 @@ pub fn read_head(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<(Reques
         if k.is_empty() || k.contains(char::is_whitespace) { return Ok(Err((400, "bad header"))); }
         let v = v.trim();
         match k.to_ascii_lowercase().as_str() {
-            "content-length" => match v.parse() { Ok(n) => len = n, Err(_) => return Ok(Err((400, "bad Content-Length"))) },
+            // digits only, as parse would take "+5" too, and never two different ones: a proxy may go by the other
+            "content-length" => match v.parse::<usize>() { Ok(n) if v.bytes().all(|c| c.is_ascii_digit()) && len.is_none_or(|l| l == n) => len = Some(n), _ => return Ok(Err((400, "bad Content-Length"))) },
             "transfer-encoding" => return Ok(Err((411, "send the body with a Content-Length"))),
             "connection" => if v.eq_ignore_ascii_case("close") { q.keep = false; },
             "expect" => go_on = true,
@@ -602,6 +603,7 @@ pub fn read_head(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<(Reques
             _ => {}
         }
     }
+    let len = len.unwrap_or(0);
     if len > MAX_BODY { return Ok(Err((413, "the request is too large"))); }
     Ok(Ok((q, Body { len, go_on })))
 }
@@ -1549,6 +1551,11 @@ mod tests {
     fn a_header_with_a_space_in_its_name_is_refused() {
         for good in ["Content-Length: 5\r\n", "content-length:5\r\n", "Content-Length: \t5 \r\n", "Content-Length: 5\n", "X:\r\nContent-Length: 5\r\n"] { assert_eq!(length(good), Ok(5), "{good:?}"); }
         for bad in ["Content-Length : 5\r\n", "Content-Length\t: 5\r\n", " Content-Length: 5\r\n", "X: a\r\n\tContent-Length: 5\r\n", "X: a\r\n \r\nContent-Length: 5\r\n", "Transfer-Encoding : chunked\r\n", ": 5\r\n"] { assert_eq!(length(bad), Err(400), "{bad:?}"); }
+    }
+    #[test]
+    fn a_body_has_one_length() {
+        assert_eq!((length(""), length("Content-Length: 5\r\nContent-Length: 5\r\n")), (Ok(0), Ok(5)));
+        for bad in ["Content-Length: 5\r\nContent-Length: 0\r\n", "Content-Length: 0\r\nContent-Length: 5\r\n", "Content-Length: +5\r\n", "Content-Length: 5, 5\r\n", "Content-Length: -5\r\n", "Content-Length:\r\n"] { assert_eq!(length(bad), Err(400), "{bad:?}"); }
     }
     #[test]
     fn slow_clients_keep_nobody_out() {

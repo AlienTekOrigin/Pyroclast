@@ -2932,9 +2932,14 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         let mut parts: Vec<(usize, Vec<usize>)> = early.into_iter().map(|(h, p)| (h, p.into_iter().map(|e| e - lay).collect())).collect();
         for part in stream.chunks(STAGE).chain(far.chunks(STAGE)) { parts.push(((self.turn + parts.len() - sent) % ring, part.to_vec())); }
         if self.sizes.classes() > 1 { self.turn += parts.len() - sent; }
+        // Those that were sent ahead have mostly arrived: a third of them at a time is calculated in one go, under the number of its last part. After
+        // every launch the card runs empty before the next one begins, which costs more the smaller the launches are.
+        let join = sent.div_ceil(3).max(1);
+        let last_of = |i: usize| if i < sent { ((i / join + 1) * join).min(sent) - 1 } else { i };
         for (i, (h, part)) in parts.iter().enumerate() {
-            for (j, &e) in part.iter().enumerate() { w.add(of(e), self.slot(c.stage[*h][j] as usize), e, Some(i)); }
-            w.close(Some(i));
+            let last = last_of(i);
+            for (j, &e) in part.iter().enumerate() { w.add(of(e), self.slot(c.stage[*h][j] as usize), e, Some(last)); }
+            if i == last { w.close(Some(last)); }
         }
         // Handing the card hundreds of copies takes as long as the CPU's share: both at once.
         let beside = !share.cold.is_empty() && parts.len() > 1;
@@ -2997,9 +3002,11 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             }
             main.wait_event(self.part_ready[h].last());
             self.stamp("waiting for experts from RAM or the SSD");
-            for b in w.batches.iter().filter(|b| b.part == Some(i)) { self.run_experts(mi, b, shape); }
-            self.stamp("streamed experts");
-            self.part_done[h].record(&main);
+            if i == last_of(i) {
+                for b in w.batches.iter().filter(|b| b.part == Some(i)) { self.run_experts(mi, b, shape); }
+                self.stamp("streamed experts");
+                for (h, _) in parts[..=i].iter().enumerate().filter(|(j, _)| last_of(*j) == i).map(|(_, x)| x) { self.part_done[*h].record(&main); }
+            }
             if self.m.store.on_ssd { for &e in part { ssd.read[lay + e] = ssd.pass; } }
             if i >= near { ssd.held.push_back((self.part_ready[h].last(), ssd.pass, part.iter().map(|e| lay + e).collect())); ssd.pump(c, &self.m.store, &svc.fetch, lay); }
         }

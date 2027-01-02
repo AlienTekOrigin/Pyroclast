@@ -278,6 +278,7 @@ pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, look: Option<Look>) -> R
     enum Norm<'a> { Msg(&'a J), Tools(Vec<&'a J>) }
     let mut norm: Vec<Norm> = vec![];
     for m in msgs {
+        if !matches!(role(m), "system" | "user" | "assistant" | "tool") { return Err(format!("role '{}' is unknown", role(m))); }
         if role(m) == "tool" {
             if let Some(Norm::Tools(v)) = norm.last_mut() { v.push(m); } else { norm.push(Norm::Tools(vec![m])); }
         } else { norm.push(Norm::Msg(m)); }
@@ -513,8 +514,7 @@ mod tests {
                 assert_eq!(p.begun, vec![THINK]);
             }
         }
-        let b = J::parse(r#"{"reasoning_effort":"bogus","messages":[{"role":"user","content":"Hi"}]}"#).unwrap();
-        assert!(build(&b, tk(), &Memory::default(), None).is_err());
+        for bad in [r#"{"reasoning_effort":"bogus","messages":[{"role":"user","content":"Hi"}]}"#, r#"{"messages":[{"role":"alien","content":"Hi"}]}"#] { assert!(build(&J::parse(bad).unwrap(), tk(), &Memory::default(), None).is_err(), "{bad}"); }
     }
 
     #[test] fn leading_system_with_tools() {

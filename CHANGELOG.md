@@ -23,6 +23,7 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
 - **The server drops what it is not going to read**, and slow connections no longer keep others out, by [sonjek](https://github.com/sonjek) (#251, #252).
 - **The page no longer takes the last line of the log for the reason** when something else ended the program (#259).
 - **A launch with too few arguments stops with a message** instead of a memory fault of the card, as in 0.7.7.
+- **Hy4.1 Flash refuses messages with an unknown role**, as the other models do.
 - **`server_test.py` allows for Muse's long guesses**, found by [ppkrol](https://github.com/ppkrol) (#265).
 
 ## 0.7.8 - 2027-01-02

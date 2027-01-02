@@ -90,6 +90,8 @@ pub struct Ui {
     typed: Typed,
     /// The folder of pyroclast.ps1 and pyroclast.sh, with settings.json and logs.
     root: PathBuf,
+    /// Downloads below an explicitly named data root. Without it, keep the native fallback.
+    downloads: Option<PathBuf>,
     /// --models
     extra: Option<PathBuf>,
     /// The folder of the model that followed `serve --ui`.
@@ -198,14 +200,21 @@ pub fn data() -> Option<PathBuf> { std::env::var_os("PYROCLAST_DATA").filter(|d|
 /// Everything behind the page: who looks after the engine, who watches it, the downloads and the first look for models.
 fn begin(door: Door, engine: Vec<u16>, api: String, key: Option<Key>, typed: Typed, extra: Option<PathBuf>, beside: Option<PathBuf>, router: bool) -> Result<Arc<Ui>, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let root = match data() {
+    let named = data();
+    let downloads = named.as_ref().map(|d| d.join("downloads"));
+    let root = match named {
         Some(d) => { std::fs::create_dir_all(&d).map_err(|e| format!("PYROCLAST_DATA={}: {e}", d.display()))?; d }
         None => exe.ancestors().find(|d| d.join("pyroclast.ps1").is_file() || d.join("pyroclast.sh").is_file()).or(exe.parent()).unwrap_or(&exe).to_path_buf(),
     };
+    if let Some(d) = &downloads {
+        if let Err(e) = std::fs::create_dir_all(d) {
+            eprintln!("Could not create downloads folder {}: {e}; using the existing model folders", d.display());
+        }
+    }
     let (kept, link) = (Kept::load(&root), connect::Link::load(&root));
     hub::use_mirror(mirror(&kept)?);
     let (tx, rx) = channel();
-    let ui = Arc::new(Ui { door, engine, api, key, typed, root, extra, beside, card: pc::card(), keeper: Mutex::new(tx), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::new(kept), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::new(link), router: router.then(Default::default) });
+    let ui = Arc::new(Ui { door, engine, api, key, typed, root, downloads, extra, beside, card: pc::card(), keeper: Mutex::new(tx), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::new(kept), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::new(link), router: router.then(Default::default) });
     ui.jobs.load(&ui.root);
     let u = ui.clone(); go("keeper", move || keeper::run(&u, rx))?;
     let u = ui.clone(); go("watch", move || watch::run(&u))?;
@@ -274,14 +283,22 @@ impl Ui {
         let picked = self.kept.lock().unwrap().folder.clone();
         let mut all = models::usual();
         for f in self.extra.iter().chain(&self.beside).cloned().chain((!picked.is_empty()).then(|| picked.into())) { if !all.contains(&f) { all.push(f); } }
+        if let Some(d) = &self.downloads {
+            if d.is_dir() && !all.contains(d) { all.push(d.clone()); }
+        }
         all
     }
-    /// Where downloads go: the folder the user named, else the first of the usual ones, else a new one: beside Pyroclast's folder, as in the
-    /// docs, or in it if it holds nothing but the program.
-    fn store(&self) -> PathBuf {
+    /// Where downloads go: the folder the user named, else --models, else the downloads folder below an explicitly named data root,
+    /// else the first of the usual ones, else a new one: beside Pyroclast's folder, as in the docs, or in it if it holds nothing but the program.
+    fn store(&self) -> PathBuf { self.store_with(models::usual()) }
+    fn store_with(&self, usual: Vec<PathBuf>) -> PathBuf {
         let picked = PathBuf::from(self.kept.lock().unwrap().folder.clone());
         if picked.is_dir() { return picked; }
-        if let Some(f) = self.extra.iter().cloned().chain(models::usual()).chain(self.beside.clone()).next() { return f; }
+        if let Some(f) = self.extra.iter().cloned().next() { return f; }
+        if let Some(d) = &self.downloads {
+            if d.is_dir() { return d.clone(); }
+        }
+        if let Some(f) = usual.into_iter().chain(self.beside.clone()).next() { return f; }
         let beside = if self.root.join("pyroclast.ps1").is_file() || self.root.join("pyroclast.sh").is_file() { self.root.parent() } else { None };
         beside.unwrap_or(&self.root).join("models")
     }
@@ -623,7 +640,45 @@ mod tests {
     }
     /// Without anything behind it.
     pub(super) fn bare(door: Door, engine: u16, key: Option<Key>) -> Ui {
-        Ui { door, engine: vec![engine], api: "127.0.0.1:1".into(), key, typed: Typed::default(), root: std::env::temp_dir().join(format!("pyroclast-ui-{}-bare", std::process::id())), extra: None, beside: None, card: None, keeper: Mutex::new(channel().0), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::default(), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::default(), router: None }
+        Ui { door, engine: vec![engine], api: "127.0.0.1:1".into(), key, typed: Typed::default(), root: std::env::temp_dir().join(format!("pyroclast-ui-{}-bare", std::process::id())), downloads: None, extra: None, beside: None, card: None, keeper: Mutex::new(channel().0), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::default(), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::default(), router: None }
+    }
+    fn download_fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("pyroclast-ui-{}-{}", name, std::process::id()));
+        let downloads = root.join("downloads");
+        let models = root.join("models");
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::create_dir_all(&models).unwrap();
+        (root, downloads, models)
+    }
+    #[test] fn downloads_use_the_data_root_before_model_folders() {
+        let (root, downloads, models) = download_fixture("data-downloads");
+        let ui = Ui { root: root.clone(), downloads: Some(downloads.clone()), beside: Some(models.clone()), ..bare(Door::Here(1), 1, None) };
+        assert_eq!(ui.store_with(vec![models]), downloads);
+        assert!(ui.folders().contains(&downloads));
+        let _ = std::fs::remove_dir_all(root);
+    }
+    #[test] fn no_data_root_keeps_the_model_folder_fallback() {
+        let (root, _, models) = download_fixture("native-downloads");
+        let ui = Ui { root: root.clone(), downloads: None, beside: Some(models.clone()), ..bare(Door::Here(1), 1, None) };
+        assert_eq!(ui.store_with(vec![models.clone()]), models);
+        let _ = std::fs::remove_dir_all(root);
+    }
+    #[test] fn models_option_still_chooses_the_download_folder() {
+        let (root, downloads, models) = download_fixture("models-option");
+        let chosen = root.join("chosen");
+        std::fs::create_dir_all(&chosen).unwrap();
+        let ui = Ui { root: root.clone(), downloads: Some(downloads), extra: Some(chosen.clone()), beside: Some(models.clone()), ..bare(Door::Here(1), 1, None) };
+        assert_eq!(ui.store_with(vec![models]), chosen);
+        let _ = std::fs::remove_dir_all(root);
+    }
+    #[test] fn ui_folder_still_chooses_the_download_folder() {
+        let (root, downloads, models) = download_fixture("ui-folder");
+        let picked = root.join("picked");
+        std::fs::create_dir_all(&picked).unwrap();
+        let kept = Kept { folder: picked.to_string_lossy().into_owned(), mirror: String::new(), last: (String::new(), String::new()) };
+        let ui = Ui { root: root.clone(), downloads: Some(downloads), kept: Mutex::new(kept), beside: Some(models.clone()), ..bare(Door::Here(1), 1, None) };
+        assert_eq!(ui.store_with(vec![models]), picked);
+        let _ = std::fs::remove_dir_all(root);
     }
     /// `serve --ui` before an engine that answers with what it was asked: how to ask it.
     fn served(key: Option<&str>, open: bool) -> impl Fn(&str, &str, &str, &str) -> (u16, String) {

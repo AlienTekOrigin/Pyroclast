@@ -192,6 +192,13 @@ template <class Run> DEV void any_pick_tight(int f, Run run) {
     switch (f) { ANY_ONE(A_IQ2XXS) ANY_ONE(A_IQ2XS) ANY_ONE(A_IQ3T) ANY_ONE(A_IQ3U) default: run(AnyF<A_IQ2T>{}); }
 }
 #endif
+// The formats that a kernel knows. Every format costs registers and code even if the file has none like it, and with fewer registers more groups run
+// at once: so what most files of a model have gets a kernel of its own for writing, beside the one for all. Prompts gained nothing from that.
+struct AllFormats { static constexpr bool all = true; };      // any_pick, called directly: one call in between and the machine code is another
+template <int F> struct OneFormat { static constexpr bool all = false; template <class Run> static __attribute__((device, always_inline)) void pick(int, Run run) { run(AnyF<F>{}); } };
+#ifdef TIGHT_ALL
+struct TightFormats { static constexpr bool all = false; template <class Run> static __attribute__((device, always_inline)) void pick(int f, Run run) { any_pick_tight(f, run); } };
+#endif
 // Which BITS of `kq_codes` give q.
 #ifdef MORE
 DEV constexpr int any_bits(int f) { return f == A_Q5K || f == A_Q50 || f == A_Q51 ? 5 : f == A_Q6K ? 6 : f == A_Q80 ? 8 : f == A_IQ4XS || f == A_IQ4NL ? 14 : 4; }
@@ -373,6 +380,7 @@ template <bool TWO, bool TILES> struct AnyRows {
     }
     // The same for 16 of the 32 weights: `half` 0: the words 0, 1 (columns 8 half .. + 7 of each 16), 1: the words 2, 3.
     template <int F> __attribute__((device, always_inline)) void fill_half(int r, int c, int half, f16x8 (&e)[2]) const {
+        static_assert(!any_tight(F), "half a block of a tight format: nobody has needed that yet");
         const i64 at_most = TILES ? 1ll << 40 : rows - 1, want = r0 + (TWO ? (r >> 6) * 32 + (r & 31) : r), row = want < at_most ? want : at_most, n = rows * K; // see `there` in gemm.h
         const u8* w = TWO && (r >> 5 & 1) ? b.w : a.w;
         const i64 at = (TILES ? (row >> 8) * 256 * K + (c >> 6) * any_tile(rows, row) * 64 + (row & 255) * 64 + (c & 63) : row * K + c) >> 5;
@@ -486,13 +494,19 @@ template <int K, int NW, int ROWS, bool TWO> DEV void tile_wide(const u8* a, con
 #define ANY_PAIRS(M) M(A_Q6K, A_Q80) M(A_Q4K, A_Q6K) M(A_Q5K, A_Q80) M(A_Q4K, A_Q5K) M(A_IQ4XS, A_Q5K)
 #define ANY_TWO(A, B) case A | B << 5: tile_rows<A, B, K, NW, N, 4, true>(a.w, b.w, x, r0, 0, part); break;
 // A whole tile, by a group of NW waves. Then fin(sum) with the results sum(row).
-template <int K, int NW, i64 N, bool TWO, class Fin> DEV void tile_any(AnyM a, AnyM b, const f32* x, int r0, Fin fin) {
+template <int K, int NW, i64 N, bool TWO, class Set = AllFormats, class Fin> DEV void tile_any(AnyM a, AnyM b, const f32* x, int r0, Fin fin) {
     LDS f32 part[NW][64];
 #ifdef ANY_WIDE
     if (a.f == A_BF16) tile_wide<K, NW, 4, TWO>(a.w, b.w, N / K, x, r0, 0, part);
     else
 #endif
-    if constexpr (!TWO) any_pick(a.f, [&](auto F) { tile_rows<decltype(F)::f, decltype(F)::f, K, NW, N, 4, false>(a.w, a.w, x, r0, 0, part); });
+    if constexpr (!Set::all) {
+        if (!TWO || a.f == b.f) Set::pick(a.f, [&](auto F) { tile_rows<decltype(F)::f, decltype(F)::f, K, NW, N, 4, TWO>(a.w, b.w, x, r0, 0, part); });
+        else
+#pragma unroll 1
+            for (int i = 0; i < 2; ++i) Set::pick(i ? b.f : a.f, [&](auto F) { tile_rows<decltype(F)::f, decltype(F)::f, K, NW, N, 2, false>(i ? b.w : a.w, 0, x, r0, i * 2, part); });
+    }
+    else if constexpr (!TWO) any_pick(a.f, [&](auto F) { tile_rows<decltype(F)::f, decltype(F)::f, K, NW, N, 4, false>(a.w, a.w, x, r0, 0, part); });
     else if (a.f == b.f) any_pick(a.f, [&](auto F) { tile_rows<decltype(F)::f, decltype(F)::f, K, NW, N, 4, true>(a.w, b.w, x, r0, 0, part); });
     else switch (a.f | b.f << 5) {
         ANY_PAIRS(ANY_TWO)
@@ -511,7 +525,7 @@ template <int K, int NW, i64 N, bool TWO, class Fin> DEV void tile_any(AnyM a, A
 
 // As `mulv` in mulv.h, for matrices of `rows` rows that lie one after the other: rows from r0 on of a, or with TWO in the first half of
 // the steps rows of a and in the second the same rows of b.
-template <int T, int LPR, int NW, int RW, bool TWO, class Fin> DEV void mulv_any(const f32* x, int stride, AnyM a, AnyM b, i64 rows, i64 r0, Fin fin) {
+template <int T, int LPR, int NW, int RW, bool TWO, class Set = AllFormats, class Fin> DEV void mulv_any(const f32* x, int stride, AnyM a, AnyM b, i64 rows, i64 r0, Fin fin) {
     constexpr int PER = 32 / LPR, K = LPR * 32 * NW, HALF = TWO ? RW / 2 : RW;
     LDS f32 part[NW][RW * PER][T];
     const int l = tid(), lane = l & 31, wave = NW > 1 ? l >> 5 : 0, sub = lane & (LPR - 1), blk = wave * LPR + sub;
@@ -535,7 +549,7 @@ template <int T, int LPR, int NW, int RW, bool TWO, class Fin> DEV void mulv_any
 #pragma unroll 1
     for (int p = 0; p < (TWO ? 2 : 1); ++p) {
         const u8* w = p ? b.w : a.w;
-        any_pick<true>(p ? b.f : a.f, [&](auto F_) {
+        const auto run = [&](auto F_) {
             constexpr int F = decltype(F_)::f;
 #pragma unroll 1
             for (int r = 0; r < HALF; ++r) {
@@ -580,7 +594,8 @@ template <int T, int LPR, int NW, int RW, bool TWO, class Fin> DEV void mulv_any
                 for (int t = 0; t < T; ++t) { const f32 v = lane_sum<LPR>(any_sum<F>(d[t], xs[t], k)); if (sub == 0) part[wave][p * HALF * PER + q][t] = v; }
                 }
             }
-        });
+        };
+        if constexpr (Set::all) any_pick<true>(p ? b.f : a.f, run); else Set::pick(p ? b.f : a.f, run);
     }
     barrier();
     fin([&](int q, int t) {

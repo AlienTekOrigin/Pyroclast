@@ -1229,14 +1229,17 @@ DEV void tell(u8* mail, const f32* x, int t, int per) {
     for (int i = 0; i < H / 4 / HG; ++i) to[i * HG + tid()] = v[i];
     __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "");
 }
-template <int T> DEV void ffn_a(const FfnAArgs& a) {
+#ifndef ANY
+struct AllFormats;                                          // see any.h
+#endif
+template <int T, class Set = AllFormats> DEV void ffn_a(const FfnAArgs& a) {
     const int g = gid(), l = tid();
     if (g < EXPERTS / 4) mulv<F16P, T, HL, HN, HR(4)>(a.x, H, [&](int q) { return Row{a.router + (i64)(g * 4 + q) * H * 2, 0}; }, [&](auto sum) { if (l < 4 * T) a.logits[(l % T) * EXPERTS + g * 4 + l / T] = sum(l / T, l % T) * a.rscale; });
     else if (g < EXPERTS / 4 + XM / 4) {
         const int r0 = (g - EXPERTS / 4) * 4;
 #ifdef ANY
         const AnyM gate = any_shared(a.sh, as_u32(a.sscale), false), up = any_shared(a.sh, as_u32(a.sscale), true);
-        mulv_any<T, HL, HN, HR(8), true>(a.x, H, gate, up, XM, r0, [&](auto sum) {
+        mulv_any<T, HL, HN, HR(8), true, Set>(a.x, H, gate, up, XM, r0, [&](auto sum) {
             if (l < 4 * T) { const int r = l / T, t = l % T; a.sy[t * XM + r0 + r] = silu(sum(r, t)) * sum(4 + r, t); }
         });
         return;
@@ -1530,12 +1533,12 @@ KERNEL WG(GH) void d_ffn1_both(FfnBothArgs a) {
 #endif
 }
 // The second halves, the shared expert's included.
-template <int T, class Args> DEV void ffn2(const Args& a) {
+template <int T, class Set = AllFormats, class Shared = AllFormats, class Args> DEV void ffn2(const Args& a) {
     const int g = gid(), l = tid();
     if (g < H / 64) {
 #ifdef ANY
         const AnyM down = {a.sh, (int)as_u32(a.scale)};
-        mulv_any<T, 4, XM / 128, 8, false>(a.sy, XM, down, down, H, g * 64, [&](auto sum) {
+        mulv_any<T, 4, XM / 128, 8, false, Shared>(a.sy, XM, down, down, H, g * 64, [&](auto sum) {
 #pragma unroll
             for (int j = l; j < 64 * T; j += XM / 4) a.us[(j % T) * H + g * 64 + j / T] = sum(j / T, j % T) * a.sg[j % T];
         });
@@ -1566,7 +1569,7 @@ template <int T, class Args> DEV void ffn2(const Args& a) {
     const auto out = [&](auto sum) { if (l < 64) a.part[(i64)e * H + q * 64 + l] = sum(l); };
 #ifdef ANY
     WEIGHTS(p, );
-    tile_any<XM, XM / 128, XN, false>(any_down(p, a.kind), any_down(p, a.kind), a.ey + e * XM, q * 64, out);
+    tile_any<XM, XM / 128, XN, false, Set>(any_down(p, a.kind), any_down(p, a.kind), a.ey + e * XM, q * 64, out);
 #elif defined(KM)
     WEIGHTS(p, );
     const u8* more = more_of(a.sh, a.kind, a.route[e / KX].ids[e % KX]).down;
@@ -1599,6 +1602,23 @@ template <int T, class Args> DEV void ffn2(const Args& a) {
     KERNEL WG(XM / 4) void d_ffn2_t##T(FfnArgs a) { ffn2<T>(a); } \
     KERNEL WG(XM / 4) void d_ffn2_both_t##T(FfnBothArgs a) { ffn2<T>(a); }
 PER_T(FFN)
+#ifdef TIGHT_ALL
+// The same for layers whose experts are all in the tight formats, and whose shared expert has 8 bits: see AllFormats in any.h. The same bits.
+template <class Args> DEV void ffn1_tight(const Args& a) {
+    const int g = gid(), l = tid(), e = FF1_E(g), q = FF1_Q(g), t = e / KX;
+    const i32 slot = a.route[t].slots[e % KX];
+    if (slot < 0) return;
+    WEIGHTS(p, );
+    tile_any<H, H / 256, XN, true, TightFormats>(any_gate(p, a.kind), any_up(p, a.kind), a.x + t * H, q * 32, [&](auto sum) { if (l < 32) a.ey[e * XM + q * 32 + l] = silu(sum(l)) * sum(32 + l); });
+}
+KERNEL WG(GH) void d_ffn1_tight(FfnArgs a) { ffn1_tight(a); }
+KERNEL WG(GH) void d_ffn1_both_tight(FfnBothArgs a) { ffn1_tight(a); }
+#define FFN_LEAN(T)                                                                                              \
+    KERNEL WG(HG) void d_ffn_a_q8_t##T(FfnAArgs a) { ffn_a<T, OneFormat<A_Q80>>(a); }                            \
+    KERNEL WG(XM / 4) void d_ffn2_tight_t##T(FfnArgs a) { ffn2<T, TightFormats, OneFormat<A_Q80>>(a); }          \
+    KERNEL WG(XM / 4) void d_ffn2_both_tight_t##T(FfnBothArgs a) { ffn2<T, TightFormats, OneFormat<A_Q80>>(a); }
+PER_T(FFN_LEAN)
+#endif
 
 // ================================================================ prompts: matrix times matrix
 struct PMulArgs { const u8* w; const u8* s; const f16* x; f16* y; i32 T, K, N, stride; f32 scale; i32 rows; }; // rows: see GemmArgs

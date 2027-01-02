@@ -154,7 +154,7 @@ kernels! {
     d_attn_prep_i p_attn_prep_i a_dot_i a_val_i p_int8 p_int8_list p_int8_sum p_attn_exact_i p_idx_score8
     p_mul_k
     c_gdn c_attn_prep c_idx_score c_choose c_dot c_soft c_val c_attn_sum
-    | p_route_send
+    | p_route_send d_ffn1_tight d_ffn1_both_tight
 }
 /// The rows of the n-gram table for the next pass or chunk, if the table stays on the SSD. They are asked for as early as possible: a
 /// token's as soon as it is known, a chunk's while the one before is read.
@@ -1646,7 +1646,7 @@ pub fn gdn_test(t: usize) -> Result<(), String> {
 }
 
 // Decode kernels that exist once per number of tokens in the pass; index with T - 1.
-batch_kernels! { d_mul_2048 d_mul_4096 d_mulq_4096 d_head d_head6 d_low d_lowh d_lin d_proj d_mix d_mix_head d_ffn_a d_ffn2 d_ffn2_both d_idx_score d_idx_score4 d_idx_score8 d_mulk_2048 d_mulk_4096 | d_idx_long; d_join = JOIN }
+batch_kernels! { d_mul_2048 d_mul_4096 d_mulq_4096 d_head d_head6 d_low d_lowh d_lin d_proj d_mix d_mix_head d_ffn_a d_ffn2 d_ffn2_both d_idx_score d_idx_score4 d_idx_score8 d_mulk_2048 d_mulk_4096 | d_idx_long d_ffn_a_q8 d_ffn2_tight d_ffn2_both_tight; d_join = JOIN }
 
 fn spill_test_kind(module: &Module, kv: Kv) -> Result<(), String> {
     use crate::gguf::f32_to_f16;
@@ -1951,6 +1951,21 @@ impl Scratch {
 
 impl Engine {
     fn spill_args(&self, a: AttnA) -> AttnAS { AttnAS { x: a.x, kv: a.kv, q: a.q, iq: a.iq, nq: a.nq, nk: a.nk, niq: a.niq, nik: a.nik, rot: a.rot, y: a.y, score: a.score, blocks: a.blocks, list: a.list, dots: a.dots, part: a.part, layer: a.layer, pos: a.pos, t: a.t, chunk: a.chunk, stride: a.stride, eps: a.eps, placed: a.placed, shift: a.shift, place: a.place, win_base: self.win_base, spill: self.spill_dev, win_mask: self.win_mask, first: self.first as u32, stage: self.stage } }
+    /// The kernels that write with the experts of a layer, if it allows leaner ones than those for every format, which only the kernels for files in any format
+    /// have: first and second matrices, `tight`: whether all of these are in one of the tight formats. And the shared expert's, if it has 8 bits.
+    fn tight(&self, q: &Moe) -> (bool, bool) { let is = |at: u32| super::kq::is_tight(q.kind as u32 >> at & 31); (self.k.d_ffn1_tight.is_some() && is(0) && is(5), self.k.d_ffn1_tight.is_some() && is(10)) }
+    fn shared_in_8(&self, q: &Moe) -> bool { self.kt.d_ffn_a_q8.is_some() && q.s1.scale.to_bits() == (crate::gguf::Q8_0 | crate::gguf::Q8_0 << 5) && q.s2.scale.to_bits() == crate::gguf::Q8_0 }
+    fn ffn_a(&self, q: &Moe) -> [Kernel; VT] { self.kt.d_ffn_a_q8.filter(|_| self.shared_in_8(q)).unwrap_or(self.kt.d_ffn_a) }
+    /// As d_ffn1 and d_ffn2.
+    fn ffn(&self, q: &Moe) -> (Kernel, [Kernel; VT]) {
+        let (first, second) = self.tight(q);
+        (self.k.d_ffn1_tight.filter(|_| first).unwrap_or(self.k.d_ffn1), self.kt.d_ffn2_tight.filter(|_| second && self.shared_in_8(q)).unwrap_or(self.kt.d_ffn2))
+    }
+    /// As d_ffn1_both and d_ffn2_both.
+    fn ffn_both(&self, q: &Moe) -> (Kernel, [Kernel; VT]) {
+        let (first, second) = self.tight(q);
+        (self.k.d_ffn1_both_tight.filter(|_| first).unwrap_or(self.k.d_ffn1_both), self.kt.d_ffn2_both_tight.filter(|_| second && self.shared_in_8(q)).unwrap_or(self.kt.d_ffn2_both))
+    }
     fn run_experts(&self, layer: usize, b: &Batch, (_, th, first, second): (usize, u32, Kernel, Kernel)) {
         let (x, n) = (self.expert_args(layer, b), (b.g1 - b.g0) as u32);
         if self.m.mixed() {
@@ -2245,7 +2260,7 @@ impl Engine {
             let q = &blk.moe;
             let seq = seq_of(step, b);
             let mail = p(self.mails) + (b * VT * MAIL) as Ptr;
-            s.launch(kt.d_ffn_a[i], (N_ONE + 2 * tn, 1), HG, &FfnAA { router: q.router.w, sh: q.s1.w, gate: q.gate, x: sc.lat, logits: sc.logits, sy: sc.sy, sg: sc.sg, rscale: q.router.scale, sscale: q.s1.scale, mail });
+            s.launch(self.ffn_a(q)[i], (N_ONE + 2 * tn, 1), HG, &FfnAA { router: q.router.w, sh: q.s1.w, gate: q.gate, x: sc.lat, logits: sc.logits, sy: sc.sy, sg: sc.sg, rscale: q.router.scale, sscale: q.s1.scale, mail });
             self.stamp("writing: router, shared expert 1");
             let r = RouteA { logits: sc.logits, x: 0, table: self.table + (b * EXPERTS * 4) as Ptr, route: sc.route, mail, seq, batch: tn };
             let f = self.ffn_args(q);
@@ -2254,16 +2269,16 @@ impl Engine {
                 self.foresee(b, n, seq);
                 self.stamp("writing: route");
                 let f = FfnBothA { f, ram: h.ram };
-                s.launch(k.d_ffn1_both, (tn * N_X1, 1), GH, &f);
+                s.launch(self.ffn_both(q).0, (tn * N_X1, 1), GH, &f);
                 self.stamp("writing: experts 1");
-                s.launch(kt.d_ffn2_both[i], (N_S2 + tn * N_X2, 1), G_X, &f);
+                s.launch(self.ffn_both(q).1[i], (N_S2 + tn * N_X2, 1), G_X, &f);
             } else {
                 s.launch(k.d_route, (tn, 1), 32, &r);
                 self.foresee(b, n, seq);
                 self.stamp("writing: route");
-                s.launch(k.d_ffn1, (tn * N_X1, 1), GH, &f);
+                s.launch(self.ffn(q).0, (tn * N_X1, 1), GH, &f);
                 self.stamp("writing: experts 1");
-                s.launch(kt.d_ffn2[i], (N_S2 + tn * N_X2, 1), G_X, &f);
+                s.launch(self.ffn(q).1[i], (N_S2 + tn * N_X2, 1), G_X, &f);
             }
             self.stamp("writing: experts 2");
             let e = EnterA { u: sc.us, route: sc.route, part: sc.part, flag: p(self.reply_flags) + (b * 64) as Ptr, cpu: p(self.replies) + (b * VT * XO * 4) as Ptr, seq, ..EnterA::default() };
@@ -2302,7 +2317,7 @@ impl Engine {
         let ((bias, was), (next, now)) = (self.foreseen(b), self.foreseen(b + 1));
         s.launch(k.d_enter, (n as u32, 1), GH, &EnterA { st: sc.st, norm: x.fmix.norm, xn: sc.xn, eps: self.m.eps, ..EnterA::default() });
         self.mix(&x.fmix, sc.xa, n);
-        s.launch(kt.d_ffn_a[n - 1], ((EXPERTS / 4) as u32, 1), HG, &FfnAA { router: q.router.w, sh: q.s1.w, gate: q.gate, x: sc.xa, logits: now, sy: sc.sy, sg: sc.sg, rscale: q.router.scale, sscale: q.s1.scale, mail: 0 });
+        s.launch(self.ffn_a(q)[n - 1], ((EXPERTS / 4) as u32, 1), HG, &FfnAA { router: q.router.w, sh: q.s1.w, gate: q.gate, x: sc.xa, logits: now, sy: sc.sy, sg: sc.sg, rscale: q.router.scale, sscale: q.s1.scale, mail: 0 });
         s.launch(k.d_look, (n as u32, 1), 32, &LookA { logits: sc.logits, was: if b > 0 { was } else { 0 }, bias, now, next, mail: p(self.mails) + (b * VT * MAIL) as Ptr, seq, rate: 0.03 });
     }
     /// The kernels that read experts from page-locked RAM: the same bits as from VRAM, how long they take, and d_route_share's choice.
@@ -2337,8 +2352,8 @@ impl Engine {
             } };
             let go = |set: usize, n: usize, arena: Ptr| {
                 let f = FfnA { arena, route: buf + (set * 4096) as Ptr, ..self.ffn_args(q) };
-                s.launch(k.d_ffn1, (n as u32 * N_X1, 1), GH, &f);
-                s.launch(kt.d_ffn2[n - 1], (N_S2 + n as u32 * N_X2, 1), G_X, &f);
+                s.launch(self.ffn(q).0, (n as u32 * N_X1, 1), GH, &f);
+                s.launch(self.ffn(q).1[n - 1], (N_S2 + n as u32 * N_X2, 1), G_X, &f);
             };
             for count in [1usize, 2, 4, 8, 16] {
                 let n = count.div_ceil(KX);
@@ -2369,8 +2384,8 @@ impl Engine {
             put(2, 2, &pick.iter().enumerate().map(|(j, &i)| if j % 2 == 0 { FROM_RAM | ((at[i] - base) / slot) as i32 } else { mine[j] }).collect::<Vec<_>>());
             s.copy_h2d(buf, to, sets * 4096);
             let f = FfnBothA { f: FfnA { arena: self.arena, route: buf + 2 * 4096, ..self.ffn_args(q) }, ram: base };
-            s.launch(k.d_ffn1_both, (2 * N_X1, 1), GH, &f);
-            s.launch(kt.d_ffn2_both[1], (N_S2 + 2 * N_X2, 1), G_X, &f);
+            s.launch(self.ffn_both(q).0, (2 * N_X1, 1), GH, &f);
+            s.launch(self.ffn_both(q).1[1], (N_S2 + 2 * N_X2, 1), G_X, &f);
             s.copy_d2h(out, sc.part, bytes); s.sync();
             let mixed = unsafe { std::slice::from_raw_parts(out as *const u32, bytes / 4) }.to_vec();
             go(0, 2, base); s.copy_d2h(out, sc.part, bytes); s.sync();
@@ -2469,7 +2484,7 @@ impl Engine {
         self.enter(k.d_enter, o, 1, Some(&d.fmix), EnterA { u: sc.um, ..EnterA::default() });
         self.mix(&d.fmix, sc.lat, 1);
         let q = &d.moe;
-        s.launch(kt.d_ffn_a[0], (N_ONE + 1, 1), HG, &FfnAA { router: q.router.w, sh: q.s1.w, gate: q.gate, x: sc.lat, logits: sc.logits, sy: sc.sy, sg: sc.sg, rscale: q.router.scale, sscale: q.s1.scale, mail: 0 });
+        s.launch(self.ffn_a(q)[0], (N_ONE + 1, 1), HG, &FfnAA { router: q.router.w, sh: q.s1.w, gate: q.gate, x: sc.lat, logits: sc.logits, sy: sc.sy, sg: sc.sg, rscale: q.router.scale, sscale: q.s1.scale, mail: 0 });
         // which guess of the pass this is, from where its letter lies
         let turn = ((mail - p(self.mails)) as usize / MAIL).saturating_sub(MOE * VT);
         let helped = NEXT && self.svc.on.load(Acquire); // the processor calculates those that are not in VRAM, see answer_guess
@@ -2482,12 +2497,12 @@ impl Engine {
         if let Some(h) = self.share.filter(|_| NEXT) {
             s.launch(k.d_route_share, (1, 1), 32, &if helped { RouteShareA { r, cpu: h.cpu / WARMED, gpu: h.gpu, begin: h.begin } } else { RouteShareA { r, cpu: 1e9, gpu: h.gpu, begin: 0.0 } });
             let f = FfnBothA { f, ram: h.ram };
-            s.launch(k.d_ffn1_both, (N_X1, 1), GH, &f);
-            s.launch(kt.d_ffn2_both[0], (N_S2 + N_X2, 1), G_X, &f);
+            s.launch(self.ffn_both(q).0, (N_X1, 1), GH, &f);
+            s.launch(self.ffn_both(q).1[0], (N_S2 + N_X2, 1), G_X, &f);
         } else {
             s.launch(k.d_route, (1, 1), 32, &r);
-            s.launch(k.d_ffn1, (N_X1, 1), GH, &f);
-            s.launch(kt.d_ffn2[0], (N_S2 + N_X2, 1), G_X, &f);
+            s.launch(self.ffn(q).0, (N_X1, 1), GH, &f);
+            s.launch(self.ffn(q).1[0], (N_S2 + N_X2, 1), G_X, &f);
         }
         self.enter(k.d_enter_moe, o, 1, Some(&d.head_mix), EnterA { u: sc.us, route: sc.route, part: sc.part, flag: if helped { p(self.reply_flags) + (MOE * 64) as Ptr } else { 0 }, cpu: p(self.replies) + ((MOE * VT + turn) * XO * 4) as Ptr, seq, ..EnterA::default() });
         self.mix(&d.head_mix, sc.xa, 1);

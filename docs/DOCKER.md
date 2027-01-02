@@ -2,7 +2,7 @@
 
 Runs the server without installing ROCm or Rust on the host. The host needs the `amdgpu` driver and Docker with Compose.
 
-The image that runs is Ubuntu 24.04 with the HIP runtime, Pyroclast, Python with Pillow for pictures, and `curl` for UI downloads. Without Python it was about 440 MB; Python should add about 50 MB. Building it needs AMD's `rocm/dev-ubuntu-24.04:10.2.0-full`, a download of about 9 GB and about 23 GB on disk. Docker keeps that image until you remove it.
+The default Compose file uses a published runtime image: Ubuntu 24.04 with the HIP runtime, Pyroclast, Python with Pillow for pictures, and `curl` for UI downloads. Without Python it was about 440 MB; Python should add about 50 MB. A local build needs AMD's `rocm/dev-ubuntu-24.04:10.2.0-full`, a download of about 9 GB and about 23 GB on disk. Docker keeps that image until you remove it.
 
 ## Start
 
@@ -24,14 +24,21 @@ The image that runs is Ubuntu 24.04 with the HIP runtime, Pyroclast, Python with
 
    If you use another `UI_DATA_DIR`, create that folder instead. The UI bind mount uses `create_host_path: false`, so Docker will not create a missing folder for you.
 
-4. Build and start:
+4. Start with the published image:
 
    ```sh
-   docker compose up -d --build
+   docker compose pull
+   docker compose up -d
    curl http://127.0.0.1:8083/health
    ```
 
-   Loading a big model can take minutes. `docker compose ps` shows `starting` until it is done, then `healthy`.
+   The default `compose.yaml` uses `ghcr.io/AlienTekOrigin/Pyroclast:latest`. The image is published when a `v*` tag is pushed to `AlienTekOrigin/Pyroclast`; until then, use the local-build instructions below. Loading a big model can take minutes. `docker compose ps` shows `starting` until it is done, then `healthy`.
+
+   For a local build instead, include `compose.build.yaml`:
+
+   ```sh
+   COMPOSE_FILE=compose.yaml:compose.build.yaml docker compose up -d --build
+   ```
 
 The server answers at `http://127.0.0.1:8083/v1`.
 
@@ -47,7 +54,7 @@ The server answers at `http://127.0.0.1:8083/v1`.
 
 ## Published images
 
-When a `v*` tag is pushed to `AlienTekOrigin/Pyroclast`, `.github/workflows/publish-docker.yml` builds the runtime image for all supported chips and publishes it to GHCR with SBOM and provenance attestations. Tags pushed to a fork do not publish an image.
+The default `compose.yaml` uses `ghcr.io/AlienTekOrigin/Pyroclast:latest`. When a `v*` tag is pushed to `AlienTekOrigin/Pyroclast`, `.github/workflows/publish-docker.yml` builds the runtime image for all supported chips and publishes it to GHCR with SBOM and provenance attestations. Tags pushed to a fork do not publish an image.
 
 For the main repository, choose a released tag:
 
@@ -56,21 +63,27 @@ docker pull ghcr.io/AlienTekOrigin/Pyroclast:latest
 docker pull ghcr.io/AlienTekOrigin/Pyroclast:v0.7.6
 ```
 
-To use a published image with the existing Compose configuration, tag it as `pyroclast:local` and start without `--build`:
+To use the published image with the default Compose file:
 
 ```sh
-docker tag ghcr.io/AlienTekOrigin/Pyroclast:latest pyroclast:local
+docker compose pull
 docker compose up -d
 ```
 
-The publishing workflow uses `GITHUB_TOKEN` with `packages: write`; no separate registry password is required.
+To build locally instead, include `compose.build.yaml`:
+
+```sh
+COMPOSE_FILE=compose.yaml:compose.build.yaml docker compose up -d --build
+```
+
+To use a specific release, change the `image` value or provide an override. The publishing workflow uses `GITHUB_TOKEN` with `packages: write`; no separate registry password is required.
 
 ## Good to know
 
 - **Memory:** set `RAM` and `MEM_LIMIT` to what your PC can spare. If the container reaches its limit it is stopped, and the rest of the PC stays usable. Keep `MEM_LIMIT` well above `RAM`, because parked chats and other buffers come on top of it, as in the example above.
-- **Full image:** if the small image lacks something your card or your use needs, set `TARGET=full` in `.env` and build again. That keeps the whole ROCm image, about 23 GB.
-- **Build size and time:** keep `CHIPS=gfx1100` for your card and `TARGET=runtime` (the default) to limit compilation and keep the final image small. Without `CHIPS`, all 13 supported chips are built. The full ROCm image is still needed at build time. Use `docker system df -v` to distinguish images from build cache; `docker builder prune` empties the cache, not your models or UI data.
-- **Build metadata:** with a BuildKit driver that supports attestations, use `docker compose build --sbom=true --provenance=mode=max` to generate an SBOM and provenance attestation. Attestations require a compatible image store or builder, such as `docker-container` or the containerd image store.
+- **Full image:** for a local build, set `TARGET=full` in `.env` and include `compose.build.yaml`. That keeps the whole ROCm image, about 23 GB. The prebuilt runtime image does not use `TARGET`.
+- **Build size and time:** for a local build, keep `CHIPS=gfx1100` for your card and `TARGET=runtime` (the default) to limit compilation and keep the final image small. Without `CHIPS`, all 13 supported chips are built. These settings are used only with `compose.build.yaml`; the prebuilt image is already compiled. Use `docker system df -v` to distinguish images from build cache; `docker builder prune` empties the cache, not your models or UI data.
+- **Build metadata:** for a local build, with a BuildKit driver that supports attestations, use `COMPOSE_FILE=compose.yaml:compose.build.yaml docker compose build --sbom=true --provenance=mode=max` to generate an SBOM and provenance attestation. Attestations require a compatible image store or builder, such as `docker-container` or the containerd image store.
 - **Network:** the container uses the host's network, which needs Linux. A `ports:` entry does not go together with that; change `PORT` instead. For a network of its own, see [below](#network).
 - **Card:** the container gets the one card that `RENDER_NODE` names, for example `/dev/dri/renderD128`. `/dev/dri` gives it all cards. If the start fails after you have changed a card, take the line out of `.env` and run the script again.
 - **User:** the container runs as user 1000. Set `PUID` and `PGID` if yours differ, so that it can read the model.
@@ -123,7 +136,7 @@ The page is served on the configured address and port, at `/`; the API remains u
 
 - **Bind mount fails because the host folder is missing:** create `UI_DATA_DIR` or `DOWNLOADS_DIR` first. Both UI and downloads mounts use `create_host_path: false`.
 - **Permission denied writing `/data` or `/downloads`:** check the host folder ownership and `PUID`/`PGID`. Do not use the read-only `/models` mount for downloads.
-- **`curl` cannot find the CA certificate bundle:** rebuild and recreate the image with `ca-certificates` installed; changing `.env` alone does not update an existing image.
+- **`curl` cannot find the CA certificate bundle:** use a published image with `ca-certificates` installed or rebuild locally with `compose.build.yaml`; changing `.env` alone does not update an existing image.
 - **The container name is already in use:** stop or rename the other container, or use a different `container_name` in your own override.
 
 ## Pictures
@@ -134,21 +147,52 @@ Pictures are off at first. To switch them on, put the model's picture reader (it
 EYES=/models/mmproj-BF16.gguf
 ```
 
-Then run `docker compose up -d --build`. The picture reader needs up to its own size in RAM on top of `RAM`, so leave room for it in `MEM_LIMIT`. If it does not fit the model, the server starts without pictures and says why in `docker compose logs`. PNG, JPEG, WebP, GIF, BMP and TIFF can be read, HEIC cannot.
+Then run `docker compose up -d` with the published image, or `COMPOSE_FILE=compose.yaml:compose.build.yaml docker compose up -d --build` for a local build. The picture reader needs up to its own size in RAM on top of `RAM`, so leave room for it in `MEM_LIMIT`. If it does not fit the model, the server starts without pictures and says why in `docker compose logs`. PNG, JPEG, WebP, GIF, BMP and TIFF can be read, HEIC cannot.
 
 ## Network
 
 **Pyroclast has no encryption, and no password unless you set one.** Everyone who can reach its port can use the model. As it comes, only programs on your PC can. With `API_KEY=` and a long key in `.env`, programs have to send [that key](USAGE.md#a-key-for-page-and-api).
 
-To give the container a network of its own, for example so that other containers can reach it, add this to `.env` and run `docker compose up -d` again:
+### Host networking (default)
+
+The base `compose.yaml` uses `network_mode: host`. Leave `COMPOSE_FILE` and `PUBLISH` unset for local-only access. `BIND` defaults to `127.0.0.1`.
+
+To allow another machine to reach Pyroclast, set:
+
+```dotenv
+BIND=0.0.0.0
+PORT=8083
+API_KEY=
+```
+
+Set a long random API key, and allow port `8083` through the host firewall. Another machine can then use `http://HOST_IP:8083/` for the UI and `http://HOST_IP:8083/v1` for the API. `PUBLISH` is not used with host networking.
+
+For a local build with host networking, also use:
+
+```sh
+COMPOSE_FILE=compose.yaml:compose.build.yaml
+```
+
+### Bridge networking (optional)
+
+To use Docker bridge networking, include `compose.bridge.yaml`:
 
 ```sh
 COMPOSE_FILE=compose.yaml:compose.bridge.yaml
 BIND=0.0.0.0
+PUBLISH=0.0.0.0
+```
+
+For a local build with bridge networking, use:
+
+```sh
+COMPOSE_FILE=compose.yaml:compose.bridge.yaml:compose.build.yaml
+BIND=0.0.0.0
+PUBLISH=0.0.0.0
 ```
 
 - **`BIND`** is the address Pyroclast listens on (`--bind`). In a network of its own it must be `0.0.0.0`, or nothing outside the container reaches it. **With the host's network, `BIND=0.0.0.0` opens Pyroclast to every device in your network.**
-- **`PUBLISH`** is the address of your PC where Docker offers the port: `127.0.0.1` if you leave it out, so only your PC. `PUBLISH=0.0.0.0` opens it to every device that can reach your PC. Docker's ports [go past the firewall `ufw`](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw), so do not rely on that firewall here.
+- **`PUBLISH`** is the address of your PC where Docker offers the port: `127.0.0.1` if you leave it out, so only your PC. `PUBLISH=0.0.0.0` opens it to every device that can reach your PC. Docker's ports [go past the firewall `ufw`](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw), so do not rely on that firewall here. With host networking, configure the host firewall instead.
 - **Other containers** in the same Docker network reach it at `http://pyroclast:8083/v1`, whatever `PUBLISH` says. Pyroclast answers requests to a name only if it knows the name: set `HOSTS=pyroclast` (`--hosts`), several names separated by commas. Plain addresses and `localhost` always work. A web page that calls Pyroclast from the browser needs its own name in `HOSTS` too.
 - **`HOSTS` is not a lock.** It only keeps out web pages and names you did not list. It does not decide which devices may connect.
 - `PORT` must be a single number here.

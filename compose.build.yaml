@@ -1,0 +1,10 @@
+# Local build override. Include after compose.yaml.
+services:
+  pyroclast:
+    image: pyroclast:local
+    build:
+      context: .
+      # "full" keeps the whole ROCm image, see docs/DOCKER.md
+      target: ${TARGET:-runtime}
+      args:
+        CHIPS: ${CHIPS:-}

@@ -2,13 +2,7 @@
 services:
   pyroclast:
     container_name: pyroclast
-    build:
-      context: .
-      # "full" keeps the whole ROCm image, see docs/DOCKER.md
-      target: ${TARGET:-runtime}
-      args:
-        CHIPS: ${CHIPS:-}
-    image: pyroclast:local
+    image: ghcr.io/AlienTekOrigin/Pyroclast:latest
     restart: unless-stopped
     # Pyroclast does not handle SIGTERM, and as process 1 it would ignore it: without this,
     # stopping waits 10 seconds and then kills it.

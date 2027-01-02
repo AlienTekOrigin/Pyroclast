@@ -562,8 +562,20 @@ fn line(r: &mut impl BufRead, left: &mut usize) -> std::io::Result<String> {
     if !b.ends_with(b"\n") { return Err(std::io::ErrorKind::UnexpectedEof.into()); }
     Ok(String::from_utf8_lossy(&b).trim_end().to_string())
 }
-/// Ok(Err(..)): a request that deserves an error answer.
-pub fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<Request, (u16, &'static str)>> {
+/// The body of a request, which has not been read yet.
+pub struct Body { pub len: usize, go_on: bool }
+impl Body {
+    /// Without `keep` it is thrown away as it comes: whoever is refused must not fill the RAM. It is read all the same, or closing would cut off the answer.
+    pub fn read(self, r: &mut BufReader<TcpStream>, q: &mut Request, keep: bool) -> std::io::Result<()> {
+        if self.go_on && self.len > 0 { r.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?; }
+        let mut body = r.by_ref().take(self.len as u64);
+        let n = if keep { body.read_to_end(&mut q.body)? as u64 } else { std::io::copy(&mut body, &mut std::io::sink())? };
+        if n < self.len as u64 { return Err(std::io::ErrorKind::UnexpectedEof.into()); }
+        Ok(())
+    }
+}
+/// A request without its body. Ok(Err(..)): one that deserves an error answer.
+pub fn read_head(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<(Request, Body), (u16, &'static str)>> {
     let mut left = 64 << 10;
     let first = line(r, &mut left)?;
     let mut w = first.split(' ');
@@ -589,9 +601,12 @@ pub fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<Requ
         }
     }
     if len > MAX_BODY { return Ok(Err((413, "the request is too large"))); }
-    if go_on && len > 0 { r.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?; }
-    r.by_ref().take(len as u64).read_to_end(&mut q.body)?;
-    if q.body.len() < len { return Err(std::io::ErrorKind::UnexpectedEof.into()); }
+    Ok(Ok((q, Body { len, go_on })))
+}
+#[cfg(test)]
+pub fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<Request, (u16, &'static str)>> {
+    let (mut q, body) = match read_head(r)? { Ok(x) => x, Err(e) => return Ok(Err(e)) };
+    body.read(r, &mut q, true)?;
     Ok(Ok(q))
 }
 /// A host without scheme and port, in small letters.
@@ -631,6 +646,10 @@ pub fn fail(kind: &str, msg: &str) -> String { format!("{{\"error\":{{\"message\
 /// What nobody needs the key for: the question a browser asks beforehand, which never carries it, and /health, which tells scripts and containers whether
 /// Pyroclast runs and with which model.
 pub fn free(q: &Request) -> bool { q.method == "OPTIONS" || q.method == "GET" && matches!(q.path.as_str(), "/health" | "/v1/health") }
+/// Whether the body of a request for the API is worth keeping: not if `welcome` or `knows` will refuse it, nor if nobody reads it.
+pub fn heard(q: &Request, hosts: &[String], https_host: Option<&str>, key: Option<&Key>) -> bool {
+    !free(q) && key.is_none_or(|k| k.sent(q)) && welcome(&q.host, q.origin.as_deref(), hosts, https_host).is_ok()
+}
 /// Whether a request may go on. If not, it has been answered; a wrong key only after a while, so that not many can be tried.
 pub fn knows(s: &mut TcpStream, q: &Request, key: Option<&Key>) -> std::io::Result<bool> {
     if free(q) || key.is_none_or(|k| k.sent(q)) { return Ok(true); }
@@ -752,7 +771,9 @@ fn serve(mut s: TcpStream, sh: &Arc<Shared>, jobs: &Sender<Job>) -> std::io::Res
     let local = local_peer(&s);
     let mut r = BufReader::new(s.try_clone()?);
     loop {
-        let rq = match read_request(&mut r)? { Ok(q) => q, Err((code, why)) => return reply(&mut s, None, code, &fail("invalid_request_error", why)) };
+        let (mut rq, body) = match read_head(&mut r)? { Ok(x) => x, Err((code, why)) => return reply(&mut s, None, code, &fail("invalid_request_error", why)) };
+        let keep = (local || sh.open.load(SeqCst)) && heard(&rq, &sh.hosts, sh.https_host.as_deref(), sh.key.as_ref());
+        body.read(&mut r, &mut rq, keep)?;
         if !local && !sh.open.load(SeqCst) { return reply(&mut s, None, 403, &fail("forbidden", CLOSED)); }
         if let Err(why) = welcome(&rq.host, rq.origin.as_deref(), &sh.hosts, sh.https_host.as_deref()) { return reply(&mut s, None, 403, &fail("forbidden", &why)); }
         if !knows(&mut s, &rq, sh.key.as_ref())? { if rq.keep { continue; } return Ok(()); }
@@ -1431,6 +1452,28 @@ mod tests {
         }
         for x in ["Authorization: Bearer the-wrong-key\r\n", "Authorization: Basic the-right-key\r\n", "Cookie: key=the-right-key\r\n"] { assert_eq!(ask("POST", "/v1/chat/completions", x), 401, "{x}"); }
         assert_eq!((ask("GET", "/health", ""), ask("OPTIONS", "/v1/chat/completions", "Origin: http://localhost:3000\r\n")), (503, 204)); // it is still loading
+    }
+    #[test]
+    fn who_is_refused_fills_no_memory() {
+        use super::{heard, read_head};
+        use std::io::{BufReader, Write};
+        let key = crate::key::Key::new("the-right-key".into()).unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let mut r = BufReader::new(l.accept().unwrap().0);
+        let right = "Authorization: Bearer the-right-key\r\n";
+        // all on one connection: what is thrown away must not be taken for the next request
+        for (line, host, more, kept) in [
+            ("POST /v1/chat/completions", "127.0.0.1", right, true), ("POST /v1/chat/completions", "127.0.0.1", "", false),
+            ("POST /v1/chat/completions", "127.0.0.1", "Authorization: Bearer the-wrong-key\r\n", false), ("POST /v1/chat/completions", "evil.example", right, false),
+            ("GET /health", "127.0.0.1", "", false), ("OPTIONS /v1/chat/completions", "127.0.0.1", "", false), ("POST /slots/0", "127.0.0.1", right, true),
+        ] {
+            write!(c, "{line} HTTP/1.1\r\nHost: {host}\r\n{more}Content-Length: 5\r\n\r\nhello").unwrap();
+            let (mut q, body) = read_head(&mut r).unwrap().unwrap();
+            let keep = heard(&q, &[], None, Some(&key));
+            body.read(&mut r, &mut q, keep).unwrap();
+            assert_eq!((format!("{} {}", q.method, q.path).as_str(), q.body.as_slice()), (line, if kept { &b"hello"[..] } else { b"" }), "{host} {more}");
+        }
     }
     #[test]
     fn the_network_port_exists_only_while_it_is_on() {

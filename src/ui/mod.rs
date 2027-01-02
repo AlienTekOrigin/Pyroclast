@@ -30,7 +30,7 @@ pub use pc::lan_ips;
 
 use crate::json::{q, J};
 use crate::key::Key;
-use crate::server::{self, at_home, gone, read_request, reason, Request};
+use crate::server::{self, at_home, gone, read_head, reason, Request};
 use keeper::{Do, Own, Phase, Start};
 use std::io::{BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -426,7 +426,7 @@ fn requests(mut s: TcpStream, ui: &Arc<Ui>) -> std::io::Result<()> {
     let local = server::local_peer(&s);
     let mut r = BufReader::new(s.try_clone()?);
     loop {
-        let mut rq = match read_request(&mut r)? { Ok(q) => q, Err((code, why)) => return reply(&mut s, code, "text/plain", why, false) };
+        let (mut rq, body) = match read_head(&mut r)? { Ok(x) => x, Err((code, why)) => return reply(&mut s, code, "text/plain", why, false) };
         let file = match rq.path.as_str() {
             "/" => Some(("text/html", include_str!("page/index.html"))),
             "/ui.css" => Some(("text/css", include_str!("page/ui.css"))),
@@ -443,6 +443,13 @@ fn requests(mut s: TcpStream, ui: &Arc<Ui>) -> std::io::Result<()> {
             "/makers/qwen.svg" => Some(("image/svg+xml", include_str!("../../docs/img/makers/qwen.svg"))),
             _ => None,
         };
+        // the body only of what will not be refused below
+        let keep = file.is_none() && match ui.front() {
+            Some(f) if !local && !f.open.load(SeqCst) => false,
+            Some(f) if !rq.path.starts_with("/api/") => server::heard(&rq, &f.hosts, f.https.as_deref(), ui.key.as_ref()),
+            f => ui.door.allowed(&rq).is_ok() && f.and_then(|f| f.login.as_ref()).is_none_or(|l| l.hears(&rq, body.len)),
+        };
+        body.read(&mut r, &mut rq, keep)?;
         if let Some(f) = ui.front() {
             // connections from before the switch was turned off get no more answers either
             if !local && !f.open.load(SeqCst) { return reply(&mut s, 403, "text/plain", server::CLOSED, false); }
@@ -686,7 +693,7 @@ mod tests {
         let (listen, inner) = (TcpListener::bind("127.0.0.1:0").unwrap(), engine.local_addr().unwrap().port());
         std::thread::spawn(move || for s in engine.incoming() {
             let mut s = s.unwrap();
-            let q = read_request(&mut BufReader::new(s.try_clone().unwrap())).unwrap().unwrap();
+            let q = server::read_request(&mut BufReader::new(s.try_clone().unwrap())).unwrap().unwrap();
             let b = format!("ENGINE {} {} key={}", q.method, q.path, q.bearer.unwrap_or_default());
             write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{b}", b.len()).unwrap();
         });

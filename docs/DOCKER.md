@@ -43,7 +43,7 @@ docker compose up -d --no-build
 
 `UI=on` in `.env` serves [the page](USAGE.md#page-in-the-browser) on the same address as the API: `http://127.0.0.1:8083`. Everyone who can reach that address can do all that the page can, so set `API_KEY` before you open it to others.
 
-Its settings, its chats and the models it downloads lie in the volume `data`, in the container `/data`, and outlast a new container. By default, downloads go in `/data/downloads`; an explicitly chosen model folder or `--models` takes precedence and must be writable. `DATA=` with a folder of yours puts them there; it has to exist, and the user `PUID` has to be able to write to it. Your models in `MODELS` stay read-only.
+Its settings, its chats and the models it downloads lie in the volume `data`, in the container `/data`, and outlast a new container. By default, downloads go in `/data/downloads`; set `PYROCLAST_DOWNLOADS` to override that directory. The override, an explicitly chosen model folder, or `--models` must be writable; an explicit folder or `--models` takes precedence. `DATA=` with a folder of yours puts them there; it has to exist, and the user `PUID` has to be able to write to it. Your models in `MODELS` stay read-only.
 `docker compose down -v` deletes the volume with everything in it.
 
 ## Good to know

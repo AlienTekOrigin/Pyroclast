@@ -1651,6 +1651,32 @@ impl Near {
 #[derive(Default)]
 struct Own { dkv: Ptr }
 impl Own { fn new(v: &mut Vram) -> Own { Own { dkv: v.get(KV_POS * 1280) } } }
+/// Where the passes of the mixers over a chunk of `t` tokens end: every SUB tokens. At the end of a prompt also about a hundred
+/// tokens earlier, if the ring has a state left for it: that is where the same text with another ending can go on.
+fn steps(t: usize, end: bool) -> Vec<usize> {
+    let mut v: Vec<usize> = (SUB..t).step_by(SUB).chain([t]).collect();
+    if end && t > SUB && v.len() < RING - 1 {
+        let near = (t - 96) / 128 * 128;
+        if let Err(i) = v.binary_search(&near) { v.insert(i, near); }
+    }
+    v
+}
+#[cfg(test)]
+mod steps_test {
+    use super::*;
+    #[test]
+    fn every_token_once_and_a_state_near_the_end() {
+        for t in 1..=16384 {
+            for end in [false, true] {
+                let v = steps(t, end);
+                assert!(v.len() < RING && *v.last().unwrap() == t && v[0] > 0 && v[0] <= SUB);
+                assert!(v.windows(2).all(|w| w[0] < w[1] && w[1] - w[0] <= SUB) && v[..v.len() - 1].iter().all(|e| e % 128 == 0));
+                if !end { assert_eq!(v.len(), t.div_ceil(SUB)); }
+                if end && t > SUB && t <= 7 * SUB { assert!(v.iter().any(|e| (96..224).contains(&(t - e)))); } // a full step may end even later
+            }
+        }
+    }
+}
 impl Engine {
     fn swap_own(&mut self, o: &mut Own) { std::mem::swap(&mut self.small.dkv, &mut o.dkv); self.sc.dkv = self.small.dkv; }
     fn past(&self, _: &Own) -> Ptr { 0 }
@@ -1663,12 +1689,12 @@ impl Engine {
     fn near_next(&mut self, _: &[u32], _: Option<usize>) {}
     fn complete(&self) -> bool { true }
     /// The newest state inside the chunk of `t` tokens that was just read, and how many tokens before the end it belongs.
-    /// The recurrence leaves one after every SUB tokens, for all layers, until the ring comes round again.
+    /// The recurrence leaves one after every step, for all layers, until the ring comes round again.
     fn inputs_sent(&self) -> bool { false }
     fn inside(&self, t: usize) -> Option<(usize, Ptr)> {
-        let subs = t.div_ceil(SUB);
-        let j = (1..subs).rev().find(|j| t - j * SUB >= 64)?;
-        Some((t - j * SUB, self.state[(self.ring + RING - (subs - j)) % RING]))
+        let steps = steps(t, true);
+        let j = (1..steps.len()).rev().find(|&j| t - steps[j - 1] >= 64)?;
+        Some((t - steps[j - 1], self.state[(self.ring + RING - (steps.len() - j)) % RING]))
     }
     fn tokens_after(&self, t: usize) -> usize { t }
 }
@@ -2237,7 +2263,8 @@ impl Engine {
         let (r1, r2) = self.next_reads(&m, 0);
         self.wide(k.p_wide, t, None, r1, r2);
         let ring0 = self.ring;
-        let subs = t.div_ceil(SUB);
+        let steps = steps(t, self.ending && self.last_chunk);
+        let subs = steps.len();
         let mut gi = 0;
         let host0 = Instant::now();
         self.stamp("");
@@ -2269,7 +2296,8 @@ impl Engine {
             }
             let sc = &self.sc;
             for j in 0..subs {
-                let (o, n) = (j * SUB, SUB.min(t - j * SUB));
+                let o = if j == 0 { 0 } else { steps[j - 1] };
+                let n = steps[j] - o;
                 let x = sc.xa + (o * H * 2) as Ptr;
                 let um = sc.um + (o * H * 2) as Ptr;
                 match &blk.mixer {

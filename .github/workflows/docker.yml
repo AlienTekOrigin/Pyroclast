@@ -1,5 +1,5 @@
 # Builds the Docker image when a pull request changes the Docker files, to see that it still builds. Nothing is published, and
-# there is no graphics card here, so Pyroclast itself is not run. It uses no secrets, because it runs what the pull request contains.
+# there is no graphics card here, so Pyroclast itself is not run with a model. It uses no secrets, because it runs what the pull request contains.
 name: Docker build
 
 on:
@@ -44,30 +44,10 @@ jobs:
           jq -e '.services.pyroclast | (has("network_mode") | not) and .ports[0].host_ip == "127.0.0.1"' bridge.json
       - name: The script that writes .env
         run: sh tools/docker_env_test.sh
-      - name: The health check tells ready from loading
+      - name: The health check uses the internal command
         run: |
-          cat > fake.py <<'EOF'
-          import http.server, sys
-          class Fake(http.server.BaseHTTPRequestHandler):
-              def do_GET(self):
-                  self.send_response(int(sys.argv[1]) if self.path == "/health" else 404)
-                  self.end_headers()
-          http.server.HTTPServer(("127.0.0.1", 8083), Fake).serve_forever()
-          EOF
-          # compose prints every $ twice
-          check=$(docker compose config --format json | jq -r '.services.pyroclast.healthcheck.test[3]' | sed 's/\$\$/$/g')
-          echo "$check"
-          if bash -c "$check"; then echo "ready without a server"; exit 1; fi
-          for pair in "503 waiting" "200 ready"; do
-            python3 fake.py "${pair% *}" &
-            server=$!
-            sleep 3
-            if bash -c "$check"; then got=ready; else got=waiting; fi
-            kill "$server"
-            wait "$server" || true
-            echo "$pair: $got"
-            [ "$got" = "${pair#* }" ]
-          done
+          docker compose config --format json | jq -e '.services.pyroclast.healthcheck.test == ["CMD","pyroclast","health","--bind","127.0.0.1","--port","8083"]'
+          BIND=0.0.0.0 PORT=8083,8082 docker compose config --format json | jq -e '.services.pyroclast.healthcheck.test == ["CMD","pyroclast","health","--bind","0.0.0.0","--port","8083,8082"]'
 
   image:
     needs: settings
@@ -93,5 +73,7 @@ jobs:
           docker run --rm --user 1000:1000 pyroclast:local --version
           docker run --rm --user 1000:1000 --entrypoint python3 pyroclast:local -c 'from PIL import Image, ImageOps, features; assert all(map(features.check, ["jpg", "zlib", "webp", "libtiff"]))'
           docker run --rm --user 1000:1000 --entrypoint sh pyroclast:local -c 'command -v curl && test -w /data && test -w /notes'
-          # bash must know /dev/tcp, which the health check uses: "refused" and not "No such file"
-          docker run --rm --user 1000:1000 --entrypoint bash pyroclast:local -c 'exec 3<>/dev/tcp/127.0.0.1/1' 2>&1 | grep refused
+          # The internal health command rejects an unavailable endpoint.
+          if docker run --rm --user 1000:1000 pyroclast:local health --bind 127.0.0.1 --port 1; then
+            echo "health unexpectedly succeeded"; exit 1
+          fi

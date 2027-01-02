@@ -2,13 +2,48 @@
 
 [← All models](../BENCHMARKS.md)
 
-The 4-bit file (UD-Q4_K_XL) with its draft head, on a Radeon RX 7900 XTX with a Ryzen 9 9950X3D and 96 GB of RAM. Against
+## UD-IQ4_XS
+
+The file that is measured with new versions, with its draft head. Not compared with another engine.
+
+<!-- flash-next-iq4xs: filled in by tools/readme_art.py -->
+
+**Writing** (tokens per second, median of 5 passes, temperature 0.7)
+
+| Task | Pyroclast |
+| --- | ---: |
+| Summary | 106.9 |
+| Reasoning | 104.5 |
+| File edit | 102.5 |
+| Prose | 101.5 |
+| Math | 101.3 |
+| JSON | 97.1 |
+| Chat | 96.4 |
+| Code | 93.9 |
+| **Weighted average** | **99.8** |
+
+**Reading** (prompt tokens per second, median of 8, nothing reused from earlier chats)
+
+| Prompt | Pyroclast |
+| --- | ---: |
+| 2K tokens | 1,526 |
+| 8K tokens | 3,288 |
+| 16K tokens | 3,629 |
+| 32K tokens | 3,742 |
+
+**Time to the first token:** 425 ms (weighted median).
+
+<!-- end of flash-next-iq4xs -->
+
+## UD-Q4_K_XL, against Avalon
+
+An older comparison, with Pyroclast 0.5.8: newer versions are faster. The 4-bit file (UD-Q4_K_XL) with its draft head, on a Radeon RX 7900 XTX with a Ryzen 9 9950X3D and 96 GB of RAM. Against
 [Avalon](https://github.com/freriadoc/Avalon), unmodified, on the same PC, with the same model file and draft head.
 
 <a href="../img/flash-next-wide-dark.svg">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../img/flash-next-dark.svg">
-  <img src="../img/flash-next-light.svg" width="880" alt="Qwen3.8-Flash-Next, Pyroclast against Avalon. All numbers are in the tables below.">
+  <img src="../img/flash-next-light.svg" width="880" alt="Qwen3.8-Flash-Next, 4-bit, Pyroclast against Avalon: 89.7 tokens per second writing, 1.31 times as fast; reading 1.01x to 3.21x as fast. All numbers are in the tables of docs/benchmarks.">
 </picture>
 </a>
 

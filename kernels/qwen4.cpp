@@ -8,6 +8,14 @@
 #include "gemm.h"
 #include "sample.h"
 #include "tiles.h"
+// Qwen4 35B on RDNA 2 has its own way with a few things below, measured on an RX 6800 XT. The other cards and Qwen3.8-Flash-Next keep theirs.
+// The same condition: `rdna2_35b` in src/qwen4/graph.rs.
+#if RDNA2 && !defined(NEXT)
+#define RDNA2_35B 1
+#define ROWS_AHEAD                                         // see mulv.h
+#else
+#define RDNA2_35B 0
+#endif
 #include "mulv.h"
 
 // The sizes of the two models: Qwen3.8-Flash-Next (NEXT, build.rs compiles this file for it once more) and Qwen4 35B-A3B.
@@ -330,7 +338,7 @@ struct MulArgs { const u8* w; const u8* s; const f32* x; f32* y; i32 rows; f32 s
 template <int FMT, int T, int NW, int RN, int LPR = 32> DEV void mul(const MulArgs& a) { // RN rows per group
     constexpr int K = NW * LPR * 32;
     const i64 r0 = (i64)gid() * RN;
-    mulv<FMT, T, LPR, NW, RN * LPR / 32>(a.x, K, [&](int q) { return FMT == Q8 ? Row{a.w + (r0 + q) * K, a.s + (r0 + q) * (K / 16)} : Row{a.w + (r0 + q) * K * 2, 0}; }, [&](auto sum) {
+    mulv<FMT, T, LPR, NW, RN * LPR / 32, rows_ahead<T, RN * LPR / 32> && FMT != Q8>(a.x, K, [&](int q) { return FMT == Q8 ? Row{a.w + (r0 + q) * K, a.s + (r0 + q) * (K / 16)} : Row{a.w + (r0 + q) * K * 2, 0}; }, [&](auto sum) {
 #pragma unroll
         for (int j = tid(); j < RN * T; j += NW * 32) a.y[(i64)(j % T) * a.rows + r0 + j / T] = sum(j / T, j % T) * a.scale;
     });
@@ -338,10 +346,11 @@ template <int FMT, int T, int NW, int RN, int LPR = 32> DEV void mul(const MulAr
 // d_low: the 8192 normalized values of the four streams to 256 numbers, activated. d_mul_*: plain products.
 struct LowArgs { const u8* w; const u8* s; const f32* x; f32* y; };
 template <int T> DEV void low(const LowArgs& a) {
-    const i64 r0 = (i64)gid() * 2;
-    mulv<Q8, T, 32, WIDE / 1024, 2>(a.x, WIDE, [&](int q) { return Row{a.w + (r0 + q) * WIDE, a.s + (r0 + q) * (WIDE / 16)}; }, [&](auto sum) {
+    constexpr int RN = RDNA2_35B ? 8 : 2;                  // `low_rows` in src/qwen4/graph.rs
+    const i64 r0 = (i64)gid() * RN;
+    mulv<Q8, T, 32, WIDE / 1024, RN>(a.x, WIDE, [&](int q) { return Row{a.w + (r0 + q) * WIDE, a.s + (r0 + q) * (WIDE / 16)}; }, [&](auto sum) {
         const int j = tid();
-        if (j < 2 * T) a.y[(j % T) * LOW + r0 + j / T] = silu(sum(j / T, j % T) * 0.25f);
+        if (j < RN * T) a.y[(j % T) * LOW + r0 + j / T] = silu(sum(j / T, j % T) * 0.25f);
     });
 }
 // The same for a squeeze that the file has as bf16.
@@ -1702,14 +1711,38 @@ KERNEL WG(128) W8 void p_router(PRouterArgs a) {
     gemm_out(c, [&](int t, int r, f32 v) { if (t0 + t < a.T) a.y[(i64)(t0 + t) * EXPERTS + r0 + r] = v * a.scale; });
 }
 struct PRouteArgs { const f32* logits; u32* ids; f32* wts; };
-KERNEL WG(32) void p_route(PRouteArgs a) {
+DEV void route(const PRouteArgs& a, u32 (&ids)[KX]) {
     const int t = gid(), lane = tid();
-    u32 ids[KX]; f32 wts[KX];
+    f32 wts[KX];
     topk8(a.logits + (i64)t * EXPERTS, ids, wts);
     if (lane == 0)
 #pragma unroll
         for (int k = 0; k < KX; ++k) { a.ids[t * KX + k] = ids[k]; a.wts[t * KX + k] = wts[k]; }
 }
+KERNEL WG(32) void p_route(PRouteArgs a) { u32 ids[KX]; route(a, ids); }
+#if RDNA2_35B
+// It also sends the experts' inputs to RAM, of the tokens that need an expert outside VRAM (a bit in `here`: in VRAM). to = 0: of none.
+struct PRouteSendArgs { PRouteArgs r; const f16* x; f16* to; u32 here[EXPERTS / 32]; };
+KERNEL WG(32) void p_route_send(PRouteSendArgs a) {
+    const int t = gid(), lane = tid();
+    u32 ids[KX];
+    route(a.r, ids);
+    if (!a.to) return;
+    u32 miss = 0;
+#pragma unroll
+    for (int j = 0; j < EXPERTS / 32; ++j) {
+        const u32 have = a.here[j];
+#pragma unroll
+        for (int k = 0; k < KX; ++k) if ((int)(ids[k] >> 5) == j) miss |= ~(have >> (ids[k] & 31)) & 1;
+    }
+    if (!miss) return;
+    f16x8 v[H / 256];
+#pragma unroll
+    for (int i = 0; i < H / 256; ++i) v[i] = ((const f16x8*)(a.x + (i64)t * H))[i * 32 + lane];
+#pragma unroll
+    for (int i = 0; i < H / 256; ++i) ((f16x8*)(a.to + (i64)t * H))[i * 32 + lane] = v[i];
+}
+#endif
 // silu(gate) * up of the results of a wave, whose four row blocks are gate, gate, up, up. store(token in tile, row, value).
 template <class Store> DEV void pair_out(const Acc<4, 4>& c, f32 scale, Store store) {
     const int n = tid() & 31;
@@ -1745,6 +1778,21 @@ KERNEL WG(128) W8 void p_shared1(PSharedArgs a) {
     gemm<SHARED, 2, 2, 4, 4, 32>(m, a.w, shared_scales(a.w, 2 * XM, H), H, g * 128, 2 * XM, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * H; }, c);
     pair_out(c, a.scale, [&](int t, int r, f32 v) { if (t0 + t < a.T) a.y[(i64)(t0 + t) * XM + g * 64 + r] = (f16)v; });
 }
+// For an expert's tokens, which often fill no tile: with the 35B on RDNA 2 each wave picks once, before the loop, a code for 16, 32 or 64 tokens. A choice
+// inside the loop, as `FEW` makes it, takes more registers than there are. All waves meet at the same number of barriers.
+#if RDNA2_35B
+template <int FMT, int TW, int NW, int P, int Q, int KS, bool FEW, class XRow, class RowAt = SameRow>
+DEV void gemm_few(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, int K, int row0, int rows, int cnt, XRow xrow, Acc<P, Q>& acc, int len = 0, RowAt at_row = {}) {
+    if constexpr (P == 4) {
+        const int live = __builtin_amdgcn_readfirstlane(cnt - wave_block<TW, NW>(tid() >> 5) * P * 16);
+        if (live <= 16) return gemm<FMT, TW, NW, P, Q, KS, false, 1>(m, w, s, K, row0, rows, cnt, xrow, acc, len, at_row);
+        if (live <= 32) return gemm<FMT, TW, NW, P, Q, KS, false, 2>(m, w, s, K, row0, rows, cnt, xrow, acc, len, at_row);
+    }
+    gemm<FMT, TW, NW, P, Q, KS, FEW>(m, w, s, K, row0, rows, cnt, xrow, acc, len, at_row);
+}
+#else
+#define gemm_few gemm                                      // a function of its own here would change the machine code of the other cards
+#endif
 // Routed experts: up to 128 tokens of one expert per group. task = token * 8 + rank.
 struct Group { const u8* expert; u32 off; u32 cnt; };
 #ifdef KM
@@ -1771,36 +1819,37 @@ KERNEL WG(256) void p_expert1(ExpertArgs a) {
     const auto x = [&](int t) { return a.x + (i64)token[t] * H; };
 #ifdef IQ
     switch (a.kind % 3) {
-        case 0: gemm<IQ8T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, 0, H, y * 256, 2 * XM, g.cnt, x, c); break;
-        case 1: gemm<IQ4T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, 0, H, y * 256, 2 * XM, g.cnt, x, c); break;
-        default: gemm<IQ4XT, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, 0, H, y * 256, 2 * XM, g.cnt, x, c);
+        case 0: gemm_few<IQ8T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, 0, H, y * 256, 2 * XM, g.cnt, x, c); break;
+        case 1: gemm_few<IQ4T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, 0, H, y * 256, 2 * XM, g.cnt, x, c); break;
+        default: gemm_few<IQ4XT, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, 0, H, y * 256, 2 * XM, g.cnt, x, c);
     }
     pair_out(c, 1.0f, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * XM + y * 128 + r] = (f16)v; });
 #elif defined(NV4)
-    gemm<NV4T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, 0, H, y * 256, 2 * XM, g.cnt, x, c);
+    gemm_few<NV4T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, 0, H, y * 256, 2 * XM, g.cnt, x, c);
     const f32* f = (const f32*)(g.expert + NV_FACTORS);
     pair_out2(c, f[0], f[1], [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * XM + y * 128 + r] = (f16)v; });
 #else
 #ifdef ANY
     const AnyM gate = any_gate(g.expert, a.kind), up = any_up(g.expert, a.kind);
+    // not gemm_few: with two matrices it needs scratch memory on RDNA 2, and is no faster
     gemm<ANYT, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, 0, H, y * 256, 2 * XM, g.cnt, x, c, 0, AnyRows<true, true>{gate, up, XM, H, y * 128});
 #elif defined(KM)
     const u8* up = more_of(a.sh, a.kind, id).up;
     switch (km_up(a.kind)) {
-        case 4: gemm<K4T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c); break;
-        case 6: gemm<K6T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert + UP_AT(a.kind), up, H, y * 256, 2 * XM, g.cnt, x, c); break;
-        case 8: gemm<K8T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert + UP_AT(a.kind), up, H, y * 256, 2 * XM, g.cnt, x, c); break;
-        default: gemm<K40T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
+        case 4: gemm_few<K4T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c); break;
+        case 6: gemm_few<K6T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert + UP_AT(a.kind), up, H, y * 256, 2 * XM, g.cnt, x, c); break;
+        case 8: gemm_few<K8T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert + UP_AT(a.kind), up, H, y * 256, 2 * XM, g.cnt, x, c); break;
+        default: gemm_few<K40T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
     }
 #elif defined(K3)
-    if (a.kind == 4) gemm<I3T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
-    else if (a.kind == 5) gemm<I4T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
-    else gemm<K4T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
+    if (a.kind == 4) gemm_few<I3T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
+    else if (a.kind == 5) gemm_few<I4T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
+    else gemm_few<K4T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
 #elif defined(K4)
-    if (a.kind & 1) gemm<K5T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
-    else gemm<K4T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
+    if (a.kind & 1) gemm_few<K5T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
+    else gemm_few<K4T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert + UP_AT(a.kind), 0, H, y * 256, 2 * XM, g.cnt, x, c);
 #else
-    gemm<Q8T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, g.expert + X1, H, y * 256, 2 * XM, g.cnt, x, c);
+    gemm_few<Q8T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, g.expert + X1, H, y * 256, 2 * XM, g.cnt, x, c);
 #endif
     pair_out(c, 1.0f, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * XM + y * 128 + r] = (f16)v; });
 #endif
@@ -1818,40 +1867,40 @@ KERNEL WG(256) void p_expert2(ExpertArgs a) {
     const auto x = [&](int t) { return a.inter + (i64)(g.off + t) * XM; };
 #ifdef IQ
     switch (a.kind / 3) {
-        case 0: gemm<IQ8T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert + IQ_DOWN, 0, XM, r0, H, g.cnt, x, c); break;
-        case 1: gemm<IQ4T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert + IQ_DOWN, 0, XM, r0, H, g.cnt, x, c); break;
-        default: gemm<IQ4XT, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert + IQ_DOWN, 0, XM, r0, H, g.cnt, x, c);
+        case 0: gemm_few<IQ8T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert + IQ_DOWN, 0, XM, r0, H, g.cnt, x, c); break;
+        case 1: gemm_few<IQ4T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert + IQ_DOWN, 0, XM, r0, H, g.cnt, x, c); break;
+        default: gemm_few<IQ4XT, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert + IQ_DOWN, 0, XM, r0, H, g.cnt, x, c);
     }
     gemm_out(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * H + r0 + r] = v; });
 #elif defined(NV4)
-    gemm<NV4T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert + NV_DOWN, 0, XM, r0, H, g.cnt, x, c);
+    gemm_few<NV4T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert + NV_DOWN, 0, XM, r0, H, g.cnt, x, c);
     const f32 fd = ((const f32*)(g.expert + NV_FACTORS))[2];
     gemm_out(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * H + r0 + r] = v * fd; });
 #else
 #ifdef ANY
     const AnyM down = any_down(g.expert, a.kind);
-    gemm<ANYT, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, 0, XM, r0, H, g.cnt, x, c, 0, AnyRows<false, true>{down, {}, H, XM, r0});
+    gemm_few<ANYT, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, 0, XM, r0, H, g.cnt, x, c, 0, AnyRows<false, true>{down, {}, H, XM, r0});
 #elif defined(KM)
     const u8* more = more_of(a.sh, a.kind, id).down;
     switch (km_down(a.kind)) {
-        case 4: gemm<K4T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, 0, XM, r0, H, g.cnt, x, c); break;
-        case 6: gemm<K6T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, more, XM, r0, H, g.cnt, x, c); break;
-        case 8: gemm<K8T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, more, XM, r0, H, g.cnt, x, c); break;
-        default: gemm<K40T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
+        case 4: gemm_few<K4T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, 0, XM, r0, H, g.cnt, x, c); break;
+        case 6: gemm_few<K6T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, more, XM, r0, H, g.cnt, x, c); break;
+        case 8: gemm_few<K8T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, more, XM, r0, H, g.cnt, x, c); break;
+        default: gemm_few<K40T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
     }
 #elif defined(K3)
-    gemm<K4T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
+    gemm_few<K4T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
 #elif defined(K4)
 #ifdef NEXT
-    if (a.kind & 2) gemm<K8T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, g.expert + Q8_MORE, XM, r0, H, g.cnt, x, c);
-    else gemm<K51T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
+    if (a.kind & 2) gemm_few<K8T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, g.expert + Q8_MORE, XM, r0, H, g.cnt, x, c);
+    else gemm_few<K51T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
 #else
-    if (a.kind & 2) gemm<K6T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
-    else gemm<K5T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
+    if (a.kind & 2) gemm_few<K6T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
+    else gemm_few<K5T, 2, 4, 4, 4, 64, FEW_ROWS>(m, g.expert, 0, XM, r0, H, g.cnt, x, c);
 #endif
 #else
     const u8* w = g.expert + X1 + X1S;
-    gemm<Q8T, 2, 4, 4, 4, 64, FEW_ROWS>(m, w, w + X2, XM, r0, H, g.cnt, x, c);
+    gemm_few<Q8T, 2, 4, 4, 4, 64, FEW_ROWS>(m, w, w + X2, XM, r0, H, g.cnt, x, c);
 #endif
     gemm_out(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * H + r0 + r] = v; });
 #endif
@@ -2143,6 +2192,10 @@ template <int T, int B, int KV> DEV void idx_scores(const AttnArgs& a, int tf) {
 }
 #define IDX(T) KERNEL WG(32) void d_idx_score_t##T(AttnArgs a) { idx_scores<T, 16, KF16>(a, 0); }
 PER_T(IDX)
+#if RDNA2_35B                                              // for long chats, see `LONG` in src/qwen4/graph.rs
+#define IDX_LONG(T) KERNEL WG(32) void d_idx_long_t##T(AttnArgs a) { idx_scores<T, 64, KF16>(a, 0); }
+PER_T(IDX_LONG)
+#endif
 KERNEL WG(32) void p_idx_score(AttnArgs a) { idx_scores<1, 128, KF16>(a, gidy()); }
 KERNEL WG(32) void c_idx_score(AttnChatsArgs a) { idx_scores<1, 16, KF16>(of_row(a, gidy()), gidy()); }
 // The same where keys and values take 4 bits (both such kinds leave the indexer's keys in the same place), and where they take 8.
@@ -2617,6 +2670,30 @@ DEV f32 again(const f32 (&q)[IH][8], const f16* key) {
     }
     return tot;
 }
+#if RDNA2_35B
+// The same for N keys, all on their way before the first is used: one at a time, a group waits for memory at every key.
+template <int N, class Key, class Out> DEV void again_all(const f32 (&q)[IH][8], int first, int end, Key key, Out out) {
+#pragma unroll 1
+    for (int c = first; c < end; c += 16 * N) {
+        f16x8 k[N];
+#pragma unroll
+        for (int i = 0; i < N; ++i) k[i] = *(const f16x8*)(key(c + i * 16 < end ? c + i * 16 : first) + (tid() & 15) * 8);
+#pragma unroll
+        for (int i = 0; i < N; ++i) {
+            f32 tot = 0;
+#pragma unroll
+            for (int h = 0; h < IH; ++h) {
+                f32 d = 0;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) d += q[h][j] * (f32)k[i][j];
+                d = lane_sum<16>(d);
+                tot += d > 0 ? d : 0;
+            }
+            if ((tid() & 15) == 0 && c + i * 16 < end) out(c + i * 16, tot);
+        }
+    }
+}
+#endif
 DEV void find_query(const AttnArgs& a, int t, f32 (&q)[IH][8]) {
 #pragma unroll
     for (int h = 0; h < IH; ++h)
@@ -2702,11 +2779,15 @@ template <int KV> DEV void among(const AttnArgs& a) {
     barrier();
     f32 q[IH][8];
     find_query(a, t, q);
+#if RDNA2_35B
+    again_all<4>(q, l >> 4, (int)m, [&](int c) { return kv_blk<KV>(a.kv, a.layer, cand[c]); }, [&](int c, f32 x) { sc[c] = x; });
+#else
 #pragma unroll 1
     for (int c = l >> 4; c < (int)m; c += 16) {
         const f32 s = again(q, kv_blk<KV>(a.kv, a.layer, cand[c]));
         if ((l & 15) == 0) sc[c] = s;
     }
+#endif
     barrier();
     // the 512 best of them, as in d_choose
     u32 th = 0, rem = TOPB;
@@ -2746,6 +2827,16 @@ template <int KV> DEV void among(const AttnArgs& a) {
     }
     if (l < len % 4) out[TOPB * 4 + l] = n * 4 + l;
 }
+// For what a group writes to VRAM and then reads itself. The compiler puts the wait of a release fence behind the barrier: on RDNA 2 the other
+// half of the group, which has a first-level cache of its own, then reads before the writes are there. So the wait is written out.
+DEV void barrier_vram() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
+#if RDNA2
+    __asm__ volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
+#endif
+    barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
+}
 // Tokens with too many blocks near the 512th (many equal scores): all blocks scored exactly, then sorted.
 template <int KV> DEV void rest(const AttnArgs& a) {
     const int t = gid(), l = tid(), len = a.pos + t + 1, n = len / 4;
@@ -2754,18 +2845,18 @@ template <int KV> DEV void rest(const AttnArgs& a) {
     f32 q[IH][8];
     find_query(a, t, q);
     f32* v = a.score + (i64)t * a.stride;
+#if RDNA2_35B
+    again_all<8>(q, l >> 4, n, [&](int c) { return kv_blk<KV>(a.kv, a.layer, c); }, [&](int c, f32 x) { v[c] = x; });
+#else
 #pragma unroll 1
     for (int c = l >> 4; c < n; c += 16) {
         const f32 s = again(q, kv_blk<KV>(a.kv, a.layer, c));
         if ((l & 15) == 0) v[c] = s;
     }
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
-    barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
+#endif
+    barrier_vram();
     top_row<TOPB>(v, blocks, n);
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
-    barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
+    barrier_vram();
     i32* out = a.list + (i64)t * KEYS;
 #pragma unroll
     for (int j = l; j < TOPB * 4; j += 256) out[j] = blocks[j / 4] * 4 + (j & 3);
@@ -3528,13 +3619,9 @@ DEV void rest_s(const AttnArgsS& a) {
         const f32 s = again(q, skv_blk(a, a.layer, c));
         if ((l & 15) == 0) v[c] = s;
     }
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
-    barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
+    barrier_vram();
     top_row<TOPB>(v, blocks, n);
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
-    barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
+    barrier_vram();
     i32* out = a.list + (i64)t * KEYS;
 #pragma unroll
     for (int j = l; j < TOPB * 4; j += 256) out[j] = blocks[j / 4] * 4 + (j & 3);

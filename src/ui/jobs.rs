@@ -51,10 +51,17 @@ impl Jobs {
         let mut list = self.list.lock().unwrap();
         for x in j.arr() {
             let s = |x: &J, k: &str| x.get(k).and_then(J::str).unwrap_or("").to_string();
-            let items: Vec<Item> = x.get("files").map_or(&[][..], |f| f.arr()).iter().filter_map(|f| Some(Item { url: s(f, "url"), to: PathBuf::from(s(f, "to")), bytes: f.get("bytes")?.num()? as u64, sha: s(f, "sha") })).collect();
-            if items.is_empty() || !items.iter().all(|i| hub::ours(&i.url) && i.to.is_absolute() && i.bytes > 0) { continue; }
+            let items: Vec<Item> = x.get("files").map_or(&[][..], |f| f.arr()).iter().filter_map(|f| Some(Item { url: hub::again(&s(f, "url"))?, to: PathBuf::from(s(f, "to")), bytes: f.get("bytes")?.num()? as u64, sha: s(f, "sha") })).collect();
+            // a model of which a part is missing would not be one
+            if items.is_empty() || items.len() != x.get("files").map_or(0, |f| f.arr().len()) || !items.iter().all(|i| i.to.is_absolute() && i.bytes > 0) { continue; }
             list.push(Job::new(self.count.fetch_add(1, SeqCst) + 1, s(x, "title"), s(x, "project"), items, Now::Paused));
         }
+    }
+    /// Models come from another site now: what is not done yet goes on from there. Whether a file is right is still told by the sum of the first one.
+    pub fn moved(&self, root: &Path) {
+        let mut list = self.list.lock().unwrap();
+        for i in list.iter_mut().flat_map(|j| &mut j.items) { if let Some(url) = hub::again(&i.url) { i.url = url; } }
+        self.save(root, &list);
     }
     fn save(&self, root: &Path, list: &[Job]) {
         let all: Vec<String> = list.iter().filter(|j| j.now != Now::Done).map(|j| {

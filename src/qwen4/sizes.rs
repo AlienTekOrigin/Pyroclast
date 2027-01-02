@@ -1,6 +1,10 @@
 // The sizes of Qwen4 35B-A3B. Qwen3.8-Flash-Next is built the same way, only wider: src/flash/mod.rs compiles the files of this
 // folder once more with its own sizes. kernels/qwen4.cpp knows all of these numbers too.
 pub const NEXT: bool = false; // Flash-Next
+/// Formats that its experts are held in as tight as in the file, see IQ2_T in kq.rs.
+pub const TIGHT: &[u32] = &[];
+/// Routed experts clamp gate at 10 and up to [-10, 10] (Hy4 only).
+pub const CLAMP: bool = false;
 pub const NAME: &str = "Qwen4 35B-A3B";
 pub const BLOCKS: usize = 40;
 pub static USAGE: Option<&[u8; BLOCKS * EXPERTS]> = None; // how busy each expert usually is

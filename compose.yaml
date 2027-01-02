@@ -7,7 +7,7 @@ services:
       target: ${TARGET:-runtime}
       args:
         CHIPS: ${CHIPS:-}
-    image: pyroclast:local
+    image: ${IMAGE:-pyroclast:local}
     restart: unless-stopped
     # Pyroclast does not handle SIGTERM, and as process 1 it would ignore it: without this,
     # stopping waits 10 seconds and then kills it.
@@ -23,7 +23,7 @@ services:
       - "${VIDEO_GID:?set VIDEO_GID}"
       - "${RENDER_GID:?set RENDER_GID}"
     user: "${PUID:-1000}:${PGID:-1000}"
-    # Pyroclast needs these devices and no other rights. It writes to /tmp and /notes, nowhere else.
+    # Pyroclast needs these devices and no other rights. It writes to /tmp, /notes and /data, nowhere else.
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     read_only: true
@@ -31,6 +31,8 @@ services:
     environment:
       HOME: /tmp
       PYROCLAST_NOTES: /notes
+      # the page: its settings and chats, and the models that it downloads
+      PYROCLAST_DATA: /data
       # API_KEY (or PYROCLAST_API_KEY) sets the key; empty: nobody is asked
       PYROCLAST_API_KEY: ${PYROCLAST_API_KEY-${API_KEY:-}}
     volumes:
@@ -41,6 +43,8 @@ services:
         bind: { create_host_path: false }
       # What Pyroclast notes for its next start: how much RAM the driver copes with, and which experts your chats use. No words.
       - notes:/notes
+      # What belongs to the page, above all its chats, in which your words are. DATA: a folder of yours instead of a volume.
+      - "${DATA:-data}:/data"
     mem_limit: ${MEM_LIMIT:?set MEM_LIMIT, for example 54g}
     memswap_limit: ${MEM_LIMIT:?set MEM_LIMIT, for example 54g}
     ulimits:
@@ -65,6 +69,8 @@ services:
       start_period: 30m
     command:
       - serve
+      - --ui
+      - "${UI:-off}"
       - --model
       - /models/${MODEL:?set MODEL to the file or folder below MODELS}
       - --draft
@@ -85,3 +91,4 @@ services:
 
 volumes:
   notes:
+  data:

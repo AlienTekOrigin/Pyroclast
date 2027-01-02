@@ -1,5 +1,9 @@
 // The sizes of Qwen3.8-Flash-Next, see src/qwen4/sizes.rs.
 pub const NEXT: bool = true;
+/// Formats that its experts are held in as tight as in the file, see IQ2_T in kq.rs.
+pub const TIGHT: &[u32] = &[crate::gguf::IQ2_S];
+/// Routed experts clamp gate at 10 and up to [-10, 10] (Hy4 only).
+pub const CLAMP: bool = false;
 pub const NAME: &str = "Qwen3.8-Flash-Next";
 pub const BLOCKS: usize = 48;
 /// For every expert, layer by layer: 255 times the root of the share of words that choose it, counted in 49 answers about many things in

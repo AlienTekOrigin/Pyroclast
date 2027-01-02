@@ -21,5 +21,12 @@ pub unsafe fn layer2(e: E, mid: *const f32, q: usize, out: *mut f32) { match e.k
 /// The same for the tokens that share an expert while writing, one after the other.
 pub unsafe fn first(e: E, x: &[*const f32], r0: usize, r1: usize, mid: &[*mut f32]) { for (x, m) in x.iter().zip(mid) { layer1(e, *x, r0, r1, *m); } }
 pub unsafe fn second(e: E, mid: &[*const f32], q: usize, out: &[*mut f32]) { for (m, o) in mid.iter().zip(out) { layer2(e, *m, q, *o); } }
+/// Reads what part `j` of an expert of this kind at `p` needs into the caches: of PARTS in the first layer, then of PIECES in the second.
+pub fn touch(kind: usize, p: usize, j: usize) {
+    let read = |at: usize, n: usize| for i in (at..at + n).step_by(64) { unsafe { std::ptr::read_volatile((p + i) as *const u8) }; };
+    let (second, rows) = (j >= PARTS, if j < PARTS { super::experts::M / PARTS } else { super::experts::H / PIECES });
+    if kind >= ANY { for which in if second { 2..3 } else { 0..2 } { any::ranges(kind - ANY, which, if second { j - PARTS } else { j } * rows, rows, read); } }
+    else if (1..=kq::KINDS.len()).contains(&kind) { kq::ranges(kind - 1, second, if second { j - PARTS } else { j } * rows, rows, read); }
+}
 /// One whole expert for up to 32 tokens. `x[t]` and `out[t]` are 2048 floats each.
 pub unsafe fn expert(e: E, x: &[*const f32], out: &[*mut f32], tmp: &mut Vec<f32>) { match e.kind { 0 => q8::expert(e.p, x, out, tmp), NV => nv::expert(e.p, x, out, tmp), k if k >= ANY => any::expert(e.p, k - ANY, x, out, tmp), k if k >= IQ => iq::expert(e.p, k - IQ, x, out, tmp), k => kq::expert(e.p, e.more, k - 1, x, out, tmp) } }

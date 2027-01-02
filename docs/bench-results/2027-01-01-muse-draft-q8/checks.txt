@@ -1,0 +1,89 @@
+draft model in Q4_0: f_mul (6656) 1e-8, f_mul (4096) 1e-8, f_mul_wide (19968) 4e-9, f_mul_wide (33280) 5e-9, f_ffn (6656) 0e0, p_mul_z4 (33280) 3e-6, f_score (256) 9e-8 ok
+draft model in Q8_0: d_mul_q8 (6656) 1e-8, d_mul_q8 (4096) 1e-8, f_mul_wide_q8 (19968) 4e-9, f_mul_wide_q8 (33280) 5e-9, f_ffn_q8 (6656) 0e0, p_mul_q8 (33280) 4e-6, f_score_q8 (256) 8e-8 ok
+
+## check-q8
+  weights loaded after 6.4 s (16.92 GiB in VRAM)
+  ready after 6.7 s: context up to 16384, prompts in chunks of 1536, 17.62 GiB of VRAM in all
+position     60: mean KL 0.000001, worst 0.000003, same best token 12/12
+  identical to the last bit, by tokens per pass: 2: yes, 3: yes, 4: yes, 5: yes, 6: yes, 7: yes, 8: yes, 9: yes, 10: yes, 11: yes, 12: yes, 13: yes, 14: yes, 15: yes, 16: yes
+  indexer: none in this engine; guesses that branch: identical to the last bit
+position   3000: mean KL 0.000000, worst 0.000001, same best token 12/12
+  identical to the last bit, by tokens per pass: 2: yes, 3: yes, 4: yes, 5: yes, 6: yes, 7: yes, 8: yes, 9: yes, 10: yes, 11: yes, 12: yes, 13: yes, 14: yes, 15: yes, 16: yes
+  indexer: none in this engine; guesses that branch: identical to the last bit
+drawing: the kernels of the other engines
+a chat to a file and back: 16383 tokens with 3 checkpoints, 567.5 MiB: every bit is the same
+
+## same-q8
+  weights loaded after 6.6 s (16.92 GiB in VRAM)
+  ready after 7.0 s: context up to 16384, prompts in chunks of 1536, 17.62 GiB of VRAM in all
+prompt 5000, temperature 0, text 665cf925: control 200/200 identical, guessed 200/200 identical (31 passes, 169 guesses right, 219 against 48 tok/s)
+prompt 5000, temperature 0.7, text 8520f470: control 200/200 identical, guessed 200/200 identical (44 passes, 156 guesses right, 154 against 48 tok/s)
+prompt 5000, temperature 1, text c51b5919: control 200/200 identical, guessed 200/200 identical (43 passes, 157 guesses right, 157 against 48 tok/s)
+
+## same-q4k
+  weights loaded after 6.4 s (15.90 GiB in VRAM)
+  ready after 6.7 s: context up to 16384, prompts in chunks of 1536, 16.60 GiB of VRAM in all
+prompt 5000, temperature 0, text 665cf925: control 200/200 identical, guessed 200/200 identical (32 passes, 168 guesses right, 197 against 42 tok/s)
+prompt 5000, temperature 0.7, text 8520f470: control 200/200 identical, guessed 200/200 identical (45 passes, 155 guesses right, 139 against 46 tok/s)
+prompt 5000, temperature 1, text c51b5919: control 200/200 identical, guessed 200/200 identical (43 passes, 157 guesses right, 152 against 47 tok/s)
+
+## same-q40
+  weights loaded after 6.5 s (15.68 GiB in VRAM)
+  ready after 6.9 s: context up to 16384, prompts in chunks of 1536, 16.38 GiB of VRAM in all
+prompt 5000, temperature 0, text 665cf925: control 200/200 identical, guessed 200/200 identical (34 passes, 166 guesses right, 201 against 47 tok/s)
+prompt 5000, temperature 0.7, text 8520f470: control 200/200 identical, guessed 200/200 identical (44 passes, 156 guesses right, 165 against 48 tok/s)
+prompt 5000, temperature 1, text c51b5919: control 200/200 identical, guessed 200/200 identical (46 passes, 154 guesses right, 139 against 48 tok/s)
+
+## same-slots
+  weights loaded after 6.8 s (16.92 GiB in VRAM)
+  ready after 7.2 s: context up to 16384, prompts in chunks of 1024, 18.03 GiB of VRAM in all
+chat 0, 1001 tokens, temperature 0: control 200/200 identical, beside 3 others 200/200 identical
+chat 1, 2601 tokens, temperature 0.7: control 200/200 identical, beside 3 others 200/200 identical
+chat 2, 1024 tokens, temperature 1: control 200/200 identical, beside 3 others 200/200 identical
+chat 3, 4101 tokens, temperature 0.8: control 200/200 identical, beside 3 others 200/200 identical
+4 chats one after another 108 tok/s, at once 207 tok/s
+4 chats in one pass: identical to the last bit
+
+## rdna2-mix
+draft model in Q4_0: f_mul (6656) 1e-8, f_mul (4096) 1e-8, f_mul_wide (19968) 4e-9, f_mul_wide (33280) 6e-9, f_ffn (6656) 0e0, p_mul_z4 (33280) 3e-6, f_score (256) 9e-8 ok
+draft model in Q8_0: d_mul_q8 (6656) 1e-8, d_mul_q8 (4096) 1e-8, f_mul_wide_q8 (19968) 5e-9, f_mul_wide_q8 (33280) 7e-9, f_ffn_q8 (6656) 0e0, p_mul_q8 (33280) 4e-6, f_score_q8 (256) 8e-8 ok
+
+## rdna4-mix
+draft model in Q4_0: f_mul (6656) 1e-8, f_mul (4096) 1e-8, f_mul_wide (19968) 4e-9, f_mul_wide (33280) 5e-9, f_ffn (6656) 0e0, p_mul_z4 (33280) 3e-6, f_score (256) 9e-8 ok
+draft model in Q8_0: d_mul_q8 (6656) 1e-8, d_mul_q8 (4096) 1e-8, f_mul_wide_q8 (19968) 4e-9, f_mul_wide_q8 (33280) 5e-9, f_ffn_q8 (6656) 0e0, p_mul_q8 (33280) 4e-6, f_score_q8 (256) 8e-8 ok
+
+## rdna2-check
+  weights loaded after 6.7 s (16.92 GiB in VRAM)
+  ready after 7.1 s: context up to 16384, prompts in chunks of 1536, 17.62 GiB of VRAM in all
+position   3000: mean KL 0.000000, worst 0.000000, same best token 6/6
+  identical to the last bit, by tokens per pass: 2: yes, 3: yes, 4: yes, 5: yes, 6: yes, 7: yes, 8: yes, 9: yes, 10: yes, 11: yes, 12: yes, 13: yes, 14: yes, 15: yes, 16: yes
+  indexer: none in this engine; guesses that branch: identical to the last bit
+drawing: the kernels of the other engines
+a chat to a file and back: 16383 tokens with 3 checkpoints, 567.5 MiB: every bit is the same
+
+## rdna2-same
+  weights loaded after 6.9 s (16.92 GiB in VRAM)
+  ready after 7.3 s: context up to 16384, prompts in chunks of 1536, 17.62 GiB of VRAM in all
+prompt 900, temperature 0, text 2039d4f8: control 80/80 identical, guessed 80/80 identical (22 passes, 58 guesses right, 63 against 22 tok/s)
+prompt 900, temperature 0.7, text 8ba735dd: control 80/80 identical, guessed 80/80 identical (34 passes, 46 guesses right, 42 against 22 tok/s)
+prompt 900, temperature 1, text 3bc97bce: control 80/80 identical, guessed 80/80 identical (32 passes, 48 guesses right, 45 against 23 tok/s)
+
+## rdna4-check
+  weights loaded after 7.3 s (16.92 GiB in VRAM)
+  ready after 7.7 s: context up to 16384, prompts in chunks of 1536, 17.62 GiB of VRAM in all
+position   3000: mean KL 0.000000, worst 0.000000, same best token 6/6
+  identical to the last bit, by tokens per pass: 2: yes, 3: yes, 4: yes, 5: yes, 6: yes, 7: yes, 8: yes, 9: yes, 10: yes, 11: yes, 12: yes, 13: yes, 14: yes, 15: yes, 16: yes
+  indexer: none in this engine; guesses that branch: identical to the last bit
+drawing: the kernels of the other engines
+
+## rdna4-same
+  weights loaded after 7.1 s (16.92 GiB in VRAM)
+  ready after 7.6 s: context up to 16384, prompts in chunks of 1536, 17.62 GiB of VRAM in all
+prompt 900, temperature 0, text 2039d4f8: control 80/80 identical, guessed 80/80 identical (22 passes, 58 guesses right, 16 against 6 tok/s)
+prompt 900, temperature 0.7, text 8ba735dd: control 80/80 identical, guessed 80/80 identical (34 passes, 46 guesses right, 11 against 5 tok/s)
+prompt 900, temperature 1, text 3bc97bce: control 80/80 identical, guessed 80/80 identical (32 passes, 48 guesses right, 11 against 6 tok/s)
+
+## server test
+FAILED  context grows while writing  | 3645 to 4381 tokens
+1 CHECKS FAILED
+ok: 48

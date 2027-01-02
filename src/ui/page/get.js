@@ -3,7 +3,10 @@
 let shop = null, jobs = [], asking = 0, found = null, openPlan = null; // openPlan: the model whose files are shown, { at, plan }
 const LEVEL = { good: ["✓", "fits"], slow: ["!", "tight"], no: ["✕", "off"] };
 const fitLine = (level, say) => say ? el("p", "fit " + (LEVEL[level] || ["", ""])[1], `${(LEVEL[level] || [""])[0]} ${say}`.trim()) : null;
-const hugging = project => { const a = el("a", "", project); a.href = `https://huggingface.co/${project}`; a.target = "_blank"; a.rel = "noopener noreferrer"; return a; };
+// Where models come from: Hugging Face, unless the user has named a mirror.
+const site = () => shop && shop.site || "https://huggingface.co";
+const siteName = () => shop && shop.mirrored ? shop.site.replace(/^https?:\/\//, "") : "Hugging Face";
+const hugging = project => { const a = el("a", "", project); a.href = `${site()}/${project}`; a.target = "_blank"; a.rel = "noopener noreferrer"; return a; };
 const working = () => jobs.some(j => ["waiting", "loading", "checking", "pausing"].includes(j.now));
 
 async function loadShop() {
@@ -58,14 +61,14 @@ function sure(text, go) { const b = button(text, "", () => { b.textContent = "Re
 /// For whoever wants to get the files without this page.
 function byHand(project) {
   const p = el("p", "dim"), a = hugging(project);
-  a.href += "/tree/main"; a.textContent = "See the files on Hugging Face";
+  a.href += "/tree/main"; a.textContent = `See the files on ${siteName()}`;
   p.append(a, `. If you download some yourself, put them into a folder of their own in ${shop ? shop.folder : "the folder of your models"}, and look for models again.`);
   return p;
 }
 /// The files of a model before anything is downloaded.
 function planBox(p) {
   const box = el("div", "plan");
-  if (!p) { box.append(el("p", "dim", "Looking at the files on Hugging Face ...")); return box; }
+  if (!p) { box.append(el("p", "dim", `Looking at the files on ${siteName()} ...`)); return box; }
   if (p.error) { box.append(...[el("p", "off", p.error), p.project ? byHand(p.project) : null, el("p", "buttons", button("Close", "", closePlan))].filter(x => x)); return box; }
   if (!p.ok) { box.append(...[el("p", "off", p.why), p.detail ? el("p", "where", p.detail) : null, el("p", "dim", "Nothing was downloaded."), byHand(p.project), el("p", "buttons", button("Close", "", closePlan))].filter(x => x)); return box; }
   const list = el("ul", "", ...p.files.map(f => el("li", "", el("span", "", f.name), el("span", "dim", f.what), el("span", "right", f.there ? "is here already" : size(f.bytes)))));
@@ -99,11 +102,11 @@ function offer(o, at) {
   return el("div", o.fit === "no" && !have ? "item no" : "item", el("div", "", el("h4", "", o.title), el("p", "facts", facts), el("p", "dim", o.about), have ? null : fitLine(o.fit, o.say)), right, boxAt(at));
 }
 // The logo of a model's maker, which comes with the program; for what Pyroclast does not know, the first letter.
-const MAKERS = { "flash-next": "qwen", qwen4: "qwen", muse: "meta", "gemma-26b": "gemma", "gemma-31b": "gemma", gemma: "gemma", nemochonk: "mistral", mistral: "mistral", deepseek: "deepseek" };
+const MAKERS = { "flash-next": "qwen", qwen4: "qwen", muse: "meta", "gemma-26b": "gemma", "gemma-31b": "gemma", gemma: "gemma", nemochonk: "mistral", mistral: "mistral", deepseek: "deepseek", hy4: "tencent" };
 function offerFamily(o) {
   const s = `${o.id || ""} ${o.title || ""} ${o.project || ""}`.toLowerCase().replaceAll("flash next", "flash-next");
   if (s.includes("gemma")) return s.includes("26b") ? "gemma-26b" : s.includes("31b") ? "gemma-31b" : "gemma";
-  return ["flash-next", "nemochonk", "deepseek", "muse", "mistral"].find(f => s.includes(f)) || (s.includes("qwen") ? "qwen4" : "");
+  return ["flash-next", "nemochonk", "deepseek", "muse", "mistral", "hy4"].find(f => s.includes(f)) || (s.includes("qwen") ? "qwen4" : "");
 }
 function familyIcon(family, name) {
   const wrap = el("span", "offer-icon"), maker = MAKERS[family];
@@ -125,6 +128,7 @@ let shopDrawn = "";
 function drawShop() {
   if (!shop) return;
   show($("no-curl"), !shop.curl);
+  put($("hub-title"), `Search ${siteName()}`); put($("source-text"), siteName()); show($("mirror-off"), shop.mirrored);
   $("this-pc").replaceChildren(...[shop.card > 0 && `${Math.round(shop.card)} GiB graphics memory`, state && state.ram && `${Math.round(gib(state.ram[1]))} GiB RAM`, shop.room != null && `${size(shop.room)} free on the drive`].filter(x => x).map(x => el("span", "hw-pill", x)));
   const key = JSON.stringify([scanning, shop.offers, shop.offers.map(o => [!!here(o), !!coming(o)]), openPlan]);
   if (key === shopDrawn) return;
@@ -195,6 +199,9 @@ async function project(id) {
   try { const r = await post("/api/get/project", { project: id, family: p && p.family }); if (found.opened === id) found.models = r.models; } catch (e) { found.why = e.message; }
   drawFound();
 }
+const useMirror = (at, by) => act(by, async () => { await post("/api/mirror", { at }); found = openPlan = null; $("found").replaceChildren(); $("mirror-at").value = ""; await loadShop(); drawFound(); toast(`Models now come from ${siteName()}`); });
+$("mirror").onsubmit = e => { e.preventDefault(); if ($("mirror-at").value.trim()) useMirror($("mirror-at").value, e.submitter); };
+$("mirror-off").onclick = e => useMirror("", e.target);
 $("search").onsubmit = async e => {
   e.preventDefault();
   const mine = found = { order: $("order").value };

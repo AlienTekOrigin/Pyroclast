@@ -619,6 +619,11 @@ fn halves(v: &[f32], exact: bool) -> Result<(Vec<u16>, f32), String> {
 impl Model {
     /// Whether the experts have 4 bits in the K formats, or NVFP4, or are i-quants, and how the n-gram table is stored (in a file with
     /// i-quants it has 4 bits like a 4-bit file's); or why this table cannot be used.
+    /// Whether the file has as many blocks as this model, or one more with the draft head. Of one with more only the first ones would be
+    /// calculated, and nobody would say that its answers are nonsense.
+    pub fn blocks_fit(g: &Gguf) -> Result<(), String> {
+        match g.int("qwen4exp.block_count") { Some(n) if n != BLOCKS as i64 && n != BLOCKS as i64 + 1 => Err(format!("qwen4exp.block_count is {n} and not {BLOCKS}: this is another model, and Pyroclast has no GPU code for it")), _ => Ok(()) }
+    }
     pub fn formats(g: &Gguf) -> Result<(bool, bool, bool, PleKind), String> { Ok(Self::way(g)?.0) }
     /// Which sort of a 3- or 4-bit file it is, or `Any`. Any other file: `Four`, which then means nothing.
     pub fn sort(g: &Gguf) -> Sort { Self::way(g).map_or(if NEXT { Sort::Next } else { Sort::Four }, |w| w.1) }
@@ -681,6 +686,7 @@ impl Model {
     }
     /// `rows`: the n-gram table, if it is to stay on the SSD.
     pub fn load(g: &Gguf, draft: Option<&Gguf>, threads: usize, rows: Option<Rows>) -> Result<Model, String> {
+        Self::blocks_fit(g)?;
         match g.meta.get("general.architecture") {
             Some(gguf::Value::Str(s)) if s == b"qwen4exp" => {}
             a => return Err(format!("not a Qwen4 file: {a:?}")),

@@ -7,7 +7,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="img/quality-dark.svg">
-  <img src="img/quality-light.svg" width="880" alt="Distance of Pyroclast, Strata and Avalon from a full-precision calculation. All numbers are in the tables below.">
+  <img src="img/quality-light.svg" width="880" alt="Distance from a full-precision calculation, smaller is better. 4-bit file: Pyroclast writing 0.0058, Pyroclast reading 0.0064, Strata 8-bit chat memory 0.0109, Strata 16-bit chat memory 0.0105, Avalon writing, 8/4-bit chat memory 0.0407, Avalon reading, 8/4-bit chat memory 0.0188, Avalon writing, 16-bit chat memory 0.0133, Avalon reading, 16-bit chat memory 0.0132. 8-bit file: Pyroclast writing 0.0051, Pyroclast reading 0.0071, Strata 8-bit chat memory 0.0132, Strata 16-bit chat memory 0.0129, Avalon writing, 8/4-bit chat memory 0.0277, Avalon reading, 8/4-bit chat memory 0.0238, Avalon writing, 16-bit chat memory 0.0096, Avalon reading, 16-bit chat memory 0.0112.">
 </picture>
 
 ## The numbers

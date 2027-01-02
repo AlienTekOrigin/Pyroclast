@@ -16,15 +16,15 @@ pub struct Own { pub phase: Phase, pub what: Start, pub since: Instant, pub why:
 impl Default for Own { fn default() -> Own { Own { phase: Phase::None, what: Start::default(), since: Instant::now(), why: String::new(), note: String::new(), serial: 0, pid: 0 } } }
 
 /// `model`: what follows --model. `key`: its name in settings.json. `typed`: exactly as it was typed after `serve --ui`, without the settings of the
-/// page. `undo`: the settings before, if new ones are being tried.
+/// page. `undo`: the settings before, if new ones are being tried. `again`: the second try after the graphics driver gave up.
 #[derive(Clone, Default)]
-pub struct Start { pub id: String, pub name: String, pub model: String, pub key: String, pub typed: bool, pub undo: Option<settings::Chosen> }
+pub struct Start { pub id: String, pub name: String, pub model: String, pub key: String, pub typed: bool, pub undo: Option<settings::Chosen>, pub again: bool }
 pub enum Do { Start(Box<Start>, Sender<Result<(), String>>), Stop(Sender<Result<(), String>>) }
 
 const LAST: usize = 14; // lines of the log that are shown when it has crashed
 
 /// Options after `serve --ui` that are about this PC and the server, not about one model: they hold for every model that is started on the page.
-const FOR_ALL: [&str; 6] = ["gpu", "hosts", "progress", "simd", "slot-save-path", "tailscale"];
+pub const FOR_ALL: [&str; 6] = ["gpu", "hosts", "progress", "simd", "slot-save-path", "tailscale"];
 /// What the engine is started with. What was typed holds for the model it was typed for; what is chosen on the page counts more, once the page starts it.
 fn arguments(typed: &Typed, what: &Start, chosen: &settings::Chosen) -> Vec<String> {
     let named = !typed.id.is_empty() && what.id == typed.id;
@@ -72,8 +72,14 @@ pub fn run(ui: &Ui, todo: Receiver<Do>) {
         child = None;
         // pyroclast.ps1 or opencode stopped it to start another one: that is no crash
         if super::pc::sent_away(&code) { ui.own.lock().unwrap().phase = Phase::None; continue; }
-        let why = reason(&tail(&ui.root, "engine.log", 200)).unwrap_or_else(|| format!("It ended without a word ({code})."));
+        let log = tail(&ui.root, "engine.log", 200);
+        let why = reason(&log).unwrap_or_else(|| format!("It ended without a word ({code})."));
         let own = ui.own.lock().unwrap().clone();
+        // The graphics driver did not cope with so much page-locked RAM (issue 48), and the next start takes less. One more try, not several: it might be something else.
+        if own.phase == Phase::Loading && !own.what.again && log.iter().any(|l| l.contains(crate::pins::AGAIN)) {
+            let note = "The graphics driver gave up because too much RAM was page-locked for it. Pyroclast has started the model again with less, and will remember that for this PC.".to_string();
+            if start(ui, Start { again: true, ..own.what.clone() }, note, &mut child, &mut told).is_ok() { continue; }
+        }
         // new settings it does not start with: back to those before
         if let (Phase::Loading, Some(old)) = (own.phase, own.what.undo.clone()) {
             let again = settings::save(&ui.root, &own.what.key, &old).and_then(|_| start(ui, Start { undo: None, ..own.what }, format!("The model did not start with the new settings, so the ones before are back. Reason: {why}"), &mut child, &mut told));

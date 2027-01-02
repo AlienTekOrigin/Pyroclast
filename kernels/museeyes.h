@@ -10,6 +10,7 @@
 #include "eyes.h"
 #define VD 1536
 #include "eyesmul.h"
+#include "eyesq8.h"
 // v_mul for the INT4 picture reader: BF16, Q8_0 or Q4_1 weights as they lie in the file; `ystride` and `ycol` place q, k and v.
 struct VQArgs { const u8* w; const f32* x; f32* add; f32* y; const f32* bias; i32 T, K, N, fmt, ystride, ycol; };
 KERNEL WG(128) void v_mul_q(VQArgs a) {

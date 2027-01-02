@@ -1,8 +1,9 @@
 // `pyroclast mix-test`: the kernels of kernels/mix.h without a model. Matrices with whatever in them, in every format, times whatever
 // inputs, against the same sums in f64 from the formats' definitions (mixed::weights).
 use super::mixed;
-use super::model::{ATT, H, MIDDLE};
-use crate::gguf::{f16_to_f32, f32_to_f16};
+use super::draft::{BLOCK, RANK, TAPS};
+use super::model::{ATT, H, MIDDLE, VOCAB};
+use crate::gguf::{f16_to_f32, f32_to_f16, Q4_0, Q8_0};
 use crate::hip::{self, Module, Ptr, Stream};
 
 #[repr(C)] #[derive(Clone, Copy)] struct Mat { w: Ptr, rows: i32, fmt: i32 }
@@ -135,7 +136,91 @@ pub fn run(file: Option<&str>) -> Result<(), String> {
         println!("words in format {ty:2}: {:.0e}, normed {:.0e} {}", worst[1], worst[0], if ok { "ok" } else { "WRONG" });
     }
     for k in [ATT, MIDDLE] { if !lora(&m, &s, k, &mut next) { wrong += 1; } }
+    for ty in [Q4_0, Q8_0] { if !draft(&m, &s, ty, &mut next) { wrong += 1; } }
     if wrong > 0 { Err(format!("{wrong} tests are wrong")) } else { println!("all right"); Ok(()) }
+}
+
+/// What the draft model's kernels make of matrices and tables in Q4_0 or Q8_0, against the same sums in f64. A mistake there changes no text, only
+/// how often a guess is right, so neither `check` nor `same` would notice.
+fn draft(m: &Module, s: &Stream, ty: u32, next: &mut impl FnMut() -> u32) -> bool {
+    #[repr(C)] #[derive(Clone, Copy)] struct Mul { w: Ptr, s: Ptr, x: Ptr, sx: Ptr, y: Ptr, sy: Ptr, t: i32, k: i32, n: i32, stride: i32, scale: f32, parts: i32 }
+    #[repr(C)] #[derive(Clone, Copy)] struct Pick { logits: Ptr, seg: Ptr, cand: Ptr, unary: Ptr, gate: Ptr, prev: Ptr, next: Ptr, ids: Ptr, host_ids: Ptr, host_scores: Ptr }
+    let up = |b: &[u8]| { let p = hip::malloc(b.len()); s.copy_h2d(p, b.as_ptr(), b.len()); s.sync(); p };
+    let floats = |p: Ptr, n: usize| -> Vec<f32> { let mut v = vec![0f32; n]; s.copy_d2h(v.as_mut_ptr() as _, p, n * 4); s.sync(); v };
+    // 32 numbers in a file: their scale, then `each` bytes
+    let each = if ty == Q8_0 { 32 } else { 16 };
+    let mut number = |k: usize| -> f64 { (next() % 20001) as f64 / 10000.0 / k as f64 - 1.0 / k as f64 };
+    let inputs: Vec<u16> = (0..200 * TAPS.len() * H).map(|_| f32_to_f16(number(1) as f32)).collect();
+    let gates: Vec<f32> = (0..BLOCK * RANK).map(|_| number(1) as f32).collect();
+    let mut seed = 88172645463325252u64;
+    let mut more = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed as u32 };
+    let mut table = |blocks: usize, place: &dyn Fn(usize) -> usize| -> (Vec<u8>, Vec<f32>) {
+        let (mut b, mut w) = (vec![0u8; blocks * (each + 2)], Vec::with_capacity(blocks * 32));
+        for i in (0..blocks).step_by(8) {
+            let x = mixed::made_up(ty, &mut more);
+            w.extend(mixed::weights(ty, &x).into_iter().map(|x| x as f32));
+            for (j, x) in x.chunks_exact(each + 2).enumerate() {
+                let at = place(i + j);
+                b[at * each..][..each].copy_from_slice(&x[2..]);
+                b[blocks * each + at * 2..][..2].copy_from_slice(&x[..2]);
+            }
+        }
+        (b, w)
+    };
+    let q8 = ty == Q8_0;
+    let [wide, pair] = super::engine::q4_shapes();
+    let mut worst = vec![];
+    for (name, k, n, t) in [(if q8 { "d_mul_q8" } else { "f_mul" }, H, 384, 16), (if q8 { "d_mul_q8" } else { "f_mul" }, ATT, 256, 13), (if q8 { "f_mul_wide_q8" } else { "f_mul_wide" }, MIDDLE, 256, 16), (if q8 { "f_mul_wide_q8" } else { "f_mul_wide" }, TAPS.len() * H, 256, 7), (if q8 { "f_ffn_q8" } else { "f_ffn" }, H, 256, BLOCK), (if q8 { "p_mul_q8" } else { "p_mul_z4" }, TAPS.len() * H, 256, 200)] {
+        let (ffn, prompt, parts) = (name.contains("ffn"), name.starts_with('p'), if k == MIDDLE { 3 } else { 1 });
+        let (b, w) = table(n * k / 32, &|i| { let (r, c) = (i / (k / 32), i % (k / 32)); (r / 128) * (k / 32) * 128 + c * 128 + r % 128 });
+        let (gw, gx, gy) = (up(&b), up(unsafe { std::slice::from_raw_parts(inputs.as_ptr() as *const u8, t * k * 2) }), up(&vec![0u8; parts * t.next_multiple_of(16) * n * 4]));
+        // the last rows are not real
+        let rows = if ffn { n / 2 } else { n - 5 };
+        let a = Mul { w: gw, s: gw + (n * k / 32 * each) as Ptr, x: gx, sx: 0, y: gy, sy: 0, t: t as i32, k: k as i32, n: n as i32, stride: rows as i32, scale: 1.0, parts: parts as i32 };
+        if prompt { let (g, first) = hip::tiles(t, n); s.launch(m.get(name), g, 128, &Mul { parts: 1 + first as i32, ..a }); }
+        else { let (r, lanes) = if ffn { (pair.0, pair.2) } else if name.contains("wide") { (wide.0, wide.2) } else { (32, 128) }; s.launch(m.get(name), ((n / r) as u32, parts as u32), lanes, &a); }
+        let raw = floats(gy, parts * t.next_multiple_of(16) * n);
+        for p in [gw, gx, gy] { hip::free(p); }
+        let dot = |t: usize, r: usize| inputs[t * k..][..k].iter().zip(&w[r * k..][..k]).fold((0f64, 0f64), |(a, b), (&x, &w)| { let p = f16_to_f32(x) as f64 * if prompt { f16_to_f32(f32_to_f16(w)) as f64 } else { w as f64 }; (a + p, b + p.abs()) });
+        let mut e = 0f64;
+        for t in 0..t { for r in 0..rows {
+            if ffn { // 32 rows of the gate, 32 of the other, and so on
+                let row = r / 32 * 64 + r % 32;
+                let ((g, ga), (u, ua)) = (dot(t, row), dot(t, row + 32));
+                let x = raw[(t * rows + r) / 2].to_bits() >> ((t * rows + r) % 2 * 16);
+                let got = f16_to_f32(x as u16) as f64;
+                e = e.max(((got - g / (1.0 + (-g).exp()) * u * 0.0625).abs() - got.abs() * 0.0005 - 6e-8).max(0.0) / (ga * ua * 0.0625));
+            } else {
+                let got: f64 = (0..parts).map(|p| raw[(p * 16 + t) * rows + r] as f64).sum();
+                let (want, all) = dot(t, r);
+                e = e.max((got - want).abs() / all);
+            }
+        } }
+        worst.push((name, k, e, if prompt { 3e-5 } else { 1e-6 }));
+    }
+    // how well each candidate follows each of the place before
+    let (prev, pw) = table(VOCAB * RANK / 32, &|i| i);
+    let (after, nw) = table(VOCAB * RANK / 32, &|i| i);
+    let cand: Vec<u32> = (0..BLOCK * 16).map(|i| (i * 797 + i * i * 31 + if i % 16 == 0 { VOCAB - 1 } else { 0 }) as u32 % VOCAB as u32).collect();
+    let unary: Vec<f32> = (0..BLOCK * 16).map(|i| (i % 23) as f32 * 0.01).collect();
+    let bytes = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let ids = [4711u32];
+    let (gc, gu, gg, gp, gn, gi, gh, gs) = (up(&cand.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()), up(&bytes(&unary)), up(&bytes(&gates)), up(&prev), up(&after), up(&ids[0].to_le_bytes()), up(&[0; BLOCK * 64]), up(&[0; BLOCK * 1024]));
+    let name = if q8 { "f_score_q8" } else { "f_score" };
+    s.launch(m.get(name), (BLOCK as u32 - 1, 1), 256, &Pick { logits: 0, seg: 0, cand: gc, unary: gu, gate: gg, prev: gp, next: gn, ids: gi, host_ids: gh, host_scores: gs });
+    let (said, got) = (floats(gh, BLOCK * 16), floats(gs, BLOCK * 256));
+    for p in [gc, gu, gg, gp, gn, gi, gh, gs] { hip::free(p); }
+    let mut e = 0f64;
+    for t in 1..BLOCK { for i in 0..16 { for j in 0..16 {
+        let (x, y) = (if t == 1 { ids[0] } else { cand[(t - 1) * 16 + i] } as usize, cand[t * 16 + j] as usize);
+        let (want, all) = (0..RANK).fold((unary[t * 16 + j] as f64, unary[t * 16 + j] as f64), |(a, b), c| { let p = pw[x * RANK + c] as f64 * gates[t * RANK + c] as f64 * nw[y * RANK + c] as f64; (a + p, b + p.abs()) });
+        e = e.max((got[t * 256 + i * 16 + j] as f64 - want).abs() / all);
+    } } }
+    if said[16..].iter().zip(&cand[16..]).any(|(a, b)| a.to_bits() != *b) { e = f64::INFINITY; }
+    worst.push((name, RANK, e, 1e-6));
+    let ok = worst.iter().all(|w| w.2 < w.3);
+    println!("draft model in {}: {} {}", crate::gguf::format_name(ty), worst.iter().map(|(n, k, e, _)| format!("{n} ({k}) {e:.0e}")).collect::<Vec<_>>().join(", "), if ok { "ok" } else { "WRONG" });
+    ok
 }
 
 /// A LoRA adapter for a matrix of `k` columns, against the same sums in f64: first what lies between its two halves, then what is added.

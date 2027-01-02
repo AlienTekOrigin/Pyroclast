@@ -55,6 +55,7 @@
             <div class="panel" id="model-panel"><h2>Model</h2>
               <div id="model-head" hidden><span id="model-icon"></span><div><p id="model-name" class="name"></p><p id="model-file" class="dim"></p></div></div>
               <ul id="model-about" hidden></ul>
+              <dl id="context" class="meters" title="How long a chat can get, and how much of that is used. Settings, Longest chat, changes it." hidden></dl>
               <p class="state"><strong id="state-word"></strong><span id="state-time" class="dim"></span></p>
               <p id="model-note" class="dim"></p>
               <div id="loading" class="bar busy" hidden><i></i></div>
@@ -212,14 +213,18 @@
         </div>
         <p id="no-curl" class="off" hidden>Downloads need curl, which was not found on this PC.</p>
         <div class="panel" id="jobs-panel" hidden><h2>Downloads</h2><div class="jobs"></div></div>
-        <div class="panel"><h2>Search Hugging Face</h2>
+        <div class="panel"><h2 id="hub-title">Search Hugging Face</h2>
           <form id="search" class="hub-search-form">
             <input id="words" type="search" autocomplete="off" spellcheck="false" placeholder="Words such as coder or uncensored, or nothing for all" aria-label="Words in the name, or the address of a project">
-            <select id="family" aria-label="Model family"><option value="">All families</option><option value="qwen4">Qwen4 35B-A3B</option><option value="nemochonk">NemoChonk Nano 95B</option><option value="muse">Muse Glimmer 1.5 30B</option><option value="gemma-26b">Gemma 4 26B-A4B</option><option value="gemma-31b">Gemma 4 31B</option><option value="flash-next">Qwen3.8-Flash-Next</option><option value="deepseek">DeepSeek V4.1 Flash</option></select>
+            <select id="family" aria-label="Model family"><option value="">All families</option><option value="qwen4">Qwen4 35B-A3B</option><option value="nemochonk">NemoChonk Nano 95B</option><option value="muse">Muse Glimmer 1.5 30B</option><option value="gemma-26b">Gemma 4 26B-A4B</option><option value="gemma-31b">Gemma 4 31B</option><option value="flash-next">Qwen3.8-Flash-Next</option><option value="hy4">Hy4.1 Flash</option><option value="deepseek">DeepSeek V4.1 Flash</option></select>
             <select id="order" aria-label="Order"><option value="downloads">Most downloaded</option><option value="likes">Most liked</option><option value="lastModified">Last changed</option><option value="createdAt">Newest</option></select>
             <button type="submit" class="main">Search</button>
           </form>
           <details id="tested"><summary>Tested models <span class="dim" id="tested-text"></span></summary><div id="offers"></div></details>
+          <details id="source"><summary>Download from <span class="dim" id="source-text">Hugging Face</span></summary>
+            <p class="dim">Hugging Face is right for nearly everybody. Where it cannot be reached, name a mirror of it here. Use only one that you trust: the files and their checksums both come from it.</p>
+            <form id="mirror" class="folder-form"><input id="mirror-at" type="text" autocomplete="off" spellcheck="false" placeholder="https://mirror.example" aria-label="Address of a mirror"><button type="submit">Use this mirror</button><button type="button" id="mirror-off" hidden>Back to Hugging Face</button></form>
+          </details>
           <div id="sieve" hidden><div id="sieve-bits" role="group" aria-label="Bits for each number"></div><button type="button" id="sieve-fit" class="pill" aria-pressed="false">Fits this PC</button><button type="button" id="sieve-off" class="small" hidden>Reset</button><span id="sieve-text" class="dim" role="status"></span></div>
           <div id="found"></div>
         </div>

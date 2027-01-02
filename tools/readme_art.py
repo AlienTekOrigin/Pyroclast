@@ -12,7 +12,7 @@ VERSIONS = sorted((d for d in RESULTS.iterdir() if d.name[1:] in ORDER), key=lam
 QWEN, QWEN3, MUSE, NEXT, MUSE3 = (RESULTS / d for d in ("2026-12-21-betterbench-qwen4-4bit-8bit", "2026-12-22-qwen4-3bit", "2026-12-22-betterbench-muse", "2026-12-24-flash-next-avalon", "2026-12-25-muse-3bit-avalon"))
 VALINOR = RESULTS / "2026-12-25-nemochonk-valinor"
 # name: as short as possible; image and page: docs/img/IMAGE-*.svg, docs/benchmarks/PAGE.md; writing, reading: the other engine's setups, name and saved
-# run; banner: what the banner says, or None; first: Pyroclast's runs until a version has its own
+# run; banner: what the banner says, or None; first: Pyroclast's runs until a version has its own; past: an old run, only for the comparison, that the overview leaves out
 MODELS = {
     "nemochonk": dict(name="NemoChonk 95B", title="NemoChonk Nano 95B", quant="MXFP4", image="nemochonk", page="nemochonk", rival="Valinor", banner="NemoChonk Nano 95B",
                       writing=[("DFlash2 drafts", VALINOR / "nemochonk-dflash2-writing.json"), ("MTP drafts", VALINOR / "nemochonk-mtp-writing.json")],
@@ -23,7 +23,7 @@ MODELS = {
                        writing=[("", QWEN / "avalon-8bit-writing.json")], reading=[("", QWEN / "avalon-8bit-reading.json")]),
     "qwen4-3bit": dict(name="Qwen4 3-bit", title="Qwen4 35B-A3B, 3-bit", quant="UD-Q3_K_XL", image="qwen4-3bit", page="qwen4", rival="Avalon", banner=None,
                        writing=[("", QWEN3 / "avalon-writing.json")], reading=[("", QWEN3 / "avalon-reading.json")], first=QWEN3 / "pyroclast"),
-    "flash-next": dict(name="Qwen3.8-Flash-Next", title="Qwen3.8-Flash-Next, 4-bit", quant="UD-Q4_K_XL", image="flash-next", page="flash-next", rival="Avalon", banner="Qwen3.8-Flash-Next",
+    "flash-next": dict(name="Qwen3.8-Flash-Next", title="Qwen3.8-Flash-Next, 4-bit", quant="UD-Q4_K_XL", image="flash-next", page="flash-next", rival="Avalon", banner=None, past=True,
                        writing=[("not pinned", NEXT / "avalon-nopin-writing.json"), ("defaults", NEXT / "avalon-writing.json")], reading=[("not pinned", NEXT / "avalon-nopin-reading.json"), ("defaults", NEXT / "avalon-reading.json")]),
     "muse": dict(name="Muse Glimmer 4-bit", title="Muse Glimmer 1.5 30B, 4-bit", quant="Q4_K_M", image="muse", page="muse", rival="Avalon", banner="Muse Glimmer 1.5 30B",
                  writing=[("", MUSE / "avalon-writing.json")], reading=[("", MUSE / "avalon-reading.json")], first=MUSE / "pyroclast"),
@@ -31,17 +31,19 @@ MODELS = {
                       writing=[("", MUSE3 / "avalon-writing.json")], reading=[("", MUSE3 / "avalon-reading.json")])
 }
 # models that were not compared with another engine: only in the tables of the versions page
-ALSO = {"qwen4-unbound": "Qwen4 35B-A3B Unbound", "muse-int4": "Muse Glimmer 30B, INT4", "flash-next-iq4xs": "Qwen3.8-Flash-Next, UD-IQ4_XS"}
+ALSO = {"qwen4-unbound": "Qwen4 35B-A3B Unbound", "muse-int4": "Muse Glimmer 30B, INT4"}
 # models without a comparison with another engine on this PC: a page of their own, and a row in the charts without a speedup
-SOLO = {"gemma-26b-qat": dict(name="Gemma 4 26B", title="Gemma 4 26B-A4B, 4-bit", quant="QAT UD-Q4_K_XL", page="gemma", banner="Gemma 4 26B-A4B", why="not compared"),
+SOLO = {"flash-next-iq4xs": dict(name="Qwen3.8-Flash-Next, UD-IQ4_XS", title="Qwen3.8-Flash-Next, UD-IQ4_XS", quant="UD-IQ4_XS", page="flash-next", banner="Qwen3.8-Flash-Next", why="not compared"),
+        "gemma-26b-qat": dict(name="Gemma 4 26B", title="Gemma 4 26B-A4B, 4-bit", quant="QAT UD-Q4_K_XL", page="gemma", banner="Gemma 4 26B-A4B", why="not compared"),
         "gemma-31b": dict(name="Gemma 4 31B", title="Gemma 4 31B, 4-bit", quant="Q4_K_S", page="gemma", banner="Gemma 4 31B", why="not compared"),
-        "deepseek": dict(name="DeepSeek V4.1 Flash", title="DeepSeek V4.1 Flash, 2-bit", quant="GSQ-RCO IQ2_XXS", page="deepseek", banner="DeepSeek V4.1 Flash", why="Avalon cannot run it")}
+        "deepseek": dict(name="DeepSeek V4.1 Flash", title="DeepSeek V4.1 Flash, 2-bit", quant="GSQ-RCO IQ2_XXS", page="deepseek", banner="DeepSeek V4.1 Flash", why="Avalon cannot run it"),
+        "hy4": dict(name="Hy4.1 Flash", title="Hy4.1 Flash, 2-bit", quant="IQ2_M", page="hy4", banner="Hy4.1 Flash", why="not compared")}
 NEW = max((v for v in VERSIONS if (v / "nemochonk-reading.json").exists()), key=VERSIONS.index)  # the newest that ran with the older models; one that only adds models has no such runs
 number = lambda d: d.name[1:]
 CODING = RESULTS / "2026-12-23-copies"  # MODEL-VERSION.json: six requests of a coding tool (coding.py), for versions that change how fast code is written
-AGAINST = {"0.5.5": "0.5.3", "0.5.12": "0.5.5", "0.6.3": "0.6.25", "0.6.4": "0.6.3"}  # the version the newest one is compared with, if not the measured one before it
+AGAINST = {"0.5.5": "0.5.3", "0.5.12": "0.5.5", "0.6.3": "0.6.25", "0.6.4": "0.6.3", "0.7.6": "0.6.3"}  # the version the newest one is compared with, if not the measured one before it
 STANDS_IN = {"0.5.3": "0.5.2"}  # versions without a BetterBench run, and the version as fast as them whose run is shown instead; chart and tables say so
-SEVERAL = {v: ", the middle one of three for NemoChonk" for v in ("0.6.3", "0.6.4")}  # what the chart says about runs that were repeated
+SEVERAL = {v: ", the middle one of three for NemoChonk" for v in ("0.6.3", "0.6.4", "0.7.6")}  # what the chart says about runs that were repeated
 OUT = ROOT / "docs/img"
 FONT = "font-family=\"'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif\""
 TASKS = {"json": "JSON", "file_edit": "File edit", "math": "Math", "code": "Code", "summarization": "Summary", "prose": "Prose", "reasoning": "Reasoning", "chat": "Chat"}
@@ -164,12 +166,16 @@ def label(m):
     return d["title"].split(",")[0], {"muse": "Unbound ", "nemochonk": "Uncensored "}.get(m, "") + d["quant"]
 
 
-MAKERS = {"nemochonk": "mistral", "qwen4": "qwen", "muse": "meta", "flash-next": "qwen", "deepseek": "deepseek", "gemma": "gemma"}
+MAKERS = {"nemochonk": "mistral", "qwen4": "qwen", "muse": "meta", "flash-next": "qwen", "deepseek": "deepseek", "hy4": "tencent", "gemma": "gemma"}
+
+
+maker = lambda model: next(n for m, n in MAKERS.items() if model.startswith(m))
+together = lambda models: sorted(models, key=lambda m: list(dict.fromkeys(MAKERS.values())).index(maker(m)))  # the models of a maker side by side
 
 
 def icon(model, x, y, size):
     """The logo of a model's maker (docs/img/makers), as a part of a bigger picture."""
-    name = next(n for m, n in MAKERS.items() if model.startswith(m))
+    name = maker(model)
     t = (OUT / f"makers/{name}.svg").read_text(encoding="utf8")
     box, inner = re.search(r'viewBox="([^"]+)"', t)[1], t[t.index(">", t.index("<svg")) + 1:t.rindex("</svg>")]
     return f'<svg x="{x}" y="{y}" width="{size}" height="{size}" viewBox="{box}">{inner}</svg>'
@@ -503,6 +509,18 @@ def fill(page, key, text):
     p.write_text(t[:t.index(a) + len(a)] + "\n" + text.strip("\n") + "\n\n" + t[t.index(z):], encoding="utf8", newline="\n")
 
 
+def describe():
+    """Puts the description that every chart carries in itself into the documents that show it."""
+    for p in [ROOT / "README.md", *(ROOT / "docs").glob("*.md"), *(ROOT / "docs/benchmarks").glob("*.md")]:
+        def told(m):
+            f = OUT / f"{m[2]}.svg"
+            label = re.search(r'aria-label="([^"]*)"', f.read_text(encoding="utf8")) if f.exists() else None
+            return f'{m[1]}{label[1]}"' if label else m[0]
+        t = p.read_text(encoding="utf8")
+        new = re.sub(r'(<img src="[^"]*img/([a-z0-9-]+)\.svg"[^>]* alt=")[^"]*"', told, t)
+        if new != t: p.write_text(new, encoding="utf8", newline="\n")
+
+
 def compare(key, W, R):
     """One model against the other engine's setups: its chart and its tables. Returns what the overviews need."""
     m = MODELS[key]
@@ -542,13 +560,14 @@ for key, m in MODELS.items():
 for key in SOLO:
     mine = next((cells[v][key] for v in reversed(VERSIONS) if key in cells[v]), None)
     if mine: done[key] = alone(key, *mine)
-overview(done)
+overview({m: done[m] for m in together(done) if not (MODELS | SOLO)[m].get("past")})
 small()
 quality()
-hero([(k, m["banner"], f"{done[k]['write'][0]:.0f}", f"{done[k]['peak']:,.0f}", f"{done[k]['first'][0]:.0f}") for k, m in (MODELS | SOLO).items() if m["banner"] and k in done])
+hero([(k, (MODELS | SOLO)[k]["banner"], f"{done[k]['write'][0]:.0f}", f"{done[k]['peak']:,.0f}", f"{done[k]['first'][0]:.0f}") for k in together(done) if (MODELS | SOLO)[k]["banner"]])
 fill("docs/BENCHMARKS.md", "summary", "\n".join(["| Model | Against | Writes | Speedup | Reads up to | Speedup, 2K to 32K prompts | First token |", "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
      + [f"| [{m['title']}](benchmarks/{m['page']}.md) | {m['rival']} | {d['write'][0]:.0f} tok/s | {d['write'][0] / d['write'][1]:.2f}x | {d['peak']:,.0f} tok/s | {d['span']} | {d['first'][0]:.0f} ms, instead of {d['first'][1]:.0f} |" for (k, m), d in ((x, done[x[0]]) for x in MODELS.items())]
      + [f"| [{m['title']}](benchmarks/{m['page']}.md) | {m['why']} | {d['write'][0]:.0f} tok/s | | {d['peak']:,.0f} tok/s | | {d['first'][0]:.0f} ms |" for m, d in ((SOLO[k], done[k]) for k in SOLO if k in done)]))
 if len(VERSIONS) > 1:
     print(progress(NEW, cells))
     fill("docs/benchmarks/versions.md", "versions", version_tables(cells))
+describe()

@@ -24,6 +24,8 @@ fn lines(m: &Model, e: usize, j: usize) -> [(usize, usize); 2] {
 const FORESEEN: usize = MOE * EXPERTS * 4 + 2 * VT * EXPERTS * 4;
 const WARM: usize = 8; // experts of the next layer that come into the processor's caches ahead of time, at most
 const WARMED: f32 = 1.0;
+/// Microseconds from the choice of a token's experts until the card can take one over PCIe.
+const BEGIN: f32 = 12.0;
 fn touch(m: &Model, e: usize, p: usize, j: usize) { for (a, n) in lines(m, e, j) { for i in (a..a + n).step_by(64) { unsafe { std::ptr::read_volatile((p + i) as *const u8) }; } } }
 /// Bytes per token: numbers for mixing the streams, sums they are made of; all that the guess at the next layer needs.
 const MIX: usize = 24 * 4;
@@ -35,6 +37,9 @@ const HINT: usize = 20992; // where in a mail the guess at the next layer's expe
 const SSD_CHUNK: usize = 16384; // the longest chunk of a prompt if some experts stay on the SSD
 const LONG_CHUNK: usize = 32768; // of a long prompt, if there is room: reads faster
 const MAX_PARTS: usize = 20; // of the staging ring while a prompt is read
+const FULL_PARTS: usize = 0; // see `gpu_only`
+const RING_DIV: usize = 128; // tokens per extra staging-ring part, see `lent`
+fn prompt_c(t: usize, chunk: usize) -> usize { t.next_multiple_of(SUB).min(chunk) }
 const ABATCH: usize = 128; // prompt tokens per attention batch
 const TOPN: usize = 2048; // tokens that a draw may choose from
 const PICKS: usize = 512; // kept keys that a token attends to
@@ -59,10 +64,12 @@ const LAYERS: usize = BLOCKS + 3; // with the guesser's
 const WINDOW: usize = WRING * HD * 2; // bytes per layer
 const PAIRS: usize = PRING * 2 * HD * 4; // bytes per layer whose keys are made of pairs
 const STATE: usize = LAYERS * WINDOW + 3 * PAIRS;
+const LAT_F32: bool = false;
 /// Prompt tokens that go through a half layer together, and the rings they use meanwhile: with room for them and the window before them.
-const PSUB: usize = 512;
-const PWIN: usize = 1024; // positions
+const PSUB: usize = 1024; // 512 left the attention out projection a grid of 80: half the card idle for a quarter of the kernel time
+const PWIN: usize = 2048; // positions
 const WINDOW_KEYS: usize = 128; // positions in the window
+const _: () = assert!(PWIN.is_power_of_two() && PWIN >= PSUB + WINDOW_KEYS); // or a portion's keys would replace those that its first tokens still look at
 /// Routed experts of a prompt: tokens per group and its threads, then the groups for the rows of the first and of the second layer.
 const XT: (usize, u32) = (128, 256);
 const XG: (u32, u32) = ((XM / 128) as u32, (H / 256) as u32);
@@ -110,7 +117,7 @@ impl Engine {
 
 impl Scratch {
     /// The buffers whose size is always the same.
-    fn fixed(v: &mut Vram) -> Scratch {
+    fn fixed(v: &mut Vram, _m: &Model) -> Scratch {
         Scratch { route: v.get(VT * ROUTE), hist: v.get(ABATCH * 2048 * 4), meta: v.get(ABATCH * 16), cnt: v.get(ABATCH * 1024), red: v.get(VT * 2048), vocab: v.get(VT * LOGITS * 4), token: v.get(256), list: v.get(VT * TOPN * 4), tap: v.get(WINDOW_KEYS * GUESS_LAYERS * H * 4), ..Scratch::default() }
     }
     /// The same scratch with the buffers whose size depends on the number of tokens `c` in a chunk taken from `get`.
@@ -250,7 +257,7 @@ impl Engine {
     /// Where a pass leaves what a guesser wants to see of the model.
     fn for_draft(&self) -> Ptr { self.sc.tap }
     /// One pass serves one chat: several take turns.
-    fn shares(&self) -> bool { false }
+    fn shares(&self) -> usize { 0 }
     /// Gives the last half layer's result to the streams, and leaves the next one's input in sc.xa. `how`: see WideArgs.
     fn half(&self, how: i32, n: usize, h: &Half) {
         let (s, sc, tn) = (self.main, &self.sc, n as u32);
@@ -441,6 +448,12 @@ impl Engine {
     }
     /// Tokens of a chunk from position `now` on, at most `t`: only Gemma must not cut a picture.
     fn uncut(&self, _: usize, t: usize) -> usize { t }
+    /// For checks: makes the chat's state hold no numbers, so that the next pass has none.
+    fn poison(&mut self) {
+        let bad = vec![f32::NAN; STATE / 4];
+        self.main.copy_h2d(self.state[self.ring], bad.as_ptr() as _, STATE);
+        self.main.sync();
+    }
     fn prompt_pairs(&mut self, _: &[u32], _: usize, _: usize) {}
     fn profile_decode(&mut self) { println!("no timings of single kernels for this model"); }
     pub fn profile_prefill(&mut self) {}

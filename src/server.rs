@@ -1,6 +1,6 @@
 // The OpenAI-compatible HTTP server. One thread owns the engine and answers one request after another; every connection has
 // its own thread that reads the request, builds the prompt and passes the answer on as it is written.
-use crate::run::{Engine, Pen, Penalty, ProgressCallback, Sampling, Told};
+use crate::run::{Bias, Engine, Pen, Penalty, ProgressCallback, Sampling, Told};
 use crate::grammar::{Rules, Words};
 use crate::json::{q, J};
 use crate::keep::{Ask, Keeper};
@@ -25,7 +25,7 @@ fn model_details(sh: &Shared) -> String {
     let input = if sh.sees.load(SeqCst) { "[\"text\",\"image\"]" } else { "[\"text\"]" };
     format!("{{\"id\":{},\"object\":\"model\",\"created\":0,\"owned_by\":\"pyroclast\",\"context_length\":{ctx},\"max_model_len\":{ctx},\"meta\":{{\"n_ctx\":{ctx}}},\"architecture\":{{\"input_modalities\":{input},\"output_modalities\":[\"text\"]}}}}", q(model(sh).0))
 }
-const KINDS: [(Family, &str); 5] = [(Family::Tekken, "nemochonk"), (Family::Qwen, "qwen4"), (Family::Muse, "muse"), (Family::DeepSeek, "deepseek"), (Family::Gemma, "gemma")];
+const KINDS: [(Family, &str); 6] = [(Family::Tekken, "nemochonk"), (Family::Qwen, "qwen4"), (Family::Muse, "muse"), (Family::DeepSeek, "deepseek"), (Family::Gemma, "gemma"), (Family::Hy4, "hy4")];
 fn kind(f: Family) -> usize { KINDS.iter().position(|k| k.0 == f).unwrap() }
 const MAX_BODY: usize = 256 << 20;
 const MAX_CONNECTIONS: usize = 64;
@@ -120,6 +120,8 @@ impl Shared {
         if l.doing.load(SeqCst) != READS { return "null".into(); }
         format!("[{},{},{},{}]", l.read.load(SeqCst), l.prompt.load(SeqCst), l.had.load(SeqCst), l.ms.load(SeqCst))
     }
+    /// Tokens of the chat that is being answered, or was last: prompt and answer so far. With several slots that of the longest chat.
+    fn chat(&self) -> usize { self.lanes.iter().take(self.slots.load(SeqCst)).map(|l| l.prompt.load(SeqCst) + l.written.load(SeqCst)).max().unwrap_or(0) }
     /// A prompt gets a slot. What of it is known already turns out when it is read.
     fn takes(&self, slot: usize, prompt: usize) {
         let l = &self.lanes[slot];
@@ -132,7 +134,7 @@ impl Shared {
         self.active.load(SeqCst).saturating_sub(run)
     }
 }
-struct Job { seen: usize, begun: Vec<u32>, schemas: Vec<(String, J)>, ids: Vec<u32>, base: usize, start: prompt::Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, max: usize, sp: Sampling, rules: Option<Rules>, pictures: Vec<(usize, Arc<Picture>)>, to: Sender<Event>, cancel: Arc<AtomicBool>, return_progress: bool }
+struct Job { day: Option<crate::muse::chat::Day>, seen: usize, begun: Vec<u32>, schemas: Vec<(String, J)>, ids: Vec<u32>, base: usize, start: prompt::Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, max: usize, sp: Sampling, rules: Option<Rules>, pictures: Vec<(usize, Arc<Picture>)>, to: Sender<Event>, cancel: Arc<AtomicBool>, return_progress: bool }
 #[derive(Clone, Copy)]
 struct Progress { total: usize, cache: usize, processed: usize, time_ms: f64 }
 enum Event { Piece(Piece), Progress(Progress), Done(Report), Failed(String) }
@@ -247,6 +249,7 @@ impl Server {
             e.set_pictures(std::mem::take(&mut job.pictures));
             e.split_at(job.base);
             e.passing(job.passing(&tk));
+            job.dated(&*e, &x.keeper);
             if let Some(k) = &mut x.keeper { k.before(&mut *e, &job.ids); }
             let swapped = e.switch_to(&job.ids);
             // what the answer may copy is made ready meanwhile, so that it does not hold up the first word
@@ -298,7 +301,7 @@ impl Server {
         loop {
             self.files(e, k, &[]);
             match self.jobs.recv_timeout(Duration::from_millis(100)) { Ok(j) => return Some(j), Err(RecvTimeoutError::Timeout) => {} Err(_) => return None }
-            if !more || since.elapsed() < crate::keep::IDLE { continue; }
+            if !more || since.elapsed() < k.idle_after() { continue; }
             let mut come = None;
             more = k.idle(e, &mut || { if come.is_none() { come = self.jobs.try_recv().ok(); } come.is_some() || !self.shared.asks.lock().unwrap().is_empty() });
             if come.is_some() { return come; }
@@ -341,7 +344,9 @@ impl Server {
             reading.retain(|p| !stopped(p));
 
             // One prompt at a time, so that the next one finds what they have in common; a much shorter one may overtake.
-            while let Some(job) = waiting.front() {
+            while let Some(job) = waiting.front_mut() {
+                job.dated(&*e, &x.keeper);
+                let job = &*job;
                 let left = |p: &Prompt, e: &mut Box<dyn Engine>| { e.select(p.slot); p.job.ids.len().saturating_sub(e.tokens().len()) };
                 let next = match reading.last() { None => true, Some(p) => reading.len() < 2 && job.ids.len() * 4 < left(p, &mut e) };
                 if !next || reading.len() + talks.len() >= e.slots() { break; }
@@ -462,6 +467,10 @@ const ALONE: usize = 16384;
 const WRITING: Duration = Duration::from_millis(250);
 
 impl Job {
+    /// Before anyone looks for what is known of it: a chat with Muse goes on with the date it began with.
+    fn dated(&mut self, e: &dyn Engine, keeper: &Option<Keeper>) {
+        if let Some(d) = self.day.take() { d.keep(&mut self.ids, e.known().into_iter().chain(keeper.iter().flat_map(Keeper::saved))); }
+    }
     /// NemoChonk without thoughts: the empty thought that starts this answer is not part of the chat afterwards.
     fn passing(&self, tk: &Tokenizer) -> usize { if tk.family == Family::Tekken && self.ids.ends_with(&[tk.c.think, tk.c.think_end]) { 2 } else { 0 } }
 }
@@ -491,6 +500,7 @@ impl Talk {
             Family::Muse => Answer::muse(&job.start, stops, job.one_call, tools, schemas, crate::muse::chat::within(&job.ids)),
             Family::DeepSeek => Answer::deepseek(&job.start, stops, job.one_call, tools, schemas, job.ids.last() == Some(&tk.c.think)),
             Family::Gemma => Answer::gemma(&job.start, stops, job.one_call, tools, schemas, job.begun.contains(&tk.c.think)),
+            Family::Hy4 => Answer::hy4(&job.start, stops, job.one_call, tools, schemas, within_thought(&job.ids, &job.begun, tk)),
             Family::Tekken => Answer::new(&job.start, stops, job.one_call, tools),
         };
         Talk { pace: Pace::new(progress, Instant::now()), a, muse: tk.family == Family::Muse, slot: None, cached, swapped, pictures: job.seen, read_ms, n: 0, over: false, first: Instant::now(), thinking: within_thought(&job.ids, &job.begun, tk), thought: 0, out: vec![], wrote: std::mem::take(&mut job.begun), said: Default::default(), job }
@@ -499,14 +509,14 @@ impl Talk {
     fn token(&mut self, id: u32, tk: &Tokenizer, sh: &Shared) -> bool {
         if self.n == 0 { self.first = Instant::now(); }
         self.n += 1;
-        if let Some(s) = self.slot { sh.lanes[s].written.store(self.n, Relaxed); }
+        sh.lanes[self.slot.unwrap_or(0)].written.store(self.n, Relaxed);
         if self.muse {} else if id == tk.c.think { self.thinking = true; } else if id == tk.c.think_end { self.thinking = false; } else if self.thinking { self.thought += 1; }
         sh.tokens.fetch_add(1, Relaxed);
         self.over = !self.a.token(id, tk.bytes(id), tk.is_special(id), &mut self.out);
         if id != tk.c.eos { self.wrote.push(id); }
         if self.muse { match self.out.last() { Some(Piece::Think(_)) => self.thinking = true, Some(_) => self.thinking = false, None => {} } if self.thinking { self.thought += 1; } } // it has no marks around its thoughts
         if self.pace.every.is_some() { if let Some(line) = self.pace.tick(Instant::now(), self.n, self.thinking) { println!("{}   {}{line}", clock(), self.slot.map_or(String::new(), |s| format!("[{s}] "))); } }
-        for p in &self.out { match p { Piece::Think(t) => self.said.0 += t, Piece::Text(t) => self.said.1 += t, Piece::Call { name, args } => self.said.2.push((name.clone(), args.clone())) } }
+        for p in &self.out { match p { Piece::Think(t) => self.said.0 += t, Piece::Text(t) => self.said.1 += t, Piece::Call { name, args } => self.said.2.push((name.clone(), args.clone())), Piece::CallDelta { name, args, .. } => match name { Some(n) => self.said.2.push((n.clone(), args.clone())), None => if let Some(last) = self.said.2.last_mut() { last.1 += args; } } } }
         for p in self.out.drain(..) { if self.job.to.send(Event::Piece(p)).is_err() { self.job.cancel.store(true, SeqCst); } }
         !self.over && !self.job.cancel.load(Relaxed)
     }
@@ -821,7 +831,7 @@ fn serve(mut s: TcpStream, sh: &Arc<Shared>, jobs: &Sender<Job>) -> std::io::Res
                 let r = *sh.read.lock().unwrap();
                 let storage = *sh.storage.lock().unwrap();
                 let timing = *sh.time_per_token.lock().unwrap();
-                let b = format!("{{\"active\":{},\"decoding\":{},\"slots\":{},\"queued\":{},\"agents\":[{}],\"prompt\":{},\"tokens_total\":{},\"read\":[{},{:.1}],\"last\":{},\"learnt\":{},\"storage\":[{},{},{}],\"token_time\":{},\"work\":[{}],\"paths\":[{}],\"now\":{:.3}}}", sh.active.load(SeqCst), sh.decoding.load(SeqCst), sh.slots.load(SeqCst), sh.queued(), sh.agents(), sh.prompt(), sh.tokens.load(SeqCst), r.0, r.1, sh.last.lock().unwrap(), Some(crate::habit::SHOWN.lock().unwrap().as_str()).filter(|x| !x.is_empty()).unwrap_or("null"), storage[0], storage[1], storage[2], timing.map_or("null".into(), |t| format!("[{}]", t.map(|x| format!("{x:.4}")).join(","))), sh.work.lock().unwrap().0.map(|x| format!("{x:.3}")).join(","), sh.paths.lock().unwrap().map(|x| format!("{x:.2}")).join(","), now());
+                let b = format!("{{\"active\":{},\"decoding\":{},\"slots\":{},\"queued\":{},\"agents\":[{}],\"prompt\":{},\"chat\":{},\"tokens_total\":{},\"read\":[{},{:.1}],\"last\":{},\"learnt\":{},\"storage\":[{},{},{}],\"token_time\":{},\"work\":[{}],\"paths\":[{}],\"now\":{:.3}}}", sh.active.load(SeqCst), sh.decoding.load(SeqCst), sh.slots.load(SeqCst), sh.queued(), sh.agents(), sh.prompt(), sh.chat(), sh.tokens.load(SeqCst), r.0, r.1, sh.last.lock().unwrap(), Some(crate::habit::SHOWN.lock().unwrap().as_str()).filter(|x| !x.is_empty()).unwrap_or("null"), storage[0], storage[1], storage[2], timing.map_or("null".into(), |t| format!("[{}]", t.map(|x| format!("{x:.4}")).join(","))), sh.work.lock().unwrap().0.map(|x| format!("{x:.3}")).join(","), sh.paths.lock().unwrap().map(|x| format!("{x:.2}")).join(","), now());
                 reply(&mut s, Some(&rq), 200, &b)?
             }
             ("GET", "/status") => reply(&mut s, Some(&rq), 200, &status(sh))?,
@@ -909,7 +919,17 @@ fn sampling(b: &J, family: Family, thinks: bool, drawn: Drawn) -> Result<Samplin
     // `repeat_penalty` is llama.cpp's name and looks back 64 tokens, `repetition_penalty` is vLLM's and looks at everything
     let all = b.get("repeat_penalty").is_none() && b.get("repetition_penalty").is_some();
     let back = number(b, "repeat_last_n", if all { -1.0 } else { 64.0 }, -1.0, 1e9)?;
-    let penalty = Penalty {
+    let mut bias = Bias::default();
+    match b.get("logit_bias") {
+        None => {}
+        Some(J::Obj(of)) => for (t, by) in of {
+            let t = t.parse::<u32>().map_err(|_| format!("'logit_bias': {t} is not the number of a token"))?;
+            let by = by.num().filter(|x| (-100.0..=100.0).contains(x)).ok_or("'logit_bias' takes numbers from -100 to 100")? as f32;
+            if !bias.set(t, by) { return Err(format!("'logit_bias' takes at most {} tokens", Bias::MOST)); }
+        },
+        _ => return Err("'logit_bias' must be an object".into()),
+    }
+    let penalty = Penalty { bias,
         repeat: if back == 0.0 { 1.0 } else { number(b, if all { "repetition_penalty" } else { "repeat_penalty" }, 1.0, 0.1, 10.0)? as f32 },
         window: if back < 1.0 { 1 << 16 } else { (back as usize).min(1 << 16) },
         frequency: number(b, "frequency_penalty", 0.0, -2.0, 2.0)? as f32, presence: number(b, "presence_penalty", 0.0, -2.0, 2.0)? as f32,
@@ -1000,7 +1020,8 @@ fn chat(s: &mut TcpStream, rq: &Request, sh: &Shared, jobs: &Sender<Job>, respon
     let (to, events) = channel();
     let stream = b.get("stream").is_some_and(|x| x.is_true());
     let return_progress = !responses && stream && b.get("return_progress").is_some_and(|x| x.is_true());
-    if jobs.send(Job { seen: p.pictures.len(), begun: p.begun, schemas: p.schemas, ids: p.ids, base: p.base, start: p.start, stops, one_call, tools: p.tools, max, sp, rules, pictures: p.pictures, to, cancel: cancel.clone(), return_progress }).is_err() { reply(s, Some(rq), 500, &fail("engine_error", "the engine has stopped"))?; return Ok(false); }
+    let day = if tk.family == Family::Muse { crate::muse::chat::Day::of(&p.ids, p.base, &b, tk) } else { None };
+    if jobs.send(Job { day, seen: p.pictures.len(), begun: p.begun, schemas: p.schemas, ids: p.ids, base: p.base, start: p.start, stops, one_call, tools: p.tools, max, sp, rules, pictures: p.pictures, to, cancel: cancel.clone(), return_progress }).is_err() { reply(s, Some(rq), 500, &fail("engine_error", "the engine has stopped"))?; return Ok(false); }
     let r = if responses { answer(s, rq, &events, &mut crate::responses::Writer::new(stream, id.rsplit("pyro").next().unwrap_or(&id), made, &model)) }
         else if stream { streamed(s, rq, &b, &events, &id, made, &model) } else { whole(s, rq, &events, &id, made, &model) };
     if !matches!(r, Ok(Some(_))) { cancel.store(true, SeqCst); } // the client left or cannot be written to
@@ -1038,6 +1059,14 @@ fn call_json(index: Option<usize>, id: &str, n: usize, name: &str, args: &str) -
     format!("{{{}\"id\":\"call_{tail}-{n}\",\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}", index.map_or(String::new(), |i| format!("\"index\":{i},")), q(name), q(args))
 }
 
+/// Mark whether a streamed tool-call fragment completes its call. Older
+/// engines omit this field and remain whole-call compatible.
+fn with_end(mut json: String, end: bool) -> String {
+    json.pop();
+    json.push_str(if end { ",\"end\":true}" } else { ",\"end\":false}" });
+    json
+}
+
 fn progress_chunk(head: &str, p: &Progress) -> String {
     let body = format!("{{\"total\":{},\"cache\":{},\"processed\":{},\"time_ms\":{:.1}}}", p.total, p.cache, p.processed, p.time_ms);
     format!("data: {head},\"choices\":[],\"prompt_progress\":{body}}}\n\n")
@@ -1054,6 +1083,7 @@ fn streamed(s: &mut TcpStream, rq: &Request, b: &J, ev: &Receiver<Event>, id: &s
     s.write_all(chunk("{\"role\":\"assistant\",\"content\":\"\"}", "null", "").as_bytes())?;
     let mut sent = Some(Instant::now());
     let (mut seen, mut n) = (Instant::now(), 0);
+    let mut open: Option<usize> = None; // the tool call being written, if any
     let mut last_processed = None;
     loop {
         let Some(mut e) = next(s, ev, &mut seen, &mut sent)? else { return Ok(None) };
@@ -1063,7 +1093,27 @@ fn streamed(s: &mut TcpStream, rq: &Request, b: &J, ev: &Receiver<Event>, id: &s
             match e {
                 Event::Piece(Piece::Think(t)) => o += &chunk(&format!("{{\"reasoning_content\":{}}}", q(&t)), "null", ""),
                 Event::Piece(Piece::Text(t)) => o += &chunk(&format!("{{\"content\":{}}}", q(&t)), "null", ""),
-                Event::Piece(Piece::Call { name, args }) => { o += &chunk(&format!("{{\"tool_calls\":[{}]}}", call_json(Some(n), id, n, &name, &args)), "null", ""); n += 1; }
+                Event::Piece(Piece::Call { name, args }) => {
+                    if let Some(open) = open.take() { n = open + 1; }
+                    let json = with_end(call_json(Some(n), id, n, &name, &args), true);
+                    o += &chunk(&format!("{{\"tool_calls\":[{}]}}", json), "null", "");
+                    n += 1;
+                }
+                Event::Piece(Piece::CallDelta { name, args, end }) => match name {
+                    Some(name) => {
+                        let i = n;
+                        open = Some(i);
+                        let json = with_end(call_json(Some(i), id, i, &name, &args), end);
+                        o += &chunk(&format!("{{\"tool_calls\":[{}]}}", json), "null", "");
+                        if end { n = i + 1; open = None; }
+                    }
+                    None => {
+                        let i = open.unwrap_or(n);
+                        let json = format!("{{\"index\":{},\"function\":{{\"arguments\":{}}}}}", i, q(&args));
+                        o += &chunk(&format!("{{\"tool_calls\":[{}]}}", with_end(json, end)), "null", "");
+                        if end { n = i + 1; open = None; }
+                    }
+                }
                 Event::Progress(p) => {
                     // A new portion can repeat the last position; keep the stream monotonic.
                     if progress_advances(last_processed, p.processed) {
@@ -1115,16 +1165,25 @@ fn answer(s: &mut TcpStream, rq: &Request, ev: &Receiver<Event>, w: &mut crate::
 
 fn whole(s: &mut TcpStream, rq: &Request, ev: &Receiver<Event>, id: &str, made: u64, model: &str) -> std::io::Result<Option<bool>> {
     let (mut think, mut text, mut calls) = (String::new(), String::new(), vec![]);
+    let mut pending: Option<(String, String)> = None; // a call being written, as fragments
     let mut seen = Instant::now();
     loop {
         match next(s, ev, &mut seen, &mut None)? {
             None => return Ok(None),
             Some(Event::Piece(Piece::Think(t))) => think += &t,
             Some(Event::Piece(Piece::Text(t))) => text += &t,
-            Some(Event::Piece(Piece::Call { name, args })) => calls.push(call_json(None, id, calls.len(), &name, &args)),
+            Some(Event::Piece(Piece::Call { name, args })) => { if let Some((n, a)) = pending.take() { calls.push(call_json(None, id, calls.len(), &n, &a)); } calls.push(call_json(None, id, calls.len(), &name, &args)); }
+            Some(Event::Piece(Piece::CallDelta { name, args, end })) => match name {
+                Some(name) => {
+                    if let Some((n, a)) = pending.take() { calls.push(call_json(None, id, calls.len(), &n, &a)); }
+                    if end { calls.push(call_json(None, id, calls.len(), &name, &args)); }
+                    else { pending = Some((name, args)); }
+                }
+                None => if let Some((_, a)) = &mut pending { *a += &args; if end { let (n, a) = pending.take().unwrap(); calls.push(call_json(None, id, calls.len(), &n, &a)); } }
+            },
             Some(Event::Progress(_)) => {},
             Some(Event::Failed(x)) => { reply(s, Some(rq), 500, &fail("engine_error", &x))?; return Ok(Some(rq.keep)); }
-            Some(Event::Done(r)) => {
+            Some(Event::Done(r)) => { if r.finish != "length" { if let Some((n, a)) = pending.take() { calls.push(call_json(None, id, calls.len(), &n, &a)); } }
                 let mut m = format!("{{\"role\":\"assistant\",\"content\":{}", if text.is_empty() && !calls.is_empty() { "null".into() } else { q(&text) });
                 if !think.is_empty() { m += &format!(",\"reasoning_content\":{}", q(&think)); }
                 if !calls.is_empty() { m += &format!(",\"tool_calls\":[{}]", calls.join(",")); }
@@ -1167,6 +1226,16 @@ mod tests {
     }
 
     /// The makers' values only fill in what the client leaves out.
+    #[test]
+    fn logit_bias_is_read_or_refused() {
+        use super::{sampling, Family, J};
+        let ask = |b: &str| sampling(&J::parse(b).unwrap(), Family::Qwen, true, Default::default()).map(|s| s.penalty.bias.all().to_vec());
+        for b in ["{}", r#"{"logit_bias": null}"#, r#"{"logit_bias": {}}"#] { assert_eq!(ask(b), Ok(vec![])); }
+        assert_eq!(ask(r#"{"logit_bias": {"14190": -4, "13824": 0.5}}"#), Ok(vec![(14190, -4.0), (13824, 0.5)]));
+        for b in ["[]", "3", r#"{"wait": -4}"#, r#"{"-1": -4}"#, r#"{"5000": 101}"#, r#"{"5000": "-4"}"#] { assert!(ask(&format!("{{\"logit_bias\": {b}}}")).is_err(), "{b}"); }
+        let many = |n: u32| format!("{{\"logit_bias\": {{{}}}}}", (0..n).map(|t| format!("\"{t}\": 1")).collect::<Vec<_>>().join(", "));
+        assert!(ask(&many(64)).is_ok() && ask(&many(65)).is_err());
+    }
     #[test]
     fn words_are_drawn_as_recommended() {
         use super::{sampling, Family, J};
@@ -1267,6 +1336,81 @@ mod tests {
         assert_eq!(sh.prompt(), "null");
     }
 
+    fn report(finish: &'static str) -> Report {
+        Report { finish, prompt: 1, cached: 0, written: 2, thought: 0, drafted: 0, accepted: 0, experts: 0, there: 0, read_ms: 0.0, write_ms: 0.0 }
+    }
+
+    fn chat_response(events: Vec<Event>, stream: bool) -> String {
+        use super::{streamed, whole, Request};
+        use crate::json::J;
+        use std::io::Read;
+        use std::net::{TcpListener, TcpStream};
+        use std::thread;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (tx, rx) = channel();
+        let request = Request { method: "POST".into(), path: "/v1/chat/completions".into(), query: String::new(), origin: None, host: "localhost".into(), bearer: None, cookie: String::new(), keep: false, body: vec![] };
+        let handle = thread::spawn(move || {
+            let (mut server, _) = listener.accept().unwrap();
+            if stream { streamed(&mut server, &request, &J::Obj(vec![]), &rx, "id", 1, "m").unwrap(); }
+            else { whole(&mut server, &request, &rx, "id", 1, "m").unwrap(); }
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        for e in events { let _ = tx.send(e); }
+        drop(tx);
+        let mut bytes = vec![];
+        client.read_to_end(&mut bytes).unwrap();
+        handle.join().unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test] fn whole_response_drops_an_unfinished_call() {
+        use crate::json::J;
+        use crate::prompt::Piece;
+        let response = chat_response(vec![
+            Event::Piece(Piece::CallDelta { name: Some("f".into()), args: "{".into(), end: false }),
+            Event::Done(report("length")),
+        ], false);
+        let body = response.split("\r\n\r\n").nth(1).unwrap();
+        let j = J::parse(body).unwrap();
+        assert!(j.get("choices").unwrap().arr()[0].get("message").unwrap().get("tool_calls").is_none());
+    }
+
+    #[test] fn whole_response_keeps_a_named_end_call_on_length() {
+        use crate::json::J;
+        use crate::prompt::Piece;
+        let response = chat_response(vec![
+            Event::Piece(Piece::CallDelta { name: Some("f".into()), args: "{}".into(), end: true }),
+            Event::Done(report("length")),
+        ], false);
+        let body = response.split("\r\n\r\n").nth(1).unwrap();
+        let j = J::parse(body).unwrap();
+        let calls = j.get("choices").unwrap().arr()[0].get("message").unwrap().get("tool_calls").unwrap().arr();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].get("function").unwrap().get("arguments").unwrap().str(), Some("{}"));
+    }
+
+    #[test] fn streamed_named_end_advances_the_index() {
+        use crate::json::J;
+        use crate::prompt::Piece;
+        let response = chat_response(vec![
+            Event::Piece(Piece::CallDelta { name: Some("f".into()), args: "{}".into(), end: true }),
+            Event::Piece(Piece::CallDelta { name: Some("g".into()), args: "{}".into(), end: true }),
+            Event::Done(report("length")),
+        ], true);
+        let mut calls = vec![];
+        for line in response.lines().filter_map(|l| l.strip_prefix("data: ")) {
+            if line == "[DONE]" { continue; }
+            let c = J::parse(line).unwrap();
+            for choice in c.get("choices").unwrap().arr() {
+                if let Some(tool_calls) = choice.get("delta").and_then(|d| d.get("tool_calls")) { calls.extend(tool_calls.arr().iter().cloned()); }
+            }
+        }
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].get("index").and_then(|x| x.num()), Some(0.0));
+        assert_eq!(calls[1].get("index").and_then(|x| x.num()), Some(1.0));
+        assert!(calls.iter().all(|c| c.get("end").is_some_and(|e| e.is_true())));
+    }
     #[test]
     fn progress_callback_accumulates_processing_time() {
         let (tx, rx) = channel();

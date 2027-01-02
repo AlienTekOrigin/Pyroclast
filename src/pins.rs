@@ -10,6 +10,8 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const GIB: f64 = (1u64 << 30) as f64;
+/// In what the engine says before it ends if the next start will lock less: by that the page knows that another try is worth it.
+pub const AGAIN: &str = "please start the model again";
 /// Starts that lock less than this are no suspects.
 const MUCH: usize = 8 << 30;
 /// Bytes that this program has page-locked for the model.
@@ -78,8 +80,7 @@ pub fn allow(parts: usize, each: usize) -> usize {
     n.learn(now().saturating_sub(crate::win::uptime().unwrap_or(0)));
     let parts = match n.most {
         Some(g) if g * GIB < (had + parts * each) as f64 => {
-            LESS.store(true, Relaxed);
-            eprintln!("  page-locking at most {g:.1} GiB of RAM: with more, an earlier start failed on this PC. To try it all again, delete {}", file().map_or(String::new(), |f| f.display().to_string()));
+            if !LESS.swap(true, Relaxed) { eprintln!("  page-locking at most {g:.1} GiB of RAM: with more, an earlier start failed on this PC. To try it all again, delete {}", file().map_or(String::new(), |f| f.display().to_string())); }
             parts.min(((g * GIB) as usize).saturating_sub(had) / each)
         }
         _ => parts,

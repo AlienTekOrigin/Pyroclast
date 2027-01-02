@@ -21,6 +21,7 @@ MODELS = {  # folder or first file, context, quantization
     "flash-next": ("Qwen3.8-Flash-Next-UD-Q4_K_XL-GGUF/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf", 262144, "UD-Q4_K_XL"),
     "flash-next-iq4xs": ("Qwen3.8-Flash-Next-GGUF/UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf", 262144, "UD-IQ4_XS"),
     "deepseek": ("DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00005.gguf", 1048576, "GSQ-RCO IQ2_XXS"),
+    "hy4": ("Hy4.1-flash-GGUF/Hy4.1-flash-IQ2_M-00001-of-00002.gguf", 131072, "IQ2_M"),
     "gemma-26b-qat": ("gemma-4-26B-A4B-it-qat-GGUF/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", 262144, "QAT UD-Q4_K_XL"),
     "gemma-26b": ("gemma-4-26B-A4B-it-GGUF/gemma-4-26B-A4B-it-UD-Q4_K_M.gguf", 262144, "UD-Q4_K_M"),
     "gemma-26b-8bit": ("gemma-4-26B-A4B-it-GGUF/gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf", 262144, "UD-Q8_K_XL"),
@@ -60,7 +61,7 @@ def main():
                 except OSError: pass
             print(f"{name}: version {health['version']}, ready after {time.time() - t:.0f} s", flush=True)
             for kind, phase in (("writing", "--decode"), ("reading", "--prefill")):
-                notes = dict(engine=f"Pyroclast {version}", gpu=a.gpu, cpu=a.cpu, ram=a.ram, quant=quant, ctx=ctx, draft="DFlash2 Q4_0, 15 tokens" if name == "muse" else "DFlash2 Q4_K, 15 tokens" if name in ("muse-int4", "muse-3bit") else "DSpark + copy guessing" if name == "deepseek" else "MTP Q8_0, 15 tokens + copy guessing" if name == "gemma-31b" else "MTP Q4_0 + copy guessing" if name == "gemma-26b-qat" else "MTP Q8_0 + copy guessing" if name.startswith("gemma") else "own MTP head + copy guessing")
+                notes = dict(engine=f"Pyroclast {version}", gpu=a.gpu, cpu=a.cpu, ram=a.ram, quant=quant, ctx=ctx, draft="DFly2.1 Q8_0, 3 tokens" if name == "hy4" else "DFlash2 Q4_0, 15 tokens" if name == "muse" else "DFlash2 Q4_K, 15 tokens" if name in ("muse-int4", "muse-3bit") else "DSpark + copy guessing" if name == "deepseek" else "MTP Q8_0, 15 tokens + copy guessing" if name == "gemma-31b" else "MTP Q4_0 + copy guessing" if name == "gemma-26b-qat" else "MTP Q8_0 + copy guessing" if name.startswith("gemma") else "own MTP head + copy guessing")
                 t, to = time.time(), out / f"{name}-{kind}.json"
                 r = subprocess.run(["betterbench", "run", "--endpoint", f"http://127.0.0.1:{PORT}/v1", "--model", health["model"], "--quick", phase, "--config", config, "--no-update-check", "--no-html", "--out", to,
                                     *(x for k, v in notes.items() for x in ("--note", f"{k}={v}"))], env=dict(os.environ, PYTHONIOENCODING="utf-8"), capture_output=True, text=True, encoding="utf8", errors="replace")

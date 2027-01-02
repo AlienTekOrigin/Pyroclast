@@ -432,7 +432,8 @@ DEV void gemm_fill(Tile<TT, NN, KS>& m, const int l, const u8* w, const u8* s, i
 // Waves that multiply go before those that fetch and unpack. Measured with MX4C, 3 to 7% faster; with MX4 it made no difference. (From
 // seb-v/fp32_sgemm_amd, which puts calculating before the LDS.)
 template <int FMT, int PRIORITY> DEV void priority() { if constexpr (FMT == MX4C) __builtin_amdgcn_s_setprio(PRIORITY); }
-template <int FMT, bool FEW, int TT, int NN, int KS, int P, int Q>
+// `HAVE`: of the P times 16 tokens of a wave only the first HAVE times 16 are there, see `gemm_few` in qwen4.cpp. For RDNA 2.
+template <int FMT, bool FEW, int HAVE, int TT, int NN, int KS, int P, int Q>
 DEV void gemm_step(const Tile<TT, NN, KS>& m, const int l, int t0, int n0, int cnt, Acc<P, Q>& acc) {
     priority<FMT, 3>();
     const int n = l & 15, lead [[maybe_unused]] = mm_lead(l, n);
@@ -483,9 +484,9 @@ DEV void gemm_step(const Tile<TT, NN, KS>& m, const int l, int t0, int n0, int c
         // so that not P + Q operands are live at once (fewer registers, no spills). Not on RDNA 2: there a product is many ordinary
         // instructions, which every fetch in between may hold up, and nothing spills either way (#200).
 #if RDNA2
-        Operand fa[P];
+        Operand fa[HAVE];
 #pragma unroll
-        for (int j = 0; j < P; ++j) {
+        for (int j = 0; j < HAVE; ++j) {
             const int at = t0 + j * 16 + (FMT == BF16P ? n : lead);
             fa[j].lo = m.x[st * 2][at];
             fa[j].hi = m.x[st * 2 + 1][at];
@@ -505,7 +506,7 @@ DEV void gemm_step(const Tile<TT, NN, KS>& m, const int l, int t0, int n0, int c
 #endif
 #if RDNA2
 #pragma unroll
-        for (int j = 0; j < P; ++j) {
+        for (int j = 0; j < HAVE; ++j) {
             if constexpr (FMT == BF16P) mmuls<true, Q>(__builtin_bit_cast(Row16, fa[j]), (const Row16 (&)[Q])fb, acc.c[j]);
             else mmuls_led<Q>(__builtin_bit_cast(Row16, fa[j]), (const Row16 (&)[Q])fb, acc.c[j]);
         }
@@ -537,7 +538,7 @@ template <int P, int Q> DEV void gemm_begin(Acc<P, Q>& acc, int t0, int n0) {
         for (int i = 0; i < Q; ++i) acc.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
 }
 // `len`: columns to multiply, if not all K.
-template <int FMT, int TW, int NW, int P, int Q, int KS, bool FEW = false, class XRow, class RowAt = SameRow>
+template <int FMT, int TW, int NW, int P, int Q, int KS, bool FEW = false, int HAVE = P, class XRow, class RowAt = SameRow>
 DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, int K, int row0, int rows, int cnt, XRow xrow, Acc<P, Q>& acc, int len = 0, RowAt at_row = {}) {
     const int l = tid(), wave = l >> 5, t0 = wave_block<TW, NW>(wave) * P * 16, n0 = (wave / TW) * Q * 16;
     gemm_begin(acc, t0, n0);
@@ -545,7 +546,7 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
     for (int k0 = 0; k0 < (len ? len : K); k0 += KS) {
         gemm_fill<FMT, TW * NW * 32>(m, l, w, s, K, row0, rows, cnt, k0, xrow, at_row);
         barrier();
-        gemm_step<FMT, FEW>(m, l, t0, n0, cnt, acc);
+        gemm_step<FMT, FEW, HAVE>(m, l, t0, n0, cnt, acc);
         priority<FMT, 0>();
         barrier();
     }
@@ -565,7 +566,7 @@ DEV void gemm_roles(Tile<TW * P * 16, NW * Q * 16, KS> (&m)[2], const u8* w, con
 #pragma unroll 1
     for (int k0 = 0; k0 < len; k0 += KS) {
         const int at = (k0 / KS) & 1;
-        if (mul) gemm_step<FMT, FEW>(m[at], l, t0, n0, cnt, acc);
+        if (mul) gemm_step<FMT, FEW, P>(m[at], l, t0, n0, cnt, acc);
         else if (k0 + KS < len) gemm_fill<FMT, NT>(m[at ^ 1], l, w, s, K, row0, rows, cnt, k0 + KS, xrow, at_row);
         barrier();
     }

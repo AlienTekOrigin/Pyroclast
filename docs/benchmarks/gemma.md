@@ -1,6 +1,6 @@
 # Gemma 4
 
-Measured with BetterBench `--quick` on an RX 7900 XTX with a Ryzen 9 9950X3D and 96 GB of RAM, one run per model, one chat. [How it is measured](../BENCHMARKS.md)
+Measured with BetterBench `--quick` on an RX 7900 XTX with a Ryzen 9 9950X3D and 96 GB of RAM, one run per model with Pyroclast [0.7.6](../bench-results/v0.7.6/README.md), one chat. The first run was with [0.7.0](../bench-results/v0.7.0/README.md). [How it is measured](../BENCHMARKS.md)
 
 ## 26B-A4B, 4-bit
 
@@ -12,26 +12,26 @@ Measured with BetterBench `--quick` on an RX 7900 XTX with a Ryzen 9 9950X3D and
 
 | Task | Pyroclast |
 | --- | ---: |
-| Math | 424.3 |
-| JSON | 411.3 |
-| File edit | 408.8 |
-| Summary | 396.8 |
-| Code | 394.4 |
-| Reasoning | 384.6 |
-| Prose | 310.8 |
-| Chat | 307.6 |
-| **Weighted average** | **384.1** |
+| JSON | 440.0 |
+| Math | 435.4 |
+| File edit | 433.8 |
+| Code | 417.9 |
+| Summary | 408.2 |
+| Reasoning | 391.9 |
+| Prose | 334.6 |
+| Chat | 326.9 |
+| **Weighted average** | **404.2** |
 
 **Reading** (prompt tokens per second, median of 8, nothing reused from earlier chats)
 
 | Prompt | Pyroclast |
 | --- | ---: |
-| 2K tokens | 5,847 |
-| 8K tokens | 6,510 |
-| 16K tokens | 6,166 |
-| 32K tokens | 5,208 |
+| 2K tokens | 6,679 |
+| 8K tokens | 7,060 |
+| 16K tokens | 6,535 |
+| 32K tokens | 5,463 |
 
-**Time to the first token:** 99 ms (weighted median).
+**Time to the first token:** 93 ms (weighted median).
 
 <!-- end of gemma-26b-qat -->
 
@@ -45,25 +45,25 @@ Measured with BetterBench `--quick` on an RX 7900 XTX with a Ryzen 9 9950X3D and
 
 | Task | Pyroclast |
 | --- | ---: |
-| File edit | 239.6 |
-| JSON | 202.5 |
-| Math | 169.8 |
-| Code | 162.3 |
-| Reasoning | 142.0 |
-| Summary | 140.6 |
-| Chat | 102.5 |
-| Prose | 89.7 |
-| **Weighted average** | **158.9** |
+| File edit | 242.5 |
+| JSON | 236.2 |
+| Math | 208.5 |
+| Code | 178.6 |
+| Summary | 159.1 |
+| Reasoning | 157.4 |
+| Chat | 115.3 |
+| Prose | 105.1 |
+| **Weighted average** | **176.4** |
 
 **Reading** (prompt tokens per second, median of 8, nothing reused from earlier chats)
 
 | Prompt | Pyroclast |
 | --- | ---: |
-| 2K tokens | 1,108 |
-| 8K tokens | 1,134 |
-| 16K tokens | 1,098 |
-| 32K tokens | 978 |
+| 2K tokens | 1,120 |
+| 8K tokens | 1,170 |
+| 16K tokens | 1,133 |
+| 32K tokens | 1,016 |
 
-**Time to the first token:** 206 ms (weighted median).
+**Time to the first token:** 203 ms (weighted median).
 
 <!-- end of gemma-31b -->

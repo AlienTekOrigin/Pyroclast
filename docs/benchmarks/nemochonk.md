@@ -7,7 +7,7 @@ Against [Valinor](https://github.com/chaples55/valinor-llm) 1.1.5, until Decembe
 <a href="../img/nemochonk-wide-dark.svg">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../img/nemochonk-dark.svg">
-  <img src="../img/nemochonk-light.svg" width="880" alt="NemoChonk Nano 95B, Pyroclast against Valinor: 224.6 tokens per second writing, 1.46 times as fast; reading 1.64x to 2.21x as fast. All numbers are in the tables of docs/benchmarks.">
+  <img src="../img/nemochonk-light.svg" width="880" alt="NemoChonk Nano 95B, Pyroclast against Valinor: 236.7 tokens per second writing, 1.54 times as fast; reading 1.81x to 2.39x as fast. All numbers are in the tables of docs/benchmarks.">
 </picture>
 </a>
 
@@ -19,30 +19,30 @@ Against [Valinor](https://github.com/chaples55/valinor-llm) 1.1.5, until Decembe
 
 | Task | Pyroclast | Valinor<br>DFlash2 drafts | Valinor<br>MTP drafts | Speedup<br>over the faster one |
 | --- | ---: | ---: | ---: | ---: |
-| File edit | 269.3 | 157.8 | 129.1 | 1.71x |
-| JSON | 246.5 | 176.2 | 135.7 | 1.40x |
-| Math | 245.0 | 165.7 | 133.9 | 1.48x |
-| Summary | 244.0 | 180.8 | 149.3 | 1.35x |
-| Code | 226.8 | 150.8 | 127.8 | 1.50x |
-| Prose | 196.3 | 132.8 | 114.5 | 1.48x |
-| Reasoning | 194.1 | 140.7 | 126.4 | 1.38x |
-| Chat | 185.3 | 121.9 | 111.9 | 1.52x |
-| **Weighted average** | **224.6** | **153.6** | **129.0** | **1.46x** |
+| JSON | 257.2 | 176.2 | 135.7 | 1.46x |
+| File edit | 249.0 | 157.8 | 129.1 | 1.58x |
+| Math | 244.4 | 165.7 | 133.9 | 1.47x |
+| Summary | 243.7 | 180.8 | 149.3 | 1.35x |
+| Code | 241.6 | 150.8 | 127.8 | 1.60x |
+| Prose | 219.0 | 132.8 | 114.5 | 1.65x |
+| Reasoning | 217.5 | 140.7 | 126.4 | 1.55x |
+| Chat | 183.5 | 121.9 | 111.9 | 1.50x |
+| **Weighted average** | **236.7** | **153.6** | **129.0** | **1.54x** |
 
 **Reading** (prompt tokens per second, median of 8, nothing reused from earlier chats)
 
 | Prompt | Pyroclast | Valinor<br>DFlash2 drafts | Valinor<br>MTP drafts | Speedup<br>over the faster one |
 | --- | ---: | ---: | ---: | ---: |
-| 2K tokens | 4,485 | 2,074 | 2,095 | 2.14x |
-| 8K tokens | 5,315 | 3,103 | 3,250 | 1.64x |
-| 16K tokens | 5,495 | 2,455 | 2,485 | 2.21x |
-| 32K tokens | 5,404 | 2,368 | 2,523 | 2.14x |
+| 2K tokens | 4,999 | 2,074 | 2,095 | 2.39x |
+| 8K tokens | 5,885 | 3,103 | 3,250 | 1.81x |
+| 16K tokens | 5,884 | 2,455 | 2,485 | 2.37x |
+| 32K tokens | 6,008 | 2,368 | 2,523 | 2.38x |
 
-**Time to the first token:** 163 ms against 250 ms (weighted median).
+**Time to the first token:** 155 ms against 250 ms (weighted median).
 
 <!-- end of nemochonk -->
 
-Both ran on 25 December 2026, each with its own default settings, so they are not quite the same: Valinor thinks more by default, stores the chat's memory in 8 and 4 bits (Pyroclast: 16) and may leave out
+Valinor ran on 25 December 2026, Pyroclast 0.7.6 on the 31st, each with its own default settings, so they are not quite the same: Valinor thinks more by default, stores the chat's memory in 8 and 4 bits (Pyroclast: 16) and may leave out
 experts that matter little. [Settings and caveats](../bench-results/2026-12-25-nemochonk-valinor/README.md). On one RX 7900 XT with Linux, [its author measured](https://github.com/chaples55/valinor-llm/blob/main/docs/DETAILED-BENCHMARKS.md#nemochonk-nano-95b)
 125 tokens per second for writing and up to 4,146 for reading with this file. Valinor's version of 19 December, then called Avalon-TP, [wrote 110 here](../bench-results/2026-12-20-betterbench-same-pc/README.md).
 
@@ -71,7 +71,7 @@ Measured one by one with an early version.
 
 ## Saved runs
 
-[Pyroclast 0.6.3](../bench-results/v0.6.3/README.md) · [0.6.25](../bench-results/v0.6.25/README.md) · [0.5.12](../bench-results/v0.5.12/README.md) · [0.5.5](../bench-results/v0.5.5/README.md) · [0.5.4](../bench-results/v0.5.4/README.md) · [0.5.2](../bench-results/v0.5.2/README.md) · [0.3.0](../bench-results/v0.3.0/README.md) · [0.2.2](../bench-results/v0.2.2/README.md) · [0.2.0](../bench-results/v0.2.0/README.md) ·
+[Pyroclast 0.7.6](../bench-results/v0.7.6/README.md) · [0.6.3](../bench-results/v0.6.3/README.md) · [0.6.25](../bench-results/v0.6.25/README.md) · [0.5.12](../bench-results/v0.5.12/README.md) · [0.5.5](../bench-results/v0.5.5/README.md) · [0.5.4](../bench-results/v0.5.4/README.md) · [0.5.2](../bench-results/v0.5.2/README.md) · [0.3.0](../bench-results/v0.3.0/README.md) · [0.2.2](../bench-results/v0.2.2/README.md) · [0.2.0](../bench-results/v0.2.0/README.md) ·
 [side by side with Valinor](../bench-results/2026-12-25-nemochonk-valinor/README.md) ·
 [with Avalon-TP, its version of 19 December](../bench-results/2026-12-20-betterbench-same-pc/README.md) ·
 [old against new version](../bench-results/2026-12-20-betterbench-faster/README.md) ·

@@ -101,7 +101,7 @@ fn several() -> String {
 /// `most`: None if there is nothing left that could stay unlocked.
 fn less(had: f64, most: Option<f64>) -> String {
     match most {
-        Some(most) => format!("The graphics driver gave up with {had:.1} GiB of RAM page-locked, which is too much on some PCs. Pyroclast has noted that and will lock at most {most:.1} GiB\non this PC: please start the model again. Reading gets a little slower that way, the answers are as good."),
+        Some(most) => format!("The graphics driver gave up with {had:.1} GiB of RAM page-locked, which is too much on some PCs. Pyroclast has noted that and will lock at most {most:.1} GiB\non this PC: {}. Reading gets a little slower that way, the answers are as good.", crate::pins::AGAIN),
         None => format!("The graphics driver gave up with {had:.1} GiB of RAM page-locked. The graphics card reads all of that by itself, so Pyroclast cannot lock less: starting again will hardly help.\nWith a Qwen4 model the option --table disk does, because its word table then stays on the SSD. Otherwise a smaller model file is needed."),
     }
 }
@@ -152,12 +152,16 @@ fn hip_library_in(dir: &Path) -> Option<PathBuf> {
 }
 
 /// (chip, NemoChonk's kernels, Qwen4's, probe kernels, Qwen4's for 4-bit files, Muse's, Qwen4's for files with NVFP4 experts, Qwen4's for
-/// 3-bit files, Qwen4's for files with experts in i-quants, Qwen4's for files with mixed experts, DeepSeek's, and so on as the functions of `Gpu` say), one entry per chip build.rs compiled for.
-type Code = (&'static str, &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8]);
+/// 3-bit files, Qwen4's for files with experts in i-quants, Qwen4's for files with mixed experts, DeepSeek's, Qwen4's for Flash-Next,
+/// Qwen4's for any format, NemoChonk's for any format, NemoChonk's for files with experts in i-quants, Qwen3.8-Flash-Next in any of the
+/// common formats, DeepSeek's for mixed formats, NemoChonk's for mixed i-quant files, Gemma's, Gemma's for 26B-A4B, their draft models',
+/// Hy4's), one entry per chip build.rs compiled for.
+type Code = (&'static str, &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8]);
 static CODES: &[Code] = include!(concat!(env!("OUT_DIR"), "/codes.rs"));
 
 /// `siblings`: how many graphics units HIP sees, with this one.
-pub struct Gpu { index: i32, siblings: i32, pub name: String, pub chip: String, pub total: usize, pub integrated: bool, pub luid: u64, pub pci: String }
+pub struct Gpu { index: i32, siblings: i32, /// compute units
+    pub units: u32, pub name: String, pub chip: String, pub total: usize, pub integrated: bool, pub luid: u64, pub pci: String }
 static GPU: OnceLock<Gpu> = OnceLock::new();
 /// The graphics card in use.
 pub fn gpu() -> &'static Gpu { GPU.get().expect("hip::init was not called") }
@@ -178,7 +182,7 @@ impl Gpu {
             let b = unsafe { std::slice::from_raw_parts(p.as_ptr() as *const u8, 4096) };
             let text = |at: usize| b[at..at + 256].iter().take_while(|&&c| c != 0).map(|&c| c as char).collect::<String>();
             let chip = text(1160).split(':').next().unwrap().to_string(); // without ":xnack-" and the like
-            Some(Gpu { index, siblings: n, name: text(0), chip, total: p[36] as usize, integrated: b[396..400] != [0; 4], luid: p[34], pci: pci_of(index) })
+            Some(Gpu { index, siblings: n, units: u32::from_le_bytes(b[388..392].try_into().unwrap()), name: text(0), chip, total: p[36] as usize, integrated: b[396..400] != [0; 4], luid: p[34], pci: pci_of(index) })
         }).collect()
     }
     fn codes(&self) -> Option<&'static Code> { CODES.iter().find(|c| c.0 == self.chip) }
@@ -212,6 +216,8 @@ impl Gpu {
     pub fn gemmax(&self) -> &'static [u8] { self.codes().unwrap().19 }
     /// and their draft models'
     pub fn gemmad(&self, experts: bool) -> &'static [u8] { let c = self.codes().unwrap(); if experts { c.21 } else { c.20 } }
+    /// Hy4.1-flash
+    pub fn hy4(&self) -> &'static [u8] { self.codes().unwrap().22 }
     pub fn probe(&self) -> &'static [u8] { self.codes().unwrap().3 }
 }
 /// The card to use: the wanted one, else the largest supported one, graphics inside a processor last.
@@ -330,17 +336,33 @@ pub fn tiles_of(tokens: usize, rows: usize, tt: usize, rr: usize) -> ((u32, u32)
     if r <= 2 * t { ((r, t), true) } else { ((t, r), false) }
 }
 
+/// On Linux HIP's page-lock lets the kernel still swap or move the pages, and amdgpu stops the card each time (issue 220, which found this and how
+/// to help). mlock keeps them in RAM. Without the right to lock so much (`ulimit -l`) all works as before, and the start says so once.
+#[cfg(target_os = "linux")]
+fn keep_in_ram(p: *mut u8, n: usize) {
+    extern "C" { fn mlock(p: *const c_void, n: usize) -> i32; }
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    if unsafe { mlock(p as _, n) } != 0 {
+        let why = std::io::Error::last_os_error();
+        TOLD.call_once(|| eprintln!("  Linux may still swap out RAM that the graphics card reads, which makes answers slow when RAM is short: {why}. Allow it to be locked with \"ulimit -l unlimited\", or LimitMEMLOCK=infinity in a systemd unit"));
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn keep_in_ram(_: *mut u8, _: usize) {}
+
 /// Page-locked host memory. `coherent`: GPU and CPU see each other's writes while a kernel runs.
 pub fn host_alloc(n: usize, coherent: bool) -> *mut u8 { try_host_alloc(n, coherent).unwrap_or_else(|e| panic!("{e} ({:.1} MiB)", n as f64 / 1048576.0)) }
 pub fn try_host_alloc(n: usize, coherent: bool) -> Result<*mut u8, String> {
     let mut p = null_mut();
     try_ck(unsafe { (api().hipHostMalloc)(&mut p, n, if coherent { 0x4000_0000 } else { 0x8000_0000 }) }, "hipHostMalloc")?;
     unsafe { std::ptr::write_bytes(p as *mut u8, 0, n) };
+    keep_in_ram(p as *mut u8, n);
     Ok(p as *mut u8)
 }
 pub fn host_free(p: *mut u8) { ck(unsafe { (api().hipHostFree)(p as H) }, "hipHostFree"); }
 pub fn host_register(p: *mut u8, n: usize) -> Result<Ptr, String> {
     try_ck(unsafe { (api().hipHostRegister)(p as H, n, 2) }, "hipHostRegister")?; // 2 = mapped
+    keep_in_ram(p, n);
     let mut d = null_mut();
     try_ck(unsafe { (api().hipHostGetDevicePointer)(&mut d, p as H, 0) }, "hipHostGetDevicePointer")?;
     Ok(d as Ptr)
@@ -506,7 +528,7 @@ impl Module {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn g(index: i32, chip: &str, gib: usize, integrated: bool) -> Gpu { Gpu { index, siblings: 1, name: format!("card {index}"), chip: chip.into(), total: gib << 30, integrated, luid: 0, pci: String::new() } }
+    fn g(index: i32, chip: &str, gib: usize, integrated: bool) -> Gpu { Gpu { index, siblings: 1, units: 48, name: format!("card {index}"), chip: chip.into(), total: gib << 30, integrated, luid: 0, pci: String::new() } }
     #[test] fn picks_the_right_card() {
         // every chip of a full build, so that a build with PYROCLAST_CHIPS passes too
         let built = |c: &str| ["gfx103", "gfx11", "gfx12"].iter().any(|p| c.starts_with(p)) && c != "gfx1036";

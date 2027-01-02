@@ -1,216 +1,218 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 2372" font-family="'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" role="img" aria-label="Pyroclast 0.6.3 against 0.6.25. Reading, average of four prompt lengths: NemoChonk 95B +2%, Qwen4 4-bit +10%, Qwen4 8-bit +7%, Qwen4 3-bit +9%, Muse Glimmer 4-bit +2%, Muse Glimmer 3-bit +2%. Writing: NemoChonk 95B +2%, Qwen4 4-bit +6%, Qwen4 8-bit +4%, Qwen4 3-bit +8%, Muse Glimmer 4-bit +2%, Muse Glimmer 3-bit +4%.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 2372" font-family="'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" role="img" aria-label="Pyroclast 0.7.6 against 0.6.3. Reading, average of four prompt lengths: NemoChonk 95B +10%, Qwen4 4-bit +5%, Qwen4 8-bit +1%, Qwen4 3-bit +5%, Muse Glimmer 4-bit +1%, Muse Glimmer 3-bit −1%. Writing: NemoChonk 95B +5%, Qwen4 4-bit +2%, Qwen4 8-bit −1%, Qwen4 3-bit −3%, Muse Glimmer 4-bit +12%, Muse Glimmer 3-bit +11%.">
 <rect width="880" height="2372" rx="14" fill="#0a0a0a"/>
 <defs><linearGradient id="fire"><stop offset="0" stop-color="#d8420f"/><stop offset="1" stop-color="#f99a3a"/></linearGradient></defs>
-<text x="24.0" y="52.0" font-size="30" font-weight="600" fill="#f2f2f2">How fast is version 0.6.3?</text>
-<text x="24.0" y="78.0" font-size="14" font-weight="400" fill="#9c9c9c">Pyroclast 0.6.3 vs 0.6.25 · same RX 7900 XTX, same model files · results from BetterBench</text>
+<text x="24.0" y="52.0" font-size="30" font-weight="600" fill="#f2f2f2">How fast is version 0.7.6?</text>
+<text x="24.0" y="78.0" font-size="14" font-weight="400" fill="#9c9c9c">Pyroclast 0.7.6 vs 0.6.3 · same RX 7900 XTX, same model files · results from BetterBench</text>
 <rect x="20.5" y="100.5" width="269.6666666666667" height="101" rx="12" fill="#191919" stroke="#2e2e2e"/>
 <text x="40.0" y="129.0" font-size="13" font-weight="500" fill="#9c9c9c">NemoChonk 95B: reading</text>
-<text x="40.0" y="162.0" font-size="27" font-weight="600" fill="#f2f2f2">+2%</text>
-<text x="40.0" y="186.0" font-size="12.5" font-weight="400" fill="#9c9c9c">First token after 163 ms, before 165 ms</text>
+<text x="40.0" y="162.0" font-size="27" font-weight="600" fill="#f2f2f2">+10%</text>
+<text x="40.0" y="186.0" font-size="12.5" font-weight="400" fill="#9c9c9c">First token after 155 ms, before 163 ms</text>
 <rect x="305.1666666666667" y="100.5" width="269.6666666666667" height="101" rx="12" fill="#191919" stroke="#2e2e2e"/>
 <text x="324.7" y="129.0" font-size="13" font-weight="500" fill="#9c9c9c">Qwen4 4-bit: reading</text>
-<text x="324.7" y="162.0" font-size="27" font-weight="600" fill="#f2f2f2">+10%</text>
-<text x="324.7" y="186.0" font-size="12.5" font-weight="400" fill="#9c9c9c">First token after 105 ms, before 125 ms</text>
+<text x="324.7" y="162.0" font-size="27" font-weight="600" fill="#f2f2f2">+5%</text>
+<text x="324.7" y="186.0" font-size="12.5" font-weight="400" fill="#9c9c9c">First token after 99 ms, before 105 ms</text>
 <rect x="589.8333333333334" y="100.5" width="269.6666666666667" height="101" rx="12" fill="#191919" stroke="#2e2e2e"/>
 <text x="609.3" y="129.0" font-size="13" font-weight="500" fill="#9c9c9c">Qwen4 8-bit: reading</text>
-<text x="609.3" y="162.0" font-size="27" font-weight="600" fill="#f2f2f2">+7%</text>
-<text x="609.3" y="186.0" font-size="12.5" font-weight="400" fill="#9c9c9c">First token after 176 ms, before 177 ms</text>
+<text x="609.3" y="162.0" font-size="27" font-weight="600" fill="#f2f2f2">+1%</text>
+<text x="609.3" y="186.0" font-size="12.5" font-weight="400" fill="#9c9c9c">First token after 169 ms, before 176 ms</text>
 <rect x="20.5" y="216.5" width="269.6666666666667" height="101" rx="12" fill="#191919" stroke="#2e2e2e"/>
 <text x="40.0" y="245.0" font-size="13" font-weight="500" fill="#9c9c9c">Qwen4 3-bit: reading</text>
-<text x="40.0" y="278.0" font-size="27" font-weight="600" fill="#f2f2f2">+9%</text>
-<text x="40.0" y="302.0" font-size="12.5" font-weight="400" fill="#9c9c9c">First token after 112 ms, before 125 ms</text>
+<text x="40.0" y="278.0" font-size="27" font-weight="600" fill="#f2f2f2">+5%</text>
+<text x="40.0" y="302.0" font-size="12.5" font-weight="400" fill="#9c9c9c">First token after 96 ms, before 112 ms</text>
 <rect x="305.1666666666667" y="216.5" width="269.6666666666667" height="101" rx="12" fill="#191919" stroke="#2e2e2e"/>
 <text x="324.7" y="245.0" font-size="13" font-weight="500" fill="#9c9c9c">Muse Glimmer 4-bit: reading</text>
-<text x="324.7" y="278.0" font-size="27" font-weight="600" fill="#f2f2f2">+2%</text>
-<text x="324.7" y="302.0" font-size="12.5" font-weight="400" fill="#9c9c9c">First token after 134 ms, before 139 ms</text>
+<text x="324.7" y="278.0" font-size="27" font-weight="600" fill="#f2f2f2">+1%</text>
+<text x="324.7" y="302.0" font-size="12.5" font-weight="400" fill="#9c9c9c">First token after 142 ms, before 134 ms</text>
 <rect x="589.8333333333334" y="216.5" width="269.6666666666667" height="101" rx="12" fill="#191919" stroke="#2e2e2e"/>
 <text x="609.3" y="245.0" font-size="13" font-weight="500" fill="#9c9c9c">Muse Glimmer 3-bit: reading</text>
-<text x="609.3" y="278.0" font-size="27" font-weight="600" fill="#f2f2f2">+2%</text>
-<text x="609.3" y="302.0" font-size="12.5" font-weight="400" fill="#9c9c9c">First token after 137 ms, before 152 ms</text>
+<text x="609.3" y="278.0" font-size="27" font-weight="600" fill="#f2f2f2">−1%</text>
+<text x="609.3" y="302.0" font-size="12.5" font-weight="400" fill="#9c9c9c">First token after 155 ms, before 137 ms</text>
 <rect x="20.5" y="334.5" width="839" height="1487" rx="12" fill="#191919" stroke="#2e2e2e"/>
 <text x="44.0" y="374.0" font-size="21" font-weight="600" fill="#f2f2f2">Reading</text>
 <text x="44.0" y="398.0" font-size="13" font-weight="400" fill="#9c9c9c">Prompt tokens per second, by length of the prompt · BetterBench, median of 8 prompts · higher is better</text>
 <rect x="44" y="422" width="12" height="12" rx="3" fill="url(#fire)"/>
-<text x="62.0" y="432.5" font-size="13" font-weight="400" fill="#9c9c9c">Version 0.6.3</text>
+<text x="62.0" y="432.5" font-size="13" font-weight="400" fill="#9c9c9c">Version 0.7.6</text>
 <rect x="169.2" y="422" width="12" height="12" rx="3" fill="#858585"/>
-<text x="187.2" y="432.5" font-size="13" font-weight="400" fill="#9c9c9c">Version 0.6.25</text>
+<text x="187.2" y="432.5" font-size="13" font-weight="400" fill="#9c9c9c">Version 0.6.3</text>
 <text x="836.0" y="432.5" font-size="12.5" font-weight="500" fill="#9c9c9c" text-anchor="end">Change</text>
 <path d="M222.0 454V1784" stroke="#2e2e2e"/>
 <text x="222.0" y="1803" font-size="12" fill="#9c9c9c" text-anchor="middle">0</text>
-<path d="M281.0 454V1784" stroke="#2e2e2e"/>
-<text x="281.0" y="1803" font-size="12" fill="#9c9c9c" text-anchor="middle">1,000</text>
-<path d="M340.0 454V1784" stroke="#2e2e2e"/>
-<text x="340.0" y="1803" font-size="12" fill="#9c9c9c" text-anchor="middle">2,000</text>
-<path d="M399.0 454V1784" stroke="#2e2e2e"/>
-<text x="399.0" y="1803" font-size="12" fill="#9c9c9c" text-anchor="middle">3,000</text>
-<path d="M458.0 454V1784" stroke="#2e2e2e"/>
-<text x="458.0" y="1803" font-size="12" fill="#9c9c9c" text-anchor="middle">4,000</text>
-<path d="M517.0 454V1784" stroke="#2e2e2e"/>
-<text x="517.0" y="1803" font-size="12" fill="#9c9c9c" text-anchor="middle">5,000</text>
-<path d="M576.0 454V1784" stroke="#2e2e2e"/>
-<text x="576.0" y="1803" font-size="12" fill="#9c9c9c" text-anchor="middle">6,000</text>
-<path d="M635.0 454V1784" stroke="#2e2e2e"/>
-<text x="635.0" y="1803" font-size="12" fill="#9c9c9c" text-anchor="middle">7,000</text>
+<path d="M274.4 454V1784" stroke="#2e2e2e"/>
+<text x="274.4" y="1803" font-size="12" fill="#9c9c9c" text-anchor="middle">1,000</text>
+<path d="M326.9 454V1784" stroke="#2e2e2e"/>
+<text x="326.9" y="1803" font-size="12" fill="#9c9c9c" text-anchor="middle">2,000</text>
+<path d="M379.3 454V1784" stroke="#2e2e2e"/>
+<text x="379.3" y="1803" font-size="12" fill="#9c9c9c" text-anchor="middle">3,000</text>
+<path d="M431.8 454V1784" stroke="#2e2e2e"/>
+<text x="431.8" y="1803" font-size="12" fill="#9c9c9c" text-anchor="middle">4,000</text>
+<path d="M484.2 454V1784" stroke="#2e2e2e"/>
+<text x="484.2" y="1803" font-size="12" fill="#9c9c9c" text-anchor="middle">5,000</text>
+<path d="M536.7 454V1784" stroke="#2e2e2e"/>
+<text x="536.7" y="1803" font-size="12" fill="#9c9c9c" text-anchor="middle">6,000</text>
+<path d="M589.1 454V1784" stroke="#2e2e2e"/>
+<text x="589.1" y="1803" font-size="12" fill="#9c9c9c" text-anchor="middle">7,000</text>
+<path d="M641.6 454V1784" stroke="#2e2e2e"/>
+<text x="641.6" y="1803" font-size="12" fill="#9c9c9c" text-anchor="middle">8,000</text>
 <path d="M694.0 454V1784" stroke="#2e2e2e"/>
-<text x="694.0" y="1803" font-size="12" fill="#9c9c9c" text-anchor="middle">8,000</text>
+<text x="694.0" y="1803" font-size="12" fill="#9c9c9c" text-anchor="middle">9,000</text>
 <text x="44.0" y="481.5" font-size="14" font-weight="400" fill="#f2f2f2">NemoChonk 95B · 2K</text>
-<text x="836.0" y="482.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+4%</text>
-<path d="M222.0 462h260.6a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-260.6z" fill="url(#fire)"/>
-<text x="494.6" y="473.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">4,485</text>
-<text x="538.6" y="473.5" font-size="12" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">Version 0.6.3</text>
-<path d="M222.0 478h249.6a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-249.6z" fill="#858585"/>
-<text x="483.6" y="489.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">4,299</text>
-<text x="527.6" y="489.5" font-size="12" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">Version 0.6.25</text>
+<text x="836.0" y="482.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+11%</text>
+<path d="M222.0 462h258.2a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-258.2z" fill="url(#fire)"/>
+<text x="492.2" y="473.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">4,999</text>
+<text x="536.2" y="473.5" font-size="12" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">Version 0.7.6</text>
+<path d="M222.0 478h231.2a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-231.2z" fill="#858585"/>
+<text x="465.2" y="489.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">4,485</text>
+<text x="509.2" y="489.5" font-size="12" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">Version 0.6.3</text>
 <text x="44.0" y="533.5" font-size="14" font-weight="400" fill="#f2f2f2">NemoChonk 95B · 8K</text>
-<text x="836.0" y="534.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+2%</text>
-<path d="M222.0 514h309.6a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-309.6z" fill="url(#fire)"/>
-<text x="543.6" y="525.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">5,315</text>
-<path d="M222.0 530h304.3a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-304.3z" fill="#858585"/>
-<text x="538.3" y="541.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">5,226</text>
+<text x="836.0" y="534.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+11%</text>
+<path d="M222.0 514h304.6a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-304.6z" fill="url(#fire)"/>
+<text x="538.6" y="525.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">5,885</text>
+<path d="M222.0 530h274.7a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-274.7z" fill="#858585"/>
+<text x="508.7" y="541.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">5,315</text>
 <text x="44.0" y="585.5" font-size="14" font-weight="400" fill="#f2f2f2">NemoChonk 95B · 16K</text>
-<text x="836.0" y="586.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+2%</text>
-<path d="M222.0 566h320.2a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-320.2z" fill="url(#fire)"/>
-<text x="554.2" y="577.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">5,495</text>
-<path d="M222.0 582h314.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-314.5z" fill="#858585"/>
-<text x="548.5" y="593.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">5,398</text>
+<text x="836.0" y="586.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+7%</text>
+<path d="M222.0 566h304.6a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-304.6z" fill="url(#fire)"/>
+<text x="538.6" y="577.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">5,884</text>
+<path d="M222.0 582h284.2a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-284.2z" fill="#858585"/>
+<text x="518.2" y="593.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">5,495</text>
 <text x="44.0" y="637.5" font-size="14" font-weight="400" fill="#f2f2f2">NemoChonk 95B · 32K</text>
-<text x="836.0" y="638.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+1%</text>
-<path d="M222.0 618h314.8a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-314.8z" fill="url(#fire)"/>
-<text x="548.8" y="629.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">5,404</text>
-<path d="M222.0 634h310.3a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-310.3z" fill="#858585"/>
-<text x="544.3" y="645.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">5,327</text>
+<text x="836.0" y="638.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+11%</text>
+<path d="M222.0 618h311.1a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-311.1z" fill="url(#fire)"/>
+<text x="545.1" y="629.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">6,008</text>
+<path d="M222.0 634h279.4a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-279.4z" fill="#858585"/>
+<text x="513.4" y="645.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">5,404</text>
 <path d="M44 670.5H836" stroke="#9c9c9c" stroke-opacity=".5"/>
 <text x="44.0" y="705.5" font-size="14" font-weight="400" fill="#f2f2f2">Qwen4 4-bit · 2K</text>
-<text x="836.0" y="706.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+11%</text>
-<path d="M222.0 686h358.1a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-358.1z" fill="url(#fire)"/>
-<text x="592.1" y="697.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">6,138</text>
-<path d="M222.0 702h323.0a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-323.0z" fill="#858585"/>
-<text x="557.0" y="713.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">5,542</text>
+<text x="836.0" y="706.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+6%</text>
+<path d="M222.0 686h336.9a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-336.9z" fill="url(#fire)"/>
+<text x="570.9" y="697.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">6,500</text>
+<path d="M222.0 702h317.9a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-317.9z" fill="#858585"/>
+<text x="551.9" y="713.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">6,138</text>
 <text x="44.0" y="757.5" font-size="14" font-weight="400" fill="#f2f2f2">Qwen4 4-bit · 8K</text>
-<text x="836.0" y="758.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+10%</text>
-<path d="M222.0 738h438.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-438.5z" fill="url(#fire)"/>
-<text x="672.5" y="749.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">7,500</text>
-<path d="M222.0 754h398.6a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-398.6z" fill="#858585"/>
-<text x="632.6" y="765.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">6,823</text>
+<text x="836.0" y="758.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+5%</text>
+<path d="M222.0 738h409.3a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-409.3z" fill="url(#fire)"/>
+<text x="643.3" y="749.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">7,880</text>
+<path d="M222.0 754h389.3a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-389.3z" fill="#858585"/>
+<text x="623.3" y="765.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">7,500</text>
 <text x="44.0" y="809.5" font-size="14" font-weight="400" fill="#f2f2f2">Qwen4 4-bit · 16K</text>
-<text x="836.0" y="810.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+9%</text>
-<path d="M222.0 790h455.0a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-455.0z" fill="url(#fire)"/>
-<text x="689.0" y="801.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">7,779</text>
-<path d="M222.0 806h417.1a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-417.1z" fill="#858585"/>
-<text x="651.1" y="817.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">7,138</text>
+<text x="836.0" y="810.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+5%</text>
+<path d="M222.0 790h423.6a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-423.6z" fill="url(#fire)"/>
+<text x="657.6" y="801.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">8,154</text>
+<path d="M222.0 806h404.0a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-404.0z" fill="#858585"/>
+<text x="638.0" y="817.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">7,779</text>
 <text x="44.0" y="861.5" font-size="14" font-weight="400" fill="#f2f2f2">Qwen4 4-bit · 32K</text>
-<text x="836.0" y="862.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+11%</text>
-<path d="M222.0 842h452.1a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-452.1z" fill="url(#fire)"/>
-<text x="686.1" y="853.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">7,731</text>
-<path d="M222.0 858h408.7a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-408.7z" fill="#858585"/>
-<text x="642.7" y="869.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">6,995</text>
+<text x="836.0" y="862.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+3%</text>
+<path d="M222.0 842h413.7a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-413.7z" fill="url(#fire)"/>
+<text x="647.7" y="853.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">7,965</text>
+<path d="M222.0 858h401.4a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-401.4z" fill="#858585"/>
+<text x="635.4" y="869.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">7,731</text>
 <path d="M44 894.5H836" stroke="#9c9c9c" stroke-opacity=".5"/>
 <text x="44.0" y="929.5" font-size="14" font-weight="400" fill="#f2f2f2">Qwen4 8-bit · 2K</text>
-<text x="836.0" y="930.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+4%</text>
-<path d="M222.0 910h285.7a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-285.7z" fill="url(#fire)"/>
-<text x="519.7" y="921.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">4,910</text>
-<path d="M222.0 926h274.4a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-274.4z" fill="#858585"/>
-<text x="508.4" y="937.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">4,718</text>
+<text x="836.0" y="930.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">−1%</text>
+<path d="M222.0 910h250.3a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-250.3z" fill="url(#fire)"/>
+<text x="484.3" y="921.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">4,848</text>
+<path d="M222.0 926h253.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-253.5z" fill="#858585"/>
+<text x="487.5" y="937.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">4,910</text>
 <text x="44.0" y="981.5" font-size="14" font-weight="400" fill="#f2f2f2">Qwen4 8-bit · 8K</text>
-<text x="836.0" y="982.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+6%</text>
-<path d="M222.0 962h389.2a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-389.2z" fill="url(#fire)"/>
-<text x="623.2" y="973.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">6,665</text>
-<path d="M222.0 978h365.3a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-365.3z" fill="#858585"/>
-<text x="599.3" y="989.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">6,259</text>
+<text x="836.0" y="982.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+2%</text>
+<path d="M222.0 962h352.9a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-352.9z" fill="url(#fire)"/>
+<text x="586.9" y="973.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">6,806</text>
+<path d="M222.0 978h345.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-345.5z" fill="#858585"/>
+<text x="579.5" y="989.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">6,665</text>
 <text x="44.0" y="1033.5" font-size="14" font-weight="400" fill="#f2f2f2">Qwen4 8-bit · 16K</text>
-<text x="836.0" y="1034.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+8%</text>
-<path d="M222.0 1014h429.4a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-429.4z" fill="url(#fire)"/>
-<text x="663.4" y="1025.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">7,345</text>
-<path d="M222.0 1030h397.1a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-397.1z" fill="#858585"/>
-<text x="631.1" y="1041.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">6,798</text>
+<text x="836.0" y="1034.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+1%</text>
+<path d="M222.0 1014h383.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-383.5z" fill="url(#fire)"/>
+<text x="617.5" y="1025.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">7,389</text>
+<path d="M222.0 1030h381.2a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-381.2z" fill="#858585"/>
+<text x="615.2" y="1041.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">7,345</text>
 <text x="44.0" y="1085.5" font-size="14" font-weight="400" fill="#f2f2f2">Qwen4 8-bit · 32K</text>
-<text x="836.0" y="1086.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+8%</text>
-<path d="M222.0 1066h425.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-425.5z" fill="url(#fire)"/>
-<text x="659.5" y="1077.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">7,279</text>
-<path d="M222.0 1082h392.9a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-392.9z" fill="#858585"/>
-<text x="626.9" y="1093.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">6,727</text>
+<text x="836.0" y="1086.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+1%</text>
+<path d="M222.0 1066h379.9a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-379.9z" fill="url(#fire)"/>
+<text x="613.9" y="1077.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">7,320</text>
+<path d="M222.0 1082h377.7a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-377.7z" fill="#858585"/>
+<text x="611.7" y="1093.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">7,279</text>
 <path d="M44 1118.5H836" stroke="#9c9c9c" stroke-opacity=".5"/>
 <text x="44.0" y="1153.5" font-size="14" font-weight="400" fill="#f2f2f2">Qwen4 3-bit · 2K</text>
-<text x="836.0" y="1154.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+11%</text>
-<path d="M222.0 1134h355.0a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-355.0z" fill="url(#fire)"/>
-<text x="589.0" y="1145.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">6,085</text>
-<path d="M222.0 1150h320.8a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-320.8z" fill="#858585"/>
-<text x="554.8" y="1161.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">5,505</text>
+<text x="836.0" y="1154.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+6%</text>
+<path d="M222.0 1134h335.4a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-335.4z" fill="url(#fire)"/>
+<text x="569.4" y="1145.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">6,471</text>
+<path d="M222.0 1150h315.1a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-315.1z" fill="#858585"/>
+<text x="549.1" y="1161.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">6,085</text>
 <text x="44.0" y="1205.5" font-size="14" font-weight="400" fill="#f2f2f2">Qwen4 3-bit · 8K</text>
 <text x="836.0" y="1206.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+8%</text>
-<path d="M222.0 1186h435.9a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-435.9z" fill="url(#fire)"/>
-<text x="669.9" y="1197.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">7,456</text>
-<path d="M222.0 1202h402.6a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-402.6z" fill="#858585"/>
-<text x="636.6" y="1213.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">6,891</text>
+<path d="M222.0 1186h416.4a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-416.4z" fill="url(#fire)"/>
+<text x="650.4" y="1197.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">8,016</text>
+<path d="M222.0 1202h387.0a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-387.0z" fill="#858585"/>
+<text x="621.0" y="1213.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">7,456</text>
 <text x="44.0" y="1257.5" font-size="14" font-weight="400" fill="#f2f2f2">Qwen4 3-bit · 16K</text>
-<text x="836.0" y="1258.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+9%</text>
-<path d="M222.0 1238h461.1a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-461.1z" fill="url(#fire)"/>
-<text x="695.1" y="1249.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">7,883</text>
-<path d="M222.0 1254h423.2a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-423.2z" fill="#858585"/>
-<text x="657.2" y="1265.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">7,241</text>
+<text x="836.0" y="1258.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+5%</text>
+<path d="M222.0 1238h429.1a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-429.1z" fill="url(#fire)"/>
+<text x="663.1" y="1249.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">8,258</text>
+<path d="M222.0 1254h409.4a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-409.4z" fill="#858585"/>
+<text x="643.4" y="1265.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">7,883</text>
 <text x="44.0" y="1309.5" font-size="14" font-weight="400" fill="#f2f2f2">Qwen4 3-bit · 32K</text>
-<text x="836.0" y="1310.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+10%</text>
-<path d="M222.0 1290h456.8a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-456.8z" fill="url(#fire)"/>
-<text x="690.8" y="1301.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">7,811</text>
-<path d="M222.0 1306h416.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-416.5z" fill="#858585"/>
-<text x="650.5" y="1317.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">7,127</text>
+<text x="836.0" y="1310.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+3%</text>
+<path d="M222.0 1290h417.3a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-417.3z" fill="url(#fire)"/>
+<text x="651.3" y="1301.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">8,033</text>
+<path d="M222.0 1306h405.6a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-405.6z" fill="#858585"/>
+<text x="639.6" y="1317.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">7,811</text>
 <path d="M44 1342.5H836" stroke="#9c9c9c" stroke-opacity=".5"/>
 <text x="44.0" y="1377.5" font-size="14" font-weight="400" fill="#f2f2f2">Muse Glimmer 4-bit · 2K</text>
-<text x="836.0" y="1378.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">0%</text>
-<path d="M222.0 1358h94.1a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-94.1z" fill="url(#fire)"/>
-<text x="328.1" y="1369.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,662</text>
-<path d="M222.0 1374h93.6a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-93.6z" fill="#858585"/>
-<text x="327.6" y="1385.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,654</text>
+<text x="836.0" y="1378.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">−2%</text>
+<path d="M222.0 1358h81.7a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-81.7z" fill="url(#fire)"/>
+<text x="315.7" y="1369.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,634</text>
+<path d="M222.0 1374h83.2a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-83.2z" fill="#858585"/>
+<text x="317.2" y="1385.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,662</text>
 <text x="44.0" y="1429.5" font-size="14" font-weight="400" fill="#f2f2f2">Muse Glimmer 4-bit · 8K</text>
-<text x="836.0" y="1430.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+3%</text>
-<path d="M222.0 1410h95.2a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-95.2z" fill="url(#fire)"/>
-<text x="329.2" y="1421.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,682</text>
-<path d="M222.0 1426h92.8a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-92.8z" fill="#858585"/>
-<text x="326.8" y="1437.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,640</text>
+<text x="836.0" y="1430.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+1%</text>
+<path d="M222.0 1410h85.2a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-85.2z" fill="url(#fire)"/>
+<text x="319.2" y="1421.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,701</text>
+<path d="M222.0 1426h84.2a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-84.2z" fill="#858585"/>
+<text x="318.2" y="1437.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,682</text>
 <text x="44.0" y="1481.5" font-size="14" font-weight="400" fill="#f2f2f2">Muse Glimmer 4-bit · 16K</text>
 <text x="836.0" y="1482.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+2%</text>
-<path d="M222.0 1462h94.1a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-94.1z" fill="url(#fire)"/>
-<text x="328.1" y="1473.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,663</text>
-<path d="M222.0 1478h91.9a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-91.9z" fill="#858585"/>
-<text x="325.9" y="1489.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,625</text>
+<path d="M222.0 1462h85.0a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-85.0z" fill="url(#fire)"/>
+<text x="319.0" y="1473.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,697</text>
+<path d="M222.0 1478h83.2a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-83.2z" fill="#858585"/>
+<text x="317.2" y="1489.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,663</text>
 <text x="44.0" y="1533.5" font-size="14" font-weight="400" fill="#f2f2f2">Muse Glimmer 4-bit · 32K</text>
-<text x="836.0" y="1534.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+2%</text>
-<path d="M222.0 1514h90.0a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-90.0z" fill="url(#fire)"/>
-<text x="324.0" y="1525.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,593</text>
-<path d="M222.0 1530h87.9a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-87.9z" fill="#858585"/>
-<text x="321.9" y="1541.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,557</text>
+<text x="836.0" y="1534.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+3%</text>
+<path d="M222.0 1514h81.6a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-81.6z" fill="url(#fire)"/>
+<text x="315.6" y="1525.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,633</text>
+<path d="M222.0 1530h79.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-79.5z" fill="#858585"/>
+<text x="313.5" y="1541.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,593</text>
 <path d="M44 1566.5H836" stroke="#9c9c9c" stroke-opacity=".5"/>
 <text x="44.0" y="1601.5" font-size="14" font-weight="400" fill="#f2f2f2">Muse Glimmer 3-bit · 2K</text>
-<text x="836.0" y="1602.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+2%</text>
-<path d="M222.0 1582h89.0a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-89.0z" fill="url(#fire)"/>
-<text x="323.0" y="1593.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,576</text>
-<path d="M222.0 1598h87.1a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-87.1z" fill="#858585"/>
-<text x="321.1" y="1609.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,544</text>
+<text x="836.0" y="1602.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">−4%</text>
+<path d="M222.0 1582h75.3a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-75.3z" fill="url(#fire)"/>
+<text x="309.3" y="1593.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,513</text>
+<path d="M222.0 1598h78.7a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-78.7z" fill="#858585"/>
+<text x="312.7" y="1609.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,576</text>
 <text x="44.0" y="1653.5" font-size="14" font-weight="400" fill="#f2f2f2">Muse Glimmer 3-bit · 8K</text>
-<text x="836.0" y="1654.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+2%</text>
-<path d="M222.0 1634h88.6a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-88.6z" fill="url(#fire)"/>
-<text x="322.6" y="1645.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,569</text>
-<path d="M222.0 1650h86.6a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-86.6z" fill="#858585"/>
-<text x="320.6" y="1661.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,535</text>
+<text x="836.0" y="1654.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">0%</text>
+<path d="M222.0 1634h78.1a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-78.1z" fill="url(#fire)"/>
+<text x="312.1" y="1645.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,566</text>
+<path d="M222.0 1650h78.3a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-78.3z" fill="#858585"/>
+<text x="312.3" y="1661.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,569</text>
 <text x="44.0" y="1705.5" font-size="14" font-weight="400" fill="#f2f2f2">Muse Glimmer 3-bit · 16K</text>
-<text x="836.0" y="1706.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+3%</text>
-<path d="M222.0 1686h87.7a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-87.7z" fill="url(#fire)"/>
-<text x="321.7" y="1697.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,554</text>
-<path d="M222.0 1702h85.4a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-85.4z" fill="#858585"/>
-<text x="319.4" y="1713.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,516</text>
+<text x="836.0" y="1706.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">−1%</text>
+<path d="M222.0 1686h77.1a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-77.1z" fill="url(#fire)"/>
+<text x="311.1" y="1697.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,546</text>
+<path d="M222.0 1702h77.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-77.5z" fill="#858585"/>
+<text x="311.5" y="1713.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,554</text>
 <text x="44.0" y="1757.5" font-size="14" font-weight="400" fill="#f2f2f2">Muse Glimmer 3-bit · 32K</text>
-<text x="836.0" y="1758.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+3%</text>
-<path d="M222.0 1738h84.1a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-84.1z" fill="url(#fire)"/>
-<text x="318.1" y="1749.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,494</text>
-<path d="M222.0 1754h82.0a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-82.0z" fill="#858585"/>
-<text x="316.0" y="1765.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,457</text>
+<text x="836.0" y="1758.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">0%</text>
+<path d="M222.0 1738h74.4a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-74.4z" fill="url(#fire)"/>
+<text x="308.4" y="1749.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,495</text>
+<path d="M222.0 1754h74.4a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-74.4z" fill="#858585"/>
+<text x="308.4" y="1765.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,494</text>
 <rect x="20.5" y="1838.5" width="839" height="471" rx="12" fill="#191919" stroke="#2e2e2e"/>
 <text x="44.0" y="1878.0" font-size="21" font-weight="600" fill="#f2f2f2">Writing</text>
 <text x="44.0" y="1902.0" font-size="13" font-weight="400" fill="#9c9c9c">Tokens per second · BetterBench, weighted average of 8 tasks, 5 passes each · higher is better</text>
 <rect x="44" y="1926" width="12" height="12" rx="3" fill="url(#fire)"/>
-<text x="62.0" y="1936.5" font-size="13" font-weight="400" fill="#9c9c9c">Version 0.6.3</text>
+<text x="62.0" y="1936.5" font-size="13" font-weight="400" fill="#9c9c9c">Version 0.7.6</text>
 <rect x="169.2" y="1926" width="12" height="12" rx="3" fill="#858585"/>
-<text x="187.2" y="1936.5" font-size="13" font-weight="400" fill="#9c9c9c">Version 0.6.25</text>
+<text x="187.2" y="1936.5" font-size="13" font-weight="400" fill="#9c9c9c">Version 0.6.3</text>
 <text x="836.0" y="1936.5" font-size="12.5" font-weight="500" fill="#9c9c9c" text-anchor="end">Change</text>
 <path d="M222.0 1958V2272" stroke="#2e2e2e"/>
 <text x="222.0" y="2291" font-size="12" fill="#9c9c9c" text-anchor="middle">0</text>
@@ -229,43 +231,43 @@
 <path d="M694.0 1958V2272" stroke="#2e2e2e"/>
 <text x="694.0" y="2291" font-size="12" fill="#9c9c9c" text-anchor="middle">350</text>
 <text x="44.0" y="1985.5" font-size="14" font-weight="400" fill="#f2f2f2">NemoChonk 95B</text>
-<text x="836.0" y="1986.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+2%</text>
-<path d="M222.0 1966h298.9a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-298.9z" fill="url(#fire)"/>
-<text x="532.9" y="1977.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">224.6</text>
-<text x="576.9" y="1977.5" font-size="12" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">Version 0.6.3</text>
-<path d="M222.0 1982h292.9a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-292.9z" fill="#858585"/>
-<text x="526.9" y="1993.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">220.2</text>
-<text x="570.9" y="1993.5" font-size="12" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">Version 0.6.25</text>
+<text x="836.0" y="1986.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+5%</text>
+<path d="M222.0 1966h315.2a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-315.2z" fill="url(#fire)"/>
+<text x="549.2" y="1977.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">236.7</text>
+<text x="593.2" y="1977.5" font-size="12" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">Version 0.7.6</text>
+<path d="M222.0 1982h298.9a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-298.9z" fill="#858585"/>
+<text x="532.9" y="1993.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">224.6</text>
+<text x="576.9" y="1993.5" font-size="12" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">Version 0.6.3</text>
 <text x="44.0" y="2037.5" font-size="14" font-weight="400" fill="#f2f2f2">Qwen4 4-bit</text>
-<text x="836.0" y="2038.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+6%</text>
-<path d="M222.0 2018h408.1a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-408.1z" fill="url(#fire)"/>
-<text x="642.1" y="2029.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">305.6</text>
-<path d="M222.0 2034h383.3a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-383.3z" fill="#858585"/>
-<text x="617.3" y="2045.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">287.2</text>
+<text x="836.0" y="2038.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+2%</text>
+<path d="M222.0 2018h416.8a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-416.8z" fill="url(#fire)"/>
+<text x="650.8" y="2029.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">312.0</text>
+<path d="M222.0 2034h408.1a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-408.1z" fill="#858585"/>
+<text x="642.1" y="2045.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">305.6</text>
 <text x="44.0" y="2089.5" font-size="14" font-weight="400" fill="#f2f2f2">Qwen4 8-bit</text>
-<text x="836.0" y="2090.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+4%</text>
-<path d="M222.0 2070h280.7a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-280.7z" fill="url(#fire)"/>
-<text x="514.7" y="2081.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">211.1</text>
-<path d="M222.0 2086h268.4a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-268.4z" fill="#858585"/>
-<text x="502.4" y="2097.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">202.0</text>
+<text x="836.0" y="2090.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">−1%</text>
+<path d="M222.0 2070h277.7a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-277.7z" fill="url(#fire)"/>
+<text x="511.7" y="2081.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">208.9</text>
+<path d="M222.0 2086h280.7a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-280.7z" fill="#858585"/>
+<text x="514.7" y="2097.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">211.1</text>
 <text x="44.0" y="2141.5" font-size="14" font-weight="400" fill="#f2f2f2">Qwen4 3-bit</text>
-<text x="836.0" y="2142.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+8%</text>
-<path d="M222.0 2122h432.7a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-432.7z" fill="url(#fire)"/>
-<text x="666.7" y="2133.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">323.8</text>
-<path d="M222.0 2138h401.7a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-401.7z" fill="#858585"/>
-<text x="635.7" y="2149.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">300.8</text>
+<text x="836.0" y="2142.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">−3%</text>
+<path d="M222.0 2122h421.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-421.5z" fill="url(#fire)"/>
+<text x="655.5" y="2133.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">315.5</text>
+<path d="M222.0 2138h432.7a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-432.7z" fill="#858585"/>
+<text x="666.7" y="2149.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">323.8</text>
 <text x="44.0" y="2193.5" font-size="14" font-weight="400" fill="#f2f2f2">Muse Glimmer 4-bit</text>
-<text x="836.0" y="2194.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+2%</text>
-<path d="M222.0 2174h234.6a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-234.6z" fill="url(#fire)"/>
-<text x="468.6" y="2185.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">177.0</text>
-<path d="M222.0 2190h229.3a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-229.3z" fill="#858585"/>
-<text x="463.3" y="2201.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">173.0</text>
+<text x="836.0" y="2194.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+12%</text>
+<path d="M222.0 2174h264.1a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-264.1z" fill="url(#fire)"/>
+<text x="498.1" y="2185.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">198.8</text>
+<path d="M222.0 2190h234.6a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-234.6z" fill="#858585"/>
+<text x="468.6" y="2201.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">177.0</text>
 <text x="44.0" y="2245.5" font-size="14" font-weight="400" fill="#f2f2f2">Muse Glimmer 3-bit</text>
-<text x="836.0" y="2246.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+4%</text>
-<path d="M222.0 2226h321.3a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-321.3z" fill="url(#fire)"/>
-<text x="555.3" y="2237.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">241.2</text>
-<path d="M222.0 2242h309.6a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-309.6z" fill="#858585"/>
-<text x="543.6" y="2253.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">232.5</text>
+<text x="836.0" y="2246.5" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="end">+11%</text>
+<path d="M222.0 2226h358.3a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-358.3z" fill="url(#fire)"/>
+<text x="592.3" y="2237.5" font-size="13" font-weight="600" fill="#f2f2f2" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">268.6</text>
+<path d="M222.0 2242h321.3a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-321.3z" fill="#858585"/>
+<text x="555.3" y="2253.5" font-size="13" font-weight="400" fill="#9c9c9c" stroke="#191919" stroke-width="4" stroke-linejoin="round" paint-order="stroke">241.2</text>
 <text x="24.0" y="2336.0" font-size="12.5" font-weight="400" fill="#9c9c9c">One quick run per version, the middle one of three for NemoChonk. The texts written differ from run to run, so a few percent mean nothing.</text>
 <text x="24.0" y="2355.0" font-size="12.5" font-weight="400" fill="#9c9c9c">github.com/AlienTekOrigin/Pyroclast</text>
 </svg>

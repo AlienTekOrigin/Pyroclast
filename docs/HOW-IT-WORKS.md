@@ -4,13 +4,13 @@
 
 ## Models larger than the graphics card
 
-NemoChonk and Qwen4 are a *mixture of experts*: thousands of small networks, of which each token needs only a few. Pyroclast uses that. All
+NemoChonk, Qwen4, Qwen3.8-Flash-Next, DeepSeek, Hy4.1 Flash and Gemma 4 26B are a *mixture of experts*: thousands of small networks, of which each token needs only a few. Pyroclast uses that. All
 experts lie in RAM, and the most useful ones are also on the graphics card, changing as the topic changes. With 24 GB of
-graphics memory that is about a third of NemoChonk's 14,336 experts, about half of Qwen4's 10,240 in 8 bits and three quarters of them in 4 bits.
+graphics memory that is about a third of NemoChonk's 14,336 experts, about half of Qwen4's 10,240 in 8 bits and three quarters of them in 4 bits. If RAM is short too, the rarest stay on the SSD.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="img/flow-dark.svg">
-  <img src="img/flow-light.svg" width="880" alt="Diagram: your chat is read in blocks; for every layer the graphics card and the processor work at the same time; out come the next tokens for the answer; a draft head guesses what follows, and the guesses are checked in the next pass.">
+  <img src="img/flow-light.svg" width="880" alt="Your text and pictures are read in blocks. For every layer the graphics card and the processor work at the same time. The result is the next tokens, which go into the answer; a draft head guesses what follows, and the guesses are checked in the next pass.">
 </picture>
 
 1. **Reading.** Prompts go through the graphics card in large blocks, with missing experts streamed in from RAM.
@@ -31,16 +31,16 @@ Muse Glimmer also stages each spilled layer during writing, reusing the same two
 
 ## Several agents in one pass
 
-With `--slots`, a pass through the model carries the next token of up to six chats. Most of a pass is the same work for one token or six: the weights
+With `--slots`, a pass through the model carries the next token of up to six chats (with Muse Glimmer of all). Most of a pass is the same work for one token or six: the weights
 have to be read from memory either way. Each chat keeps its own state, its own keys and values and its own random numbers, so its text is the one it
 would get alone. What still costs extra are the experts that are not on the card: different topics need different ones, and the processor has to calculate each.
 Guessed tokens take places in the same pass. Pyroclast measures whether they pay; from three chats on they rarely do.
 
-## Muse Glimmer: all on the graphics card
+## Muse Glimmer and Gemma 4 31B: all on the graphics card
 
 Muse Glimmer is a *dense* model: every token uses all 30 billion parameters, so there are no experts to spread out. It lies in graphics memory as a whole, and
 the processor has little to do. Much of its speed comes from guessing: a draft model proposes the next 15 tokens at once, and where it hesitates, several
-alternatives are checked in the same pass. As with the other models, a guess counts only if it is the very token the big model picks itself.
+alternatives are checked in the same pass. As with the other models, a guess counts only if it is the very token the big model picks itself. Gemma 4 31B is dense too and works like this.
 
 In the 3-bit file every matrix has its own format. Many of them are lists of numbers into a table of patterns; a group of threads copies that table into its own fast memory first,
 because a look into graphics memory would wait behind the weights that are still on their way. Passes of up to 8 tokens have a faster version, and Pyroclast measures while it writes

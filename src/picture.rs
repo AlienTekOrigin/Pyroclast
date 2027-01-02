@@ -20,10 +20,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// Whose picture reader a picture is prepared for.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Kind { Nemo, Qwen, Muse, Deep, Gemma }
+pub enum Kind { Nemo, Qwen, Muse, Deep, Gemma, Hy }
 impl Kind {
-    pub fn of(g: &Gguf) -> Option<Kind> { match g.meta.get("clip.projector_type").or(g.meta.get("clip.vision.projector_type")) { Some(gguf::Value::Str(s)) if s == b"pixtral" => Some(Kind::Nemo), Some(gguf::Value::Str(s)) if s == b"qwen3vl_merger" => Some(Kind::Qwen), Some(gguf::Value::Str(s)) if s == b"muse-glimmer-1.5" => Some(Kind::Muse), Some(gguf::Value::Str(s)) if s == b"deepseek41v" => Some(Kind::Deep), Some(gguf::Value::Str(s)) if s == b"gemma4v" => Some(Kind::Gemma), _ => None } }
-    pub fn for_model(f: crate::tok::Family) -> Kind { match f { crate::tok::Family::Tekken => Kind::Nemo, crate::tok::Family::Qwen => Kind::Qwen, crate::tok::Family::Muse => Kind::Muse, crate::tok::Family::DeepSeek => Kind::Deep, crate::tok::Family::Gemma => Kind::Gemma } }
+    pub fn of(g: &Gguf) -> Option<Kind> { match g.meta.get("clip.projector_type").or(g.meta.get("clip.vision.projector_type")) { Some(gguf::Value::Str(s)) if s == b"pixtral" => Some(Kind::Nemo), Some(gguf::Value::Str(s)) if s == b"qwen3vl_merger" => Some(Kind::Qwen), Some(gguf::Value::Str(s)) if s == b"muse-glimmer-1.5" => Some(Kind::Muse), Some(gguf::Value::Str(s)) if s == b"deepseek41v" => Some(Kind::Deep), Some(gguf::Value::Str(s)) if s == b"gemma4v" => Some(Kind::Gemma), Some(gguf::Value::Str(s)) if s == b"hy_v4_flash" => Some(Kind::Hy), _ => None } }
+    pub fn for_model(f: crate::tok::Family) -> Kind { match f { crate::tok::Family::Tekken => Kind::Nemo, crate::tok::Family::Qwen => Kind::Qwen, crate::tok::Family::Muse => Kind::Muse, crate::tok::Family::DeepSeek => Kind::Deep, crate::tok::Family::Gemma => Kind::Gemma, crate::tok::Family::Hy4 => Kind::Hy } }
 }
 /// Where a picture reader's weights live: in RAM by default, or in the file when RAM is short. `--eyes-memory` can force either.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -115,6 +115,10 @@ pub trait Reader: Sized {
 
 pub const QWEN_PATCH: usize = 16;
 const QWEN_CELL: usize = 32;
+pub const HY_PATCH: usize = 16;
+pub const HY_CELL: usize = 32;
+const HY_MIN_PIXELS: usize = 4096;
+const HY_MAX_PIXELS: usize = 4_194_304;
 pub const MUSE_PATCH: usize = 14;
 const MUSE_CELL: usize = 28;
 const MUSE_TOKENS: usize = 4096; // the most one picture gets
@@ -462,6 +466,106 @@ fn cut<const P: usize>(px: &[u8], w: usize, h: usize) -> Vec<f32> {
     out
 }
 
+/// Hy4's dynamic size: align to 32, between 4,096 and 4,194,304 pixels, ties to even, as mtmd-image.cpp.
+fn hy_grid(w: usize, h: usize) -> Result<(usize, usize), String> {
+    if w == 0 || h == 0 { return Err("the picture has no pixels".into()); }
+    const A: f32 = HY_CELL as f32;
+    let (fw, fh) = (w as f32, h as f32);
+    let round_by = |x: f32| -> usize { (((x / A).round_ties_even() as i64) * HY_CELL as i64).max(HY_CELL as i64) as usize };
+    let ceil_by = |x: f32| -> usize { ((x / A).ceil() as i64 * HY_CELL as i64).max(HY_CELL as i64) as usize };
+    let floor_by = |x: f32| -> usize { ((x / A).floor() as i64 * HY_CELL as i64).max(HY_CELL as i64) as usize };
+    let (mut wb, mut hb) = (round_by(fw), round_by(fh));
+    if (hb as u64) * (wb as u64) > HY_MAX_PIXELS as u64 {
+        let beta = (fw * fh / HY_MAX_PIXELS as f32).sqrt();
+        wb = floor_by(fw / beta); hb = floor_by(fh / beta);
+    } else if (hb as u64) * (wb as u64) < HY_MIN_PIXELS as u64 {
+        let beta = (HY_MIN_PIXELS as f32 / (fw * fh)).sqrt();
+        wb = ceil_by(fw * beta); hb = ceil_by(fh * beta);
+    }
+    // the short edge may have been raised to 32, so cut the long edge to the pixel limit
+    if (hb as u64) * (wb as u64) > HY_MAX_PIXELS as u64 {
+        if wb > hb { wb = (HY_MAX_PIXELS / hb / HY_CELL * HY_CELL).max(HY_CELL); }
+        else { hb = (HY_MAX_PIXELS / wb / HY_CELL * HY_CELL).max(HY_CELL); }
+    }
+    Ok((wb / HY_CELL, hb / HY_CELL))
+}
+
+/// Pillow-compatible separable bicubic resize with 22-bit fixed-point weights, as mtmd-image.cpp.
+fn hy_resize(img: &Rgb, tw: usize, th: usize) -> Vec<u8> {
+    const P: i32 = 22;
+    fn filter(mut x: f64) -> f64 {
+        if x < 0.0 { x = -x; }
+        if x < 1.0 { ((-0.5 + 2.0) * x - (-0.5 + 3.0)) * x * x + 1.0 }
+        else if x < 2.0 { (((x - 5.0) * x + 8.0) * x - 4.0) * -0.5 }
+        else { 0.0 }
+    }
+    // (first input pixel, count, fixed-point weights per output pixel)
+    fn coeffs(in_size: usize, out_size: usize) -> (usize, Vec<(usize, usize, Vec<i32>)>) {
+        let scale = in_size as f64 / out_size as f64;
+        let filterscale = scale.max(1.0);
+        let support = 2.0 * filterscale;
+        let ksize = (support.ceil() as i32) * 2 + 1;
+        let ss = 1.0 / filterscale;
+        let fxp = (1i64 << P) as f64;
+        let mut all = Vec::with_capacity(out_size);
+        for xx in 0..out_size {
+            let center = (xx as f64 + 0.5) * scale;
+            let mut xmin = (center - support + 0.5) as i32;
+            if xmin < 0 { xmin = 0; }
+            let mut xmax = (center + support + 0.5) as i32;
+            if xmax > in_size as i32 { xmax = in_size as i32; }
+            let cnt = (xmax - xmin).max(0) as usize;
+            let mut pre = vec![0f64; ksize as usize];
+            let mut ww = 0.0;
+            for x in 0..cnt {
+                let w = filter((x as f64 + xmin as f64 - center + 0.5) * ss);
+                pre[x] = w; ww += w;
+            }
+            if ww != 0.0 { for w in pre.iter_mut().take(cnt) { *w /= ww; } }
+            let weights: Vec<i32> = (0..cnt).map(|i| {
+                let v = pre[i];
+                let rounded = v * fxp + if v < 0.0 { -0.5 } else { 0.5 };
+                rounded as i32
+            }).collect();
+            all.push((xmin as usize, cnt, weights));
+        }
+        (ksize as usize, all)
+    }
+    let clip8 = |v: i64| -> u8 { v.clamp(0, 255) as u8 };
+    let (sw, sh) = (img.w, img.h);
+    let mut mid = vec![0u8; tw * sh * 3];
+    if tw == sw {
+        mid.copy_from_slice(&img.px);
+    } else {
+        let (_, cols) = coeffs(sw, tw);
+        each_chunk(&mut mid, tw * 3, |y, row| {
+            for (xx, (xmin, cnt, k)) in cols.iter().enumerate() {
+                let p = &img.px[(y * sw + *xmin) * 3..];
+                let (mut r, mut g, mut b) = (1i64 << (P - 1), 1i64 << (P - 1), 1i64 << (P - 1));
+                for x in 0..*cnt { let w = k[x] as i64; r += p[x * 3] as i64 * w; g += p[x * 3 + 1] as i64 * w; b += p[x * 3 + 2] as i64 * w; }
+                row[xx * 3] = clip8(r >> P); row[xx * 3 + 1] = clip8(g >> P); row[xx * 3 + 2] = clip8(b >> P);
+            }
+        });
+    }
+    if th == sh { return mid; }
+    let (_, rows) = coeffs(sh, th);
+    let mut out = vec![0u8; tw * th * 3];
+    each_chunk(&mut out, tw * 3, |y, row| {
+        let (ymin, cnt, k) = &rows[y];
+        let mut acc = vec![1i64 << (P - 1); tw * 3];
+        for j in 0..*cnt {
+            let src = &mid[((ymin + j) * tw * 3)..][..tw * 3];
+            let w = k[j] as i64;
+            for (a, s) in acc.iter_mut().zip(src) { *a += *s as i64 * w; }
+        }
+        for (o, a) in row.iter_mut().zip(&acc) { *o = clip8(a >> P); }
+    });
+    out
+}
+
+/// Hy4 patches: resized to multiples of 32 pixels, normalized to [-1, 1], laid out for the patch projection.
+fn hy_patches(w: usize, h: usize, px: Vec<u8>) -> Vec<f32> { cut::<HY_PATCH>(&px, w, h) }
+
 /// A picture on its way to the model.
 /// `gw` x `gh` tokens, made of `fine.0` x `fine.1` patches.
 pub struct Picture { pub kind: Kind, pub id: u64, pub gw: usize, pub gh: usize, pub fine: (usize, usize), patches: Mutex<Vec<f32>>, seen: OnceLock<Vec<f32>> }
@@ -477,8 +581,21 @@ impl Picture {
             let (w, h) = deep_grid(img.w, img.h);
             return Ok(Picture { kind, id, gw: w.div_ceil(DEEP_FOLD), gh: h.div_ceil(DEEP_FOLD), fine: (w, h), patches: Mutex::new(deep_patches(img, w, h)), seen: OnceLock::new() });
         }
-        let (gw, gh) = match kind { Kind::Nemo => grid(img.w, img.h), Kind::Qwen => qwen_grid(img.w, img.h)?, _ => muse_grid(img.w, img.h) };
-        Ok(Picture { kind, id, gw, gh, fine: (gw * 2, gh * 2), patches: Mutex::new(match kind { Kind::Nemo => patches(img, gw, gh), Kind::Qwen => even_patches::<QWEN_PATCH>(img, gw, gh, false), _ => even_patches::<MUSE_PATCH>(img, gw, gh, true) }), seen: OnceLock::new() })
+        let (gw, gh) = match kind {
+            Kind::Nemo => grid(img.w, img.h),
+            Kind::Qwen => qwen_grid(img.w, img.h)?,
+            Kind::Muse => muse_grid(img.w, img.h),
+            Kind::Hy => hy_grid(img.w, img.h)?,
+            Kind::Gemma | Kind::Deep => unreachable!(),
+        };
+        let patches = match kind {
+            Kind::Nemo => patches(img, gw, gh),
+            Kind::Qwen => even_patches::<QWEN_PATCH>(img, gw, gh, false),
+            Kind::Muse => even_patches::<MUSE_PATCH>(img, gw, gh, true),
+            Kind::Hy => { let (w, h) = (gw * HY_CELL, gh * HY_CELL); let px = hy_resize(img, w, h); hy_patches(w, h, px) }
+            Kind::Gemma | Kind::Deep => unreachable!(),
+        };
+        Ok(Picture { kind, id, gw, gh, fine: (gw * 2, gh * 2), patches: Mutex::new(patches), seen: OnceLock::new() })
     }
     pub fn take_patches(&self) -> Vec<f32> { std::mem::take(&mut *self.patches.lock().unwrap()) }
     /// Runs `f` on the patches without taking them out, so a failed read can be tried again.
@@ -487,15 +604,16 @@ impl Picture {
         f(&p);
     }
     pub fn set_seen(&self, v: Vec<f32>) { let _ = self.seen.set(v); }
-    /// Tokens it takes: one per cell; for DeepSeek also its marks; for NemoChonk also one after every row but the last (the end mark that follows is ordinary text).
-    pub fn tokens(&self) -> usize { match self.kind { Kind::Nemo => self.gw * self.gh + self.gh - 1, Kind::Deep => deep_tokens(self.gw, self.gh), _ => self.gw * self.gh } }
+    /// Tokens it takes: one per cell; for DeepSeek also its marks; for NemoChonk also one after every row but the last (the end mark that follows is ordinary text);
+    /// for Hy4 one image_newline per row.
+    pub fn tokens(&self) -> usize { match self.kind { Kind::Nemo => self.gw * self.gh + self.gh - 1, Kind::Deep => deep_tokens(self.gw, self.gh), Kind::Hy => (self.gw + 1) * self.gh, _ => self.gw * self.gh } }
     /// Stand-ins for its tokens in the text: no real tokens, and different ones for different pictures, so that comparing two
     /// texts also compares their pictures. Qwen4's also say how wide the picture is, because that decides about the positions of
     /// all tokens from there on (see `Places`): 10 bits after the first.
     pub fn ids(&self) -> impl Iterator<Item = u32> + '_ {
         (0..self.tokens() as u64).map(|i| {
             let x = (self.id ^ i.wrapping_mul(0x9E37_79B9_7F4A_7C15)).wrapping_mul(0xD6E8_FEB8_6659_FD93);
-            1 << 31 | match self.kind { Kind::Nemo | Kind::Muse | Kind::Deep | Kind::Gemma => (x >> 33) as u32, Kind::Qwen => (self.gw as u32) << 21 | (x >> 43) as u32 }
+            1 << 31 | match self.kind { Kind::Nemo | Kind::Muse | Kind::Deep | Kind::Gemma | Kind::Hy => (x >> 33) as u32, Kind::Qwen => (self.gw as u32) << 21 | (x >> 43) as u32 }
         })
     }
     /// What the model gets instead of token embeddings, H values per token; after `Eyes::read`.
@@ -522,7 +640,9 @@ impl Places {
 // ---------------------------------------------------------------- the picture reader
 #[repr(C)] #[derive(Clone, Copy)] struct Norm { x: Ptr, w: Ptr, y: Ptr, n: i32, eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Mul { w: Ptr, x: Ptr, add: Ptr, y: Ptr, t: i32, k: i32, n: i32, gelu: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct MulQ8 { w: Ptr, s: Ptr, x: Ptr, add: Ptr, y: Ptr, t: i32, k: i32, n: i32, gelu: i32 }
+#[repr(C)] #[derive(Clone, Copy)] pub struct MulQ8 { pub w: Ptr, pub s: Ptr, pub x: Ptr, pub add: Ptr, pub y: Ptr, pub t: i32, pub k: i32, pub n: i32, pub gelu: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct MulAdd { m: Mul, bias: Ptr } // these two as Muse's kernels want them (EYES_BIAS)
+#[repr(C)] #[derive(Clone, Copy)] pub struct MulQ8Beside { pub m: MulQ8, pub bias: Ptr, pub ystride: i32, pub ycol: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Split { x: Ptr, rot: Ptr, y: Ptr, n: i32, np: i32, gw: i32, v: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Look { q: Ptr, k: Ptr, v: Ptr, s: Ptr, p: Ptr, z: Ptr, part: Ptr, o: Ptr, n: i32, np: i32, q0: i32, cnt: i32, parts: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Gated { a: Ptr, b: Ptr, y: Ptr }
@@ -543,13 +663,14 @@ impl Form {
     /// Bytes of a matrix of `k` columns and `r` rows.
     const fn bytes(self, k: usize, r: usize) -> usize { match self { Form::Bf16 => k * r * 2, Form::Q8 => k * r + k * r / 16 } }
 }
-/// From Q8_0 blocks (an f16 scale, then 32 bytes) of `r` rows of `k` columns: the bytes, then the scales by blocks of 32 columns.
-fn unpack_q8(d: &[u8], k: usize, r: usize, to: &mut [u8]) {
-    let (w, s) = to.split_at_mut(k * r);
-    for (row, blocks) in d.chunks_exact(k / 32 * 34).enumerate() {
+/// Rows of `k` columns in Q8_0 blocks (an f16 scale, then 32 bytes) to where v_gemm_q8 wants them: the bytes row by row, then the scales by
+/// blocks of 32 columns. They are the rows from `first` on of the `all` of the matrix at `to`, and several threads may each bring some.
+pub unsafe fn unpack_q8(d: &[u8], k: usize, first: usize, all: usize, to: *mut u8) {
+    let scales = to.add(k * all);
+    for (row, blocks) in (first..all).zip(d.chunks_exact(k / 32 * 34)) {
         for (b, x) in blocks.chunks_exact(34).enumerate() {
-            w[row * k + b * 32..][..32].copy_from_slice(&x[2..]);
-            s[(b * r + row) * 2..][..2].copy_from_slice(&x[..2]);
+            std::ptr::copy_nonoverlapping(x[2..].as_ptr(), to.add(row * k + b * 32), 32);
+            std::ptr::copy_nonoverlapping(x.as_ptr(), scales.add((b * all + row) * 2), 2);
         }
     }
 }
@@ -560,7 +681,7 @@ unsafe impl Send for Eyes {}
 struct Kernels { norm: Kernel, gemm: Kernel, gemm_q8: Kernel, split: Kernel, dot: Kernel, soft: Kernel, val: Kernel, sum: Kernel, gate: Kernel, fold: Kernel }
 
 /// f32 values that are bf16 ones written out: exact, or an error.
-fn exact_bf16(v: &[f32], name: &str) -> Result<Vec<u16>, String> { v.iter().map(|x| if x.to_bits() & 0xFFFF == 0 { Ok((x.to_bits() >> 16) as u16) } else { Err(format!("{name} has more precision than expected")) }).collect() }
+pub fn exact_bf16(v: &[f32], name: &str) -> Result<Vec<u16>, String> { v.iter().map(|x| if x.to_bits() & 0xFFFF == 0 { Ok((x.to_bits() >> 16) as u16) } else { Err(format!("{name} has more precision than expected")) }).collect() }
 
 /// The same for a matrix as it lies in the file. F16 files are made from BF16 weights, whose 8 digits fit into F16's 11: turned back,
 /// they are what they were. The picture readers calculate with BF16.
@@ -574,9 +695,10 @@ pub fn usable(file: &Path, kind: Kind, width: usize) -> Result<(), String> {
     let g = Gguf::open(file)?;
     if Kind::of(&g) != Some(kind) { return Err(format!("{} is not a picture reader for this model", file.display())); }
     if g.int("clip.vision.projection_dim").is_some_and(|x| x as usize != width) { return Err(format!("{} belongs to a model of another size", file.display())); }
-    let quant: &[u32] = match kind { Kind::Muse => &[gguf::Q8_0, gguf::Q4_1], Kind::Nemo => &[gguf::Q8_0], _ => &[] };
+    let quant: &[u32] = match kind { Kind::Muse => &[gguf::Q8_0, gguf::Q4_1], Kind::Nemo | Kind::Hy => &[gguf::Q8_0], _ => &[] };
     match g.tensors.values().find(|t| t.dims.len() > 1 && ![gguf::BF16, gguf::F16, gguf::F32].contains(&t.ty) && !quant.contains(&t.ty)) {
-        Some(t) => Err(format!("{}: {} is quantized; pictures need the BF16 or the F16 file{}", file.display(), t.name, if kind == Kind::Nemo { ", or Q8_0" } else { "" })),
+        Some(t) => Err(format!("{}: {} is quantized; pictures need the BF16 or the F16 file{}", file.display(), t.name, if quant.contains(&gguf::Q8_0) { ", or Q8_0" } else { "" })),
+        None if kind == Kind::Muse => crate::muse::eyes::check(&g).map_err(|e| format!("{}: {e}", file.display())),
         None => Ok(()),
     }
 }
@@ -606,7 +728,7 @@ fn fill(g: &Gguf, i: usize, forms: [Form; 7], ends: [Form; 2], to: &mut [u8], bu
     for (name, k, r, form) in matrices(i, forms, ends) {
         let t = matrix(g, &name, k, r, form)?;
         let (d, to) = (g.read(t, 0, k * r, buf)?, &mut to[at..at + form.bytes(k, r)]);
-        match form { Form::Q8 => unpack_q8(d, k, r, to), Form::Bf16 => to.copy_from_slice(&as_bf16(d, t.ty, &name)?) }
+        match form { Form::Q8 => unsafe { unpack_q8(d, k, 0, r, to.as_mut_ptr()) }, Form::Bf16 => to.copy_from_slice(&as_bf16(d, t.ty, &name)?) }
         at += form.bytes(k, r);
     }
     let norms = if i < LAYERS { [1, 2].map(|n| format!("v.blk.{i}.ln{n}.weight")) } else { ["v.pre_ln.weight".into(), "mm.input_norm.weight".into()] };
@@ -754,8 +876,17 @@ impl Eyes {
 
 /// `pyroclast eyes-test`: NemoChonk's products with weights from a Q8_0 file (v_gemm_q8, after `unpack_q8`) against the same in f64,
 /// on made-up numbers; beside them v_gemm with those weights rounded to bf16, which is what the file's weights would lose that way.
+/// Then the same for Muse's, whose products also add something and lie side by side.
 pub fn eyes_test() -> Result<(), String> {
-    let module = Module::load(hip::gpu().nemochonk())?;
+    let (nemo, muse) = (Module::load(hip::gpu().nemochonk()), Module::load(hip::gpu().muse()));
+    if let (Err(e), Err(_)) = (&nemo, &muse) { return Err(e.clone()); }
+    for (name, m) in [("NemoChonk", nemo), ("Muse Glimmer", muse)] {
+        match m { Ok(m) => { println!("{name}"); eyes_test_of(&m, name != "NemoChonk")? } Err(e) => println!("{name}: left out, {e}") }
+    }
+    println!("eyes-test: PASS");
+    Ok(())
+}
+fn eyes_test_of(module: &Module, beside: bool) -> Result<(), String> {
     let (q8, bf) = (module.get("v_gemm_q8"), module.get("v_gemm"));
     let s = Stream::new();
     let mut seed = 0x2545_F491_4F6C_DD1Du64;
@@ -773,19 +904,29 @@ pub fn eyes_test() -> Result<(), String> {
         }
         let weight = |r: usize, c: usize| { let b = &file[(r * k / 32 + c / 32) * 34..]; gguf::f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * b[2 + c % 32] as i8 as f32 };
         let mut packed = vec![0u8; Form::Q8.bytes(k, n)];
-        unpack_q8(&file, k, n, &mut packed);
+        unsafe { unpack_q8(&file, k, 0, n, packed.as_mut_ptr()) };
         let rounded: Vec<u16> = (0..n * k).map(|i| { let v = weight(i / k, i % k).to_bits(); ((v + 0x7FFF + (v >> 16 & 1)) >> 16) as u16 }).collect();
-        let (dx, dq, db, dy) = (up(x.as_ptr() as _, x.len() * 4), up(packed.as_ptr(), packed.len()), up(rounded.as_ptr() as _, rounded.len() * 2), hip::malloc(t * n * 4));
+        let (dx, dq, db) = (up(x.as_ptr() as _, x.len() * 4), up(packed.as_ptr(), packed.len()), up(rounded.as_ptr() as _, rounded.len() * 2));
+        // Muse: a row of results has room for three matrices, and this one is the second
+        let (wide, col) = if beside { (3 * n, n) } else { (n, 0) };
+        let add: Vec<f32> = (0..n).map(|_| if beside { rnd() * 50.0 } else { 0.0 }).collect();
+        let (da, dy) = (up(add.as_ptr() as _, n * 4), hip::malloc(t * wide * 4));
         let g = (t.div_ceil(128) as u32, n.div_ceil(128) as u32);
-        let run = |f: &dyn Fn()| { s.zero(dy, t * n * 4); f(); s.sync(); let mut y = vec![0f32; t * n]; s.copy_d2h(y.as_mut_ptr() as _, dy, y.len() * 4); s.sync(); y };
-        let yq = run(&|| s.launch(q8, g, 256, &MulQ8 { w: dq, s: dq + (k * n) as Ptr, x: dx, add: 0, y: dy, t: t as i32, k: k as i32, n: n as i32, gelu: 0 }));
-        let yb = run(&|| s.launch(bf, g, 256, &Mul { w: db, x: dx, add: 0, y: dy, t: t as i32, k: k as i32, n: n as i32, gelu: 0 }));
+        let run = |f: &dyn Fn(), wide: usize| { s.zero(dy, t * wide * 4); f(); s.sync(); let mut y = vec![0f32; t * wide]; s.copy_d2h(y.as_mut_ptr() as _, dy, y.len() * 4); s.sync(); y };
+        let (t_, k_, n_) = (t as i32, k as i32, n as i32);
+        let all = run(&|| {
+            let m = MulQ8 { w: dq, s: dq + (k * n) as Ptr, x: dx, add: 0, y: dy, t: t_, k: k_, n: n_, gelu: 0 };
+            if beside { s.launch(q8, g, 256, &MulQ8Beside { m, bias: da, ystride: wide as i32, ycol: col as i32 }) } else { s.launch(q8, g, 256, &m) }
+        }, wide);
+        if all.iter().enumerate().any(|(i, &v)| !(col..col + n).contains(&(i % wide)) && v != 0.0) { bad.push(format!("{t} x {k} x {n} writes beside its place")); }
+        let yq: Vec<f32> = all.chunks(wide).flat_map(|row| &row[col..col + n]).copied().collect();
+        let yb = run(&|| { let m = Mul { w: db, x: dx, add: 0, y: dy, t: t_, k: k_, n: n_, gelu: 0 }; if beside { s.launch(bf, g, 256, &MulAdd { m, bias: da }) } else { s.launch(bf, g, 256, &m) } }, n);
         let product = |w: &dyn Fn(usize) -> f64| {
             let w64: Vec<f64> = (0..n * k).map(w).collect();
             let mut want = vec![0f64; t * n];
             std::thread::scope(|sc| for (i, row) in want.chunks_mut(n).enumerate() {
-                let (x, w64) = (&x[i * k..][..k], &w64);
-                sc.spawn(move || for (r, o) in row.iter_mut().enumerate() { *o = x.iter().zip(&w64[r * k..][..k]).map(|(&a, &b)| a as f64 * b).sum(); });
+                let (x, w64, add) = (&x[i * k..][..k], &w64, &add);
+                sc.spawn(move || for (r, o) in row.iter_mut().enumerate() { *o = x.iter().zip(&w64[r * k..][..k]).map(|(&a, &b)| a as f64 * b).sum::<f64>() + add[r] as f64; });
             });
             want
         };
@@ -796,11 +937,9 @@ pub fn eyes_test() -> Result<(), String> {
         // what the inputs lose, split into two bf16 numbers, is the same for both kernels
         println!("{t} patches x {k} x {n} rows, off by at most (of the mean size of a result): Q8_0 as it is {eq:.2e} | weights rounded to bf16 {eb:.2e}, from their own product {own:.2e}");
         if !(eq < 2.0 * own && eq * 50.0 < eb) { bad.push(format!("{t} x {k} x {n}")); }
-        for p in [dx, dq, db, dy] { hip::free(p); }
+        for p in [dx, dq, db, da, dy] { hip::free(p); }
     }
-    if !bad.is_empty() { return Err(format!("eyes-test: FAIL ({})", bad.join(", "))); }
-    println!("eyes-test: PASS");
-    Ok(())
+    if bad.is_empty() { Ok(()) } else { Err(format!("eyes-test: FAIL ({})", bad.join(", "))) }
 }
 
 /// `pyroclast see FILE`: the picture reader alone, without the language model.
@@ -813,6 +952,7 @@ pub fn see(reader: &Path, file: &str, out: Option<&str>, card: Option<usize>, me
         Some(Kind::Muse) => see_with::<crate::muse::eyes::Eyes>(Kind::Muse, reader, file, out, card, memory),
         Some(Kind::Deep) => see_with::<crate::deepseek::eyes::Eyes>(Kind::Deep, reader, file, out, card, memory),
         Some(Kind::Gemma) => see_with::<crate::gemma::eyes::Eyes>(Kind::Gemma, reader, file, out, card, memory),
+        Some(Kind::Hy) => see_with::<crate::hy4::eyes::Eyes>(Kind::Hy, reader, file, out, card, memory),
         None => Err(format!("{} is not a picture reader for these models", reader.display())),
     }
 }
@@ -915,6 +1055,50 @@ mod tests {
         let p = open(&b).unwrap();
         assert_eq!((p.w, p.h, &p.px[..]), (2, 1, &[255, 0, 0, 0, 0, 255][..]));
         assert!(open(b"no picture").is_err() && open(&[]).is_err());
+    }
+    #[test] fn hy_sizes_and_resize() {
+        // Dynamic Hy4 size: align 32, min 4096 pixels, max 4194304 pixels, round half to even.
+        for ((w, h), want) in [((640, 480), (20, 15)), ((1920, 1080), (60, 34)), ((100, 100), (3, 3)), ((10, 10), (2, 2)), ((2048, 2048), (64, 64)), ((32, 32), (2, 2)), ((4000, 100), (125, 3))] {
+            assert_eq!(hy_grid(w, h).unwrap(), want, "{w} x {h}");
+        }
+        // A 64x64 picture has six media slots for its 2x2 cell grid.
+        let img = Rgb { w: 64, h: 64, px: vec![128; 64 * 64 * 3] };
+        let p = Picture::new(Kind::Hy, 1, &img).unwrap();
+        assert_eq!((p.gw, p.gh, p.fine, p.tokens()), (2, 2, (4, 4), 6));
+        assert_eq!(p.take_patches().len(), 4 * 4 * 3 * 16 * 16);
+        // A flat picture stays flat through the bicubic resize, and every 16x16 patch is normalized to [-1, 1].
+        let img = Rgb { w: 100, h: 80, px: vec![255; 100 * 80 * 3] };
+        let px = hy_resize(&img, 96, 64);
+        assert!(px.iter().all(|&x| x == 255));
+        let q = Picture::new(Kind::Hy, 1, &img).unwrap();
+        assert_eq!((q.gw, q.gh, q.tokens()), (3, 2, 8));
+        assert!(q.take_patches().iter().all(|&x| x == 1.0));
+    }
+    // mtmd-image.cpp always runs the horizontal pass before the vertical one, as here. Pillow can swap that order
+    // when both edges shrink, which changes a few pixels by 1 LSB (100x80 below); the model's mtmd path is the reference.
+    #[test] fn hy_preprocessing_matches_mtmd() {
+        let make = |w, h| {
+            let mut px = Vec::with_capacity(w * h * 3);
+            for y in 0..h { for x in 0..w { px.extend([(x * 3 + y * 5) as u8, (x * 7 + y * 11) as u8, (x * x + y * 13) as u8]); } }
+            Rgb { w, h, px }
+        };
+        let fnv = |b: &[u8]| -> u64 { b.iter().fold(14695981039346656037u64, |h, &v| (h ^ v as u64).wrapping_mul(1099511628211)) };
+        for ((w, h), (gw, gh), want) in [
+            ((333, 211), (10, 7), 3857036101841538609u64),
+            ((100, 80), (3, 2), 6783214365573468790),
+            ((257, 319), (8, 10), 6065990870703538049),
+        ] {
+            assert_eq!(hy_grid(w, h).unwrap(), (gw, gh), "grid {w} x {h}");
+            let out = hy_resize(&make(w, h), gw * HY_CELL, gh * HY_CELL);
+            assert_eq!(out.len(), gw * gh * HY_CELL * HY_CELL * 3);
+            assert_eq!(fnv(&out), want, "Pillow bicubic differs for {w} x {h}");
+        }
+        let img = make(100, 80);
+        let out = hy_resize(&img, 96, 64);
+        assert_eq!(&out[..9], &[1, 2, 2, 4, 9, 3, 7, 17, 6]);
+        let q = Picture::new(Kind::Hy, 1, &img).unwrap();
+        let patches = q.take_patches();
+        assert!((patches[0] + 0.99215686).abs() < 1e-6 && (patches[1] + 0.96862745).abs() < 1e-6);
     }
     #[test] fn stand_ins() {
         let img = Rgb { w: 60, h: 60, px: vec![9; 60 * 60 * 3] };

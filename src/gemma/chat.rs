@@ -327,6 +327,14 @@ impl Reader<'_> {
         if t.is_empty() { None } else { Some(value(&t, &kinds)) }
     }
 }
+/// Parse one value and report the bytes it consumed, leaving following object
+/// punctuation for the incremental reader in `prompt.rs`.
+pub(crate) fn parse_value_prefix(raw: &str, schema: Option<&J>, root: &J) -> Option<(J, usize)> {
+    let mut r = Reader { s: raw, root };
+    let v = r.value(schema, 1)?;
+    Some((v, raw.len() - r.s.len()))
+}
+
 /// The text between <|tool_call> and <tool_call|> as name and JSON arguments. `whole`: the model ended the call itself.
 pub fn call(raw: &str, schemas: &[(String, J)], whole: bool) -> Option<(String, String)> {
     let raw = raw.trim();

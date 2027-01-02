@@ -21,6 +21,7 @@ mod models;
 mod pc;
 pub use pc::room;
 mod remove;
+mod router;
 mod sensors;
 mod settings;
 mod watch;
@@ -55,9 +56,9 @@ fn files() -> u64 {
         h.finish()
     })
 }
-/// What the page remembers: a folder with models that the user named, and the model that ran last (id and name). In ui.json.
+/// What the page remembers: a folder with models that the user named, the mirror that models come from (empty: Hugging Face), and the model that ran last (id and name). In ui.json.
 #[derive(Default, Clone, PartialEq)]
-struct Kept { folder: String, last: (String, String), api_key: String }
+struct Kept { folder: String, mirror: String, last: (String, String), api_key: String }
 /// The engine key and this page's authentication key, changed as one state.
 #[derive(Clone, Default)]
 struct ActiveKey {
@@ -123,6 +124,8 @@ pub struct Ui {
     jobs: jobs::Jobs,
     /// Taken before `scan`, if both are needed.
     link: Mutex<connect::Link>,
+    /// --router
+    router: Option<router::Router>,
 }
 
 pub fn run(a: &crate::Args) -> Result<(), String> {
@@ -147,7 +150,7 @@ pub fn run(a: &crate::Args) -> Result<(), String> {
         Err(e) => return Err(format!("port {port}: {e}\nAnother program uses it. Choose another one with --port N")),
     };
     let api = format!("127.0.0.1:{}", engine[0]);
-    let ui = begin(Door::Here(port), engine, api, Typed::default(), extra, None, api_key_override, api_key)?;
+    let ui = begin(Door::Here(port), engine, api, Typed::default(), extra, None, api_key_override, api_key, false)?;
     if aside { let u = ui.clone(); go("aside", move || leave(&u))?; }
     println!("Pyroclast {}: {url}", crate::VERSION);
     if !aside { println!("This window belongs to the page. Closing it (or Ctrl+C) also stops the model that was started there."); }
@@ -160,8 +163,11 @@ pub fn run(a: &crate::Args) -> Result<(), String> {
 pub fn front(a: &crate::Args, ports: &[u16], hosts: Vec<String>, lan: bool, way: server::Way, key: Option<Key>) -> Result<(), String> {
     let ip = server::address(a.str("bind").unwrap_or("127.0.0.1"), CAN, key.is_some())?;
     let (extra, https) = (extra(a)?, crate::tailscale_host(a.str("tailscale"))?);
+    let router = a.str("router") == Some("on");
+    if router { alone(a)?; }
     // without --model it is the one that `serve` takes, if that is there; if not, one is chosen on the page
     let model = match crate::model_dir(a) {
+        _ if router => None,
         Ok(m) if !m.exists() => return Err(format!("--model {}: there is no such file or folder", m.display())),
         Ok(m) => Some(m),
         Err(e) if a.str("model").is_some() => return Err(e),
@@ -169,7 +175,7 @@ pub fn front(a: &crate::Args, ports: &[u16], hosts: Vec<String>, lan: bool, way:
     };
     let mut open = ports.iter().map(|&p| TcpListener::bind((ip, p)).map_err(|e| format!("port {p}: {e}"))).collect::<Result<Vec<_>, _>>()?;
     let inner = (INNER..INNER + 100).find(|p| !ports.contains(p) && TcpListener::bind((Ipv4Addr::LOCALHOST, *p)).is_ok()).ok_or("no free port was found for the engine")?;
-    let mut options: Vec<(String, String)> = a.opt.iter().filter(|o| !["ui", "port", "bind", "lan", "lan-bind", "lan-port", "api-key", "models", "model"].contains(&o.0.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let mut options: Vec<(String, String)> = a.opt.iter().filter(|o| !["ui", "router", "port", "bind", "lan", "lan-bind", "lan-port", "api-key", "models", "model"].contains(&o.0.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
     options.sort();
     let (mut typed, mut first, mut beside) = (Typed { id: String::new(), options }, None, None);
     if let Some(m) = model {
@@ -177,7 +183,7 @@ pub fn front(a: &crate::Args, ports: &[u16], hosts: Vec<String>, lan: bool, way:
         let (file, key) = models::named(&m, &name);
         typed.id = models::id(&file);
         beside = file.parent().map(PathBuf::from);
-        first = Some(Start { id: typed.id.clone(), name, model: a.str("model").unwrap_or(&key).into(), key, typed: true, undo: None });
+        first = Some(Start { id: typed.id.clone(), name, model: a.str("model").unwrap_or(&key).into(), key, typed: true, undo: None, again: false });
     }
     // 0.0.0.0 is every address of this PC, and no address to go to
     let api = SocketAddr::new(if ip.is_unspecified() { IpAddr::V4(Ipv4Addr::LOCALHOST) } else { ip }, ports[0]).to_string();
@@ -186,9 +192,9 @@ pub fn front(a: &crate::Args, ports: &[u16], hosts: Vec<String>, lan: bool, way:
     let door = Door::Served(served);
     let api_key_override = a.str("api-key").is_some() || std::env::var_os("PYROCLAST_API_KEY").is_some();
     let api_key = key.as_ref().map(|k| k.text().to_owned());
-    let ui = begin(door, vec![inner], api, typed, extra, beside, api_key_override, api_key)?;
+    let ui = begin(door, vec![inner], api, typed, extra, beside, api_key_override, api_key, router)?;
     println!("Pyroclast {}: the page http://{}, for other programs http://{1}/v1{}", crate::VERSION, ui.api, if ui.api_key().is_some() { ", both with your key" } else { "" });
-    match first { Some(s) => ui.tell(|t| Do::Start(Box::new(s), t))?, None => println!("No model was named with --model: choose one on the page.") }
+    match first { Some(s) => ui.tell(|t| Do::Start(Box::new(s), t))?, None if router => println!("Every request names its model, which is loaded when it is needed: http://{}/v1/models lists them.", ui.api), None => println!("No model was named with --model: choose one on the page.") }
     if lan { if let Err(why) = switch_lan(&ui, Some(way)) { eprintln!("  no LAN access: {why}"); } }
     let main = open.remove(0);
     for l in open { let u = ui.clone(); go("http accept", move || accept(&u, l))?; }
@@ -196,19 +202,34 @@ pub fn front(a: &crate::Args, ports: &[u16], hosts: Vec<String>, lan: bool, way:
     Ok(())
 }
 
+/// With --router no model is named, and what counts for one model alone comes from its settings.
+fn alone(a: &crate::Args) -> Result<(), String> {
+    if a.str("model").is_some() { return Err("--router and --model do not go together: with --router every request names its model".into()); }
+    let known = |k: &str| ["ui", "router", "port", "bind", "lan", "lan-bind", "lan-port", "api-key", "models"].contains(&k) || keeper::FOR_ALL.contains(&k);
+    let mut other: Vec<&String> = a.opt.keys().filter(|k| !known(k)).collect();
+    other.sort();
+    other.first().map_or(Ok(()), |k| Err(format!("--{k} is about one model: with --router choose it on the Settings page, for each model")))
+}
 /// --models
 fn extra(a: &crate::Args) -> Result<Option<PathBuf>, String> { a.str("models").map(|d| std::path::absolute(d).ok().filter(|d| d.is_dir()).ok_or_else(|| format!("--models {d}: there is no such folder"))).transpose() }
 fn go(name: &str, f: impl FnOnce() + Send + 'static) -> Result<(), String> { std::thread::Builder::new().name(name.into()).spawn(f).map(|_| ()).map_err(|e| e.to_string()) }
 
+/// PYROCLAST_DATA: the folder for what belongs to the page (settings, chats, logs, downloads) and for saved chats, if that cannot lie beside the
+/// program: in a container it would be gone with it.
+pub fn data() -> Option<PathBuf> { std::env::var_os("PYROCLAST_DATA").filter(|d| !d.is_empty()).map(PathBuf::from) }
 /// Everything behind the page: who looks after the engine, who watches it, the downloads and the first look for models.
-fn begin(door: Door, engine: Vec<u16>, api: String, typed: Typed, extra: Option<PathBuf>, beside: Option<PathBuf>, api_key_override: bool, api_key: Option<String>) -> Result<Arc<Ui>, String> {
+fn begin(door: Door, engine: Vec<u16>, api: String, typed: Typed, extra: Option<PathBuf>, beside: Option<PathBuf>, api_key_override: bool, api_key: Option<String>, router: bool) -> Result<Arc<Ui>, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let root = exe.ancestors().find(|d| d.join("pyroclast.ps1").is_file() || d.join("pyroclast.sh").is_file()).or(exe.parent()).unwrap_or(&exe).to_path_buf();
+    let root = match data() {
+        Some(d) => { std::fs::create_dir_all(&d).map_err(|e| format!("PYROCLAST_DATA={}: {e}", d.display()))?; d }
+        None => exe.ancestors().find(|d| d.join("pyroclast.ps1").is_file() || d.join("pyroclast.sh").is_file()).or(exe.parent()).unwrap_or(&exe).to_path_buf(),
+    };
     let (kept, link) = (Kept::load(&root), connect::Link::load(&root));
     let active_api_key = if api_key_override { api_key.clone() } else { (!kept.api_key.is_empty()).then(|| kept.api_key.clone()) };
     let ui_auth_key = active_api_key.clone();
+    hub::use_mirror(mirror(&kept)?);
     let (tx, rx) = channel();
-    let ui = Arc::new(Ui { door, engine, api, typed, root, extra, beside, card: pc::card(), keeper: Mutex::new(tx), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::new(kept), api_key, api_key_override, active: Mutex::new(ActiveKey { pid: None, process: None, key: active_api_key, known: false, ui_auth: ui_auth_key }), key_operation: Mutex::default(), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::new(link) });
+    let ui = Arc::new(Ui { door, engine, api, typed, root, extra, beside, card: pc::card(), keeper: Mutex::new(tx), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::new(kept), api_key, api_key_override, active: Mutex::new(ActiveKey { pid: None, process: None, key: active_api_key, known: false, ui_auth: ui_auth_key }), key_operation: Mutex::default(), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::new(link), router: router.then(Default::default) });
     // A script may have started the engine before this page. Adopt its key
     // before the first request, rather than leaving the UI open until the watcher wakes.
     if let Some(pid) = sensors::listener(ui.engine[0]) {
@@ -254,13 +275,18 @@ fn leave(ui: &Ui) {
     }
 }
 
+/// Where models come from: the mirror that was named on the page, else the one in PYROCLAST_HUB, else Hugging Face. Never another one than was asked for.
+fn mirror(k: &Kept) -> Result<String, String> {
+    let (from, said) = if k.mirror.is_empty() { ("PYROCLAST_HUB", std::env::var("PYROCLAST_HUB").unwrap_or_default()) } else { ("\"mirror\" in ui.json", k.mirror.clone()) };
+    hub::mirror(&said).map_err(|e| format!("{from}: {e}"))
+}
 impl Kept {
     fn load(root: &std::path::Path) -> Kept {
         let j = std::fs::read_to_string(root.join("ui.json")).ok().and_then(|t| J::parse(&t).ok()).unwrap_or(J::Null);
         let s = |k: &str| j.get(k).and_then(J::str).unwrap_or("").to_string();
-        Kept { folder: s("folder"), last: (s("last_id"), s("last_name")), api_key: s("api_key") }
+        Kept { folder: s("folder"), mirror: s("mirror"), last: (s("last_id"), s("last_name")), api_key: s("api_key") }
     }
-    fn json(&self) -> String { format!("{{\n  \"folder\": {},\n  \"last_id\": {},\n  \"last_name\": {},\n  \"api_key\": {}\n}}", q(&self.folder), q(&self.last.0), q(&self.last.1), q(&self.api_key)) }
+    fn json(&self) -> String { format!("{{\n  \"folder\": {},\n  \"mirror\": {},\n  \"last_id\": {},\n  \"last_name\": {},\n  \"api_key\": {}\n}}", q(&self.folder), q(&self.mirror), q(&self.last.0), q(&self.last.1), q(&self.api_key)) }
 }
 impl Ui {
     fn front(&self) -> Option<&Served> { match &self.door { Door::Served(f) => Some(f), Door::Here(_) => None } }
@@ -492,7 +518,7 @@ impl Ui {
         let l = self.look(&f);
         if b.get("ticket").and_then(J::str) != Some(&l.ticket) { return Err("Its files have changed meanwhile, so nothing was deleted. Look at the list again.".into()); }
         if self.jobs.uses(&l.files) { return Err("A part of it is still being downloaded. Pause that download and delete it there.".into()); }
-        if self.runs(&f) { self.tell(Do::Stop)?; }
+        if self.runs(&f) { self.stop()?; }
         else if { let s = self.seen.lock().unwrap(); s.up && s.name == f.name } && self.own.lock().unwrap().phase == Phase::None { return Err("It is running, started in another way. Stop it there first.".into()); }
         let folders = self.scan.lock().unwrap().folders.clone();
         let r = l.delete(&folders);
@@ -505,9 +531,13 @@ impl Ui {
         self.keeper.lock().unwrap().send(what(tx)).map_err(|_| dead(()))?;
         rx.recv().map_err(|_| dead(()))?
     }
+    fn stop(&self) -> Result<(), String> {
+        if let Some(r) = &self.router { r.stopped(); }
+        self.tell(Do::Stop)
+    }
     fn start(&self, f: &models::Found, undo: Option<settings::Chosen>) -> Result<(), String> {
         if !f.verdict.ok { return Err(f.verdict.why.clone()); }
-        let s = Start { id: f.id.clone(), name: f.name.clone(), model: f.model(), key: f.key().into(), typed: false, undo };
+        let s = Start { id: f.id.clone(), name: f.name.clone(), model: f.model(), key: f.key().into(), typed: false, undo, again: false };
         self.tell(|t| Do::Start(Box::new(s), t))
     }
 }
@@ -600,7 +630,8 @@ fn requests(mut s: TcpStream, ui: &Arc<Ui>) -> std::io::Result<()> {
             "/chat.js" => Some(("text/javascript", include_str!("page/chat.js"))),
             "/login.js" => Some(("text/javascript", include_str!("page/login.js"))),
             "/icon.svg" => Some(("image/svg+xml", include_str!("page/icon.svg"))),
-            "/makers/deepseek.svg" => Some(("image/svg+xml", include_str!("../../docs/img/makers/deepseek.svg"))),
+            "/makers/tencent.svg" => Some(("image/svg+xml", include_str!("../../docs/img/makers/tencent.svg"))),
+        "/makers/deepseek.svg" => Some(("image/svg+xml", include_str!("../../docs/img/makers/deepseek.svg"))),
             "/makers/gemma.svg" => Some(("image/svg+xml", include_str!("../../docs/img/makers/gemma.svg"))),
             "/makers/meta.svg" => Some(("image/svg+xml", include_str!("../../docs/img/makers/meta.svg"))),
             "/makers/mistral.svg" => Some(("image/svg+xml", include_str!("../../docs/img/makers/mistral.svg"))),
@@ -621,7 +652,7 @@ fn requests(mut s: TcpStream, ui: &Arc<Ui>) -> std::io::Result<()> {
                 if f.login.gate(&mut s, &rq, &key)? { if rq.keep { continue; } return Ok(()); }
             }
         }
-        if ui.served() && rq.path == "/api/lan" && !at_home(local, &rq) { return reply(&mut s, 400, "application/json", "{\"error\":\"This can only be switched on the PC that Pyroclast runs on.\"}", false); }
+        if ui.served() && matches!(rq.path.as_str(), "/api/lan" | "/api/mirror") && !at_home(local, &rq) { return reply(&mut s, 400, "application/json", "{\"error\":\"This can only be switched on the PC that Pyroclast runs on.\"}", false); }
         match (rq.method.as_str(), file) {
             ("GET", Some((kind, text))) => reply(&mut s, 200, kind, text, rq.keep)?,
             ("POST", _) if rq.path == "/api/chat" => return chat(&mut s, &rq.body, ui),
@@ -688,7 +719,7 @@ fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<
         }
         ("GET", "/api/get") => {
             let ((card, ram), store) = (ui.sizes(), ui.store());
-            Ok(format!("{{\"offers\":{},\"jobs\":{},\"folder\":{},\"room\":{},\"curl\":{},\"card\":{card}}}", hub::Hub::offers(card, ram), ui.jobs.json(), q(&store.to_string_lossy()), hub::room(&store).map_or("null".into(), |r| r.to_string()), fetch::there()))
+            Ok(format!("{{\"offers\":{},\"jobs\":{},\"folder\":{},\"room\":{},\"curl\":{},\"card\":{card},\"site\":{},\"mirrored\":{}}}", hub::Hub::offers(card, ram), ui.jobs.json(), q(&store.to_string_lossy()), hub::room(&store).map_or("null".into(), |r| r.to_string()), fetch::there(), q(&hub::site()), hub::mirrored()))
         }
         ("GET", "/api/get/jobs") => Ok(ui.jobs.json()),
         ("POST", "/api/get/search") => sent().and_then(|b| { let (card, ram) = ui.sizes(); ui.hub.search(&b, card, ram) }),
@@ -696,6 +727,15 @@ fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<
         ("POST", "/api/get/plan") => sent().and_then(|b| { let (card, ram) = ui.sizes(); ui.hub.plan(&b, &ui.store(), card, ram) }),
         ("POST", "/api/get/start") => done(sent().and_then(|b| ui.hub.planned(&b)).and_then(|p| ui.jobs.add(&ui.root, p))),
         ("POST", "/api/get/change") => done(sent().and_then(|b| ui.jobs.change(&ui.root, &b))),
+        ("POST", "/api/mirror") => done(sent().and_then(|b| {
+            let at = hub::mirror(b.get("at").and_then(J::str).unwrap_or(""))?;
+            if ui.jobs.busy() { return Err("Pause the downloads first.".into()); }
+            ui.remember(|k| k.mirror = at.clone());
+            hub::use_mirror(at);
+            ui.hub.forget();
+            ui.jobs.moved(&ui.root);
+            Ok(())
+        })),
         ("GET", "/api/options") => Ok(settings::options(&ui.limits())),
         ("GET", "/api/checks") => Ok(format!("[{}]", pc::checks(&ui.folders(), &ui.store()).iter().map(|c| c.json()).collect::<Vec<_>>().join(","))),
         ("GET", "/api/opencode") => Ok(connect::state(ui)),
@@ -711,7 +751,7 @@ fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<
         ("POST", "/api/chats/save") => done(sent().and_then(|b| chats::save(&ui.root, &b))),
         ("POST", "/api/chats/delete") => done(sent().and_then(|b| chats::delete(&ui.root, &b))),
         ("POST", "/api/start") => done(sent().and_then(|b| ui.found(&b)).and_then(|f| ui.start(&f, None))),
-        ("POST", "/api/stop") => done(ui.tell(Do::Stop)),
+        ("POST", "/api/stop") => done(ui.stop()),
         ("POST", "/api/models/look") => sent().and_then(|b| ui.found(&b)).map(|f| ui.look(&f).json(ui.runs(&f))),
         ("POST", "/api/models/delete") => done(sent().and_then(|b| { let r = ui.delete(&b); rescan(ui); r })),
         ("POST", "/api/scan") => { rescan(ui); Ok("{}".into()) }
@@ -754,8 +794,13 @@ fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<
 /// A request from the page's own chat.
 fn chat(s: &mut TcpStream, body: &[u8], ui: &Ui) -> std::io::Result<()> {
     let port = ui.engine[0];
+    // Starting a model can rotate the key, so read it when the request is relayed.
+    let head = || format!("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{}", ui.pass());
+    if let Some(r) = &ui.router {
+        return match router::engine(ui, r, s, body) { Ok((e, _place)) => relay(s, e, &head(), body), Err(None) => Ok(()), Err(Some((code, why))) => reply(s, code, "application/json", &format!("{{\"error\":{}}}", q(&why)), false) };
+    }
     let Some(e) = watch::connect(port) else { return reply(s, 503, "application/json", "{\"error\":\"No model is running.\"}", false) };
-    relay(s, e, &format!("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{}", ui.pass()), body)
+    relay(s, e, &head(), body)
 }
 /// The engine's health describes its private listener. Answer with the public
 /// served-UI listener instead, including a custom LAN way when there is one.
@@ -794,6 +839,17 @@ fn forward(s: &mut TcpStream, q: &Request, ui: &Ui, f: &Served) -> std::io::Resu
     }
     // what is only for programs on this PC: to the engine everybody would seem to be one
     if path.starts_with("/_pyroclast/") { return server::reply(s, Some(q), 404, &server::fail("not_found", "not found")); }
+    let origin = q.origin.as_ref().map_or(String::new(), |o| format!("Origin: {o}\r\n"));
+    // Starting a model can rotate the key, so read it when the request is relayed.
+    let head = || format!("{} {}{}{} HTTP/1.1\r\nHost: {}\r\n{origin}{}", q.method, q.path, if q.query.is_empty() { "" } else { "?" }, q.query, q.host, ui.pass());
+    if let Some(r) = &ui.router {
+        if let Some((code, b)) = router::answer(ui, s, q, path, f.open.load(SeqCst)) { return server::reply(s, Some(q), code, &b); }
+        if router::writes(q, path) {
+            return match router::engine(ui, r, s, &q.body) { Ok((e, _place)) => relay(s, e, &head(), &q.body), Err(None) => Ok(()), Err(Some((code, why))) => server::reply(s, Some(q), code, &server::fail(if code == 400 { "invalid_request_error" } else { "unavailable_error" }, &why)) };
+        }
+    }
+    // such as a chat that is being saved: the model stays until that is done
+    let _held = ui.router.as_ref().filter(|_| q.method == "POST").map(router::Router::hold);
     let e = loop {
         if let Some(e) = watch::connect(ui.engine[0]) { break e; }
         let why = { let o = ui.own.lock().unwrap(); match o.phase { Phase::Loading | Phase::Ready => None, Phase::Crashed => Some(if server::free(q) { "the model has stopped with an error".into() } else { format!("the model has stopped with an error: {}", o.why) }), Phase::None => Some("no model is running: start one on Pyroclast's page".into()) } };
@@ -806,8 +862,7 @@ fn forward(s: &mut TcpStream, q: &Request, ui: &Ui, f: &Served) -> std::io::Resu
         let (code, body) = public_health(&h, f);
         return server::reply(s, Some(q), code, &body);
     }
-    let origin = q.origin.as_ref().map_or(String::new(), |o| format!("Origin: {o}\r\n"));
-    relay(s, e, &format!("{} {}{}{} HTTP/1.1\r\nHost: {}\r\n{origin}{}", q.method, q.path, if q.query.is_empty() { "" } else { "?" }, q.query, q.host, ui.pass()), &q.body)
+    relay(s, e, &head(), &q.body)
 }
 /// Hands a request to the engine and its answer back as it comes. If the client goes away, so does the request.
 fn relay(s: &mut TcpStream, mut e: TcpStream, head: &str, body: &[u8]) -> std::io::Result<()> {
@@ -832,7 +887,7 @@ mod tests {
     fn ask(method: &str, host: &str, origin: Option<&str>) -> bool { allowed(&Request { method: method.into(), path: "/".into(), query: String::new(), origin: origin.map(|o| o.into()), host: host.into(), bearer: None, cookie: String::new(), keep: true, body: vec![] }, 8090).is_ok() }
 
     fn test_ui(root: std::path::PathBuf, tx: Sender<keeper::Do>) -> Arc<Ui> {
-        Arc::new(Ui { door: Door::Here(1), engine: vec![1], api: "127.0.0.1:1".into(), typed: Typed::default(), root, extra: None, beside: None, card: None, keeper: Mutex::new(tx), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::default(), api_key: None, api_key_override: false, active: Mutex::default(), key_operation: Mutex::default(), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::default() })
+        Arc::new(Ui { door: Door::Here(1), engine: vec![1], api: "127.0.0.1:1".into(), typed: Typed::default(), root, extra: None, beside: None, card: None, keeper: Mutex::new(tx), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::default(), api_key: None, api_key_override: false, active: Mutex::default(), key_operation: Mutex::default(), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::default(), router: None })
     }
 
     #[test] fn api_key_is_saved_and_validated() {
@@ -1016,9 +1071,9 @@ mod tests {
         for h in ["", "evil.example:8080", "192.168.1.5.evil.example:8080", "x.llm.lan", "node.example.evil"] { assert!(!ask("GET", h, None) && !ask("POST", h, Some(&format!("http://{h}"))), "{h}"); }
     }
     /// Without anything behind it.
-    fn bare(door: Door, engine: u16, key: Option<Key>) -> Ui {
+    pub(super) fn bare(door: Door, engine: u16, key: Option<Key>) -> Ui {
         let key = key.map(|k| k.text().to_owned());
-        Ui { door, engine: vec![engine], api: "127.0.0.1:1".into(), typed: Typed::default(), root: std::env::temp_dir().join(format!("pyroclast-ui-{}-bare", std::process::id())), extra: None, beside: None, card: None, keeper: Mutex::new(channel().0), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::default(), api_key: key.clone(), api_key_override: key.is_some(), active: Mutex::new(ActiveKey { key: key.clone(), ui_auth: key, ..ActiveKey::default() }), key_operation: Mutex::default(), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::default() }
+        Ui { door, engine: vec![engine], api: "127.0.0.1:1".into(), typed: Typed::default(), root: std::env::temp_dir().join(format!("pyroclast-ui-{}-bare", std::process::id())), extra: None, beside: None, card: None, keeper: Mutex::new(channel().0), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::default(), api_key: key.clone(), api_key_override: key.is_some(), active: Mutex::new(ActiveKey { key: key.clone(), ui_auth: key, ..ActiveKey::default() }), key_operation: Mutex::default(), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::default(), router: None }
     }
     /// `serve --ui` before an engine that answers with what it was asked: how to ask it.
     fn served(key: Option<&str>, open: bool) -> impl Fn(&str, &str, &str, &str) -> (u16, String) {

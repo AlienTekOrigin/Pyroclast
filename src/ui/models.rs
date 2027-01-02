@@ -5,17 +5,17 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// The names --model knows and what the page calls them.
-const KNOWN: [(&str, &str); 16] = [("nemochonk", "NemoChonk Nano 95B"), ("qwen4", "Qwen4 35B-A3B, 8-bit"), ("qwen4-4bit", "Qwen4 35B-A3B, 4-bit"), ("qwen4-3bit", "Qwen4 35B-A3B, 3-bit"), ("qwen4-unbound", "Qwen4 35B-A3B Unbound"),
-        ("muse", "Muse Glimmer 1.5 30B"), ("muse-int4", "Muse Glimmer 1.5 30B, INT4"), ("muse-3bit", "Muse Glimmer 1.5 30B, 3-bit"), ("muse-ora", "Muse Glimmer 1.5 30B, Ora 3.1 bpw"), ("flash-next", "Qwen3.8-Flash-Next"), ("deepseek", "DeepSeek V4.1 Flash"),
+const KNOWN: [(&str, &str); 17] = [("nemochonk", "NemoChonk Nano 95B"), ("qwen4", "Qwen4 35B-A3B, 8-bit"), ("qwen4-4bit", "Qwen4 35B-A3B, 4-bit"), ("qwen4-3bit", "Qwen4 35B-A3B, 3-bit"), ("qwen4-unbound", "Qwen4 35B-A3B Unbound"),
+        ("muse", "Muse Glimmer 1.5 30B"), ("muse-int4", "Muse Glimmer 1.5 30B, INT4"), ("muse-3bit", "Muse Glimmer 1.5 30B, 3-bit"), ("muse-ora", "Muse Glimmer 1.5 30B, Ora 3.1 bpw"), ("flash-next", "Qwen3.8-Flash-Next"), ("deepseek", "DeepSeek V4.1 Flash"), ("hy4", "Hy4.1 Flash"),
         ("gemma-26b-qat", "Gemma 4 26B-A4B, 4-bit QAT"), ("gemma-26b", "Gemma 4 26B-A4B, 4-bit"), ("gemma-26b-8bit", "Gemma 4 26B-A4B, 8-bit"), ("gemma-31b-qat", "Gemma 4 31B, 4-bit QAT"), ("gemma-31b", "Gemma 4 31B")];
 
 /// The models Pyroclast has GPU code for, and anything else. The order is that of the page.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub enum Kind { NemoChonk, Qwen4, Muse, Gemma26, Gemma31, FlashNext, DeepSeek, Other }
+pub enum Kind { NemoChonk, Qwen4, Muse, Gemma26, Gemma31, FlashNext, Hy4, DeepSeek, Other }
 impl Kind {
-    pub fn name(self) -> &'static str { match self { Kind::NemoChonk => "NemoChonk Nano 95B", Kind::Qwen4 => "Qwen4 35B-A3B", Kind::Muse => "Muse Glimmer 1.5 30B", Kind::FlashNext => "Qwen3.8-Flash-Next", Kind::DeepSeek => "DeepSeek V4.1 Flash", Kind::Gemma26 => "Gemma 4 26B-A4B", Kind::Gemma31 => "Gemma 4 31B", Kind::Other => "Other files" } }
+    pub fn name(self) -> &'static str { match self { Kind::NemoChonk => "NemoChonk Nano 95B", Kind::Qwen4 => "Qwen4 35B-A3B", Kind::Muse => "Muse Glimmer 1.5 30B", Kind::FlashNext => "Qwen3.8-Flash-Next", Kind::DeepSeek => "DeepSeek V4.1 Flash", Kind::Hy4 => "Hy4.1 Flash", Kind::Gemma26 => "Gemma 4 26B-A4B", Kind::Gemma31 => "Gemma 4 31B", Kind::Other => "Other files" } }
     /// Whose settings these are (`who` in settings.rs). There are none for other files.
-    pub fn who(self) -> char { match self { Kind::NemoChonk => 'n', Kind::Qwen4 => 'q', Kind::Muse => 'm', Kind::FlashNext => 'f', Kind::DeepSeek => 'd', Kind::Gemma26 => 'x', Kind::Gemma31 => 'g', Kind::Other => '-' } }
+    pub fn who(self) -> char { match self { Kind::NemoChonk => 'n', Kind::Qwen4 => 'q', Kind::Muse => 'm', Kind::FlashNext => 'f', Kind::DeepSeek => 'd', Kind::Hy4 => 'h', Kind::Gemma26 => 'x', Kind::Gemma31 => 'g', Kind::Other => '-' } }
 }
 
 /// Whether Pyroclast can run a file. `why`: what is in the way, in plain words; `detail`: the same for those who know the formats.
@@ -165,12 +165,6 @@ fn with_parts(mut v: Verdict, missing: &[usize], of: usize) -> Verdict {
     v
 }
 
-fn format_name(ty: u32) -> String {
-    const NAMES: [(u32, &str); 26] = [(gguf::F32, "F32"), (gguf::F16, "F16"), (gguf::Q4_0, "Q4_0"), (gguf::Q4_1, "Q4_1"), (6, "Q5_0"), (gguf::Q5_1, "Q5_1"), (gguf::Q8_0, "Q8_0"), (gguf::Q2_K, "Q2_K"), (gguf::Q3_K, "Q3_K"), (gguf::Q4_K, "Q4_K"), (gguf::Q5_K, "Q5_K"), (gguf::Q6_K, "Q6_K"),
-        (gguf::IQ2_XXS, "IQ2_XXS"), (gguf::IQ2_XS, "IQ2_XS"), (gguf::IQ3_XXS, "IQ3_XXS"), (gguf::IQ1_S, "IQ1_S"), (gguf::IQ4_NL, "IQ4_NL"), (gguf::IQ3_S, "IQ3_S"), (gguf::IQ2_S, "IQ2_S"), (gguf::IQ4_XS, "IQ4_XS"), (gguf::IQ1_M, "IQ1_M"), (gguf::BF16, "BF16"), (gguf::MXFP4, "MXFP4"), (gguf::NVFP4, "NVFP4"), (gguf::Q1_0, "Q1_0"), (gguf::F8, "FP8")];
-    NAMES.iter().find(|n| n.0 == ty).map_or(format!("type {ty}"), |n| n.1.into())
-}
-
 /// Whether Pyroclast can run this file, by its header alone: THE one place that decides it for the page. NemoChonk's and Qwen4's loaders
 /// plan the whole file without a card, so what they say holds. For the others this looks at what their loaders look at first and can miss
 /// a detail; then the start fails and says why.
@@ -197,7 +191,8 @@ pub fn judge(mut g: Gguf) -> Verdict {
             let next = crate::is_next(&g);
             let kind = if next { Kind::FlashNext } else { Kind::Qwen4 };
             let (h, experts) = if next { (crate::flash::model::H, crate::flash::model::EXPERTS) } else { (crate::qwen4::model::H, crate::qwen4::model::EXPERTS) };
-            if !(has(&g, "embedding_length", h) && has(&g, "expert_count", experts)) { return another(kind); }
+            let blocks = if next { crate::flash::model::Model::blocks_fit(&g) } else { crate::qwen4::model::Model::blocks_fit(&g) };
+            if !(has(&g, "embedding_length", h) && has(&g, "expert_count", experts) && blocks.is_ok()) { return another(kind); }
             if let Err(why) = word_table(&mut g) { return no(kind, why, "per_layer_token_embd.weight".into()); }
             (kind, if next { crate::flash::model::Model::formats(&g).map(|_| ()) } else { crate::qwen4::model::Model::formats(&g).map(|_| ()) })
         }
@@ -213,13 +208,19 @@ pub fn judge(mut g: Gguf) -> Verdict {
             if let Err(why) = word_table(&mut g) { return no(Kind::DeepSeek, why, "per_layer_token_embd.weight".into()); }
             (Kind::DeepSeek, Model::formats(&g).map(|_| ()))
         }
+        "hy_v4_flash" => {
+            use crate::hy4::model::*;
+            if !(has(&g, "embedding_length", H) && has(&g, "expert_count", EXPERTS) && (has(&g, "block_count", BLOCKS) || has(&g, "block_count", ALL_BLOCKS))) { return another(Kind::Hy4); }
+            if let Err(why) = word_table(&mut g) { return no(Kind::Hy4, why, "per_layer_token_embd.weight".into()); }
+            (Kind::Hy4, Model::check(&g))
+        }
         "gemma4" => {
             use crate::gemma::{dense::model::Model as Dense, moe::model::Model as Moe};
             if Moe::known(&g) { (Kind::Gemma26, Moe::fits(&g)) }
             else if Dense::known(&g) { (Kind::Gemma31, Dense::fits(&g)) }
             else { return no(Kind::Other, "It is a Gemma 4 of another size. Pyroclast's GPU code is made for the 31B and the 26B-A4B alone.", format!("architecture {arch}, embedding_length {:?}, block_count {:?}", g.int("gemma4.embedding_length"), g.int("gemma4.block_count"))); }
         }
-        _ => return no(Kind::Other, "Pyroclast has no GPU code for this kind of model. It runs NemoChonk Nano 95B, Qwen4 35B-A3B, Muse Glimmer 1.5 30B, Gemma 4 31B and 26B-A4B, Qwen3.8-Flash-Next and DeepSeek V4.1 Flash.", format!("architecture {arch}")),
+        _ => return no(Kind::Other, "Pyroclast has no GPU code for this kind of model. It runs NemoChonk Nano 95B, Qwen4 35B-A3B, Muse Glimmer 1.5 30B, Gemma 4 31B and 26B-A4B, Qwen3.8-Flash-Next, Hy4.1 Flash and DeepSeek V4.1 Flash.", format!("architecture {arch}")),
     };
     if let Err(detail) = formats {
         if detail.contains("no tensor") { return no(kind, "It is not a whole model: something that belongs to one is missing.", detail); }
@@ -238,7 +239,7 @@ pub fn judge(mut g: Gguf) -> Verdict {
 fn word_table(g: &mut Gguf) -> Result<(), &'static str> {
     if crate::table_fits(g) { return Ok(()); }
     let there = g.tensors.contains_key("per_layer_token_embd.weight");
-    match gguf::table_near(&g.dir) {
+    match gguf::table_near(&g.dir, crate::table_kinds(g)) {
         Some(p) => crate::other_table(g, &p.to_string_lossy()).map_err(|_| "Its word table for the layers cannot be read."),
         None if there => Ok(()), // `formats` says what is wrong with it
         None => Err("Its word table for the layers is missing. That is a file with \"engram\" or \"ngram\" in its name, and it belongs beside the model."),
@@ -251,7 +252,7 @@ fn only(g: &Gguf, end: &str, formats: &[u32]) -> Result<(), String> {
     if found.is_empty() { return Err(format!("there is no tensor {end}")); }
     found.sort();
     found.dedup();
-    let bad: Vec<String> = found.into_iter().filter(|t| !formats.contains(t)).map(format_name).collect();
+    let bad: Vec<String> = found.into_iter().filter(|t| !formats.contains(t)).map(gguf::format_name).collect();
     if bad.is_empty() { Ok(()) } else { Err(format!("{end} in {}", bad.join(", "))) }
 }
 

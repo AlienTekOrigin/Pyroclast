@@ -16,6 +16,26 @@ DEV f32 act(f32 x) {                                       // clamped squared Re
 DEV f32 act(f32 x) { return x; }
 #endif
 
+// ================================================================ rows, one after the other
+// f(row, its blocks) for RW rows, which `load` fetches. AHEAD: a wave holds two rows; one is worked on, the next is on its way from memory.
+// They take turns in the same registers. `start` runs once the first ones are asked for.
+template <bool AHEAD, int RW, class Raw, class Load, class Start, class Do> DEV void by_rows(Load load, Start start, Do f) {
+    if constexpr (AHEAD) {
+        auto fetch = [&](int r, Raw& m) { load(r, m); __atomic_signal_fence(__ATOMIC_ACQ_REL); };   // for the compiler: loads above stay above
+        Raw ring[2];
+        fetch(0, ring[0]); fetch(1, ring[1]);
+        start();
+#pragma unroll 1
+        for (int r = 0; r < RW; r += 2)
+#pragma unroll
+            for (int i = 0; i < 2; ++i) { f(r + i, ring[i]); if (r + 2 < RW) fetch(r + i + 2, ring[i]); }
+    } else {
+        start();
+#pragma unroll 1
+        for (int r = 0; r < RW; ++r) { Raw m; load(r, m); f(r, m); }
+    }
+}
+
 // ================================================================ weight formats
 enum { Q8, MX4, F16P, BF16P, Q8T, MX4C, K6, K4T, K5T, K6T, NV4T, I3T, I4T, KR4, KR5, XR4, IQ8T, IQ4T, IQ4XT, K8T, K40T, BFW, RAW0, RAW1, RAW2, K51T, ANYT, ANYP, ANYC, RAW3, RAW4, RAW5, RAW6, RAW7, RAW8, RAW9, RAW10 }; // Q8T: Q8 stored in the tiles that `gemm` reads, see there; MX4C: MXFP4 by columns, NemoChonk's second expert matrix; K*, XR4, NV4T, IQ*: see below
 
@@ -36,6 +56,12 @@ template <int BITS> DEV u32 kq_codes(u32 low, u32 e0, u32 e1, int i, bool second
     if constexpr (BITS == 5 || BITS == 6 || BITS == 51) q |= (e0 >> (second ? 4 + i : i) & 0x01010101u) << 4;
     if constexpr (BITS == 6) q |= (e1 >> (second ? 4 + i : i) & 0x01010101u) << 5;
     return q;
+}
+DEV f32 kq_dot4(f32 d, u32 q, f32x4 y) {
+    d = __builtin_fmaf((f32)(q & 255), y.x, d);
+    d = __builtin_fmaf((f32)(q >> 8 & 255), y.y, d);
+    d = __builtin_fmaf((f32)(q >> 16 & 255), y.z, d);
+    return __builtin_fmaf((f32)(q >> 24), y.w, d);
 }
 // weight = a * q - c, for the first and for the second 16 of a block.
 struct KScale { f32 a0, a1, c0, c1; };

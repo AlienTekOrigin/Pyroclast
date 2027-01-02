@@ -10,7 +10,7 @@ Speeds that owners of other PCs posted in issues and pull requests, open and clo
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../img/community-dark.svg">
-  <img src="../img/community-light.svg" width="880" alt="Fastest speeds reported by users, in tokens per second. Qwen4 35B-A3B: RX 7900 XTX writes 306, reads 8,211; RX 7900 XT writes 221, reads 5,665; RX 9060 XT writes 172, reads 2,739; RX 9070 XT writes 150, reads 2,143; RX 6800 XT writes 148, reads 2,328; RX 7800 XT writes 132 to 145, reads 3,924; RX 6800M writes 66, reads 1,444; RX 6600M writes 65, reads 1,142. NemoChonk Nano 95B: RX 7900 XTX writes 225, reads 5,312; RX 7900 XT writes 143, reads 4,031; 2x RX 6800 XT writes 133, reads 1,975; RX 9060 XT writes 124; RX 6950 XT writes 99, reads 1,665; RX 9070 XT writes 81, reads 5,063; RX 7800 XT writes 80, reads 2,961; RX 6800 XT writes 73, reads 1,762; RX 6800M writes 59, reads 757. Muse Glimmer 1.5 30B: RX 9070 XT writes 229, reads 1,860; RX 7900 XTX writes 217, reads 1,544; RX 6950 XT writes 194, reads 697; RX 9060 XT writes 134, reads 1,033; RX 7800 XT writes 126, reads 815; RX 7900 XT writes 102 to 107, reads 1,297; RX 6800 XT writes 89 to 180, reads 612. Qwen3.8-Flash-Next: RX 7900 XTX writes 97, reads 3,192; RX 6800 XT writes 38, reads 925; RX 6600M writes 19, reads 235. DeepSeek V4.1 Flash: RX 7900 XTX writes 24, reads 1,300. Hy4.1 Flash: RX 6800 XT writes 18, reads 346. Gemma 4 26B-A4B: RX 6800 XT writes 149, reads 2,175.">
+  <img src="../img/community-light.svg" width="880" alt="Fastest speeds reported by users, in tokens per second. Qwen4 35B-A3B: RX 7900 XTX writes 306, reads 8,211; RX 7900 XT writes 221, reads 5,665; RX 9060 XT writes 172, reads 2,739; RX 9070 XT writes 150, reads 2,143; RX 6800 XT writes 148, reads 2,328; RX 7800 XT writes 132 to 145, reads 3,924; RX 6800M writes 66, reads 1,444; RX 6600M writes 65, reads 1,142. NemoChonk Nano 95B: RX 7900 XTX writes 225, reads 5,312; RX 7900 XT writes 143, reads 4,031; 2x RX 6800 XT writes 133, reads 1,975; RX 9060 XT writes 124; RX 6950 XT writes 99, reads 1,665; RX 9070 XT writes 81, reads 5,063; RX 7800 XT writes 80, reads 2,961; RX 6800 XT writes 73, reads 1,762; RX 6800M writes 59, reads 757. Muse Glimmer 1.5 30B: RX 9070 XT writes 229, reads 1,860; RX 7900 XTX writes 217, reads 1,544; RX 6950 XT writes 194, reads 697; RX 6800 XT writes 137, reads 612; RX 9060 XT writes 134, reads 1,033; RX 7800 XT writes 126, reads 815; RX 7900 XT writes 102 to 107, reads 1,297. Qwen3.8-Flash-Next: RX 7900 XTX writes 97, reads 3,192; RX 6800 XT writes 38, reads 925; RX 6600M writes 19, reads 235. DeepSeek V4.1 Flash: RX 7900 XTX writes 24, reads 1,300. Hy4.1 Flash: RX 6800 XT writes 18, reads 346. Gemma 4 26B-A4B: RX 6800 XT writes 149, reads 2,175.">
 </picture>
 
 <!-- end of chart -->
@@ -60,10 +60,10 @@ How fast a model writes also depends on the text: code goes faster than a story.
 | RX 9070 XT | **229** | GSQ-RCO IQ3_XXS, [#232](https://github.com/AlienTekOrigin/Pyroclast/issues/232) | 1,860 (8K) | GSQ-RCO IQ3_XXS, [#232](https://github.com/AlienTekOrigin/Pyroclast/issues/232) |
 | RX 7900 XTX | **217** | GSQ-RCO IQ3_S, [#176](https://github.com/AlienTekOrigin/Pyroclast/issues/176) | 1,544 (8K) | GSQ-RCO IQ3_S, [#176](https://github.com/AlienTekOrigin/Pyroclast/issues/176) |
 | RX 6950 XT | **194** | GSQ-RCO IQ3_XXS, [#238](https://github.com/AlienTekOrigin/Pyroclast/issues/238) | 697 (8K) | GSQ-RCO IQ3_XXS, [#238](https://github.com/AlienTekOrigin/Pyroclast/issues/238) |
+| RX 6800 XT | **137** | GSQ-RCO IQ3_XXS, [#279](https://github.com/AlienTekOrigin/Pyroclast/issues/279) | 612 (8K) | GSQ-RCO IQ3_XXS, [#163](https://github.com/AlienTekOrigin/Pyroclast/issues/163) |
 | RX 9060 XT | **134** | GSQ-RCO IQ3_XXS, [#231](https://github.com/AlienTekOrigin/Pyroclast/issues/231) | 1,033 (8K) | GSQ-RCO IQ3_XXS, [#231](https://github.com/AlienTekOrigin/Pyroclast/issues/231) |
 | RX 7800 XT | **126** | GSQ-RCO IQ3_XXS, [#41](https://github.com/AlienTekOrigin/Pyroclast/issues/41) | 815 (8K) | GSQ-RCO IQ3_XXS, [#41](https://github.com/AlienTekOrigin/Pyroclast/issues/41) |
 | RX 7900 XT | **102 to 107** | INT4, [#51](https://github.com/AlienTekOrigin/Pyroclast/issues/51) | 1,297 (4K) | INT4, [#51](https://github.com/AlienTekOrigin/Pyroclast/issues/51) |
-| RX 6800 XT | **89 to 180** | GSQ-RCO IQ3_XXS, [#163](https://github.com/AlienTekOrigin/Pyroclast/issues/163) | 612 (8K) | GSQ-RCO IQ3_XXS, [#163](https://github.com/AlienTekOrigin/Pyroclast/issues/163) |
 
 **Qwen3.8-Flash-Next**
 
@@ -308,6 +308,7 @@ Fastest writing first; reports with reading only are at the end.
 
 | Writes | Reads up to | File | PC | Pyroclast | How it was measured | Report |
 | ---: | ---: | --- | --- | --- | --- | --- |
+| **137** | 584 (8K) | GSQ-RCO IQ3_XXS | Ryzen 9 3900X, 32 GB, Fedora 45 | 0.7.9 | `bench --kv int8 --reserve 3`, middle one of three rounds: 120.3, 137.2 and 146.8 | [#279](https://github.com/AlienTekOrigin/Pyroclast/issues/279), drittich |
 | **89 to 180** | 612 (8K) | GSQ-RCO IQ3_XXS | Ryzen 7 5700X, 48 GB, Windows 11 | 0.6.8 | with `--kv int8 --reserve 3.5 --ctx 65536`: writes 123.2 and 179.7 after 8K, 89.2 after 30K | [#163](https://github.com/AlienTekOrigin/Pyroclast/issues/163), douggreer |
 | **61** | 231 (8K) | GSQ-RCO IQ3_XXS | Ryzen 7 5800X3D, 96 GB, Windows 10 | 0.5.11 | `bench`. After 32K: reads 141, writes 39 | [#70](https://github.com/AlienTekOrigin/Pyroclast/issues/70), maxrightgame |
 

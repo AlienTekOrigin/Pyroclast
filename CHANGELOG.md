@@ -2,7 +2,7 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
-## 0.8.0 - 2027-01-03
+## 0.8.0 - 2027-01-02
 
 **New**
 - **Agnes 3.1 Flash**, a relative of Qwen4 with 48 layers, by [ppkrol](https://github.com/ppkrol) (#239, #240). The 2-bit file writes **264** tok/s here and reads up to **6,873**, with all experts on a 24 GB card. [More](docs/MODELS.md#agnes-31-flash) · [Numbers](docs/bench-results/v0.8.0/README.md)

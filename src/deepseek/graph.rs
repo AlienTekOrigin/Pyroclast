@@ -367,7 +367,7 @@ impl Engine {
                 }
             }
         }
-        s.launch(k.d_attn, (16, tn), 160, &AttnArgs { q: sc.q, win, end: self.kv_end, list: if src < 0 { 0 } else { chosen.0 }, blocks: if src < 0 { 0 } else { chosen.1 }, sink: blk.sinks, turns, o: sc.o, src, pos: pos as i32, n0: pos as i32 + 1, div: div as i32, stride: QS as i32, ring: WRING as i32 - 1 });
+        s.launch(k.d_attn, (32, tn), 160, &AttnArgs { q: sc.q, win, end: self.kv_end, list: if src < 0 { 0 } else { chosen.0 }, blocks: if src < 0 { 0 } else { chosen.1 }, sink: blk.sinks, turns, o: sc.o, src, pos: pos as i32, n0: pos as i32 + 1, div: div as i32, stride: QS as i32, ring: WRING as i32 - 1 });
         s.launch(kt.d_outa[i], (groups(blk.outa.n, 4), 1), 128, &MulArgs { w: blk.outa.w, x: sc.o, y: sc.oa, n: blk.outa.n as i32, stride: blk.outa.n as i32 });
         self.gemv(&blk.outb, sc.oa, sc.u, n);
     }

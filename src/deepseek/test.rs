@@ -470,7 +470,7 @@ fn attention(l: &mut Lab) {
             }
             hip::free(score);
         }
-        l.run("d_attn", (16, T), 160, &AttnArgs { q: dq, win, end, list: if search { lists } else { 0 }, blocks: if later { blocks } else { 0 }, sink: ds, turns: pt, o, src: if src > 3 { -1 } else { src as i32 }, pos: pos as i32, n0: pos as i32 + 1, div: div as i32, stride: (HEADS * HD) as i32, ring: 255 });
+        l.run("d_attn", (32, T), 160, &AttnArgs { q: dq, win, end, list: if search { lists } else { 0 }, blocks: if later { blocks } else { 0 }, sink: ds, turns: pt, o, src: if src > 3 { -1 } else { src as i32 }, pos: pos as i32, n0: pos as i32 + 1, div: div as i32, stride: (HEADS * HD) as i32, ring: 255 });
         let got: Vec<f64> = l.get::<f32>(o, T * HEADS * HD).iter().map(|v| *v as f64).collect();
         let want: Vec<f64> = each(T, |t| {
             let p = pos + t;
@@ -554,7 +554,7 @@ fn far(l: &mut Lab) {
         }
         for p in [pq, pwt, score] { hip::free(p); }
     }
-    l.run("d_attn", (16, T), 160, &AttnArgs { q: dq, win: pw, end, list: lists, blocks, sink: ds, turns: pt, o, src: 3, pos: POS as i32, n0: POS as i32 + 1, div: 1, stride: (HEADS * HD) as i32, ring: 255 });
+    l.run("d_attn", (32, T), 160, &AttnArgs { q: dq, win: pw, end, list: lists, blocks, sink: ds, turns: pt, o, src: 3, pos: POS as i32, n0: POS as i32 + 1, div: 1, stride: (HEADS * HD) as i32, ring: 255 });
     let got = wide(&l.get::<f32>(o, T * HEADS * HD));
     let want: Vec<f64> = each(T, |t| {
         let p = POS + t;
@@ -877,8 +877,8 @@ fn guesser(l: &mut Lab) {
         let (temp, u) = (0.6 + (i % 5) as f32 * 0.2, (i as f32 + 0.5) / 40.0);
         l.run("g_markov", (V.div_ceil(MROWS), 1), 256, &MarkovArgs { inv_temp: 1.0 / temp, u, ..a });
         l.run("g_best", (1, 1), 256, &MarkovArgs { inv_temp: 1.0 / temp, u, ..a });
-        #[repr(C)] #[derive(Clone, Copy)] struct Sample { logits: Ptr, red: Ptr, list: Ptr, token: Ptr, out: Ptr, seq: u32, mode: i32, top_k: i32, inv_temp: f32, top_p: f32, min_p: f32, u: [f32; 8] }
-        let b = Sample { logits: pf, red, list: red, token: part, out: out as u64, seq: 1, mode: 2, top_k: 0, inv_temp: 1.0 / temp, top_p: 1.0, min_p: 0.0, u: [u; 8] };
+        #[repr(C)] #[derive(Clone, Copy)] struct Sample { logits: Ptr, red: Ptr, list: Ptr, token: Ptr, out: Ptr, seq: u32, mode: i32, top_k: i32, inv_temp: f32, top_p: f32, min_p: f32, u: [f32; 16] }
+        let b = Sample { logits: pf, red, list: red, token: part, out: out as u64, seq: 1, mode: 2, top_k: 0, inv_temp: 1.0 / temp, top_p: 1.0, min_p: 0.0, u: [u; 16] };
         for (k, n) in [("s_max", 64), ("s_gum", 64), ("s_pick", 1)] { l.run(k, (n, 1), 256, &b); }
         same += (unsafe { *(host as *const u32) } == unsafe { *(out as *const u32).add(1) }) as usize;
     }

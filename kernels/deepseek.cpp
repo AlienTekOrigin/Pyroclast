@@ -823,7 +823,7 @@ TOP(p, PICKS, 2)                                            // with one for two 
 TOP(b, BLOCKS2, 8)                                          // and for blocks
 
 // ================================================================ attention
-// Every head of a token looks at the last 128 positions and at up to 512 keys further back; a key is its own value. One group does four
+// Every head of a token looks at the last 128 positions and at up to 512 keys further back; a key is its own value. One group does HN
 // heads: wave 0 has the window, the others 128 of the kept keys each, and a lane has 16 of the 512 columns.
 // NEW > 0: the guesser's, whose tokens all see the same 128 + NEW positions of the ring from n0 on, the last NEW of them being these tokens.
 struct AttnArgs { const f32* q; const f16* win; const u8* end; const i32* list; const i32* blocks; const f32* sink; const double* turns; void* o; i32 src, pos, n0, div, stride, ring; };
@@ -848,15 +848,16 @@ DEV Key kept_key(KeyAt at, int lane) {
     }
     return k;
 }
-template <class O, int NEW = 0> DEV void attn(const AttnArgs& a) {
+template <class O, int NEW = 0, int HN = 4> DEV void attn(const AttnArgs& a) {
+    constexpr int AT = 32 / HN;                             // keys at a time
     constexpr int WAVES = NEW ? 4 : 5;
-    LDS f32 sc[WAVES][512], best[WAVES][4], sums[WAVES][4], out[4][HD];
-    const int l = tid(), lane = l & 31, wave = l >> 5, t = gidy(), h0 = gid() * 4, pos = a.pos + t, mine = lane & 3;
+    LDS f32 sc[WAVES][512], best[WAVES][HN], sums[WAVES][HN], out[HN][HD];
+    const int l = tid(), lane = l & 31, wave = l >> 5, t = gidy(), h0 = gid() * HN, pos = a.pos + t, mine = lane & (HN - 1);
     const int n = a.src < 0 ? 0 : (a.n0 + t) / a.div, cnt = n < PICKS ? n : PICKS;
     const bool chosen = a.list && n > PICKS;               // it sees more keys than it may use
-    f32 q[4][16];
+    f32 q[HN][16];
 #pragma unroll
-    for (int h = 0; h < 4; ++h)
+    for (int h = 0; h < HN; ++h)
 #pragma unroll
         for (int i = 0; i < 4; ++i) { const f32x4 v = ((const f32x4*)(a.q + (i64)t * a.stride + (h0 + h) * HD + lane * 16))[i]; q[h][i * 4] = v.x; q[h][i * 4 + 1] = v.y; q[h][i * 4 + 2] = v.z; q[h][i * 4 + 3] = v.w; }
     Turn turn[8];
@@ -866,51 +867,52 @@ template <class O, int NEW = 0> DEV void attn(const AttnArgs& a) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) turn[i] = turn_of(a.turns, (lane - 28) * 8 + i, pos);
 #pragma unroll
-    for (int h = 0; h < 4; ++h)
+    for (int h = 0; h < HN; ++h)
 #pragma unroll
         for (int i = 0; i < 8; ++i) rotate(q[h][i * 2], q[h][i * 2 + 1], turn[i]);
     // number i of this wave's 128 keys, and whether there is one
-    auto fetch = [&](int b, Key (&k)[8]) {
+    auto fetch = [&](int b, Key (&k)[AT]) {
         if (NEW || wave == 0) {
 #pragma unroll
-            for (int i = 0; i < 8; ++i) k[i] = window_key(a.win, ((NEW ? a.n0 + wave * WIN : pos - (WIN - 1)) + b * 8 + i) & a.ring, lane);
+            for (int i = 0; i < AT; ++i) k[i] = window_key(a.win, ((NEW ? a.n0 + wave * WIN : pos - (WIN - 1)) + b * AT + i) & a.ring, lane);
         } else {
-            int at[8];
+            int at[AT];
 #pragma unroll
-            for (int i = 0; i < 8; ++i) { const int c = (wave - 1) * 128 + b * 8 + i; at[i] = c < cnt ? chosen ? a.list[(i64)t * PICKS + c] : c : 0; }
+            for (int i = 0; i < AT; ++i) { const int c = (wave - 1) * 128 + b * AT + i; at[i] = c < cnt ? chosen ? a.list[(i64)t * PICKS + c] : c : 0; }
             if (chosen && a.blocks)
 #pragma unroll
-                for (int i = 0; i < 8; ++i) at[i] = a.blocks[(i64)t * BLOCKS2 + (at[i] >> 3)] * 8 + (at[i] & 7);
+                for (int i = 0; i < AT; ++i) at[i] = a.blocks[(i64)t * BLOCKS2 + (at[i] >> 3)] * 8 + (at[i] & 7);
 #pragma unroll
-            for (int i = 0; i < 8; ++i) k[i] = kept_key(key_at(a.end, a.src, at[i]), lane);
+            for (int i = 0; i < AT; ++i) k[i] = kept_key(key_at(a.end, a.src, at[i]), lane);
         }
     };
     const int full = wave == 0 ? WIN : NEW ? (wave == 1 ? NEW : 0) : cnt - (wave - 1) * 128 < 0 ? 0 : cnt - (wave - 1) * 128 < 128 ? cnt - (wave - 1) * 128 : 128;
     f32 m = -3.4e38f;
 #pragma unroll 1
-    for (int b = 0; b * 8 < full; ++b) {
-        Key k[8];
+    for (int b = 0; b * AT < full; ++b) {
+        Key k[AT];
         fetch(b, k);
         f32 v[32];
 #pragma unroll
-        for (int i = 0; i < 8; ++i)
+        for (int i = 0; i < AT; ++i)
 #pragma unroll
-            for (int h = 0; h < 4; ++h) {
+            for (int h = 0; h < HN; ++h) {
                 f32 d = 0;
 #pragma unroll
                 for (int j = 0; j < 8; ++j) { d += (f32)k[i].v[j].x * q[h][j * 2]; d += (f32)k[i].v[j].y * q[h][j * 2 + 1]; }
-                v[i * 4 + h] = d * k[i].sc;
+                v[i * HN + h] = d * k[i].sc;
             }
-        const int c = b * 8 + (lane >> 2);
+        const int c = b * AT + lane / HN;
         const bool there = NEW ? a.n0 + wave * WIN + c >= 0 && c < full : wave == 0 ? pos - (WIN - 1) + c >= 0 : c < full;
         const f32 s = sums32(v) * 0.04419417382415922f;    // 512^-0.5
         const f32 o = there ? s : -__builtin_inff();
         sc[wave][b * 32 + lane] = o;
         m = o > m ? o : m;
     }
+    if (HN == 2) m = other_max<2>(m);
     m = other_max<4>(m); m = other_max<8>(m);
     { const f32 o = as_f32(swap16(as_u32(m))); m = o > m ? o : m; }
-    if (lane < 4) best[wave][lane] = m;
+    if (lane < HN) best[wave][lane] = m;
     barrier();
     const f32 sink = a.sink[h0 + mine];
     m = sink;
@@ -918,9 +920,14 @@ template <class O, int NEW = 0> DEV void attn(const AttnArgs& a) {
     for (int w = 0; w < WAVES; ++w) m = best[w][mine] > m ? best[w][mine] : m;
     f32 z = 0;
 #pragma unroll 1
-    for (int b = 0; b * 8 < full; ++b) { const f32 e = __ocml_exp_f32(sc[wave][b * 32 + lane] - m); sc[wave][b * 32 + lane] = e; z += e; }
+    for (int b = 0; b * AT < full; ++b) { const f32 e = __ocml_exp_f32(sc[wave][b * 32 + lane] - m); sc[wave][b * 32 + lane] = e; if (HN == 4) z += e; }
+    if (HN == 2) {                                          // the same order of adding as with four heads
+        __atomic_signal_fence(__ATOMIC_ACQ_REL);
+#pragma unroll 1
+        for (int b = 0; b * 8 < full; ++b) z += sc[wave][b * 16 + (lane >> 2) * 2 + mine];
+    }
     z += as_f32(xmask<4>(as_u32(z))); z += as_f32(xmask<8>(as_u32(z))); z += as_f32(swap16(as_u32(z)));
-    if (lane < 4) sums[wave][lane] = z;
+    if (lane < HN) sums[wave][lane] = z;
     barrier();
     z = __ocml_exp_f32(sink - m);
 #pragma unroll
@@ -928,19 +935,19 @@ template <class O, int NEW = 0> DEV void attn(const AttnArgs& a) {
     z = 1.0f / z;
     f32 o[4][16];
 #pragma unroll
-    for (int h = 0; h < 4; ++h)
+    for (int h = 0; h < HN; ++h)
 #pragma unroll
         for (int i = 0; i < 16; ++i) o[h][i] = 0;
 #pragma unroll 1
-    for (int b = 0; b * 8 < full; ++b) {
-        Key k[8];
+    for (int b = 0; b * AT < full; ++b) {
+        Key k[AT];
         fetch(b, k);
         const f32 w = sc[wave][b * 32 + lane] * z;
 #pragma unroll
-        for (int i = 0; i < 8; ++i)
+        for (int i = 0; i < AT; ++i)
 #pragma unroll
-            for (int h = 0; h < 4; ++h) {
-                const f32 f = lane_f32(w, i * 4 + h) * k[i].sc;
+            for (int h = 0; h < HN; ++h) {
+                const f32 f = lane_f32(w, i * HN + h) * k[i].sc;
 #pragma unroll
                 for (int j = 0; j < 8; ++j) { o[h][j * 2] += f * (f32)k[i].v[j].x; o[h][j * 2 + 1] += f * (f32)k[i].v[j].y; }
             }
@@ -950,12 +957,12 @@ template <class O, int NEW = 0> DEV void attn(const AttnArgs& a) {
     for (int w = 0; w < WAVES; ++w) {
         if (wave == w)
 #pragma unroll
-            for (int h = 0; h < 4; ++h)
+            for (int h = 0; h < HN; ++h)
 #pragma unroll
                 for (int i = 0; i < 16; ++i) out[h][lane * 16 + i] = w ? out[h][lane * 16 + i] + o[h][i] : o[h][i];
         barrier();
     }
-    if (wave == 4) return;
+    if (wave >= HN) return;
     f32 r[16], top = 0;
 #pragma unroll
     for (int i = 0; i < 16; ++i) r[i] = out[wave][lane * 16 + i];
@@ -967,7 +974,7 @@ template <class O, int NEW = 0> DEV void attn(const AttnArgs& a) {
 #pragma unroll
     for (int i = 0; i < 16; ++i) ((O*)a.o)[((i64)t * HEADS + h0 + wave) * HD + lane * 16 + i] = (O)fp8(r[i], st);
 }
-KERNEL WG(160) void d_attn(AttnArgs a) { attn<f32>(a); }
+KERNEL WG(160) void d_attn(AttnArgs a) { attn<f32, 0, 2>(a); }          // a pass has few tokens: two heads a group, more of the card at work
 KERNEL WG(160) void p_attn(AttnArgs a) { attn<f16>(a); }
 
 // The same for prompts on the matrix units of RDNA 3 and 4. A group does 16 heads, so that a key is unpacked for 16 heads at once: wave w has the

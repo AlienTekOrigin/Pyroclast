@@ -11,6 +11,7 @@
 
 | Version | In short | Speed on this PC |
 | --- | --- | --- |
+| **0.7.8** | Muse Glimmer and Gemma 4 31B answer again: in 0.7.7 both stopped at the first word | not measured again; no kernel was changed |
 | **0.7.7** | [Hy4.1 Flash](../MODELS.md#hy41-flash), installing with one command, Docker images, a way past a stop with experts on the SSD | reads DeepSeek 2.5% faster, and Qwen4 on RDNA 2 by its authors' measurements; the rest the same |
 | 0.7.6 | [the Status page shows which part of the PC limits the speed](../USAGE.md#what-limits-the-speed), builds for Linux distributions | writes Muse Glimmer INT4 1% faster, the rest the same. [Against 0.6.3](../bench-results/v0.7.6/README.md): reads NemoChonk 10% faster and Qwen4 1 to 5%, writes Muse Glimmer 11 to 13% faster |
 | 0.7.5 | seven pull requests and [faster prompts](../../CHANGELOG.md) | reads 3 to 8% faster, depending on the model |

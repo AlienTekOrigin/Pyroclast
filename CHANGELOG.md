@@ -2,6 +2,11 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.7.8 - 2027-01-02
+
+**Fixed**
+- **Muse Glimmer and Gemma 4 31B answer again.** In 0.7.7 both stopped at the first word of an answer, with a memory fault of the graphics card or a card that stayed busy for ever. The kernels that draw the next word take 16 rows since 0.7.7, and these two engines still passed them 8. The other models were not affected. Found and fixed by [fritanga](https://github.com/fritanga) (#256, #249, #258).
+
 ## 0.7.7 - 2027-01-02
 
 **New**

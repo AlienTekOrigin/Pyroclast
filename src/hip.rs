@@ -158,6 +158,9 @@ fn hip_library_in(dir: &Path) -> Option<PathBuf> {
 /// Hy4's), one entry per chip build.rs compiled for.
 type Code = (&'static str, &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8]);
 static CODES: &[Code] = include!(concat!(env!("OUT_DIR"), "/codes.rs"));
+/// The kernels of `probe` for every chip, for the test in takes.rs.
+#[cfg(test)]
+pub fn probes() -> impl Iterator<Item = &'static [u8]> { CODES.iter().map(|c| c.3) }
 
 /// `siblings`: how many graphics units HIP sees, with this one.
 pub struct Gpu { index: i32, siblings: i32, /// compute units
@@ -404,8 +407,9 @@ unsafe impl Sync for Stream {}
 pub struct Event(H);
 unsafe impl Send for Event {}
 unsafe impl Sync for Event {}
+/// `takes`: how many bytes of arguments, see takes.rs; 0 if that is not known.
 #[derive(Clone, Copy, PartialEq)]
-pub struct Kernel(H);
+pub struct Kernel { f: H, takes: usize }
 unsafe impl Send for Kernel {}
 unsafe impl Sync for Kernel {}
 
@@ -483,15 +487,16 @@ impl Stream {
     pub fn launch<A: Copy>(&self, k: Kernel, groups: (u32, u32), local: u32, args: &A) {
         if groups.0 == 0 || groups.1 == 0 { return; }
         let mut size = std::mem::size_of::<A>();
+        assert!(size >= k.takes, "a kernel takes {} bytes of arguments, but {} has only {size}: its fields do not match those in the kernel", k.takes, std::any::type_name::<A>());
         // HIP_LAUNCH_PARAM_BUFFER_POINTER, ..._SIZE, END
         let mut extra: [*mut c_void; 5] = [1 as _, args as *const A as _, 2 as _, &mut size as *mut usize as _, 3 as _];
         ck(unsafe {
-            (api().hipModuleLaunchKernel)(k.0, groups.0, groups.1, 1, local, 1, 1, 0, self.0, null_mut(), extra.as_mut_ptr())
+            (api().hipModuleLaunchKernel)(k.f, groups.0, groups.1, 1, local, 1, 1, 0, self.0, null_mut(), extra.as_mut_ptr())
         }, "kernel launch");
     }
 }
 
-pub struct Module(H);
+pub struct Module { m: H, takes: std::collections::HashMap<String, usize> }
 unsafe impl Send for Module {}
 unsafe impl Sync for Module {}
 impl Module {
@@ -507,12 +512,12 @@ impl Module {
         }
         let mut m = null_mut();
         try_ck(unsafe { (api().hipModuleLoadData)(&mut m, code.as_ptr() as _) }, "hipModuleLoadData")?;
-        Ok(Module(m))
+        Ok(Module { m, takes: crate::takes::of(code) })
     }
     /// A kernel that not every build of a model's kernels has.
     pub fn find(&self, name: &str) -> Option<Kernel> {
-        let (mut f, name) = (null_mut(), CString::new(name).unwrap());
-        (unsafe { (api().hipModuleGetFunction)(&mut f, self.0, name.as_ptr()) } == 0 && !f.is_null()).then_some(Kernel(f))
+        let (mut f, c) = (null_mut(), CString::new(name).unwrap());
+        (unsafe { (api().hipModuleGetFunction)(&mut f, self.m, c.as_ptr()) } == 0 && !f.is_null()).then(|| self.kernel(f, name))
     }
     pub fn get(&self, name: &str) -> Kernel {
         // A prompt's kernel may have a twin that gives the same numbers sooner (`gemm_ahead` in kernels/gemm.h). PYROCLAST_AHEAD=0 leaves it out.
@@ -520,9 +525,10 @@ impl Module {
             if let Some(twin) = self.find(&format!("{name}_ahead")) { return twin; }
         }
         let (mut f, c) = (null_mut(), CString::new(name).unwrap());
-        ck(unsafe { (api().hipModuleGetFunction)(&mut f, self.0, c.as_ptr()) }, name);
-        Kernel(f)
+        ck(unsafe { (api().hipModuleGetFunction)(&mut f, self.m, c.as_ptr()) }, name);
+        self.kernel(f, name)
     }
+    fn kernel(&self, f: H, name: &str) -> Kernel { Kernel { f, takes: self.takes.get(name).copied().unwrap_or(0) } }
 }
 
 #[cfg(test)]

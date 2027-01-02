@@ -9,6 +9,7 @@ mod gguf;
 mod grammar;
 mod habit;
 mod hip;
+mod takes;
 mod json;
 mod keep;
 mod key;

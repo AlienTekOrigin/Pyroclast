@@ -35,13 +35,17 @@ fn bare() -> Command {
 /// Whether an address is a loopback HTTP address reserved for local tests.
 fn loopback_http(url: &str) -> bool { url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:") || url.starts_with("http://[::1]:") }
 /// The curl call for one address: HTTPS only, except a loopback test address.
-pub(crate) fn curl_for(url: &str) -> Command {
+/// With `progress`, shows curl's percentage bar instead of `-sS`.
+fn curl_mode(url: &str, progress: bool) -> Command {
     let mut c = bare();
     // no settings of the user's own (-q has to be first), nothing but HTTPS, also after being sent on to another address
     let kinds = if if !url.is_empty() { loopback_http(url) } else { loopback_http(&super::hub::site()) } { "=http" } else { "=https" };
-    c.args(["-q", "-sS", "-L", "--fail", "--proto", kinds, "--proto-redir", kinds, "--max-redirs", "6", "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "30", "-A", &format!("pyroclast/{}", crate::VERSION)]);
+    c.arg("-q");
+    if progress { c.args(["-S", "--progress-bar"]); } else { c.arg("-sS"); }
+    c.args(["-L", "--fail", "--proto", kinds, "--proto-redir", kinds, "--max-redirs", "6", "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "30", "-A", &format!("pyroclast/{}", crate::VERSION)]);
     c
 }
+pub(crate) fn curl_for(url: &str) -> Command { curl_mode(url, false) }
 fn curl() -> Command { curl_for("") }
 pub fn there() -> bool { curl().arg("--version").output().is_ok_and(|o| o.status.success()) }
 
@@ -76,17 +80,16 @@ pub fn text(url: &str) -> Result<String, String> {
 /// On a terminal, shows curl's percentage progress bar on stderr.
 pub(crate) fn download_to(url: &str, to: &Path, max_secs: u64) -> Result<(), String> {
     use std::io::IsTerminal;
-    let mut c = curl_for(url);
-    c.args(["--max-time", &max_secs.max(1).to_string(), "-o"]).arg(to);
-    if std::io::stderr().is_terminal() {
-        c.arg("--progress-bar").stderr(Stdio::inherit());
-        c.args(["--", url]);
+    let progress = std::io::stderr().is_terminal();
+    let mut c = curl_mode(url, progress);
+    c.args(["--max-time", &max_secs.max(1).to_string(), "-o"]).arg(to).arg("--").arg(url);
+    if progress {
+        c.stderr(Stdio::inherit());
         let k = spawn(c)?;
         let o = k.wait_with_output().map_err(|e| e.to_string())?;
         if !o.status.success() { return Err(explain(o.status.code(), "").0); }
         return Ok(());
     }
-    c.args(["--", url]);
     let k = spawn(c)?;
     let o = k.wait_with_output().map_err(|e| e.to_string())?;
     if !o.status.success() {

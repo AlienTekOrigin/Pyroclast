@@ -21,16 +21,16 @@ impl Level {
 }
 
 /// The threshold is `error`, `warn`, `info` (default), or `debug`.
-pub fn enabled(level: Level) -> bool {
+fn threshold() -> Level {
     let wanted = std::env::var(LEVEL).unwrap_or_else(|_| "info".into());
-    let wanted = match wanted.as_str() {
+    match wanted.as_str() {
         "error" => Level::Error,
         "warn" | "warning" => Level::Warn,
         "debug" => Level::Debug,
         _ => Level::Info,
-    };
-    allows(level, wanted)
+    }
 }
+pub fn enabled(level: Level) -> bool { allows(level, threshold()) }
 fn allows(level: Level, wanted: Level) -> bool { level.rank() <= wanted.rank() }
 
 /// A full UTC timestamp, rather than only the time of day.
@@ -55,8 +55,13 @@ pub fn message(l: &str) -> &str { parts(l).map_or(l, |p| p.1) }
 /// The lines of an engine's log that the terminal of `serve --ui` shows. What has no level, such as a panic, always counts.
 pub fn shown(text: &str) -> String { text.split_inclusive('\n').filter(|l| parts(l).is_none_or(|p| enabled(p.0))).collect() }
 
+fn render(level: Level, message: &str, serving: bool, wanted: Level) -> Option<String> {
+    if !allows(level, wanted) { return None; }
+    Some(if serving { line(level, message.trim_start()) } else { plain(level, message) })
+}
+
 fn emit(level: Level, message: impl AsRef<str>, stderr: bool) {
-    let line = if !SERVING.load(Relaxed) { plain(level, message.as_ref()) } else if enabled(level) { line(level, message.as_ref().trim_start()) } else { return };
+    let Some(line) = render(level, message.as_ref(), SERVING.load(Relaxed), threshold()) else { return; };
     if stderr { eprintln!("{line}"); } else { println!("{line}"); }
 }
 
@@ -122,5 +127,13 @@ mod tests {
         assert!(!allows(Level::Info, Level::Error));
         assert!(allows(Level::Debug, Level::Debug));
         assert!(!allows(Level::Debug, Level::Info));
+    }
+
+    #[test]
+    fn filtering_applies_to_plain_output() {
+        assert!(render(Level::Info, "ready", false, Level::Error).is_none());
+        assert!(render(Level::Info, "ready", false, Level::Info).is_some());
+        assert!(render(Level::Debug, "detail", true, Level::Info).is_none());
+        assert!(render(Level::Warn, "careful", false, Level::Warn).is_some());
     }
 }

@@ -64,7 +64,7 @@ Its settings, its chats and the models it downloads lie in the volume `data`, in
   docker compose run --rm pyroclast check --at 3000 --n 12 $M
   docker compose run --rm pyroclast bench --pp 8000 --tg 256 $M
   ```
-- **Health:** Docker asks `/health` every 30 seconds. While the model loads, for up to 30 minutes, a failure does not count. After that, three failures in a row make the container `unhealthy`. Docker only shows this; it does not restart the container for it.
+- **Health:** Docker asks `/health` through `pyroclast health` every 30 seconds. While the model loads, for up to 30 minutes, a failure does not count. After that, three failures in a row make the container `unhealthy`. Docker only shows this; it does not restart the container for it.
 - **Logs:** application messages use `YYYY-MM-DDTHH:MM:SSZ LEVEL message`. Set `PYROCLAST_LOG_LEVEL=error`, `warn`, `info` (default), or `debug` to control verbosity. Docker log rotation does not rotate Pyroclast's `engine.log` and `server.log` files in the data volume.
 - **Rights:** the container has no Linux capabilities, cannot get new rights, and can write only to `/tmp`, which is in RAM, to its notes, and to `/data` for the page. The model folder is read-only.
 - **Tested** in version 0.6.5 on an RX 7900 XTX with Arch Linux as the host, with NemoChonk. The health check, pictures and the network of its own came later; they work for [a user](https://github.com/AlienTekOrigin/Pyroclast/issues/143) with 0.7.1. Reports are welcome.

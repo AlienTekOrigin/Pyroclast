@@ -8,6 +8,7 @@ mod hy4;
 mod gguf;
 mod grammar;
 mod habit;
+mod health;
 mod hip;
 mod takes;
 mod json;
@@ -64,6 +65,7 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B, Muse Glimmer
                   [--unload-after MIN]                               with --ui: unloads the model after so many minutes without a request; the next one loads it again
                   [--api-key KEY]                                    only who knows this key may use the API and that page (also as PYROCLAST_API_KEY; default: nobody is asked)
                   [--lan-bind ADDR] [--lan-port N]                   LAN interface (or 0.0.0.0 for all) and port; default all, first server port
+  pyroclast health [--bind ADDR] [--port N]                       check the server's /health endpoint
   pyroclast                                                          starts the page in the background, opens the browser and returns to the terminal
   pyroclast ui [--port 8090] [--browser off] [--models DIR]           a page in the browser, in the foreground: start and stop models, settings, chat
   pyroclast start [NAME] [--model MODEL] [options]                    server in the background: settings.json, logs and run/server.json in the data folder
@@ -1151,6 +1153,7 @@ fn main() {
     let r = Args::parse(std::env::args().skip(1)).inspect(|a| { NEXT_TESTS.store(a.str("model") == Some("flash-next"), std::sync::atomic::Ordering::Relaxed); AGNES_TESTS.store(a.str("model") == Some("agnes"), std::sync::atomic::Ordering::Relaxed); }).and_then(|a| { picture_tokens(&a)?; if let Some(p) = a.str("parts") { gguf::look_also(std::env::split_paths(p).collect()); } Ok(a) }).and_then(|a| match a.pos.first().map(|s| s.as_str()) {
         Some("probe") => gpu_wanted(&a).and_then(probe::run),
         Some("chat") => chat(&a),
+        Some("health") => health::run(&a),
         Some("serve") => serve(&a),
         Some("ui") => ui::run(&a),
         Some("prompt") => {

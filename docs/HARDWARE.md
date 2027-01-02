@@ -16,8 +16,9 @@ Pyroclast is built on one PC with Windows and an RX 7900 XTX. Everything else on
 | ✅ | **RX 9070 XT**, with NemoChonk, Qwen4 Unbound and 3-bit Muse Glimmer | 16 GB | RDNA 4, `gfx1201` |
 | ✅ | **RX 9060 XT**, with 3-bit NemoChonk, 3- and 8-bit Qwen4 and 3-bit Muse Glimmer | 16 GB | RDNA 4, `gfx1200` |
 | ✅ | **RX 6950 XT**, on Linux with NemoChonk | 16 GB | RDNA 2, `gfx1030` |
-| ✅ | **RX 6800 XT**, with NemoChonk, 4-bit Qwen4, 3-bit Muse Glimmer and 3-bit Qwen3.8-Flash-Next | 16 GB | RDNA 2, `gfx1030` |
+| ✅ | **RX 6800 XT**, with NemoChonk, 4-bit Qwen4, 3-bit Muse Glimmer, 3-bit Qwen3.8-Flash-Next, Gemma 4 26B-A4B and Hy4.1 Flash | 16 GB | RDNA 2, `gfx1030` |
 | ✅ | **RX 6800M**, in a laptop with Linux, with 2-bit NemoChonk and 5-bit Qwen4 | 12 GB | RDNA 2, `gfx1031` |
+| ✅ | **RX 6600M**, in a laptop with Windows, with 3-bit Qwen4 and 1-bit Qwen3.8-Flash-Next | 8 GB ⚠️ | RDNA 2, `gfx1032` |
 | 🟡 | RX 7900 GRE | 16 GB | RDNA 3, `gfx1100` |
 | 🟡 | Radeon PRO W7900, W7800 | 48, 32 GB | RDNA 3, `gfx1100` |
 | 🟡 | RX 7700 XT, RX 7700, Radeon PRO W7700 | 12, 16, 16 GB | RDNA 3, `gfx1101` |

@@ -593,7 +593,7 @@ hf download ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF --include "dfly-Hy4.1-flash-Q8_
 | **Context** | made for 1,048,576 tokens; 139,264 is what fits on a 24 GB card beside the experts |
 | **License** | Tencent Hy License 1.0, with conditions of its own: read it before you use the model for more than trying it |
 
-- **Tried on one PC:** RX 7900 XTX, 96 GB of RAM. It writes 65 tok/s in BetterBench and reads up to 2,218. [All numbers](benchmarks/hy4.md)
+- **Tried on an RX 7900 XTX** with 96 GB of RAM: it writes 65 tok/s in BetterBench and reads up to 2,218. [All numbers](benchmarks/hy4.md) With [an RX 6800 XT](https://github.com/AlienTekOrigin/Pyroclast/issues/270) and as much RAM it wrote 18 and read 346 with 0.7.7, in chats of up to 53,248 tokens.
 - **New, and not tuned as far as the others yet.** Most of a step is spent on experts that are in RAM and not on the card.
 - **Other files and finetunes** can run with experts in the formats from 1 to 8 bits. The page reads the beginning of a file and says so before the download. Only the IQ2_M file was really run here.
 - **Not with it:** the chat in fewer bits (`--kv`) and old parts of a chat in RAM (`--kv-spill`).
@@ -627,7 +627,7 @@ hf download unsloth/gemma-4-31B-it-qat-GGUF gemma-4-31B-it-qat-UD-Q4_K_XL.gguf m
 | **Longest chat with 24 GB** | 262,144 tokens | 35,840 tokens, more with `--kv int8` |
 | **License** | Apache 2.0 | Apache 2.0 |
 
-- **On a card with 24 GB** all experts of the 26B-A4B and everything else lie in graphics memory. Smaller cards were not tried with either model.
+- **On a card with 24 GB** all experts of the 26B-A4B and everything else lie in graphics memory. [An RX 6800 XT](https://github.com/AlienTekOrigin/Pyroclast/issues/271) with 16 GB holds nine in ten of them, writes 149 tok/s and reads 2,175. The 31B was not tried on smaller cards.
 - **[Several agents at once](USAGE.md#several-agents-at-once)** work with both. With the 31B every agent takes 0.8 GiB of graphics memory besides its tokens, so 24 GB have room for two, or four with `--kv int8 --reserve 2`.
 - **Exactness of the 31B:** over 900 positions of three texts the distance from a 32-bit calculation of the same file (mean KL divergence) is 0.0005 when writing and 0.014 when reading, and the most likely next token is the same 99.8% and 99.2% of the time. At a few spots in one
   of the texts the model stands between two answers, and the last digits of the calculation decide which one it takes.

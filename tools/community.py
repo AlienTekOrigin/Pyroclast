@@ -10,8 +10,8 @@ PAGE = ROOT / "docs/benchmarks/community.md"
 ROWS = json.loads((ROOT / "docs/benchmarks/community.json").read_text(encoding="utf8"))
 CARDS = {"RX 7900 XTX": "24 GB, RDNA 3", "RX 7900 XT": "20 GB, RDNA 3", "RX 9070 XT": "16 GB, RDNA 4", "RX 7800 XT": "16 GB, RDNA 3",
          "RX 9060 XT": "16 GB, RDNA 4", "RX 6950 XT": "16 GB, RDNA 2", "RX 6800 XT": "16 GB, RDNA 2", "RX 6800M": "12 GB, RDNA 2, in laptops",
-         "RX 6600M": "8 GB, RDNA 2, in laptops"}
-MODELS = ["Qwen4 35B-A3B", "NemoChonk Nano 95B", "Muse Glimmer 1.5 30B", "Qwen3.8-Flash-Next", "DeepSeek V4.1 Flash"]
+         "RX 6600M": "8 GB, RDNA 2, in laptops", "2x RX 6800 XT": "2 x 16 GB, RDNA 2, with #87, which is not part of Pyroclast"}
+MODELS = ["Qwen4 35B-A3B", "NemoChonk Nano 95B", "Muse Glimmer 1.5 30B", "Qwen3.8-Flash-Next", "DeepSeek V4.1 Flash", "Hy4.1 Flash", "Gemma 4 26B-A4B"]
 FONT = "font-family=\"'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif\""
 LOOK = {"light": dict(page="#f3f3f3", card="#ffffff", ink="#191919", soft="#666666", line="#dedede", fire=("#dd3f12", "#f9a03c")),
         "dark": dict(page="#0a0a0a", card="#191919", ink="#f2f2f2", soft="#9c9c9c", line="#2e2e2e", fire=("#d8420f", "#f99a3a"))}

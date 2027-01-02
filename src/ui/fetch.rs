@@ -32,13 +32,21 @@ fn bare() -> Command {
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     c
 }
-fn curl() -> Command {
+/// Whether an address is a loopback HTTP address reserved for local tests.
+fn loopback_http(url: &str) -> bool { url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:") || url.starts_with("http://[::1]:") }
+/// The curl call for one address: HTTPS only, except a loopback test address.
+/// With `progress`, shows curl's percentage bar instead of `-sS`.
+fn curl_mode(url: &str, progress: bool) -> Command {
     let mut c = bare();
     // no settings of the user's own (-q has to be first), nothing but HTTPS, also after being sent on to another address
-    let kinds = if super::hub::site().starts_with("http://") { "=http" } else { "=https" };
-    c.args(["-q", "-sS", "-L", "--fail", "--proto", kinds, "--proto-redir", kinds, "--max-redirs", "6", "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "30", "-A", &format!("pyroclast/{}", crate::VERSION)]);
+    let kinds = if if !url.is_empty() { loopback_http(url) } else { loopback_http(&super::hub::site()) } { "=http" } else { "=https" };
+    c.arg("-q");
+    if progress { c.args(["-S", "--progress-bar"]); } else { c.arg("-sS"); }
+    c.args(["-L", "--fail", "--proto", kinds, "--proto-redir", kinds, "--max-redirs", "6", "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "30", "-A", &format!("pyroclast/{}", crate::VERSION)]);
     c
 }
+pub(crate) fn curl_for(url: &str) -> Command { curl_mode(url, false) }
+fn curl() -> Command { curl_for("") }
 pub fn there() -> bool { curl().arg("--version").output().is_ok_and(|o| o.status.success()) }
 
 fn spawn(mut c: Command) -> Result<Child, String> {
@@ -62,11 +70,33 @@ fn explain(code: Option<i32>, said: &str) -> (String, bool) {
 /// A small text, such as a list of files.
 pub fn text(url: &str) -> Result<String, String> {
     const MOST: u64 = 32 << 20;
-    let mut c = curl();
+    let mut c = curl_for(url);
     c.args(["--max-time", "40", "--", url]);
     let b = run(c, MOST)?;
     if b.len() as u64 >= MOST { return Err("The answer is too long.".into()); }
     String::from_utf8(b).map_err(|_| "The answer is not a text.".into())
+}
+/// Downloads one file to `to` through `curl`, HTTPS only (loopback HTTP for tests).
+/// On a terminal, shows curl's percentage progress bar on stderr.
+pub(crate) fn download_to(url: &str, to: &Path, max_secs: u64) -> Result<(), String> {
+    use std::io::IsTerminal;
+    let progress = std::io::stderr().is_terminal();
+    let mut c = curl_mode(url, progress);
+    c.args(["--max-time", &max_secs.max(1).to_string(), "-o"]).arg(to).arg("--").arg(url);
+    if progress {
+        c.stderr(Stdio::inherit());
+        let k = spawn(c)?;
+        let o = k.wait_with_output().map_err(|e| e.to_string())?;
+        if !o.status.success() { return Err(explain(o.status.code(), "").0); }
+        return Ok(());
+    }
+    let k = spawn(c)?;
+    let o = k.wait_with_output().map_err(|e| e.to_string())?;
+    if !o.status.success() {
+        let said = String::from_utf8_lossy(&o.stderr);
+        return Err(explain(o.status.code(), &said).0);
+    }
+    Ok(())
 }
 /// A web page as it comes, with its head and without going where it sends us: web.rs looks at every address first. `args`: which machine it is.
 pub fn page(url: &str, args: &[String], most: u64) -> Result<Vec<u8>, String> {
@@ -82,7 +112,7 @@ pub fn page(url: &str, args: &[String], most: u64) -> Result<Vec<u8>, String> {
 }
 /// The first `n` bytes of a file, or all if it is shorter.
 pub fn beginning(url: &str, n: u64) -> Result<Vec<u8>, String> {
-    let mut c = curl();
+    let mut c = curl_for(url);
     c.args(["--max-time", "120", "-r", &format!("0-{}", n - 1), "--", url]);
     run(c, n)
 }
@@ -183,7 +213,7 @@ fn piece(i: &Item, n: usize, f: &File, stop: &dyn Fn() -> bool, got: &AtomicU64)
     let undo = |at: u64| { got.fetch_sub(at, SeqCst); };
     loop {
         if stop() { undo(at); return Ok(false); }
-        let mut c = curl();
+        let mut c = curl_for(&i.url);
         // behind the bytes comes the server's answer: 206 means that it sent this part and not the file from its beginning
         c.args(["-r", &format!("{}-{}", from + at, from + len - 1), "-w", "\n%{http_code}", "--", &i.url]);
         let mut k = spawn(c)?;
@@ -290,6 +320,11 @@ impl Sha {
         self.add(&b);
         self.s.iter().map(|x| format!("{x:08x}")).collect()
     }
+}
+/// The SHA-256 of a whole file, for downloads outside the page as well.
+pub(crate) fn sha256_file(p: &Path) -> std::io::Result<String> {
+    static NEVER: AtomicBool = AtomicBool::new(false);
+    Ok(sha256(p, &NEVER)?.unwrap_or_default())
 }
 /// None: it was stopped.
 fn sha256(p: &Path, stop: &AtomicBool) -> std::io::Result<Option<String>> {

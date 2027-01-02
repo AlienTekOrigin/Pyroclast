@@ -10,7 +10,7 @@
 // --api-key both ask for the key: the page once (login.rs), the API with every request.
 mod chats;
 mod connect;
-mod fetch;
+pub(crate) mod fetch;
 mod history;
 mod hub;
 mod insight;
@@ -18,12 +18,12 @@ mod jobs;
 mod keeper;
 mod login;
 mod models;
-mod pc;
+pub(crate) mod pc;
 pub use pc::room;
 mod remove;
 mod router;
 mod sensors;
-mod settings;
+pub(crate) mod settings;
 mod watch;
 mod web;
 pub use pc::lan_ips;

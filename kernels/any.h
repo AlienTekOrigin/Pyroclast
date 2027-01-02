@@ -186,6 +186,12 @@ template <bool WIDE = false, class Run> DEV void any_pick(int f, Run run) {
         default: run(AnyF<A_Q4K>{});
     }
 }
+#ifdef TIGHT_ALL
+// The same if it is known to be one of the tight ones: a kernel with only these needs fewer registers.
+template <class Run> DEV void any_pick_tight(int f, Run run) {
+    switch (f) { ANY_ONE(A_IQ2XXS) ANY_ONE(A_IQ2XS) ANY_ONE(A_IQ3T) ANY_ONE(A_IQ3U) default: run(AnyF<A_IQ2T>{}); }
+}
+#endif
 // Which BITS of `kq_codes` give q.
 #ifdef MORE
 DEV constexpr int any_bits(int f) { return f == A_Q5K || f == A_Q50 || f == A_Q51 ? 5 : f == A_Q6K ? 6 : f == A_Q80 ? 8 : f == A_IQ4XS || f == A_IQ4NL ? 14 : 4; }

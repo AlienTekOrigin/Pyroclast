@@ -1218,13 +1218,12 @@ KERNEL WG(32) void p_route_shared(PRouteSArgs a) {
     if (lane < KX) { a.ids[(i64)t * KX + lane] = selid[lane]; a.wts[(i64)t * KX + lane] = selp[lane] / denom * EXPERT_SCALE; }
 }
 struct SGroup { const u8* expert; u32 off, cnt; };
-// The exact scalar kernels below keep f32 rows; the matrix-unit kernels (PGroupsW*) store them as f16, see gemm_f32_any.
+// The exact scalar kernels below keep f32 rows; the matrix-unit kernels (PGroupsW*) store them as f16, see expert_sums.
 struct PGroupsS1Args { const SGroup* groups; const u32* tasks; const f32* x; f32* mid; i32 kind; };
 struct PGroupsS2Args { const SGroup* groups; const u32* tasks; const f32* mid; f32* part; i32 kind; };
-struct PGroupsW1Args { const SGroup* groups; const u32* tasks; const f32* x; f16* mid; i32 kind; };
+struct PGroupsW1Args { const SGroup* groups; const u32* tasks; const f16* x; f16* mid; i32 kind; };
 // Adds a filled tile to the sums of this wave: its tokens times its rows of weights, 16 columns at a time.
-// `cnt`: how many tokens there are; blocks of 16 without any are left out.
-template <int TT, int NN, int KS, int P, int Q> DEV void tile_sums(const Tile<TT, NN, KS>& m, Acc<P, Q>& c, int cnt = TT) {
+template <int TT, int NN, int KS, int P, int Q> DEV void tile_sums(const Tile<TT, NN, KS>& m, Acc<P, Q>& c) {
     const int n = tid() & 15;
 #pragma unroll
     for (int st = 0; st < KS / 16; ++st) {
@@ -1247,9 +1246,8 @@ template <int TT, int NN, int KS, int P, int Q> DEV void tile_sums(const Tile<TT
 #else
 #pragma unroll
         for (int j = 0; j < P; ++j)
-            if (c.t0 + j * 16 < cnt)
 #pragma unroll
-                for (int i = 0; i < Q; ++i) c.c[j][i] = mmul(fa[j], fb[i], c.c[j][i]);
+            for (int i = 0; i < Q; ++i) c.c[j][i] = mmul(fa[j], fb[i], c.c[j][i]);
 #endif
     }
 }
@@ -1357,45 +1355,47 @@ template <int F> DEV void groups_s2_wmma_fmt(const PGroupsS2Args& a, const SGrou
     }
 }
 
-// Eight f32 as the f16 A operand of a matrix-unit step.
-DEV f16x8 f16_of_8(const f32* p) { return {(f16)p[0], (f16)p[1], (f16)p[2], (f16)p[3], (f16)p[4], (f16)p[5], (f16)p[6], (f16)p[7]}; }
-// `xrow(t, k)` gives the eight activations of token `t` at `k` as f16: an f32 row through f16_of_8, or a row the first
-// expert kernel already stored as f16 (it rounded every value on load before, so that store changes no bit).
-template <int TW, int NW, int P, int Q, int KS, class RowAt, class XRow>
-DEV void gemm_f32_any(Tile<TW * P * 16, NW * Q * 16, KS>& m, RowAt rows, int K, int cnt, XRow xrow, Acc<P, Q>& c) {
-    constexpr int TT = TW * P * 16, NN = NW * Q * 16, NT = TW * NW * 32;
-    const int l = tid(), wave = l >> 5, n = l & 15;
-    const int t0 = wave_block<TW, NW>(wave) * P * 16, n0 = (wave / TW) * Q * 16;
-    gemm_begin(c, t0, n0);
+// The products of an expert: 128 tokens (`cnt` of them there) times 256 rows of weights, 32 columns at a time. A lane brings one row, number `row` of
+// matrix `w` with `rows` rows of K columns, and eight numbers each of two tokens: number t of the 128 lies at `token(t)`. Addresses are worked out once
+// and not for every step: that saves the 20 registers that keep a fourth group from a WGP.
+template <bool TIGHTS = false, class Token> DEV void expert_sums(Tile<130, 258, 32>& m, AnyM w, i64 rows, int K, i64 row, int cnt, Token token, Acc<4, 4>& c) {
+    const int l = tid(), wave = l >> 5;
+    gemm_begin(c, wave_block<2, 4>(wave) * 64, (wave >> 1) * 64);
+    const int t = l >> 2, off = l & 3;
+    const f16* x[2] = {token(t < cnt ? t : 0) + off * 8, token(t + 64 < cnt ? t + 64 : 0) + off * 8};
+    const auto run = [&](auto format) __attribute__((always_inline)) {
+        constexpr int F = decltype(format)::f;
+        const i64 n = rows * K, from = (row >> 8) * 256 * K + (row & 255) * 64;
+        const u8 *sc = w.w + any_sc_at<F>(n), *sup = w.w + any_sup_at<F>(n), *ext = w.w + any_ext_at<F>(n);
 #pragma unroll 1
-    for (int k0 = 0; k0 < K; k0 += KS) {
+        for (int k0 = 0; k0 < K; k0 += 32) {
+            const i64 at = (from + (k0 >> 6) * 16384 + (k0 & 63)) >> 5;
+            const f16x8 a = *(const f16x8*)(x[0] + k0), b = *(const f16x8*)(x[1] + k0);
+            const u32x4 low = any_low<F>(w.w, n, at), up = any_ext<F>(ext + at * any_extra(F));
+            const u32 s = any_scales<F>(low, up, sc, sup, at);
+            const f16x2 d = any_two<F>(sup, row * (K / 256) + (k0 >> 8));
+            f16x8 e[4];
+            any_fill<F>(low, up, s, d, e);
+            m.x[off][t] = a; m.x[off][t + 64] = b;
 #pragma unroll
-        for (int q = l; q < TT * (KS / 8); q += NT) {
-            const int t = q / (KS / 8), off = (q % (KS / 8)) * 8;
-            m.x[off / 8][t] = t < cnt ? xrow(t, k0 + off) : f16x8{0, 0, 0, 0, 0, 0, 0, 0};
+            for (int i = 0; i < 4; ++i) m.w[i][l] = e[i];
+            barrier();
+            gemm_step<ANYT, !RDNA2, 4>(m, l, c.t0, c.n0, cnt, c);
+            barrier();
         }
-        any_pick<RowAt::wide>(__builtin_amdgcn_readfirstlane(rows.f(l / (KS / 32))), [&](auto F) {
-#pragma unroll
-            for (int q = l; q < NN * (KS / 32); q += NT) {
-                const int r = q / (KS / 32), off = (q % (KS / 32)) * 32;
-                f16x8 e[4];
-#pragma unroll
-                for (int i = 0; i < 4; ++i) e[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
-                rows.template fill<decltype(F)::f>(r, k0 + off, e);
-#pragma unroll
-                for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
-            }
-        });
-        barrier();
-        if (t0 < cnt) {
-            tile_sums(m, c, cnt);
-        }
-        barrier();
-    }
+    };
+    const int f = __builtin_amdgcn_readfirstlane(w.f);
+    if constexpr (TIGHTS) any_pick_tight(f, run); else any_pick(f, run);
+}
+// A prompt's numbers as f16, rounded once for all that read them.
+struct PHalfArgs { const f32* x; f16* y; i32 n; };
+KERNEL WG(256) void p_half(PHalfArgs a) {
+    const int i = (gid() * 256 + tid()) * 8;
+    if (i < a.n) { const f32x8 v = *(const f32x8*)(a.x + i); *(f16x8*)(a.y + i) = {(f16)v[0], (f16)v[1], (f16)v[2], (f16)v[3], (f16)v[4], (f16)v[5], (f16)v[6], (f16)v[7]}; }
 }
 
-// Tile K depth of the prompt expert and attention value kernels: 64 (48 KB, one workgroup per CU) or 32 (24 KB, two per CU).
-static constexpr int KS_GROUPS = 32, KS_ATTN_V = 32;
+// Tile K depth of the prompt's attention value kernel: 64 (48 KB, one workgroup per CU) or 32 (24 KB, two per CU).
+static constexpr int KS_ATTN_V = 32;
 
 template <int TW, class Store> DEV void pair_out_clamp(const Acc<4, 4>& c, Store store) {
     const int l = tid(), wave = l >> 5, n = l & 31;
@@ -1413,7 +1413,7 @@ template <int TW, class Store> DEV void pair_out_clamp(const Acc<4, 4>& c, Store
 }
 
 KERNEL WG(256) void p_groups_s1_wmma(PGroupsW1Args a) {
-    LDS Tile<128, 256, KS_GROUPS> m;
+    LDS Tile<130, 258, 32> m;
     LDS u32 tok[128];
     const SGroup g = a.groups[gidy()];
     const int y = gid();
@@ -1422,48 +1422,47 @@ KERNEL WG(256) void p_groups_s1_wmma(PGroupsW1Args a) {
     const u8* w = g.expert + up_offset(a.kind);
     const int bits = (a.kind >> 8) & 255;
     const int fmt = bits == 4 ? A_Q4K : bits == 5 ? A_Q5K : bits == 6 ? A_Q6K : A_IQ4XS;
-    AnyRows<false, true> rows{{w, fmt}, {w, fmt}, 2 * XM, LAT, y * 256};
     Acc<4, 4> c;
-    gemm_f32_any<2, 4, 4, 4, KS_GROUPS>(m, rows, LAT, g.cnt, [&](int t, int k) { return f16_of_8(a.x + (i64)tok[t] * LAT + k); }, c);
+    expert_sums(m, AnyM{w, fmt}, 2 * XM, LAT, y * 256 + tid(), g.cnt, [&](int t) { return a.x + (i64)tok[t] * LAT; }, c);
     pair_out_clamp<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.mid[(i64)(g.off + t) * XM + y * 128 + r] = v; });
 }
 
-KERNEL WG(256) void p_groups_s1_any_wmma(PGroupsW1Args a) {
-    LDS Tile<128, 256, KS_GROUPS> m;
+template <bool TIGHTS> DEV void groups_s1_any(const PGroupsW1Args& a) {
+    LDS Tile<130, 258, 32> m;
     LDS u32 tok[128];
     const SGroup g = a.groups[gidy()];
     const int y = gid();
     if (tid() < 128) tok[tid()] = tid() < (int)g.cnt ? a.tasks[g.off + tid()] / KX : 0;
     barrier();
-    const AnyM gate = any_gate_m(g.expert, a.kind), up = any_up_m(g.expert, a.kind);
-    AnyRows<true, true> rows{gate, up, XM, LAT, y * 128};
-    Acc<4, 4> c;
-    gemm_f32_any<2, 4, 4, 4, KS_GROUPS>(m, rows, LAT, g.cnt, [&](int t, int k) { return f16_of_8(a.x + (i64)tok[t] * LAT + k); }, c);
+    const int l = tid();
+    Acc<4, 4> c; // of every 64 rows 32 are the gate's and 32 the same of up
+    expert_sums<TIGHTS>(m, l >> 5 & 1 ? any_up_m(g.expert, a.kind) : any_gate_m(g.expert, a.kind), XM, LAT, y * 128 + (l >> 6) * 32 + (l & 31), g.cnt, [&](int t) { return a.x + (i64)tok[t] * LAT; }, c);
     pair_out_clamp<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.mid[(i64)(g.off + t) * XM + y * 128 + r] = v; });
 }
+KERNEL WG(256) void p_groups_s1_any_wmma(PGroupsW1Args a) { groups_s1_any<false>(a); }
+KERNEL WG(256) void p_groups_s1_tight_wmma(PGroupsW1Args a) { groups_s1_any<true>(a); }
 
 KERNEL WG(256) void p_groups_s2_wmma(PGroupsW2Args a) {
-    LDS Tile<128, 256, KS_GROUPS> m;
+    LDS Tile<130, 258, 32> m;
     const SGroup g = a.groups[gidy()];
     const int y = gid();
     const int bits = a.kind & 255;
     const int fmt = bits == 4 ? A_Q4K : bits == 5 ? A_Q5K : bits == 6 ? A_Q6K : A_IQ4XS;
-    AnyRows<false, true> rows{{g.expert, fmt}, {g.expert, fmt}, LAT, XM, y * 256};
     Acc<4, 4> c;
-    gemm_f32_any<2, 4, 4, 4, KS_GROUPS>(m, rows, XM, g.cnt, [&](int t, int k) { return *(const f16x8*)(a.mid + (i64)(g.off + t) * XM + k); }, c);
+    expert_sums(m, AnyM{g.expert, fmt}, LAT, XM, y * 256 + tid(), g.cnt, [&](int t) { return a.mid + (i64)(g.off + t) * XM; }, c);
     gemm_out(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * LAT + y * 256 + r] = v; });
 }
 
-KERNEL WG(256) void p_groups_s2_any_wmma(PGroupsW2Args a) {
-    LDS Tile<128, 256, KS_GROUPS> m;
+template <bool TIGHTS> DEV void groups_s2_any(const PGroupsW2Args& a) {
+    LDS Tile<130, 258, 32> m;
     const SGroup g = a.groups[gidy()];
     const int y = gid();
-    const AnyM down = any_down_m(g.expert, a.kind);
-    AnyRows<false, true> rows{down, down, LAT, XM, y * 256};
     Acc<4, 4> c;
-    gemm_f32_any<2, 4, 4, 4, KS_GROUPS>(m, rows, XM, g.cnt, [&](int t, int k) { return *(const f16x8*)(a.mid + (i64)(g.off + t) * XM + k); }, c);
+    expert_sums<TIGHTS>(m, any_down_m(g.expert, a.kind), LAT, XM, y * 256 + tid(), g.cnt, [&](int t) { return a.mid + (i64)(g.off + t) * XM; }, c);
     gemm_out(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * LAT + y * 256 + r] = v; });
 }
+KERNEL WG(256) void p_groups_s2_any_wmma(PGroupsW2Args a) { groups_s2_any<false>(a); }
+KERNEL WG(256) void p_groups_s2_tight_wmma(PGroupsW2Args a) { groups_s2_any<true>(a); }
 
 KERNEL WG(192) void p_groups_s1(PGroupsS1Args a) {
     const SGroup g = a.groups[gidy()];

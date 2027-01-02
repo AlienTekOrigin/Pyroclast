@@ -592,7 +592,8 @@ fn experts_batched(l: &mut Lab) {
         let (pgm3, pgy3) = (l.room(7 * XM * 2), l.room(VT * KX * LAT * 4));
         let gtasks: Vec<i32> = gtoks.iter().map(|&t| t * KX as i32).collect();
         let pat = l.up(&gtasks);
-        l.run("p_groups_s1_wmma", (XM.div_ceil(128), 2), 256, &PGroups1Args { groups: pg, toks: pat, x: px, mid: pgm3, kind: kkind(kind) });
+        let px16 = l.up(&x.iter().map(|&v| f32_to_f16(v)).collect::<Vec<u16>>());
+        l.run("p_groups_s1_wmma", (XM.div_ceil(128), 2), 256, &PGroups1Args { groups: pg, toks: pat, x: px16, mid: pgm3, kind: kkind(kind) });
         l.run("p_groups_s2_wmma", (LAT.div_ceil(256), 2), 256, &PGroups2Args { groups: pg, dsts: pat, mid: pgm3, y: pgy3, kind: kkind(kind) });
         let gw = l.get::<f32>(pgy3, VT * KX * LAT);
         for (j, &d) in gdsts.iter().enumerate() {
@@ -601,8 +602,7 @@ fn experts_batched(l: &mut Lab) {
             let at = (gtasks[j] as usize) * S;
             l.near(&format!("kind {kind}: p_groups wmma token {}", gtoks[j]), &gw[at..at + S], &want, 2e-2);
         }
-        hip::free(pat);
-        for p in [pgm3, pgy3] { hip::free(p); }
+        for p in [pat, px16, pgm3, pgy3] { hip::free(p); }
         let xv = x[LAT..2 * LAT].to_vec();
         let mut want = vec![0f32; LAT];
         let mut tmp = Vec::new();

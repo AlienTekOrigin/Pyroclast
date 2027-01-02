@@ -89,7 +89,7 @@ kernels! {
     d_indexer_store p_indexer_store d_indexer_pool d_pool_norm d_indexer_weights p_indexer_weights d_indexer_score p_indexer_score d_indexer_topk
     d_put4 d_embed p_embed d_engram_norm d_engram_kv d_engram_delta d_head_bf16 p_head_bf16 p_kv_store
     d_route_shared d_route_share d_look d_experts_shared1 d_experts_shared2 d_merge_shared
-    p_route_shared p_groups_s1 p_groups_s2 p_groups_s1_wmma p_groups_s1_any_wmma p_groups_s2_wmma p_groups_s2_any_wmma p_merge_shared
+    p_route_shared p_half p_groups_s1 p_groups_s2 p_groups_s1_wmma p_groups_s1_any_wmma p_groups_s2_wmma p_groups_s2_any_wmma p_groups_s1_tight_wmma p_groups_s2_tight_wmma p_merge_shared
     d_embed_any p_any p_any_glu d_head_any p_head_any
     p_absorb_q_any p_attn_swa_any p_attn_sparse_any
     d_experts_shared1_any d_experts_shared2_any p_groups_s1_any p_groups_s2_any
@@ -111,7 +111,8 @@ struct Scratch {
     qr_raw: Ptr, qr: Ptr, qraw: Ptr, qcur: Ptr, kvraw: Ptr,
     attn_lat: Ptr, gate_logits: Ptr, attn_out: Ptr,
     ffn_mid: Ptr, ffn_out: Ptr, shared_mid: Ptr,
-    latf: Ptr, lat_out: Ptr, routed_full: Ptr, shared_out: Ptr,
+    latf: Ptr, /// the same as f16, for the experts of a prompt
+    lat16: Ptr, lat_out: Ptr, routed_full: Ptr, shared_out: Ptr,
     route_logits: Ptr, route: Ptr, cur_h: Ptr,
     eng_norm: Ptr, eng_kv: Ptr, valid: Ptr, eng_rows: Ptr, embed_ids: Ptr,
     idx_ik_raw: Ptr, idx_ik: Ptr, idx_q: Ptr, idx_w: Ptr,
@@ -195,7 +196,7 @@ impl Scratch {
             qr_raw: g(get, a * QR), qr: g(get, a * QR), qraw, qcur, kvraw: g(get, a * KEY_LEN),
             attn_lat, gate_logits: g(get, a * HEADS_SWA * VAL_MLA), attn_out: ffn_io,
             ffn_mid: part, ffn_out: ffn_io, shared_mid: g(get, n * M),
-            latf, lat_out: g(get, n * LATENT), routed_full: g(get, n * H), shared_out: ffn_io,
+            latf, lat16: g(get, n * LATENT / 2), lat_out: g(get, n * LATENT), routed_full: g(get, n * H), shared_out: ffn_io,
             route_logits: g(get, n * EXPERTS), route, cur_h: g(get, n * H),
             eng_norm: ffn_io, eng_kv: g(get, n * 5 * H), valid, eng_rows, embed_ids,
             idx_ik_raw: g(get, a * INDEXER_KEY), idx_ik: g(get, a * INDEXER_KEY), idx_q: g(get, a * INDEXER_HEADS * INDEXER_KEY), idx_w: g(get, a * INDEXER_HEADS),
@@ -588,7 +589,7 @@ impl Engine {
         let sw = &swa_b.attn;
         let moe = match &swa_b.ffn { Ffn::Moe(q) => q, _ => unreachable!("block 2 is a MoE block") };
         let (dg, du, dd) = match &dense_b.ffn { Ffn::Dense { gate, up, down } => (gate, up, down), _ => unreachable!("block 0 is dense") };
-        let (kind, any) = (model::Model::kernel_kind(m.kinds[0]), model::Model::is_any_kind(m.kinds[0]));
+        let kind = model::Model::kernel_kind(m.kinds[0]);
         let mrope = (m.rope_sections || !self.pictures.is_empty()) as i32;
         let max_pool = sc.ctx.div_ceil(KPOOL).max(1) + 1;
         let max_sel = (at + sn - 1) / KPOOL;
@@ -736,15 +737,14 @@ impl Engine {
             s.launch(k.p_any_glu, (DENSE_FFN.div_ceil(8) as u32, 1), 256, &PAnyGluArgs { gw: dg.w, uw: du.w, x: sc.xn, mid: sc.ffn_mid, gfmt: dg.fmt, ufmt: du.fmt, k: H as i32, rows: DENSE_FFN as i32, t: n as i32 });
         });
         t("proj: dense down", 1, &|| proj(dd, sc.ffn_mid, sc.ffn_out, 0, DENSE_FFN, H));
+        let (first, second) = self.prompt_experts(m.kinds[0]);
         t("experts s1 (p_groups_s1_wmma)", 41 * batches, &|| for b in &w.batches {
-            let args = PGroupsS1Args { groups: sc.groups + (b.g0 * 16) as Ptr, tasks: sc.tasks + (b.t0 * 4) as Ptr, x: sc.latf, mid: sc.expert_mid, kind };
-            if any { s.launch(k.p_groups_s1_any_wmma, (XM.div_ceil(128) as u32, (b.g1 - b.g0) as u32), 256, &args); }
-            else { s.launch(k.p_groups_s1_wmma, (XM.div_ceil(128) as u32, (b.g1 - b.g0) as u32), 256, &args); }
+            let args = PGroupsS1Args { groups: sc.groups + (b.g0 * 16) as Ptr, tasks: sc.tasks + (b.t0 * 4) as Ptr, x: sc.lat16, mid: sc.expert_mid, kind };
+            s.launch(first, (XM.div_ceil(128) as u32, (b.g1 - b.g0) as u32), 256, &args);
         });
         t("experts s2 (p_groups_s2_wmma)", 41 * batches, &|| for b in &w.batches {
             let args = PGroupsS2Args { groups: sc.groups + (b.g0 * 16) as Ptr, tasks: sc.tasks + (b.t0 * 4) as Ptr, mid: sc.expert_mid, part: sc.part, kind };
-            if any { s.launch(k.p_groups_s2_any_wmma, (LATENT.div_ceil(256) as u32, (b.g1 - b.g0) as u32), 256, &args); }
-            else { s.launch(k.p_groups_s2_wmma, (LATENT.div_ceil(256) as u32, (b.g1 - b.g0) as u32), 256, &args); }
+            s.launch(second, (LATENT.div_ceil(256) as u32, (b.g1 - b.g0) as u32), 256, &args);
         });
         println!("sum {:8.1} ms per 2048 tokens (pass of {n} tokens at position {at})", total / 1000.0);
         self.main.sync();
@@ -980,6 +980,7 @@ impl Engine {
 #[repr(C)] #[derive(Clone, Copy)] struct ExpertsShared2Args { arena: Ptr, ram: Ptr, route: Ptr, mid: Ptr, y: Ptr, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct MergeSharedArgs { route: Ptr, gpu: Ptr, cpu: Ptr, flag: Ptr, y: Ptr, seq: u32, batch: u32, lost: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct PRouteSArgs { logits: Ptr, bias: Ptr, ids: Ptr, wts: Ptr }
+#[repr(C)] #[derive(Clone, Copy)] struct PHalfArgs { x: Ptr, y: Ptr, n: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PGroupsS1Args { groups: Ptr, tasks: Ptr, x: Ptr, mid: Ptr, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PGroupsS2Args { groups: Ptr, tasks: Ptr, mid: Ptr, part: Ptr, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PMergeSArgs { wts: Ptr, on: Ptr, part: Ptr, cpu: Ptr, y: Ptr }
@@ -1284,6 +1285,14 @@ impl Engine {
         (p(self.h_ids) + 32, out)
     }
     fn expert_shape(&self, _: usize) -> (usize, u32, Kernel, Kernel) { (XT.0, XT.1, self.k.p_groups_s1, self.k.p_groups_s2) }
+    /// The kernels for both halves of an expert of this kind, for prompts.
+    fn prompt_experts(&self, kind: u16) -> (Kernel, Kernel) {
+        let (k, formats) = (self.k, model::Model::kernel_kind(kind) as u32);
+        let tight = |shifts: &[u32]| shifts.iter().all(|s| super::kq::is_tight(formats >> s & 31));
+        if !model::Model::is_any_kind(kind) { return (k.p_groups_s1_wmma, k.p_groups_s2_wmma); }
+        // gate, up and down: see any_gate_m in hy4.cpp
+        (if tight(&[0, 5]) { k.p_groups_s1_tight_wmma } else { k.p_groups_s1_any_wmma }, if tight(&[10]) { k.p_groups_s2_tight_wmma } else { k.p_groups_s2_any_wmma })
+    }
     fn run_experts(&self, layer: usize, b: &Batch, _: (usize, u32, Kernel, Kernel)) {
         let n = (b.g1 - b.g0) as u32;
         if n == 0 { return; }
@@ -1291,13 +1300,9 @@ impl Engine {
         let groups = sc.groups + (b.g0 * 16) as Ptr;
         let tasks = sc.tasks + (b.t0 * 4) as Ptr;
         let kind = model::Model::kernel_kind(m.kinds[layer]);
-        if model::Model::is_any_kind(m.kinds[layer]) {
-            self.main.launch(self.k.p_groups_s1_any_wmma, (XM.div_ceil(128) as u32, n), 256, &PGroupsS1Args { groups, tasks, x: sc.latf, mid: sc.expert_mid, kind });
-            self.main.launch(self.k.p_groups_s2_any_wmma, (LATENT.div_ceil(256) as u32, n), 256, &PGroupsS2Args { groups, tasks, mid: sc.expert_mid, part: sc.part, kind });
-        } else {
-            self.main.launch(self.k.p_groups_s1_wmma, (XM.div_ceil(128) as u32, n), 256, &PGroupsS1Args { groups, tasks, x: sc.latf, mid: sc.expert_mid, kind });
-            self.main.launch(self.k.p_groups_s2_wmma, (LATENT.div_ceil(256) as u32, n), 256, &PGroupsS2Args { groups, tasks, mid: sc.expert_mid, part: sc.part, kind });
-        }
+        let (first, second) = self.prompt_experts(m.kinds[layer]);
+        self.main.launch(first, (XM.div_ceil(128) as u32, n), 256, &PGroupsS1Args { groups, tasks, x: sc.lat16, mid: sc.expert_mid, kind });
+        self.main.launch(second, (LATENT.div_ceil(256) as u32, n), 256, &PGroupsS2Args { groups, tasks, mid: sc.expert_mid, part: sc.part, kind });
     }
 
     /// Runs all 42 blocks for `toks` starting at token position `pos0`.
@@ -1648,6 +1653,7 @@ impl Engine {
                         self.stamp("waiting for the CPU's experts");
                     } else {
                         s.launch(k.p_route_shared, (n as u32, 1), 32, &PRouteSArgs { logits: sc.route_logits, bias: moe.bias, ids: self.h_route as Ptr, wts: self.h_wts as Ptr });
+                        s.launch(k.p_half, ((n * LATENT).div_ceil(2048) as u32, 1), 256, &PHalfArgs { x: sc.latf, y: sc.lat16, n: (n * LATENT) as i32 });
                         self.lat_to_ram(n);
                         let seq = self.signal();
                         self.flush();

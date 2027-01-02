@@ -73,9 +73,20 @@ pub fn text(url: &str) -> Result<String, String> {
     String::from_utf8(b).map_err(|_| "The answer is not a text.".into())
 }
 /// Downloads one file to `to` through `curl`, HTTPS only (loopback HTTP for tests).
+/// On a terminal, shows curl's percentage progress bar on stderr.
 pub(crate) fn download_to(url: &str, to: &Path, max_secs: u64) -> Result<(), String> {
+    use std::io::IsTerminal;
     let mut c = curl_for(url);
-    c.args(["--max-time", &max_secs.max(1).to_string(), "-o"]).arg(to).arg("--").arg(url);
+    c.args(["--max-time", &max_secs.max(1).to_string(), "-o"]).arg(to);
+    if std::io::stderr().is_terminal() {
+        c.arg("--progress-bar").stderr(Stdio::inherit());
+        c.args(["--", url]);
+        let k = spawn(c)?;
+        let o = k.wait_with_output().map_err(|e| e.to_string())?;
+        if !o.status.success() { return Err(explain(o.status.code(), "").0); }
+        return Ok(());
+    }
+    c.args(["--", url]);
     let k = spawn(c)?;
     let o = k.wait_with_output().map_err(|e| e.to_string())?;
     if !o.status.success() {

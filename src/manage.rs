@@ -943,6 +943,7 @@ fn download_checked(url: &str, dest: &Path, expected: &str) -> Result<(), String
     if !valid_sha(&expected) { return Err(format!("invalid SHA-256 for {name}: '{expected}'")); }
     if let Some(par) = dest.parent() { fs::create_dir_all(par).map_err(|e| format!("{}: {e}", par.display()))?; }
     let _ = fs::remove_file(dest);
+    eprintln!("Downloading {name} ...");
     if let Err(e) = crate::ui::fetch::download_to(url, dest, 1800) {
         let _ = fs::remove_file(dest);
         return Err(format!("downloading {name} failed: {e}"));

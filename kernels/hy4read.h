@@ -40,6 +40,17 @@ template <int HALF> DEV Operand operand_of(const u32 (&own)[8], const u32 (&othe
     return __builtin_bit_cast(Operand, r);
   #endif
 }
+// Lane l of four neighbours brings the f16 numbers 0 .. 3 of cell l (a: 0 and 1, b: 2 and 3) and takes number l of the cells 0 .. 3.
+DEV void turn_four(u32 a, u32 b, int lane, u32& cells01, u32& cells23) {
+    const bool upper = lane & 2, odd = lane & 1;
+    const u32 keep = upper ? b : a, came = xmask<2>(upper ? a : b);
+    const u32 u = upper ? came : keep, v = upper ? keep : came;             // two numbers of cells (l & 1) and (l & 1) + 2
+    const u32 lo = (u & 0xFFFFu) | (v << 16), hi = (u >> 16) | (v & 0xFFFF0000u);
+    const u32 mine = odd ? hi : lo, theirs = xmask<1>(odd ? lo : hi);
+    const u32 even_cells = odd ? theirs : mine, odd_cells = odd ? mine : theirs;
+    cells01 = (even_cells & 0xFFFFu) | (odd_cells << 16);
+    cells23 = (even_cells >> 16) | (odd_cells & 0xFFFF0000u);
+}
 // `cells` of them; `row(c)` is a cell's row, or null if it does not count. `q`: HEADS x KEY_LEN; the latent values come back in the first KVR of each.
 template <int HEADS, class R> DEV void wide_heads(WideLds<HEADS>& m, f32* q, const f32* sinks, int cells, R row) {
     const int l = tid(), lane = l & 31, wave = l >> 5;
@@ -113,11 +124,11 @@ template <int HEADS, class R> DEV void wide_heads(WideLds<HEADS>& m, f32* q, con
         for (int t = side; t < PORTION / 16 && c0 + t * 16 < cells; t += 2) {
             u32 own[8], other[8];
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int c = c0 + t * 16 + 2 * i;
-                const f16 *r0 = c < cells ? row(c) : nullptr, *r1 = c + 1 < cells ? row(c + 1) : nullptr;
-                const f16x2 two = {r0 ? r0[dims + lane] : (f16)0, r1 ? r1[dims + lane] : (f16)0};
-                own[i] = __builtin_bit_cast(u32, two);
+            for (int i = 0; i < 4; ++i) {
+                const int c = c0 + t * 16 + 4 * i + (lane & 3);
+                const f16* r = c < cells ? row(c) : nullptr;
+                const u32x2 four = r ? *(const u32x2*)(r + dims + (lane & ~3)) : u32x2{0, 0};
+                turn_four(four.x, four.y, lane, own[i * 2], own[i * 2 + 1]);
             }
 #pragma unroll
             for (int i = 0; i < 8; ++i) other[i] = swap16(own[i]);

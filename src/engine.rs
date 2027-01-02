@@ -2571,10 +2571,10 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         let mut n = 0;
         for x in (0..share.t).filter(|&x| has[x]) { unsafe { *self.h_send.add(n) = x as u32; } n += 1; }
         #[repr(C)] #[derive(Clone, Copy)] struct Send { src: Ptr, dst: Ptr, list: Ptr, bytes: u32, pad: u32 }
-        self.main.launch(self.k.p_send, (n as u32, 1), 256, &Send { src: self.sc.lat, dst: p(self.h_lat), list: p(self.h_send), bytes: BYTES as u32, pad: 0 });
+        // the router has finished, so nothing has to be waited for; the main queue still has the shared expert before it
+        self.back.launch(self.k.p_send, (n as u32, 1), 256, &Send { src: self.sc.lat, dst: p(self.h_lat), list: p(self.h_send), bytes: BYTES as u32, pad: 0 });
         self.came.fetch_add((n * BYTES) as u64, Relaxed);
-        self.main.record(self.lat_copied);
-        self.flush();
+        self.back.record(self.lat_copied);
     }
 
     /// The largest chunk for the next `left` tokens of a prompt: a long one if that leaves enough room for experts beside the chat.

@@ -260,7 +260,7 @@ impl Server {
                     let (over, end) = sync_channel::<()>(0);
                     let (n, pictures) = (job.ids.len(), job.seen);
                     s.spawn(move || while end.recv_timeout(every) == Err(RecvTimeoutError::Timeout) {
-                        println!("{}   reading {n} tokens{}: {:.1} s", clock(), if pictures > 0 { format!(", {pictures} picture(s)") } else { String::new() }, t.elapsed().as_secs_f64());
+                        logging::info(format!("  reading {n} tokens{}: {:.1} s", if pictures > 0 { format!(", {pictures} picture(s)") } else { String::new() }, t.elapsed().as_secs_f64()));
                     });
                     over
                 });
@@ -273,7 +273,7 @@ impl Server {
             let read_ms = t.elapsed().as_secs_f64() * 1000.0;
             // The engine leaves the last token for generation; close the bar at the full prompt length.
             if job.return_progress { send_progress(&job.to, job.ids.len(), read_ms, cached, job.ids.len()); }
-            if job.cancel.load(SeqCst) { println!("{} request cancelled while reading ({} tokens)", clock(), job.ids.len()); continue; }
+            if job.cancel.load(SeqCst) { logging::info(format!("request cancelled while reading ({} tokens)", job.ids.len())); continue; }
             self.shared.did_read(job.ids.len().saturating_sub(cached), read_ms);
             let before = e.stats();
             let (first, max, sp) = (*job.ids.last().unwrap(), job.max, job.sp);
@@ -311,7 +311,7 @@ impl Server {
         loop {
             let a = { let mut all = self.shared.asks.lock().unwrap(); let Some(i) = all.iter().position(|a| !busy.contains(&a.slot)) else { return }; all.remove(i) };
             let r = k.answer(e, &a);
-            println!("{} {} {}: {}", clock(), if a.save { "save" } else { "restore" }, a.name, match &r { Ok(_) => "done", Err(x) => &x.1 });
+            logging::info(format!("{} {}: {}", if a.save { "save" } else { "restore" }, a.name, match &r { Ok(_) => "done", Err(x) => &x.1 }));
             let _ = a.to.send(r);
         }
     }
@@ -339,7 +339,7 @@ impl Server {
             while let Ok(j) = self.jobs.try_recv() { waiting.push_back(j); }
             waiting.retain(|w| !w.cancel.load(SeqCst));
             let stopped = |p: &Prompt| p.job.cancel.load(SeqCst);
-            for p in reading.iter().filter(|p| stopped(p)) { println!("{} [{}] request cancelled while reading ({} tokens)", clock(), p.slot, p.job.ids.len()); e.finish(p.slot); sh.lanes[p.slot].doing.store(IDLE, SeqCst); }
+            for p in reading.iter().filter(|p| stopped(p)) { logging::info(format!("[{}] request cancelled while reading ({} tokens)", p.slot, p.job.ids.len())); e.finish(p.slot); sh.lanes[p.slot].doing.store(IDLE, SeqCst); }
             reading.retain(|p| !stopped(p));
 
             // One prompt at a time, so that the next one finds what they have in common; a much shorter one may overtake.
@@ -514,7 +514,7 @@ impl Talk {
         self.over = !self.a.token(id, tk.bytes(id), tk.is_special(id), &mut self.out);
         if id != tk.c.eos { self.wrote.push(id); }
         if self.muse { match self.out.last() { Some(Piece::Think(_)) => self.thinking = true, Some(_) => self.thinking = false, None => {} } if self.thinking { self.thought += 1; } } // it has no marks around its thoughts
-        if self.pace.every.is_some() { if let Some(line) = self.pace.tick(Instant::now(), self.n, self.thinking) { println!("{}   {}{line}", clock(), self.slot.map_or(String::new(), |s| format!("[{s}] "))); } }
+        if self.pace.every.is_some() { if let Some(line) = self.pace.tick(Instant::now(), self.n, self.thinking) { logging::info(format!("  {}{line}", self.slot.map_or(String::new(), |s| format!("[{s}] ")))); } }
         for p in &self.out { match p { Piece::Think(t) => self.said.0 += t, Piece::Text(t) => self.said.1 += t, Piece::Call { name, args } => self.said.2.push((name.clone(), args.clone())), Piece::CallDelta { name, args, .. } => match name { Some(n) => self.said.2.push((n.clone(), args.clone())), None => if let Some(last) = self.said.2.last_mut() { last.1 += args; } } } }
         for p in self.out.drain(..) { if self.job.to.send(Event::Piece(p)).is_err() { self.job.cancel.store(true, SeqCst); } }
         !self.over && !self.job.cancel.load(Relaxed)
@@ -534,11 +534,11 @@ impl Talk {
         sh.cached.fetch_add(r.cached as u64, Relaxed);
         sh.just_read.store((r.prompt - r.cached) as u64, Relaxed);
         sh.just_wrote.store(r.written as u64, Relaxed);
-        println!("{} {}read {} of {} tokens in {:.2} s{}{} | wrote {n} at {:.1} tok/s, {:.2} per pass{}{}{} | {}", clock(), self.slot.map_or(String::new(), |s| format!("[{s}] ")), r.prompt - r.cached, r.prompt, r.read_ms / 1000.0,
+        logging::info(format!("{}read {} of {} tokens in {:.2} s{}{} | wrote {n} at {:.1} tok/s, {:.2} per pass{}{}{} | {}", self.slot.map_or(String::new(), |s| format!("[{s}] ")), r.prompt - r.cached, r.prompt, r.read_ms / 1000.0,
             if r.prompt > r.cached && r.read_ms > 0.0 { format!(" at {:.1} tok/s", (r.prompt - r.cached) as f64 / (r.read_ms / 1000.0)) } else { String::new() },
             if self.swapped { " (conversation restored)" } else { "" }, n.saturating_sub(1) as f64 / (r.write_ms / 1000.0).max(1e-9), n as f64 / told.passes.max(1) as f64,
             if experts { format!(", {:.0}% of experts in VRAM", 100.0 * (1.0 - told.cold as f64 / told.lookups.max(1) as f64)) } else { String::new() },
-            if self.pictures > 0 { format!(" | {} picture(s)", self.pictures) } else { String::new() }, rules.map_or(String::new(), |r| r.told()), if job.cancel.load(SeqCst) { "cancelled" } else { finish });
+            if self.pictures > 0 { format!(" | {} picture(s)", self.pictures) } else { String::new() }, rules.map_or(String::new(), |r| r.told()), if job.cancel.load(SeqCst) { "cancelled" } else { finish }));
         logging::debug(format!("request metrics: prompt={} cached={} read_ms={:.1} write_ms={:.1}", r.prompt, r.cached, r.read_ms, r.write_ms));
         let _ = job.to.send(match told.fault { Some(why) => Event::Failed(why.into()), None => Event::Done(r) });
     }
@@ -550,7 +550,6 @@ fn within_thought(ids: &[u32], begun: &[u32], tk: &Tokenizer) -> bool {
 }
 
 fn now() -> f64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()) }
-fn clock() -> String { format!("{} INFO", logging::timestamp()) }
 
 // ---------------------------------------------------------------- HTTP
 pub struct Request { pub method: String, pub path: String, /// what follows the question mark

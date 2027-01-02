@@ -1,0 +1,11 @@
+# 0.7.7 gates, --prefill-cpu-cost 1000 --mode prefill, 5000 rows (fixed-5000.ids)
+# wide chunk 32768: cand == base, byte-identical (also equals 0.7.6 value b93b9cd5...)
+b93b9cd517ecd72eab058954bc5a4f61e2ee8e53a346488884a7ff7f1714684f  cw (cand, 0.7.7)
+b93b9cd517ecd72eab058954bc5a4f61e2ee8e53a346488884a7ff7f1714684f  bw (base, 0.7.7)
+# normal chunk 2048: clean-memory runs cand == base (also equals 0.7.6 value 6f4abacb...)
+6f4abacbf4b007faa642afb9758a1d93adcffd1481cd94598c3acb423408aef2  bn (base, 0.7.7, page-locked 46.2 GiB)
+6f4abacbf4b007faa642afb9758a1d93adcffd1481cd94598c3acb423408aef2  cn2 (cand, 0.7.7 rerun, clean memory)
+# NOTE: first cand normal run at 05:17 ran under RAM shortage (only 41.2 GiB page-locked; 1728
+# experts stayed VRAM-only instead of 704, because the earlier wide dumps filled RAM-backed /tmp).
+# That run gave 46232edbe31ed3e2b8d79d4f20a57ea589189a3ad0ac7a9094e1d05b2d628c4c (log: logits-normal-cand.log).
+# A clean rerun gave the base hash above (log: logits-normal-cand-rerun.log).

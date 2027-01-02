@@ -1,0 +1,32 @@
+### Pair C (pp=131072 tg=256 rounds=2)
+s1 s1-base1         base rounds=[5023 5000] decode=[209.2 187.0]
+s1 s1-cand1         cand rounds=[5034 5010] decode=[205.1 188.3]
+s1 s1-cand2         cand rounds=[5032 5006] decode=[205.9 187.1]
+s1 s1-base2         base rounds=[5007 4983] decode=[205.0 185.9]
+s2 s2-base1         base rounds=[5009 4987] decode=[205.4 185.0]
+s2 s2-cand1         cand rounds=[5037 5011] decode=[203.9 190.0]
+s2 s2-cand2         cand rounds=[5092 5073] decode=[203.0 187.3]
+s2 s2-base2         base rounds=[5009 4982] decode=[202.4 183.3]
+s1: base mean 5003.25 (5023/5007) cand mean 5020.50 -> delta +17.25 (+0.34%)
+  round 1 means: base 5015.00 cand 5033.00 delta +18.00 (+0.36%)
+  round 2 means: base 4991.50 cand 5008.00 delta +16.50 (+0.33%)
+s2: base mean 4996.75 (5009/5009) cand mean 5053.25 -> delta +56.50 (+1.13%)
+  round 1 means: base 5009.00 cand 5064.50 delta +55.50 (+1.11%)
+  round 2 means: base 4984.50 cand 5042.00 delta +57.50 (+1.15%)
+COMBINED base 5000.00 cand 5036.88 delta +36.88 (+0.74%)  n=8/8
+paired readings cand faster: 8/8; deltas: +11, +25, +10, +23, +28, +83, +24, +91
+last decode: base 185.30 cand 188.18 delta +2.88 (+1.55%)
+mean decode: base 195.40 cand 196.32 delta +0.92 (+0.47%)
+stamps (mean ms per prompt chunk over all chunks in run):
+  linear attention, recurrence     base   352.01  cand   345.76  delta    -6.25 ms (-1.77%)
+  experts in VRAM                  base   865.10  cand   848.05  delta   -17.06 ms (-1.97%)
+  streamed experts                 base   795.53  cand   779.29  delta   -16.24 ms (-2.04%)
+  shared expert, up                base   447.02  cand   445.29  delta    -1.73 ms (-0.39%)
+  shared expert, down              base   147.54  cand   147.11  delta    -0.43 ms (-0.29%)
+  linear attention, projection     base  1488.09  cand  1487.03  delta    -1.07 ms (-0.07%)
+  attention, search                base   581.26  cand   576.77  delta    -4.49 ms (-0.77%)
+  dense                            base   285.56  cand   285.39  delta    -0.18 ms (-0.06%)
+  wide                             base   252.28  cand   251.36  delta    -0.92 ms (-0.36%)
+  VRAM+streamed experts            base  1660.63  cand  1627.34  delta   -33.29 ms (-2.00%)
+  all prompt chunks/run            8
+

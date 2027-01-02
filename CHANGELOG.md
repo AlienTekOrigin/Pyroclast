@@ -12,8 +12,8 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
 - **Pyroclast builds with ROCm 7.1 too**, by [Floris-Jan](https://github.com/Floris-Jan) (#245).
 
 **Faster**
-- **Hy4.1 Flash reads long prompts about a third faster:** 8K tokens 1,617 -> 2,188 tok/s, 32K 1,612 -> 2,218. It writes 65 -> 68 tok/s, and the first word of an answer comes after 392 ms instead of 472.
-- **DeepSeek V4.1 Flash writes about 8% faster**, 48.2 -> 51.9 tok/s. Its attention while writing takes 40% less time.
+- **Hy4.1 Flash reads long prompts about a third faster:** 8K tokens 1,617 -> **2,188** tok/s, 16K 1,618 -> **2,149**, 32K 1,612 -> **2,218**. It writes 62.6 -> **65.2** tok/s, and the first word of an answer comes after 390 ms instead of 479. [Numbers](docs/bench-results/v0.7.9/README.md)
+- **DeepSeek V4.1 Flash writes about 8% faster**, 47.9 -> **51.7** tok/s. Its attention while writing takes 40% less time.
 - **Muse Glimmer writes about 1% faster on RDNA 3** (#254, #255), and choosing the words takes less time with every model (#262), by [fritanga](https://github.com/fritanga). On RDNA 2 its steps take 1 to 2% less time by the author's measurement, by [de0rc](https://github.com/de0rc) (#269).
 - **NemoChonk reads about 2% faster**, by [NickyADuck](https://github.com/NickyADuck) (#263).
 

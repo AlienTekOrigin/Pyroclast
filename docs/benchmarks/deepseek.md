@@ -12,15 +12,15 @@ than graphics memory and RAM together: a third of its experts and its word table
 
 | Task | Pyroclast |
 | --- | ---: |
-| Summary | 51.6 |
-| File edit | 50.8 |
-| Math | 50.5 |
-| JSON | 49.7 |
-| Prose | 48.2 |
-| Reasoning | 46.6 |
-| Code | 45.5 |
-| Chat | 39.0 |
-| **Weighted average** | **47.9** |
+| Math | 60.5 |
+| File edit | 57.0 |
+| Summary | 54.6 |
+| JSON | 54.0 |
+| Code | 52.3 |
+| Prose | 49.8 |
+| Reasoning | 46.4 |
+| Chat | 44.1 |
+| **Weighted average** | **51.7** |
 
 **Reading** (prompt tokens per second, median of 8, nothing reused from earlier chats)
 
@@ -31,7 +31,7 @@ than graphics memory and RAM together: a third of its experts and its word table
 | 16K tokens | 2,105 |
 | 32K tokens | 2,700 |
 
-**Time to the first token:** 886 ms (weighted median).
+**Time to the first token:** 864 ms (weighted median).
 
 <!-- end of deepseek -->
 

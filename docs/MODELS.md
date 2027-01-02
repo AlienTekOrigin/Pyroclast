@@ -593,7 +593,7 @@ hf download ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF --include "dfly-Hy4.1-flash-Q8_
 | **Context** | made for 1,048,576 tokens; 139,264 is what fits on a 24 GB card beside the experts |
 | **License** | Tencent Hy License 1.0, with conditions of its own: read it before you use the model for more than trying it |
 
-- **Tried on one PC:** RX 7900 XTX, 96 GB of RAM. It writes 63 tok/s in BetterBench and reads up to 1,618. [All numbers](benchmarks/hy4.md)
+- **Tried on one PC:** RX 7900 XTX, 96 GB of RAM. It writes 65 tok/s in BetterBench and reads up to 2,218. [All numbers](benchmarks/hy4.md)
 - **New, and not tuned as far as the others yet.** Most of a step is spent on experts that are in RAM and not on the card.
 - **Other files and finetunes** can run with experts in the formats from 1 to 8 bits. The page reads the beginning of a file and says so before the download. Only the IQ2_M file was really run here.
 - **Not with it:** the chat in fewer bits (`--kv`) and old parts of a chat in RAM (`--kv-spill`).

@@ -11,7 +11,7 @@
 
 | Version | In short | Speed on this PC |
 | --- | --- | --- |
-| **0.7.9** | [an API key on the page](../USAGE.md#a-key-for-page-and-api), [more LoRA adapters](../MODELS.md#lora-adapters), 14 pull requests | reads Hy4.1 Flash about a third faster, NemoChonk 2%; writes DeepSeek 8% faster, Hy4.1 Flash 4%, Muse Glimmer 1% |
+| **0.7.9** | [an API key on the page](../USAGE.md#a-key-for-page-and-api), [more LoRA adapters](../MODELS.md#lora-adapters), 15 pull requests | [reads](../bench-results/v0.7.9/README.md) Hy4.1 Flash about a third faster, NemoChonk 2%; writes DeepSeek 8% faster, Hy4.1 Flash 4%, Muse Glimmer 1% |
 | **0.7.8** | Muse Glimmer and Gemma 4 31B answer again: in 0.7.7 both stopped at the first word | not measured again; no kernel was changed |
 | **0.7.7** | [Hy4.1 Flash](../MODELS.md#hy41-flash), installing with one command, Docker images, a way past a stop with experts on the SSD | reads DeepSeek 2.5% faster, and Qwen4 on RDNA 2 by its authors' measurements; the rest the same |
 | 0.7.6 | [the Status page shows which part of the PC limits the speed](../USAGE.md#what-limits-the-speed), builds for Linux distributions | writes Muse Glimmer INT4 1% faster, the rest the same. [Against 0.6.3](../bench-results/v0.7.6/README.md): reads NemoChonk 10% faster and Qwen4 1 to 5%, writes Muse Glimmer 11 to 13% faster |
@@ -202,7 +202,8 @@ with the same prompts in direct turn, [old and new are as fast as each other](..
 
 | Version | Writes | Reads 2K | Reads 8K | Reads 16K | Reads 32K | First token |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **0.7.6** | 47.9 (+1%) | 637 (+2%) | 1,532 (+6%) | 2,105 (+8%) | 2,700 (+24%) | 886 ms |
+| **0.7.9** | 51.7 (+8%) | 637 (0%) | 1,532 (0%) | 2,105 (0%) | 2,700 (0%) | 864 ms |
+| 0.7.6 | 47.9 (+1%) | 637 (+2%) | 1,532 (+6%) | 2,105 (+8%) | 2,700 (+24%) | 886 ms |
 | 0.5.11 | 47.6 (0%) | 628 (−2%) | 1,449 (+8%) | 1,942 (+13%) | 2,176 (+16%) | 854 ms |
 | 0.5.9 | 47.5 (+5%) | 639 (+3%) | 1,342 (+2%) | 1,715 (+1%) | 1,878 (+1%) | 863 ms |
 | 0.5.7 | 45.2 | 620 | 1,318 | 1,690 | 1,861 | 868 ms |
@@ -211,7 +212,8 @@ with the same prompts in direct turn, [old and new are as fast as each other](..
 
 | Version | Writes | Reads 2K | Reads 8K | Reads 16K | Reads 32K | First token |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **0.7.7** | 62.6 | 1,006 | 1,617 | 1,618 | 1,612 | 479 ms |
+| **0.7.9** | 65.2 (+4%) | 1,019 (+1%) | 2,188 (+35%) | 2,149 (+33%) | 2,218 (+38%) | 390 ms |
+| 0.7.7 | 62.6 | 1,006 | 1,617 | 1,618 | 1,612 | 479 ms |
 
 **Qwen4 35B-A3B Unbound**
 

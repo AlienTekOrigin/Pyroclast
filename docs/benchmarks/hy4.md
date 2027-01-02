@@ -11,26 +11,26 @@ of the processor matters.
 
 | Task | Pyroclast |
 | --- | ---: |
-| Math | 69.4 |
-| Summary | 66.0 |
-| JSON | 65.2 |
-| File edit | 63.7 |
-| Code | 63.6 |
-| Reasoning | 60.7 |
-| Chat | 59.6 |
-| Prose | 57.6 |
-| **Weighted average** | **62.6** |
+| Math | 72.7 |
+| Summary | 71.5 |
+| JSON | 71.2 |
+| File edit | 67.9 |
+| Code | 64.3 |
+| Reasoning | 63.1 |
+| Chat | 62.6 |
+| Prose | 57.5 |
+| **Weighted average** | **65.2** |
 
 **Reading** (prompt tokens per second, median of 8, nothing reused from earlier chats)
 
 | Prompt | Pyroclast |
 | --- | ---: |
-| 2K tokens | 1,006 |
-| 8K tokens | 1,617 |
-| 16K tokens | 1,618 |
-| 32K tokens | 1,612 |
+| 2K tokens | 1,019 |
+| 8K tokens | 2,188 |
+| 16K tokens | 2,149 |
+| 32K tokens | 2,218 |
 
-**Time to the first token:** 479 ms (weighted median).
+**Time to the first token:** 390 ms (weighted median).
 
 <!-- end of hy4 -->
 

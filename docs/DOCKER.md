@@ -49,6 +49,7 @@ Its settings, its chats and the models it downloads lie in the volume `data`, in
 ## Good to know
 
 - **Memory:** set `RAM` and `MEM_LIMIT` to what your PC can spare. If the container reaches its limit it is stopped, and the rest of the PC stays usable. Keep `MEM_LIMIT` well above `RAM`, because parked chats and other buffers come on top of it, as in the example above.
+- **Several agents or people at once:** `SLOTS=4` in `.env` lets Pyroclast write up to four answers at the same time ([more](USAGE.md#several-agents-at-once)). Without it, requests wait in line. All of them share the context, so give `CTX` room for that.
 - **Full image:** if the small image lacks something your card or your use needs, set `TARGET=full` in `.env` and build again. That keeps the whole ROCm image, about 23 GB.
 - **Build time:** without `CHIPS` the GPU code is built for all 13 supported chips, which takes longer. Docker keeps finished GPU code in its build cache, which makes the next builds faster. `docker builder prune` empties that cache.
 - **Network:** the container uses the host's network, which needs Linux. A `ports:` entry does not go together with that; change `PORT` instead. For a network of its own, see [below](#network).

@@ -79,6 +79,8 @@ services:
       - "${EYES:-off}"
       - --ctx
       - "${CTX:-131072}"
+      - --slots
+      - "${SLOTS:-1}"
       # Without --ram Pyroclast takes all free RAM but 1 GiB.
       - --ram
       - "${RAM:?set RAM to the GiB of RAM it may use}"

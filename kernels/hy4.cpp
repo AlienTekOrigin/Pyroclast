@@ -1358,7 +1358,7 @@ template <int F> DEV void groups_s2_wmma_fmt(const PGroupsS2Args& a, const SGrou
 // The products of an expert: 128 tokens (`cnt` of them there) times 256 rows of weights, 32 columns at a time. A lane brings one row, number `row` of
 // matrix `w` with `rows` rows of K columns, and eight numbers each of two tokens: number t of the 128 lies at `token(t)`. Addresses are worked out once
 // and not for every step: that saves the 20 registers that keep a fourth group from a WGP.
-template <bool TIGHTS = false, class Token> DEV void expert_sums(Tile<130, 258, 32>& m, AnyM w, i64 rows, int K, i64 row, int cnt, Token token, Acc<4, 4>& c) {
+template <bool TIGHTS = false, class Token> DEV void expert_sums(Tile<128, 256, 32, 2>& m, AnyM w, i64 rows, int K, i64 row, int cnt, Token token, Acc<4, 4>& c) {
     const int l = tid(), wave = l >> 5;
     gemm_begin(c, wave_block<2, 4>(wave) * 64, (wave >> 1) * 64);
     const int t = l >> 2, off = l & 3;
@@ -1413,7 +1413,7 @@ template <int TW, class Store> DEV void pair_out_clamp(const Acc<4, 4>& c, Store
 }
 
 KERNEL WG(256) void p_groups_s1_wmma(PGroupsW1Args a) {
-    LDS Tile<130, 258, 32> m;
+    LDS Tile<128, 256, 32, 2> m;
     LDS u32 tok[128];
     const SGroup g = a.groups[gidy()];
     const int y = gid();
@@ -1428,7 +1428,7 @@ KERNEL WG(256) void p_groups_s1_wmma(PGroupsW1Args a) {
 }
 
 template <bool TIGHTS> DEV void groups_s1_any(const PGroupsW1Args& a) {
-    LDS Tile<130, 258, 32> m;
+    LDS Tile<128, 256, 32, 2> m;
     LDS u32 tok[128];
     const SGroup g = a.groups[gidy()];
     const int y = gid();
@@ -1443,7 +1443,7 @@ KERNEL WG(256) void p_groups_s1_any_wmma(PGroupsW1Args a) { groups_s1_any<false>
 KERNEL WG(256) void p_groups_s1_tight_wmma(PGroupsW1Args a) { groups_s1_any<true>(a); }
 
 KERNEL WG(256) void p_groups_s2_wmma(PGroupsW2Args a) {
-    LDS Tile<130, 258, 32> m;
+    LDS Tile<128, 256, 32, 2> m;
     const SGroup g = a.groups[gidy()];
     const int y = gid();
     const int bits = a.kind & 255;
@@ -1454,7 +1454,7 @@ KERNEL WG(256) void p_groups_s2_wmma(PGroupsW2Args a) {
 }
 
 template <bool TIGHTS> DEV void groups_s2_any(const PGroupsW2Args& a) {
-    LDS Tile<130, 258, 32> m;
+    LDS Tile<128, 256, 32, 2> m;
     const SGroup g = a.groups[gidy()];
     const int y = gid();
     Acc<4, 4> c;

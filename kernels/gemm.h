@@ -13,7 +13,9 @@
 // The matrix unit does 70 T mult-adds/s, fetching operands from LDS is what limits it: big register tiles reuse each fetch.
 // How operands and results lie in the lanes differs between RDNA 3 and RDNA 4: see `mmul` in prelude.h, also for RDNA 2.
 // Indexed [8 columns][row], so that the lanes of a wave read adjacent 16-byte pieces: no LDS bank conflicts.
-template <int T, int N, int KS> struct Tile { f16x8 x[KS / 8][T]; f16x8 w[KS / 8][N]; };
+// PAD: rows that nobody uses. With 128 or 256 rows the pieces that a step reads at once lie in the same banks; two rows more, and they do not
+// (3 to 11% faster in the experts' kernels on an RX 7900 XTX).
+template <int T, int N, int KS, int PAD = 0> struct Tile { f16x8 x[KS / 8][T + PAD]; f16x8 w[KS / 8][N + PAD]; };
 // The sums of a wave, and the first token and row in the tile that they belong to.
 template <int P, int Q> struct Acc { f32x8 c[P][Q]; int t0, n0; };
 // Which of a tile's TW blocks of tokens a wave takes. The waves of a group go to four SIMDs in turn. With eight waves and two blocks each
@@ -30,8 +32,8 @@ template <int F> struct FormatOf { static constexpr int FMT = F; };
 // What a step of KS columns needs, from memory into the tile: the inputs, and the weights as f16. By NT lanes, this one is number l.
 // `at_row`: which row, counted from row0, is number r of the tile (formats that lie row by row).
 struct SameRow { __attribute__((device, always_inline)) int operator()(int r) const { return r; } };
-template <int FMT, int NT, int TT, int NN, int KS, class XRow, class RowAt>
-DEV void gemm_fill(Tile<TT, NN, KS>& m, const int l, const u8* w, const u8* s, int K, int row0, int rows, int cnt, int k0, XRow xrow, RowAt at_row) {
+template <int FMT, int NT, int TT, int NN, int KS, int PAD, class XRow, class RowAt>
+DEV void gemm_fill(Tile<TT, NN, KS, PAD>& m, const int l, const u8* w, const u8* s, int K, int row0, int rows, int cnt, int k0, XRow xrow, RowAt at_row) {
     static_assert(KS % 32 == 0); // the formats are unpacked 32 columns at a time
     // Rows past the end read the last one instead: nobody stores their results, and without a branch the reads of a lane go out together (#198).
     const auto there [[maybe_unused]] = [&](int row) { return row < rows ? row : rows - 1; };
@@ -433,8 +435,8 @@ DEV void gemm_fill(Tile<TT, NN, KS>& m, const int l, const u8* w, const u8* s, i
 // seb-v/fp32_sgemm_amd, which puts calculating before the LDS.)
 template <int FMT, int PRIORITY> DEV void priority() { if constexpr (FMT == MX4C) __builtin_amdgcn_s_setprio(PRIORITY); }
 // `HAVE`: of the P times 16 tokens of a wave only the first HAVE times 16 are there, see `gemm_few` in qwen4.cpp. For RDNA 2.
-template <int FMT, bool FEW, int HAVE, int TT, int NN, int KS, int P, int Q>
-DEV void gemm_step(const Tile<TT, NN, KS>& m, const int l, int t0, int n0, int cnt, Acc<P, Q>& acc) {
+template <int FMT, bool FEW, int HAVE, int TT, int NN, int KS, int PAD, int P, int Q>
+DEV void gemm_step(const Tile<TT, NN, KS, PAD>& m, const int l, int t0, int n0, int cnt, Acc<P, Q>& acc) {
     priority<FMT, 3>();
     const int n = l & 15, lead [[maybe_unused]] = mm_lead(l, n);
     if constexpr (FEW) {
@@ -538,8 +540,8 @@ template <int P, int Q> DEV void gemm_begin(Acc<P, Q>& acc, int t0, int n0) {
         for (int i = 0; i < Q; ++i) acc.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
 }
 // `len`: columns to multiply, if not all K.
-template <int FMT, int TW, int NW, int P, int Q, int KS, bool FEW = false, int HAVE = P, class XRow, class RowAt = SameRow>
-DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, int K, int row0, int rows, int cnt, XRow xrow, Acc<P, Q>& acc, int len = 0, RowAt at_row = {}) {
+template <int FMT, int TW, int NW, int P, int Q, int KS, bool FEW = false, int HAVE = P, int PAD, class XRow, class RowAt = SameRow>
+DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS, PAD>& m, const u8* w, const u8* s, int K, int row0, int rows, int cnt, XRow xrow, Acc<P, Q>& acc, int len = 0, RowAt at_row = {}) {
     const int l = tid(), wave = l >> 5, t0 = wave_block<TW, NW>(wave) * P * 16, n0 = (wave / TW) * Q * 16;
     gemm_begin(acc, t0, n0);
 #pragma unroll 1

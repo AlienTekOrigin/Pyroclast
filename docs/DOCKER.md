@@ -46,6 +46,8 @@ docker compose up -d --no-build
 Its settings, its chats and the models it downloads lie in the volume `data`, in the container `/data`, and outlast a new container. `DATA=` with a folder of yours puts them there; it has to exist, and the user `PUID` has to be able to write to it. Your models in `MODELS` stay read-only.
 `docker compose down -v` deletes the volume with everything in it.
 
+To use a host folder for the page's data instead of the named `data` volume, set `DATA` and include `compose.data.yaml` in `COMPOSE_FILE`; the folder has to exist and be writable by `PUID`. The override sets `create_host_path: false`, so Docker will not create a missing folder. If you also use bridge networking, include both override files in `COMPOSE_FILE`. A host folder selected with `DATA` is not deleted by `docker compose down -v`.
+
 ## Good to know
 
 - **Memory:** set `RAM` and `MEM_LIMIT` to what your PC can spare. If the container reaches its limit it is stopped, and the rest of the PC stays usable. Keep `MEM_LIMIT` well above `RAM`, because parked chats and other buffers come on top of it, as in the example above.

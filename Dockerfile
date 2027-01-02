@@ -10,9 +10,9 @@ ENV PYROCLAST_ROCM=/opt/rocm/core-10.2
 FROM base AS build
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
 # build.rs finds ccache by itself. It keeps the GPU code from one build to the next, so that much of it need not be compiled again.
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ccache && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ccache ca-certificates && rm -rf /var/lib/apt/lists/*
 ENV CCACHE_DIR=/ccache
-RUN curl -sSfL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+RUN curl -fsSL https://sh.rustup.rs -o /tmp/rustup-init.sh && sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain none && rm /tmp/rustup-init.sh
 WORKDIR /build
 # The Rust version the project names, in a layer of its own so that source changes do not fetch it again.
 COPY rust-toolchain.toml ./

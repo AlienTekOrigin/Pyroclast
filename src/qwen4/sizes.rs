@@ -5,6 +5,7 @@ pub const NEXT: bool = false; // Flash-Next
 pub const TIGHT: &[u32] = &[];
 /// Routed experts clamp gate at 10 and up to [-10, 10] (Hy4 only).
 pub const CLAMP: bool = false;
+pub const DEEP: bool = false; // Agnes 3.1 Flash, src/agnes
 pub const NAME: &str = "Qwen4 35B-A3B";
 pub const BLOCKS: usize = 40;
 pub static USAGE: Option<&[u8; BLOCKS * EXPERTS]> = None; // how busy each expert usually is

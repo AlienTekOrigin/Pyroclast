@@ -14,7 +14,7 @@ const CHIPS: [&str; 13] = ["gfx1030", "gfx1031", "gfx1032", "gfx1100", "gfx1101"
 
 /// Every kernel variant, the long ones first, so that the short ones fill the gaps. PYROCLAST_KERNELS builds only the named
 /// ones (for example PYROCLAST_KERNELS=muse); the others are embedded empty and refuse to load at run time.
-const KERNELS: [&str; 22] = ["nemochonk", "nemochonka", "nemochonki", "nemochonkm", "qwen4", "qwen4k", "qwen4k3", "qwen4km", "qwen4n", "qwen4i", "qwen4f", "qwen4a", "qwen4g", "deepseek", "deepseekm", "muse", "gemma", "gemmax", "gemmad", "gemmadx", "hy4", "probe"];
+const KERNELS: [&str; 23] = ["nemochonk", "nemochonka", "nemochonki", "nemochonkm", "qwen4", "qwen4k", "qwen4k3", "qwen4km", "qwen4n", "qwen4i", "qwen4f", "qwen4a", "qwen4g", "qwen4h", "deepseek", "deepseekm", "muse", "gemma", "gemmax", "gemmad", "gemmadx", "hy4", "probe"];
 
 /// The third is where AMD's installer for Windows puts it, with the bitcode in amdgcn/bitcode.
 const CLANG: [&str; 5] = ["lib/llvm/bin/clang++.exe", "lib/llvm/bin/clang++", "bin/clang++.exe", "llvm/bin/clang++", "bin/clang++"];
@@ -102,7 +102,7 @@ fn main() {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len());
     std::thread::scope(|s| for _ in 0..threads {
         s.spawn(|| while let Some((name, chip)) = jobs.get(next.fetch_add(1, Relaxed)) {
-            // qwen4k, qwen4k3, qwen4km, qwen4n, qwen4i: the kernels of Qwen4 once more, for 4-bit files, 3-bit files, files with mixed experts, files with NVFP4 experts and files with experts in i-quants; qwen4f: for Qwen3.8-Flash-Next; qwen4a and qwen4g: for files of the two in any other of the common formats; nemochonka: NemoChonk's for such files; nemochonki: NemoChonk's for files with experts in i-quants; nemochonkm: the same for files that have some in other formats beside them; deepseekm: DeepSeek's for files in any other of the common formats; gemmax: Gemma's for 26B-A4B; gemmad, gemmadx: those of their draft models; hy4: Hy4.1-flash
+            // qwen4k, qwen4k3, qwen4km, qwen4n, qwen4i: the kernels of Qwen4 once more, for 4-bit files, 3-bit files, files with mixed experts, files with NVFP4 experts and files with experts in i-quants; qwen4f: for Qwen3.8-Flash-Next; qwen4a and qwen4g: for files of the two in any other of the common formats; qwen4h: qwen4a for Agnes 3.1 Flash, whatever its formats; nemochonka: NemoChonk's for such files; nemochonki: NemoChonk's for files with experts in i-quants; nemochonkm: the same for files that have some in other formats beside them; deepseekm: DeepSeek's for files in any other of the common formats; gemmax: Gemma's for 26B-A4B; gemmad, gemmadx: those of their draft models; hy4: Hy4.1-flash
             let src = root.join("kernels").join(format!("{}.cpp", if name.starts_with("qwen4") { "qwen4" } else if name.starts_with("nemochonk") { "nemochonk" } else if name.starts_with("deepseek") { "deepseek" } else if name.starts_with("gemmad") { "gemmad" } else if name.starts_with("gemma") { "gemma" } else { name }));
             let mut cmd = match &ccache {
                 Some(c) => { let mut cmd = Command::new(c); cmd.arg(&clang); cmd }
@@ -115,10 +115,11 @@ fn main() {
                 .args(["-mno-wavefrontsize64", "-Wall", "-Wno-unused-function"])
                 .args(as_rdna4.then_some("-DAS_RDNA4"))
                 .args(as_rdna2.then_some("-DAS_RDNA2"))
-                .args((name.starts_with("qwen4k") || matches!(*name, "qwen4f" | "qwen4a" | "qwen4g")).then_some("-DK4"))
+                .args((name.starts_with("qwen4k") || matches!(*name, "qwen4f" | "qwen4a" | "qwen4g" | "qwen4h")).then_some("-DK4"))
                 .args(matches!(*name, "qwen4f" | "qwen4g").then_some("-DNEXT"))
-                .args(matches!(*name, "qwen4a" | "qwen4g" | "nemochonka" | "deepseekm").then_some("-DANY"))
-                .args(matches!(*name, "qwen4a" | "qwen4g" | "deepseekm" | "nemochonkm" | "hy4").then_some("-DMORE"))
+                .args((*name == "qwen4h").then_some("-DDEEP"))
+                .args(matches!(*name, "qwen4a" | "qwen4g" | "qwen4h" | "nemochonka" | "deepseekm").then_some("-DANY"))
+                .args(matches!(*name, "qwen4a" | "qwen4g" | "qwen4h" | "deepseekm" | "nemochonkm" | "hy4").then_some("-DMORE"))
                 .args((*name == "hy4").then_some("-DTIGHT_ALL"))
                 .args((*name == "qwen4k3").then_some("-DK3"))
                 .args((*name == "qwen4km").then_some("-DKM"))
@@ -140,7 +141,7 @@ fn main() {
 
 /// Writes the list of the GPU code in `out`, which hip.rs includes.
 fn embed(out: &std::path::Path, chips: &[String]) {
-    let list: String = chips.iter().map(|c| format!("    (\"{c}\", include_bytes!(\"nemochonk-{c}.co\"), include_bytes!(\"qwen4-{c}.co\"), include_bytes!(\"probe-{c}.co\"), include_bytes!(\"qwen4k-{c}.co\"), include_bytes!(\"muse-{c}.co\"), include_bytes!(\"qwen4n-{c}.co\"), include_bytes!(\"qwen4k3-{c}.co\"), include_bytes!(\"qwen4i-{c}.co\"), include_bytes!(\"qwen4km-{c}.co\"), include_bytes!(\"deepseek-{c}.co\"), include_bytes!(\"qwen4f-{c}.co\"), include_bytes!(\"qwen4a-{c}.co\"), include_bytes!(\"nemochonka-{c}.co\"), include_bytes!(\"nemochonki-{c}.co\"), include_bytes!(\"qwen4g-{c}.co\"), include_bytes!(\"deepseekm-{c}.co\"), include_bytes!(\"nemochonkm-{c}.co\"), include_bytes!(\"gemma-{c}.co\"), include_bytes!(\"gemmax-{c}.co\"), include_bytes!(\"gemmad-{c}.co\"), include_bytes!(\"gemmadx-{c}.co\"), include_bytes!(\"hy4-{c}.co\")),\n")).collect();
+    let list: String = chips.iter().map(|c| format!("    (\"{c}\", include_bytes!(\"nemochonk-{c}.co\"), include_bytes!(\"qwen4-{c}.co\"), include_bytes!(\"probe-{c}.co\"), include_bytes!(\"qwen4k-{c}.co\"), include_bytes!(\"muse-{c}.co\"), include_bytes!(\"qwen4n-{c}.co\"), include_bytes!(\"qwen4k3-{c}.co\"), include_bytes!(\"qwen4i-{c}.co\"), include_bytes!(\"qwen4km-{c}.co\"), include_bytes!(\"deepseek-{c}.co\"), include_bytes!(\"qwen4f-{c}.co\"), include_bytes!(\"qwen4a-{c}.co\"), include_bytes!(\"nemochonka-{c}.co\"), include_bytes!(\"nemochonki-{c}.co\"), include_bytes!(\"qwen4g-{c}.co\"), include_bytes!(\"deepseekm-{c}.co\"), include_bytes!(\"nemochonkm-{c}.co\"), include_bytes!(\"gemma-{c}.co\"), include_bytes!(\"gemmax-{c}.co\"), include_bytes!(\"gemmad-{c}.co\"), include_bytes!(\"gemmadx-{c}.co\"), include_bytes!(\"hy4-{c}.co\"), include_bytes!(\"qwen4h-{c}.co\")),\n")).collect();
     std::fs::write(out.join("codes.rs"), format!("&[\n{list}]\n")).unwrap();
 }
 

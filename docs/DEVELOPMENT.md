@@ -5,7 +5,7 @@
 | Where | What |
 | --- | --- |
 | `src/engine.rs` | the engine of all models with experts: reading, writing, expert cache, guessing. It is compiled once for each of them |
-| `src/nemochonk/`, `src/qwen4/`, `src/flash/` (Qwen3.8-Flash-Next), `src/deepseek/`, `src/hy4/`, `src/gemma/moe/` | each of these models: its weights, its layers and its experts on the processor (`avx512.rs`, `avx2.rs`) |
+| `src/nemochonk/`, `src/qwen4/`, `src/flash/` (Qwen3.8-Flash-Next), `src/agnes/` (Agnes 3.1 Flash; both are the files of `src/qwen4/` with other sizes), `src/deepseek/`, `src/hy4/`, `src/gemma/moe/` | each of these models: its weights, its layers and its experts on the processor (`avx512.rs`, `avx2.rs`) |
 | `src/source.rs` | files from the chat the way the model would write them, for guesses |
 | `src/muse/`, `src/gemma/dense/` | Muse Glimmer and Gemma 4 31B, which have no experts: engines of their own |
 | `kernels/` | the GPU code (C++/HIP), compiled by `build.rs` |

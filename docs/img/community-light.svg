@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 916" width="880" height="916" role="img" aria-label="Fastest speeds reported by users, in tokens per second. Qwen4 35B-A3B: RX 7900 XTX writes 306, reads 8,211; RX 7900 XT writes 221, reads 5,665; RX 9060 XT writes 172, reads 2,739; RX 9070 XT writes 150, reads 2,143; RX 6800 XT writes 148, reads 2,328; RX 7800 XT writes 132 to 145, reads 3,924; RX 6800M writes 66, reads 1,444. NemoChonk Nano 95B: RX 7900 XTX writes 225, reads 5,312; RX 7900 XT writes 143, reads 4,031; RX 9060 XT writes 124; RX 6950 XT writes 99, reads 1,665; RX 9070 XT writes 81, reads 5,063; RX 7800 XT writes 80, reads 2,961; RX 6800 XT writes 73, reads 1,762; RX 6800M writes 59, reads 757. Muse Glimmer 1.5 30B: RX 9070 XT writes 229, reads 1,860; RX 7900 XTX writes 217, reads 1,544; RX 6950 XT writes 194, reads 697; RX 9060 XT writes 134, reads 1,033; RX 7800 XT writes 126, reads 815; RX 7900 XT writes 102 to 107, reads 1,297; RX 6800 XT writes 89 to 180, reads 612. Qwen3.8-Flash-Next: RX 7900 XTX writes 97, reads 3,192; RX 6800 XT writes 38, reads 925." font-family="'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 1038" width="880" height="1038" role="img" aria-label="Fastest speeds reported by users, in tokens per second. Qwen4 35B-A3B: RX 7900 XTX writes 306, reads 8,211; RX 7900 XT writes 221, reads 5,665; RX 9060 XT writes 172, reads 2,739; RX 9070 XT writes 150, reads 2,143; RX 6800 XT writes 148, reads 2,328; RX 7800 XT writes 132 to 145, reads 3,924; RX 6800M writes 66, reads 1,444; RX 6600M writes 65, reads 1,142. NemoChonk Nano 95B: RX 7900 XTX writes 225, reads 5,312; RX 7900 XT writes 143, reads 4,031; RX 9060 XT writes 124; RX 6950 XT writes 99, reads 1,665; RX 9070 XT writes 81, reads 5,063; RX 7800 XT writes 80, reads 2,961; RX 6800 XT writes 73, reads 1,762; RX 6800M writes 59, reads 757. Muse Glimmer 1.5 30B: RX 9070 XT writes 229, reads 1,860; RX 7900 XTX writes 217, reads 1,544; RX 6950 XT writes 194, reads 697; RX 9060 XT writes 134, reads 1,033; RX 7800 XT writes 126, reads 815; RX 7900 XT writes 102 to 107, reads 1,297; RX 6800 XT writes 89 to 180, reads 612. Qwen3.8-Flash-Next: RX 7900 XTX writes 97, reads 3,192; RX 6800 XT writes 38, reads 925; RX 6600M writes 19, reads 235. DeepSeek V4.1 Flash: RX 7900 XTX writes 24, reads 1,300." font-family="'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif">
 <defs><linearGradient id="fire"><stop stop-color="#dd3f12"/><stop offset="1" stop-color="#f9a03c"/></linearGradient></defs>
-<rect x=".5" y=".5" width="879" height="915" rx="14" fill="#ffffff" stroke="#dedede"/>
+<rect x=".5" y=".5" width="879" height="1037" rx="14" fill="#ffffff" stroke="#dedede"/>
 <text x="178" y="34" font-size="15" font-weight="600" fill="#191919">Writing</text>
 <text x="178" y="53" font-size="12.5" font-weight="400" fill="#666666">tokens per second, fastest report</text>
 <text x="548" y="34" font-size="15" font-weight="600" fill="#191919">Reading</text>
@@ -41,94 +41,111 @@
 <text x="240" y="278.5" font-size="13" font-weight="600" fill="#191919">66<tspan fill="#666666" font-weight="400" font-size="11.5">  5-bit</tspan></text>
 <path d="M548 266h41.0a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-41.0z" fill="url(#fire)"/>
 <text x="600" y="278.5" font-size="13" font-weight="600" fill="#191919">1,444<tspan fill="#666666" font-weight="400" font-size="11.5">  5-bit</tspan></text>
-<path d="M24 296H856" stroke="#dedede"/>
-<text x="24" y="322" font-size="15" font-weight="600" fill="#191919">NemoChonk Nano 95B</text>
-<text x="24" y="348" font-size="13" font-weight="400" fill="#666666">RX 7900 XTX</text>
-<path d="M178 336h247.0a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-247.0z" fill="url(#fire)"/>
-<text x="436" y="348.5" font-size="13" font-weight="600" fill="#191919">225<tspan fill="#666666" font-weight="400" font-size="11.5">  4-bit</tspan></text>
-<path d="M548 336h247.0a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-247.0z" fill="url(#fire)"/>
-<text x="806" y="348.5" font-size="13" font-weight="600" fill="#191919">5,312<tspan fill="#666666" font-weight="400" font-size="11.5">  4-bit</tspan></text>
-<text x="24" y="374" font-size="13" font-weight="400" fill="#666666">RX 7900 XT</text>
-<path d="M178 362h156.5a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-156.5z" fill="url(#fire)"/>
-<text x="346" y="374.5" font-size="13" font-weight="600" fill="#191919">143<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
-<path d="M548 362h186.7a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-186.7z" fill="url(#fire)"/>
-<text x="746" y="374.5" font-size="13" font-weight="600" fill="#191919">4,031<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
-<text x="24" y="400" font-size="13" font-weight="400" fill="#666666">RX 9060 XT</text>
-<path d="M178 388h135.0a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-135.0z" fill="url(#fire)"/>
-<text x="324" y="400.5" font-size="13" font-weight="600" fill="#191919">124<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
-<text x="24" y="426" font-size="13" font-weight="400" fill="#666666">RX 6950 XT</text>
-<path d="M178 414h107.3a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-107.3z" fill="url(#fire)"/>
-<text x="296" y="426.5" font-size="13" font-weight="600" fill="#191919">99<tspan fill="#666666" font-weight="400" font-size="11.5">  4-bit</tspan></text>
-<path d="M548 414h75.4a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-75.4z" fill="url(#fire)"/>
-<text x="634" y="426.5" font-size="13" font-weight="600" fill="#191919">1,665<tspan fill="#666666" font-weight="400" font-size="11.5">  4-bit</tspan></text>
-<text x="24" y="452" font-size="13" font-weight="400" fill="#666666">RX 9070 XT</text>
-<path d="M178 440h86.7a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-86.7z" fill="url(#fire)"/>
-<text x="276" y="452.5" font-size="13" font-weight="600" fill="#191919">81<tspan fill="#666666" font-weight="400" font-size="11.5">  4-bit</tspan></text>
-<path d="M548 440h235.3a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-235.3z" fill="url(#fire)"/>
-<text x="794" y="452.5" font-size="13" font-weight="600" fill="#191919">5,063<tspan fill="#666666" font-weight="400" font-size="11.5">  4-bit</tspan></text>
-<text x="24" y="478" font-size="13" font-weight="400" fill="#666666">RX 7800 XT</text>
-<path d="M178 466h85.5a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-85.5z" fill="url(#fire)"/>
-<text x="274" y="478.5" font-size="13" font-weight="600" fill="#191919">80</text>
-<path d="M548 466h136.4a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-136.4z" fill="url(#fire)"/>
-<text x="695" y="478.5" font-size="13" font-weight="600" fill="#191919">2,961</text>
-<text x="24" y="504" font-size="13" font-weight="400" fill="#666666">RX 6800 XT</text>
-<path d="M178 492h78.3a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-78.3z" fill="url(#fire)"/>
-<text x="267" y="504.5" font-size="13" font-weight="600" fill="#191919">73<tspan fill="#666666" font-weight="400" font-size="11.5">  4-bit</tspan></text>
-<path d="M548 492h79.9a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-79.9z" fill="url(#fire)"/>
-<text x="639" y="504.5" font-size="13" font-weight="600" fill="#191919">1,762<tspan fill="#666666" font-weight="400" font-size="11.5">  2-bit</tspan></text>
-<text x="24" y="530" font-size="13" font-weight="400" fill="#666666">RX 6800M</text>
-<path d="M178 518h63.0a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-63.0z" fill="url(#fire)"/>
-<text x="252" y="530.5" font-size="13" font-weight="600" fill="#191919">59<tspan fill="#666666" font-weight="400" font-size="11.5">  2-bit</tspan></text>
-<path d="M548 518h32.6a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-32.6z" fill="url(#fire)"/>
-<text x="592" y="530.5" font-size="13" font-weight="600" fill="#191919">757<tspan fill="#666666" font-weight="400" font-size="11.5">  2-bit</tspan></text>
-<path d="M24 548H856" stroke="#dedede"/>
-<text x="24" y="574" font-size="15" font-weight="600" fill="#191919">Muse Glimmer 1.5 30B</text>
-<text x="24" y="600" font-size="13" font-weight="400" fill="#666666">RX 9070 XT</text>
-<path d="M178 588h247.0a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-247.0z" fill="url(#fire)"/>
-<text x="436" y="600.5" font-size="13" font-weight="600" fill="#191919">229<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
-<path d="M548 588h247.0a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-247.0z" fill="url(#fire)"/>
-<text x="806" y="600.5" font-size="13" font-weight="600" fill="#191919">1,860<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
-<text x="24" y="626" font-size="13" font-weight="400" fill="#666666">RX 7900 XTX</text>
-<path d="M178 614h234.0a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-234.0z" fill="url(#fire)"/>
-<text x="423" y="626.5" font-size="13" font-weight="600" fill="#191919">217<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
-<path d="M548 614h204.5a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-204.5z" fill="url(#fire)"/>
-<text x="764" y="626.5" font-size="13" font-weight="600" fill="#191919">1,544<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
-<text x="24" y="652" font-size="13" font-weight="400" fill="#666666">RX 6950 XT</text>
-<path d="M178 640h208.5a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-208.5z" fill="url(#fire)"/>
-<text x="397" y="652.5" font-size="13" font-weight="600" fill="#191919">194<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
-<path d="M548 640h90.7a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-90.7z" fill="url(#fire)"/>
-<text x="650" y="652.5" font-size="13" font-weight="600" fill="#191919">697<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
-<text x="24" y="678" font-size="13" font-weight="400" fill="#666666">RX 9060 XT</text>
-<path d="M178 666h143.7a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-143.7z" fill="url(#fire)"/>
-<text x="333" y="678.5" font-size="13" font-weight="600" fill="#191919">134<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
-<path d="M548 666h135.8a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-135.8z" fill="url(#fire)"/>
-<text x="695" y="678.5" font-size="13" font-weight="600" fill="#191919">1,033<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
-<text x="24" y="704" font-size="13" font-weight="400" fill="#666666">RX 7800 XT</text>
-<path d="M178 692h134.3a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-134.3z" fill="url(#fire)"/>
-<text x="323" y="704.5" font-size="13" font-weight="600" fill="#191919">126<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
-<path d="M548 692h106.5a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-106.5z" fill="url(#fire)"/>
-<text x="666" y="704.5" font-size="13" font-weight="600" fill="#191919">815<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
-<text x="24" y="730" font-size="13" font-weight="400" fill="#666666">RX 7900 XT</text>
-<path d="M178 718h108.4a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-108.4z" fill="url(#fire)"/>
-<text x="297" y="730.5" font-size="13" font-weight="600" fill="#191919">102 to 107<tspan fill="#666666" font-weight="400" font-size="11.5">  4-bit</tspan></text>
-<path d="M548 718h171.3a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-171.3z" fill="url(#fire)"/>
-<text x="730" y="730.5" font-size="13" font-weight="600" fill="#191919">1,297<tspan fill="#666666" font-weight="400" font-size="11.5">  4-bit</tspan></text>
-<text x="24" y="756" font-size="13" font-weight="400" fill="#666666">RX 6800 XT</text>
-<path d="M178 744h94.4a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-94.4z" fill="url(#fire)"/>
-<text x="283" y="756.5" font-size="13" font-weight="600" fill="#191919">89 to 180<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
-<path d="M548 744h79.3a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-79.3z" fill="url(#fire)"/>
-<text x="638" y="756.5" font-size="13" font-weight="600" fill="#191919">612<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
-<path d="M24 774H856" stroke="#dedede"/>
-<text x="24" y="800" font-size="15" font-weight="600" fill="#191919">Qwen3.8-Flash-Next</text>
-<text x="24" y="826" font-size="13" font-weight="400" fill="#666666">RX 7900 XTX</text>
-<path d="M178 814h247.0a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-247.0z" fill="url(#fire)"/>
-<text x="436" y="826.5" font-size="13" font-weight="600" fill="#191919">97<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
-<path d="M548 814h247.0a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-247.0z" fill="url(#fire)"/>
-<text x="806" y="826.5" font-size="13" font-weight="600" fill="#191919">3,192<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
-<text x="24" y="852" font-size="13" font-weight="400" fill="#666666">RX 6800 XT</text>
-<path d="M178 840h93.4a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-93.4z" fill="url(#fire)"/>
-<text x="282" y="852.5" font-size="13" font-weight="600" fill="#191919">38<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
-<path d="M548 840h69.4a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-69.4z" fill="url(#fire)"/>
-<text x="628" y="852.5" font-size="13" font-weight="600" fill="#191919">925<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
-<text x="24" y="900" font-size="12.5" font-weight="400" fill="#666666">Different PCs, files, versions and tests: a rough guide, not a ranking of the cards. Each model has its own scale.</text>
+<text x="24" y="304" font-size="13" font-weight="400" fill="#666666">RX 6600M</text>
+<path d="M178 292h49.8a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-49.8z" fill="url(#fire)"/>
+<text x="239" y="304.5" font-size="13" font-weight="600" fill="#191919">65<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
+<path d="M548 292h31.8a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-31.8z" fill="url(#fire)"/>
+<text x="591" y="304.5" font-size="13" font-weight="600" fill="#191919">1,142<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
+<path d="M24 322H856" stroke="#dedede"/>
+<text x="24" y="348" font-size="15" font-weight="600" fill="#191919">NemoChonk Nano 95B</text>
+<text x="24" y="374" font-size="13" font-weight="400" fill="#666666">RX 7900 XTX</text>
+<path d="M178 362h247.0a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-247.0z" fill="url(#fire)"/>
+<text x="436" y="374.5" font-size="13" font-weight="600" fill="#191919">225<tspan fill="#666666" font-weight="400" font-size="11.5">  4-bit</tspan></text>
+<path d="M548 362h247.0a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-247.0z" fill="url(#fire)"/>
+<text x="806" y="374.5" font-size="13" font-weight="600" fill="#191919">5,312<tspan fill="#666666" font-weight="400" font-size="11.5">  4-bit</tspan></text>
+<text x="24" y="400" font-size="13" font-weight="400" fill="#666666">RX 7900 XT</text>
+<path d="M178 388h156.5a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-156.5z" fill="url(#fire)"/>
+<text x="346" y="400.5" font-size="13" font-weight="600" fill="#191919">143<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
+<path d="M548 388h186.7a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-186.7z" fill="url(#fire)"/>
+<text x="746" y="400.5" font-size="13" font-weight="600" fill="#191919">4,031<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
+<text x="24" y="426" font-size="13" font-weight="400" fill="#666666">RX 9060 XT</text>
+<path d="M178 414h135.0a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-135.0z" fill="url(#fire)"/>
+<text x="324" y="426.5" font-size="13" font-weight="600" fill="#191919">124<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
+<text x="24" y="452" font-size="13" font-weight="400" fill="#666666">RX 6950 XT</text>
+<path d="M178 440h107.3a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-107.3z" fill="url(#fire)"/>
+<text x="296" y="452.5" font-size="13" font-weight="600" fill="#191919">99<tspan fill="#666666" font-weight="400" font-size="11.5">  4-bit</tspan></text>
+<path d="M548 440h75.4a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-75.4z" fill="url(#fire)"/>
+<text x="634" y="452.5" font-size="13" font-weight="600" fill="#191919">1,665<tspan fill="#666666" font-weight="400" font-size="11.5">  4-bit</tspan></text>
+<text x="24" y="478" font-size="13" font-weight="400" fill="#666666">RX 9070 XT</text>
+<path d="M178 466h86.7a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-86.7z" fill="url(#fire)"/>
+<text x="276" y="478.5" font-size="13" font-weight="600" fill="#191919">81<tspan fill="#666666" font-weight="400" font-size="11.5">  4-bit</tspan></text>
+<path d="M548 466h235.3a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-235.3z" fill="url(#fire)"/>
+<text x="794" y="478.5" font-size="13" font-weight="600" fill="#191919">5,063<tspan fill="#666666" font-weight="400" font-size="11.5">  4-bit</tspan></text>
+<text x="24" y="504" font-size="13" font-weight="400" fill="#666666">RX 7800 XT</text>
+<path d="M178 492h85.5a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-85.5z" fill="url(#fire)"/>
+<text x="274" y="504.5" font-size="13" font-weight="600" fill="#191919">80</text>
+<path d="M548 492h136.4a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-136.4z" fill="url(#fire)"/>
+<text x="695" y="504.5" font-size="13" font-weight="600" fill="#191919">2,961</text>
+<text x="24" y="530" font-size="13" font-weight="400" fill="#666666">RX 6800 XT</text>
+<path d="M178 518h78.3a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-78.3z" fill="url(#fire)"/>
+<text x="267" y="530.5" font-size="13" font-weight="600" fill="#191919">73<tspan fill="#666666" font-weight="400" font-size="11.5">  4-bit</tspan></text>
+<path d="M548 518h79.9a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-79.9z" fill="url(#fire)"/>
+<text x="639" y="530.5" font-size="13" font-weight="600" fill="#191919">1,762<tspan fill="#666666" font-weight="400" font-size="11.5">  2-bit</tspan></text>
+<text x="24" y="556" font-size="13" font-weight="400" fill="#666666">RX 6800M</text>
+<path d="M178 544h63.0a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-63.0z" fill="url(#fire)"/>
+<text x="252" y="556.5" font-size="13" font-weight="600" fill="#191919">59<tspan fill="#666666" font-weight="400" font-size="11.5">  2-bit</tspan></text>
+<path d="M548 544h32.6a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-32.6z" fill="url(#fire)"/>
+<text x="592" y="556.5" font-size="13" font-weight="600" fill="#191919">757<tspan fill="#666666" font-weight="400" font-size="11.5">  2-bit</tspan></text>
+<path d="M24 574H856" stroke="#dedede"/>
+<text x="24" y="600" font-size="15" font-weight="600" fill="#191919">Muse Glimmer 1.5 30B</text>
+<text x="24" y="626" font-size="13" font-weight="400" fill="#666666">RX 9070 XT</text>
+<path d="M178 614h247.0a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-247.0z" fill="url(#fire)"/>
+<text x="436" y="626.5" font-size="13" font-weight="600" fill="#191919">229<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
+<path d="M548 614h247.0a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-247.0z" fill="url(#fire)"/>
+<text x="806" y="626.5" font-size="13" font-weight="600" fill="#191919">1,860<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
+<text x="24" y="652" font-size="13" font-weight="400" fill="#666666">RX 7900 XTX</text>
+<path d="M178 640h234.0a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-234.0z" fill="url(#fire)"/>
+<text x="423" y="652.5" font-size="13" font-weight="600" fill="#191919">217<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
+<path d="M548 640h204.5a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-204.5z" fill="url(#fire)"/>
+<text x="764" y="652.5" font-size="13" font-weight="600" fill="#191919">1,544<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
+<text x="24" y="678" font-size="13" font-weight="400" fill="#666666">RX 6950 XT</text>
+<path d="M178 666h208.5a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-208.5z" fill="url(#fire)"/>
+<text x="397" y="678.5" font-size="13" font-weight="600" fill="#191919">194<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
+<path d="M548 666h90.7a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-90.7z" fill="url(#fire)"/>
+<text x="650" y="678.5" font-size="13" font-weight="600" fill="#191919">697<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
+<text x="24" y="704" font-size="13" font-weight="400" fill="#666666">RX 9060 XT</text>
+<path d="M178 692h143.7a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-143.7z" fill="url(#fire)"/>
+<text x="333" y="704.5" font-size="13" font-weight="600" fill="#191919">134<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
+<path d="M548 692h135.8a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-135.8z" fill="url(#fire)"/>
+<text x="695" y="704.5" font-size="13" font-weight="600" fill="#191919">1,033<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
+<text x="24" y="730" font-size="13" font-weight="400" fill="#666666">RX 7800 XT</text>
+<path d="M178 718h134.3a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-134.3z" fill="url(#fire)"/>
+<text x="323" y="730.5" font-size="13" font-weight="600" fill="#191919">126<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
+<path d="M548 718h106.5a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-106.5z" fill="url(#fire)"/>
+<text x="666" y="730.5" font-size="13" font-weight="600" fill="#191919">815<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
+<text x="24" y="756" font-size="13" font-weight="400" fill="#666666">RX 7900 XT</text>
+<path d="M178 744h108.4a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-108.4z" fill="url(#fire)"/>
+<text x="297" y="756.5" font-size="13" font-weight="600" fill="#191919">102 to 107<tspan fill="#666666" font-weight="400" font-size="11.5">  4-bit</tspan></text>
+<path d="M548 744h171.3a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-171.3z" fill="url(#fire)"/>
+<text x="730" y="756.5" font-size="13" font-weight="600" fill="#191919">1,297<tspan fill="#666666" font-weight="400" font-size="11.5">  4-bit</tspan></text>
+<text x="24" y="782" font-size="13" font-weight="400" fill="#666666">RX 6800 XT</text>
+<path d="M178 770h94.4a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-94.4z" fill="url(#fire)"/>
+<text x="283" y="782.5" font-size="13" font-weight="600" fill="#191919">89 to 180<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
+<path d="M548 770h79.3a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-79.3z" fill="url(#fire)"/>
+<text x="638" y="782.5" font-size="13" font-weight="600" fill="#191919">612<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
+<path d="M24 800H856" stroke="#dedede"/>
+<text x="24" y="826" font-size="15" font-weight="600" fill="#191919">Qwen3.8-Flash-Next</text>
+<text x="24" y="852" font-size="13" font-weight="400" fill="#666666">RX 7900 XTX</text>
+<path d="M178 840h247.0a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-247.0z" fill="url(#fire)"/>
+<text x="436" y="852.5" font-size="13" font-weight="600" fill="#191919">97<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
+<path d="M548 840h247.0a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-247.0z" fill="url(#fire)"/>
+<text x="806" y="852.5" font-size="13" font-weight="600" fill="#191919">3,192<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
+<text x="24" y="878" font-size="13" font-weight="400" fill="#666666">RX 6800 XT</text>
+<path d="M178 866h93.4a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-93.4z" fill="url(#fire)"/>
+<text x="282" y="878.5" font-size="13" font-weight="600" fill="#191919">38<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
+<path d="M548 866h69.4a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-69.4z" fill="url(#fire)"/>
+<text x="628" y="878.5" font-size="13" font-weight="600" fill="#191919">925<tspan fill="#666666" font-weight="400" font-size="11.5">  3-bit</tspan></text>
+<text x="24" y="904" font-size="13" font-weight="400" fill="#666666">RX 6600M</text>
+<path d="M178 892h45.8a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-45.8z" fill="url(#fire)"/>
+<text x="235" y="904.5" font-size="13" font-weight="600" fill="#191919">19<tspan fill="#666666" font-weight="400" font-size="11.5">  1-bit</tspan></text>
+<path d="M548 892h15.4a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-15.4z" fill="url(#fire)"/>
+<text x="574" y="904.5" font-size="13" font-weight="600" fill="#191919">235<tspan fill="#666666" font-weight="400" font-size="11.5">  1-bit</tspan></text>
+<path d="M24 922H856" stroke="#dedede"/>
+<text x="24" y="948" font-size="15" font-weight="600" fill="#191919">DeepSeek V4.1 Flash</text>
+<text x="24" y="974" font-size="13" font-weight="400" fill="#666666">RX 7900 XTX</text>
+<path d="M178 962h247.0a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-247.0z" fill="url(#fire)"/>
+<text x="436" y="974.5" font-size="13" font-weight="600" fill="#191919">24<tspan fill="#666666" font-weight="400" font-size="11.5">  1-bit</tspan></text>
+<path d="M548 962h247.0a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-247.0z" fill="url(#fire)"/>
+<text x="806" y="974.5" font-size="13" font-weight="600" fill="#191919">1,300<tspan fill="#666666" font-weight="400" font-size="11.5">  1-bit</tspan></text>
+<text x="24" y="1022" font-size="12.5" font-weight="400" fill="#666666">Different PCs, files, versions and tests: a rough guide, not a ranking of the cards. Each model has its own scale.</text>
 </svg>

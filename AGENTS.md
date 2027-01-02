@@ -119,8 +119,10 @@ Rules of the road:
   - `p_route_send` sends an expert's inputs to RAM only for tokens that need an expert outside VRAM. The other tokens' places in `h_lat` hold old numbers: never read them.
   - `gpu_only` leaves the processor out of prompt chunks of 16,384 tokens or more (`FULL_PARTS`). Any `--prefill-cpu-cost` turns that off, so test it without. The card then calculates what the processor did
     before, which rounds differently: compare with `--prefill-cpu-cost 1e9`, where the processor gets nothing either.
-- What a group writes to VRAM and then reads itself needs `barrier_vram()` on RDNA 2 (`kernels/qwen4.cpp`). With a plain fence the compiler puts the wait for the writes behind the barrier: `p_rest*` then
-  chose wrong blocks on RDNA 2, which did not use them before.
+- What a group writes to VRAM and then reads itself needs `barrier_vram()` (`kernels/prelude.h`), on every card. With a plain fence the compiler puts the wait for the writes behind the barrier: `p_rest*` then
+  chose wrong blocks now and then, on RDNA 3 until 0.7.9. In the disassembly `s_waitcnt_vscnt` has to stand before `s_barrier`.
+- `kernels/sample.h` serves every engine. Whoever changes the arguments of its kernels changes them for all, and runs all models: 0.7.7 stopped Muse and Gemma 31B that way. `launch` now compares the
+  size of the arguments with what the kernel takes (`src/takes.rs`), but a field that has moved within the same size it cannot see.
 - Changes to the code for the processor or to how it is built (`[profile.release]`, `build.rs`): compare the microseconds per expert that `PYROCLAST_PACE=1` prints, with `--simd avx2` too and for every format of experts. 0.6.3 checked only AVX-512 and made 4-bit Qwen4 up to 29% slower (#130)
   Test RDNA 4 code with `--features as-rdna4`: logits should be bit-identical to the normal build's. Since 0.2.2 or earlier they are not (Qwen4 4-bit: mean KL
   0.009, cause unknown), so compare with the as-rdna4 build of the version before until that is found.

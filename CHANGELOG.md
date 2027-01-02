@@ -2,6 +2,29 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.7.9 - 2027-01-02
+
+**New**
+- **An API key can be saved on the Setup page**, made there with one click, and changed or removed while a model runs. It counts for every start of this Pyroclast, and opencode gets it too. Asked for and first built by [KikDaCat](https://github.com/KikDaCat) (#213). [More](docs/USAGE.md#a-key-for-page-and-api)
+- **Muse Glimmer takes more LoRA adapters:** any rank up to 256, and six kinds of matrices instead of two. The Settings page offers those in your model folders, with their strength. Asked for by [264-bit](https://github.com/264-bit) (#216). [More](docs/MODELS.md#lora-adapters)
+- **Mistyped options are refused** before a model loads, with their name, by [epic0421](https://github.com/epic0421) (#260, #250).
+- **Docker:** downloads stay in the data folder (#246), published images carry a list of what is in them and how they were built (#248), the settings are explained in order (#247), the health check is simpler (#264), all by [epic0421](https://github.com/epic0421); and `SLOTS` in `.env` for several agents at once.
+- **Pyroclast builds with ROCm 7.1 too**, by [Floris-Jan](https://github.com/Floris-Jan) (#245).
+
+**Faster**
+- **Hy4.1 Flash reads long prompts about a third faster:** 8K tokens 1,617 -> 2,188 tok/s, 32K 1,612 -> 2,218. It writes 65 -> 68 tok/s, and the first word of an answer comes after 392 ms instead of 472.
+- **DeepSeek V4.1 Flash writes about 8% faster**, 48.2 -> 51.9 tok/s. Its attention while writing takes 40% less time.
+- **Muse Glimmer writes about 1% faster on RDNA 3** (#254, #255), and choosing the words takes less time with every model (#262), by [fritanga](https://github.com/fritanga). On RDNA 2 its steps take 1 to 2% less time by the author's measurement, by [de0rc](https://github.com/de0rc) (#269).
+- **NemoChonk reads about 2% faster**, by [NickyADuck](https://github.com/NickyADuck) (#263).
+
+**Fixed**
+- **Qwen4 and Qwen3.8-Flash-Next could look at wrong places of a long chat.** Where more than 2,048 blocks of four tokens were nearly equally important, half of a group on the card could read scores before the other half had written them. It happened now and then, on RDNA 3 at least; for RDNA 2 it had been fixed before. `search-test` now repeats that case 300 times.
+- **DeepSeek without its draft model no longer stops in long chats** with `--ctx` below about 650,000 (#253). Found by [mimimiflapjack-gif](https://github.com/mimimiflapjack-gif).
+- **The server drops what it is not going to read**, and slow connections no longer keep others out, by [sonjek](https://github.com/sonjek) (#251, #252).
+- **The page no longer takes the last line of the log for the reason** when something else ended the program (#259).
+- **A launch with too few arguments stops with a message** instead of a memory fault of the card, as in 0.7.7.
+- **`server_test.py` allows for Muse's long guesses**, found by [ppkrol](https://github.com/ppkrol) (#265).
+
 ## 0.7.8 - 2027-01-02
 
 **Fixed**

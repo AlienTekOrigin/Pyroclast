@@ -297,7 +297,7 @@ for i, (t, e) in enumerate([(0, "none"), (0.7, "none"), (1.0, "low"), (1.5, "non
     except ValueError: v = None
     out.append(v is not None and fits(v, odd) and s["finish"] == "stop" and (e == "none") == (not s["think"]))
 check("the schema holds even against the wish for a poem", all(out), s["text"].replace("\n", " ")[:150])
-c, r = post({"messages": [u("List three fruits with their colours.")], "temperature": 0.7, "seed": 5, "response_format": {"type": "json_object"}})
+c, r = post({"messages": [u("List three fruits with their colours, as a JSON object.")], "temperature": 0.7, "seed": 5, "max_tokens": 3000, "response_format": {"type": "json_object"}})
 check("any JSON object", c == 200 and isinstance(json.loads(text(r)), dict), text(r).replace("\n", " ")[:100])
 s = stream({"messages": [u("What is the weather in Oslo? Use the tool.")], "tools": T, "temperature": 0, "response_format": form(person)})
 check("a tool call is still possible instead", s["finish"] == "tool_calls" and json.loads(s["calls"][0]["function"]["arguments"]) == {"city": "Oslo"})

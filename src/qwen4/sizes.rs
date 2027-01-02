@@ -2,7 +2,7 @@
 // folder once more with its own sizes. kernels/qwen4.cpp knows all of these numbers too.
 pub const NEXT: bool = false; // Flash-Next
 /// Formats that its experts are held in as tight as in the file, see IQ2_T in kq.rs.
-pub const TIGHT: &[u32] = &[];
+pub const TIGHT: &[u32] = &[crate::gguf::IQ2_XXS, crate::gguf::IQ2_XS, crate::gguf::IQ2_S, crate::gguf::IQ3_XXS, crate::gguf::IQ3_S];
 /// Routed experts clamp gate at 10 and up to [-10, 10] (Hy4 only).
 pub const CLAMP: bool = false;
 pub const DEEP: bool = false; // Agnes 3.1 Flash, src/agnes

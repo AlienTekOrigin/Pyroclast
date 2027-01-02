@@ -1562,7 +1562,7 @@ fn prompt_parity(l: &mut Lab) {
     let pyw = l.room(wt * wr * 4);
     let bias: Vec<f32> = (0..wr).map(|_| l.num() * 0.1).collect();
     let pb = l.up(&bias);
-    l.run("p_q8_wmma", (wt.div_ceil(128), wr.div_ceil(128)), 128, &P8Args { w: pww, s: psw, x: pw, y: pyw, bias: pb, k: wk as i32, rows: wr as i32, t: wt as i32, scale: 1.25 });
+    l.run("p_q8_wmma", (wt.div_ceil(128), wr.div_ceil(256)), 256, &P8Args { w: pww, s: psw, x: pw, y: pyw, bias: pb, k: wk as i32, rows: wr as i32, t: wt as i32, scale: 1.25 });
     let gotw = l.get::<f32>(pyw, wt * wr);
     let mut wantw = vec![0f64; wt * wr];
     for t in 0..wt {
@@ -1787,7 +1787,7 @@ fn q8_glu_wmma(l: &mut Lab) {
             let x: Vec<f32> = (0..t * K).map(|_| l.num()).collect();
             let px = l.up(&x);
             let (pgot, pwant) = (l.room(t * rows * 4), l.room(t * rows * 4));
-            l.run("p_q8_wmma", (t.div_ceil(128), rows.div_ceil(128)), 128, &P8Args { w: pgw, s: pgs, x: px, y: pwant, bias: 0, k: K as i32, rows: rows as i32, t: t as i32, scale: 1.0 });
+            l.run("p_q8_wmma", (t.div_ceil(128), rows.div_ceil(256)), 256, &P8Args { w: pgw, s: pgs, x: px, y: pwant, bias: 0, k: K as i32, rows: rows as i32, t: t as i32, scale: 1.0 });
             l.run("p_q8_glu_up_wmma", (t.div_ceil(128), rows.div_ceil(128)), 128, &P8GluArgs { gw: pgw, gs: pgs, uw: puw, us: pus, x: px, mid: pwant, k: K as i32, rows: rows as i32, t: t as i32 });
             l.run("p_q8_glu_wmma", (t.div_ceil(128), rows.div_ceil(128)), 256, &P8GluArgs { gw: pgw, gs: pgs, uw: puw, us: pus, x: px, mid: pgot, k: K as i32, rows: rows as i32, t: t as i32 });
             let (got, want) = (l.get::<u32>(pgot, t * rows), l.get::<u32>(pwant, t * rows));

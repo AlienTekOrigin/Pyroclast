@@ -2507,63 +2507,104 @@ KERNEL WG(256) void p_q8(P8Args a) {
 
 // Prompt Q8 projections on the matrix units. Weights and activations are
 // converted to f16 for the unit; results accumulate in f32 and are written f32.
-KERNEL WG(128) void p_q8_wmma(P8Args a) {
-    constexpr int TW = 2, NW = 2, P = 4, Q = 4, KS = 32;
-    constexpr int TT = TW * P * 16, NN = NW * Q * 16, NT = TW * NW * 32;
-    const int tile_t = gid() * TT, tile_r = gidy() * NN;
-    if (tile_t >= a.T || tile_r >= a.rows) return;
-    LDS Tile<TT, NN, KS> m;
-    Acc<P, Q> c;
-    const int l = tid(), wave = l >> 5, n = l & 15;
-    const int t0 = (wave % TW) * P * 16, n0 = (wave / TW) * Q * 16;
-    const int cnt = a.T - tile_t;
-    gemm_begin(c, t0, n0);
+// A group does 128 tokens and 256 rows, 32 columns a step. The next step's numbers are on their way while this one multiplies.
+template <int T, int N> struct WideTile { f16x8 x[4][T + 2]; f16x8 w[4][N]; };
+struct Q8Piece { u32x4 a, b; f16 sc; };
+DEV Q8Piece q8_piece(const u8* w, const u8* s, int k, int row, int k0) {
+    const i64 at = (i64)row * k + k0;
+    return {((const u32x4*)(w + at))[0], ((const u32x4*)(w + at))[1], ((const f16*)s)[at >> 5]};
+}
+DEV void q8_opened(const Q8Piece& c, f16x8 (&e)[4]) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const u32 b = (i < 4 ? c.a[i] : c.b[i - 4]) ^ 0x80808080u;
+        const f16x2 p = i8_pair(b, 0x04010400u) * c.sc, q = i8_pair(b, 0x04030402u) * c.sc;
+        f16x8& d = e[i >> 1];
+        const int o = (i & 1) * 4;
+        d[o] = p.x; d[o + 1] = p.y; d[o + 2] = q.x; d[o + 3] = q.y;
+    }
+}
+DEV f16x8 to_f16x8(const f32* x) { const f32x8 v = *(const f32x8*)x; return {(f16)v[0], (f16)v[1], (f16)v[2], (f16)v[3], (f16)v[4], (f16)v[5], (f16)v[6], (f16)v[7]}; }
+/// One wave's share of a step: 64 tokens from `tw`, 64 rows from `rw`.
+template <class Tile> DEV void wide_sums(const Tile& m, Acc<4, 4>& acc, int tw, int rw, int l, int n, int lead) {
+#pragma unroll
+    for (int st = 0; st < 2; ++st) {
+        Operand fb[4];
+#if RDNA4
+        const int half = (l >> 4) & 1;
+#endif
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int at = rw + i * 16 + n;
+#if RDNA4
+            fb[i] = m.w[st * 2 + half][at];
+#else
+            fb[i].lo = m.w[st * 2][at]; fb[i].hi = m.w[st * 2 + 1][at];
+#endif
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int at = tw + j * 16 + lead;
+            Operand fa;
+#if RDNA4
+            fa = m.x[st * 2 + half][at];
+#else
+            fa.lo = m.x[st * 2][at]; fa.hi = m.x[st * 2 + 1][at];
+#endif
+#pragma unroll
+            for (int i = 0; i < 4; ++i) acc.c[j][i] = mmul_led(fa, fb[i], acc.c[j][i]);
+        }
+    }
+}
+KERNEL WG(256) void p_q8_wmma(P8Args a) {
+    LDS WideTile<128, 256> m;
+    const int l = tid(), wave = l >> 5, n = l & 15, lead = mm_lead(l, n), K = a.k;
+    const int t0 = gid() * 128, r0 = gidy() * 256, cnt = a.T - t0, tw = (wave & 1) * 64, rw = (wave >> 1) * 64;
+    if (cnt <= 0 || r0 >= a.rows) return;
+    Acc<4, 4> acc;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+    const int row = r0 + l < a.rows ? r0 + l : a.rows - 1;
+    f16x8 v[2]; Q8Piece c;
+    auto fetch = [&](int k0) __attribute__((always_inline)) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int q = l + i * 256, t = q >> 2, off = (q & 3) * 8;
+            v[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
+            if (t < cnt) v[i] = to_f16x8(a.x + (i64)(t0 + t) * K + k0 + off);
+        }
+        c = q8_piece(a.w, a.s, K, row, k0);
+    };
+    fetch(0);
 #pragma unroll 1
-    for (int k0 = 0; k0 < a.k; k0 += KS) {
+    for (int k0 = 0; k0 < K; k0 += 32) {
 #pragma unroll
-        for (int q = l; q < TT * (KS / 8); q += NT) {
-            const int t = q / (KS / 8), off = (q % (KS / 8)) * 8;
-            f16x8 v = {0, 0, 0, 0, 0, 0, 0, 0};
-            if (t < cnt) {
-                const f32* xp = a.x + (i64)(tile_t + t) * a.k + k0 + off;
-                v = {(f16)xp[0], (f16)xp[1], (f16)xp[2], (f16)xp[3], (f16)xp[4], (f16)xp[5], (f16)xp[6], (f16)xp[7]};
-            }
-            m.x[off / 8][t] = v;
-        }
+        for (int i = 0; i < 2; ++i) { const int q = l + i * 256; m.x[q & 3][q >> 2] = v[i]; }
+        f16x8 e[4];
+        q8_opened(c, e);
 #pragma unroll
-        for (int q = l; q < NN * (KS / 16); q += NT) {
-            const int r = q / (KS / 16), off = (q % (KS / 16)) * 16, row = tile_r + r;
-            f16x8 lo = {0, 0, 0, 0, 0, 0, 0, 0}, hi = lo;
-            if (row < a.rows) {
-                const i64 at = (i64)row * a.k + k0 + off;
-                const u32x4 v = *(const u32x4*)(a.w + at);
-                const f16 sc = ((const f16*)a.s)[at >> 5];
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const u32 b = v[i] ^ 0x80808080u;
-                    const f16x2 p = i8_pair(b, 0x04010400u) * sc, qq = i8_pair(b, 0x04030402u) * sc;
-                    f16x8& d = i < 2 ? lo : hi;
-                    const int o = (i & 1) * 4;
-                    d[o] = p.x; d[o + 1] = p.y; d[o + 2] = qq.x; d[o + 3] = qq.y;
-                }
-            }
-            m.w[off / 8][r] = lo;
-            m.w[off / 8 + 1][r] = hi;
-        }
+        for (int j = 0; j < 4; ++j) m.w[j][l] = e[j];
         barrier();
-        if (t0 < cnt) {
-            tile_sums(m, c);
-        }
+        if (k0 + 32 < K) fetch(k0 + 32);
+        if (tw < cnt) wide_sums(m, acc, tw, rw, l, n, lead);
         barrier();
     }
-    gemm_out(c, [&](int t, int r, f32 v) {
-        const int tg = tile_t + t, rg = tile_r + r;
-        if (tg < a.T && rg < a.rows) {
-            f32 y = v * a.scale;
-            if (a.bias) y += a.bias[rg];
-            a.y[(i64)tg * a.rows + rg] = y;
-        }
-    });
+    const int ln = l & 31;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                const int tg = t0 + mm_token(tw + j * 16, ln, q), rg = r0 + rw + i * 16 + n;
+                if (tg < a.T && rg < a.rows) {
+                    f32 y = acc.c[j][i][q] * a.scale;
+                    if (a.bias) y += a.bias[rg];
+                    a.y[(i64)tg * a.rows + rg] = y;
+                }
+            }
 }
 struct P8GluArgs { const u8* gw; const u8* gs; const u8* uw; const u8* us; const f32* x; f32* mid; i32 k, rows, T; };
 KERNEL WG(256) void p_q8_glu(P8GluArgs a) {

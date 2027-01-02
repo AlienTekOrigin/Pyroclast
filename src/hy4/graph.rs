@@ -635,18 +635,18 @@ impl Engine {
             println!("{name:32} {us:9.1} us x {per:6.1} = {:9.1} us per 2048 tokens", us * per);
         };
         println!("prompt pass of {n} tokens in {slices} attention slice(s) of {sn} at position {at} (ctx {ctx}), {batches} expert batch(es) per layer");
-        let rows8 = |rows: usize| (n.div_ceil(128) as u32, rows.div_ceil(128) as u32);
+        let rows8 = |rows: usize| (n.div_ceil(128) as u32, rows.div_ceil(256) as u32);
         let proj = |mat: &model::Mat, x: Ptr, y: Ptr, bias: Ptr, width: usize, rows: usize| {
             if mat.fmt == 0 {
-                s.launch(k.p_q8_wmma, rows8(rows), 128, &P8Args { w: mat.w, s: mat.s, x, y, bias, k: width as i32, rows: rows as i32, t: n as i32, scale: 1.0 });
+                s.launch(k.p_q8_wmma, rows8(rows), 256, &P8Args { w: mat.w, s: mat.s, x, y, bias, k: width as i32, rows: rows as i32, t: n as i32, scale: 1.0 });
             } else {
                 s.launch(k.p_any, (rows.div_ceil(8) as u32, 1), 256, &PAnyArgs { w: mat.w, x, y, bias, fmt: mat.fmt, k: width as i32, rows: rows as i32, t: n as i32, stride: rows as i32, scale: 1.0 });
             }
         };
-        let rows8s = |rows: usize| (sn.div_ceil(128) as u32, rows.div_ceil(128) as u32);
+        let rows8s = |rows: usize| (sn.div_ceil(128) as u32, rows.div_ceil(256) as u32);
         let aproj = |mat: &model::Mat, x: Ptr, y: Ptr, bias: Ptr, width: usize, rows: usize| {
             if mat.fmt == 0 {
-                s.launch(k.p_q8_wmma, rows8s(rows), 128, &P8Args { w: mat.w, s: mat.s, x, y, bias, k: width as i32, rows: rows as i32, t: sn as i32, scale: 1.0 });
+                s.launch(k.p_q8_wmma, rows8s(rows), 256, &P8Args { w: mat.w, s: mat.s, x, y, bias, k: width as i32, rows: rows as i32, t: sn as i32, scale: 1.0 });
             } else {
                 s.launch(k.p_any, (rows.div_ceil(8) as u32, 1), 256, &PAnyArgs { w: mat.w, x, y, bias, fmt: mat.fmt, k: width as i32, rows: rows as i32, t: sn as i32, stride: rows as i32, scale: 1.0 });
             }
@@ -1332,7 +1332,7 @@ impl Engine {
                 } else if t <= VT {
                     s.launch(k.p_q8, (rows.div_ceil(32) as u32, t.div_ceil(8) as u32), 256, &P8Args { w: m.w, s: m.s, x, y, bias, k: width as i32, rows: rows as i32, t: t as i32, scale: 1.0 });
                 } else {
-                    s.launch(k.p_q8_wmma, (t.div_ceil(128) as u32, rows.div_ceil(128) as u32), 128, &P8Args { w: m.w, s: m.s, x, y, bias, k: width as i32, rows: rows as i32, t: t as i32, scale: 1.0 });
+                    s.launch(k.p_q8_wmma, (t.div_ceil(128) as u32, rows.div_ceil(256) as u32), 256, &P8Args { w: m.w, s: m.s, x, y, bias, k: width as i32, rows: rows as i32, t: t as i32, scale: 1.0 });
                 }
             } else {
                 s.launch(k.p_any, (rows.div_ceil(8) as u32, 1), 256, &PAnyArgs { w: m.w, x, y, bias, fmt: m.fmt, k: width as i32, rows: rows as i32, t: t as i32, stride: rows as i32, scale: 1.0 });
@@ -1488,7 +1488,7 @@ impl Engine {
                         } else if sn <= VT {
                             s.launch(k.p_q8, (rows.div_ceil(32) as u32, sn.div_ceil(8) as u32), 256, &P8Args { w: m.w, s: m.s, x, y, bias, k: width as i32, rows: rows as i32, t: sn as i32, scale: 1.0 });
                         } else {
-                            s.launch(k.p_q8_wmma, (sn.div_ceil(128) as u32, rows.div_ceil(128) as u32), 128, &P8Args { w: m.w, s: m.s, x, y, bias, k: width as i32, rows: rows as i32, t: sn as i32, scale: 1.0 });
+                            s.launch(k.p_q8_wmma, (sn.div_ceil(128) as u32, rows.div_ceil(256) as u32), 256, &P8Args { w: m.w, s: m.s, x, y, bias, k: width as i32, rows: rows as i32, t: sn as i32, scale: 1.0 });
                         }
                     } else {
                         s.launch(k.p_any, (rows.div_ceil(8) as u32, 1), 256, &PAnyArgs { w: m.w, x, y, bias, fmt: m.fmt, k: width as i32, rows: rows as i32, t: sn as i32, stride: rows as i32, scale: 1.0 });

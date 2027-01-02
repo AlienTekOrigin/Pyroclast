@@ -35,7 +35,7 @@ use keeper::{Do, Own, Phase, Start};
 use std::io::{BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -103,7 +103,7 @@ pub struct Ui {
     scan: Mutex<Scan>,
     kept: Mutex<Kept>,
     asked: Mutex<Option<Instant>>,
-    connections: AtomicUsize,
+    connections: Arc<server::Seats>,
     hub: hub::Hub,
     jobs: jobs::Jobs,
     /// Taken before `scan`, if both are needed.
@@ -214,7 +214,7 @@ fn begin(door: Door, engine: Vec<u16>, api: String, key: Option<Key>, typed: Typ
     let (kept, link) = (Kept::load(&root), connect::Link::load(&root));
     hub::use_mirror(mirror(&kept)?);
     let (tx, rx) = channel();
-    let ui = Arc::new(Ui { door, engine, api, key, typed, root, downloads, extra, beside, card: pc::card(), keeper: Mutex::new(tx), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::new(kept), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::new(link), router: router.then(Default::default) });
+    let ui = Arc::new(Ui { door, engine, api, key, typed, root, downloads, extra, beside, card: pc::card(), keeper: Mutex::new(tx), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::new(kept), asked: Mutex::default(), connections: Default::default(), hub: Default::default(), jobs: Default::default(), link: Mutex::new(link), router: router.then(Default::default) });
     ui.jobs.load(&ui.root);
     let u = ui.clone(); go("keeper", move || keeper::run(&u, rx))?;
     let u = ui.clone(); go("watch", move || watch::run(&u))?;
@@ -231,10 +231,9 @@ fn accept(ui: &Arc<Ui>, listen: TcpListener) {
     }
 }
 fn meet(ui: &Arc<Ui>, s: TcpStream) {
-    if ui.connections.load(SeqCst) >= 64 { return; } // dropping it closes it
-    ui.connections.fetch_add(1, SeqCst);
+    let Some(seat) = ui.connections.take(&s) else { return }; // dropping it closes it
     let u = ui.clone();
-    if go("http", move || { let _ = serve(s, &u); u.connections.fetch_sub(1, SeqCst); }).is_err() { ui.connections.fetch_sub(1, SeqCst); }
+    let _ = go("http", move || { let _ = serve(s, &seat, &u); });
 }
 /// Opens the page and the API to this PC's network, or closes them again: --lan, and the switch on the page.
 fn switch_lan(ui: &Arc<Ui>, way: Option<server::Way>) -> Result<(), String> {
@@ -413,19 +412,20 @@ fn reply_with(s: &mut TcpStream, code: u16, kind: &str, body: &str, keep: bool, 
 }
 /// The engine inherits the connections that are open when it starts (on Windows), so closing ours would not end them: the page would wait
 /// for the end of an answer for ever. Hence the shutdown.
-fn serve(s: TcpStream, ui: &Arc<Ui>) -> std::io::Result<()> {
+fn serve(s: TcpStream, seat: &server::Seat, ui: &Arc<Ui>) -> std::io::Result<()> {
     let end = s.try_clone()?;
-    let r = requests(s, ui);
+    let r = requests(s, seat, ui);
     let _ = end.shutdown(std::net::Shutdown::Write);
     r
 }
-fn requests(mut s: TcpStream, ui: &Arc<Ui>) -> std::io::Result<()> {
+fn requests(mut s: TcpStream, seat: &server::Seat, ui: &Arc<Ui>) -> std::io::Result<()> {
     s.set_nodelay(true)?;
     s.set_read_timeout(Some(Duration::from_secs(60)))?;
     s.set_write_timeout(Some(Duration::from_secs(60)))?;
     let local = server::local_peer(&s);
     let mut r = BufReader::new(s.try_clone()?);
     loop {
+        seat.waits();
         let (mut rq, body) = match read_head(&mut r)? { Ok(x) => x, Err((code, why)) => return reply(&mut s, code, "text/plain", why, false) };
         let file = match rq.path.as_str() {
             "/" => Some(("text/html", include_str!("page/index.html"))),
@@ -450,6 +450,7 @@ fn requests(mut s: TcpStream, ui: &Arc<Ui>) -> std::io::Result<()> {
             f => ui.door.allowed(&rq).is_ok() && f.and_then(|f| f.login.as_ref()).is_none_or(|l| l.hears(&rq, body.len)),
         };
         body.read(&mut r, &mut rq, keep)?;
+        if !seat.served() { return Ok(()); }
         if let Some(f) = ui.front() {
             // connections from before the switch was turned off get no more answers either
             if !local && !f.open.load(SeqCst) { return reply(&mut s, 403, "text/plain", server::CLOSED, false); }
@@ -647,7 +648,7 @@ mod tests {
     }
     /// Without anything behind it.
     pub(super) fn bare(door: Door, engine: u16, key: Option<Key>) -> Ui {
-        Ui { door, engine: vec![engine], api: "127.0.0.1:1".into(), key, typed: Typed::default(), root: std::env::temp_dir().join(format!("pyroclast-ui-{}-bare", std::process::id())), downloads: None, extra: None, beside: None, card: None, keeper: Mutex::new(channel().0), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::default(), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::default(), router: None }
+        Ui { door, engine: vec![engine], api: "127.0.0.1:1".into(), key, typed: Typed::default(), root: std::env::temp_dir().join(format!("pyroclast-ui-{}-bare", std::process::id())), downloads: None, extra: None, beside: None, card: None, keeper: Mutex::new(channel().0), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::default(), asked: Mutex::default(), connections: Default::default(), hub: Default::default(), jobs: Default::default(), link: Mutex::default(), router: None }
     }
     fn download_fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
         let root = std::env::temp_dir().join(format!("pyroclast-ui-{}-{}", name, std::process::id()));
@@ -708,6 +709,19 @@ mod tests {
             let mut t = String::new();
             s.read_to_string(&mut t).unwrap();
             (t[9..12].parse().unwrap(), t)
+        }
+    }
+    #[test] fn slow_clients_keep_nobody_from_the_page() {
+        let listen = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listen.local_addr().unwrap().port();
+        let ui = Arc::new(bare(Door::Here(port), 1, None));
+        std::thread::spawn(move || accept(&ui, listen));
+        let _slow: Vec<_> = (0..64).map(|_| { let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap(); s.write_all(b"GET / HTTP/1.1\r\nX: ").unwrap(); s }).collect();
+        for _ in 0..3 {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let mut t = String::new();
+            let _ = write!(s, "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").and_then(|_| s.read_to_string(&mut t));
+            assert!(t.starts_with("HTTP/1.1 200"), "{t:?}");
         }
     }
     #[test] fn nobody_gets_past_the_key() {

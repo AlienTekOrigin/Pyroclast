@@ -92,43 +92,8 @@ template <int N, int DIV> DEV void t_count_(const TopArgs& a) {
         a.cnt[((i64)t * 128 + gid()) * 2 + 1] = eq;
     }
 }
-template <int N, int DIV> DEV void t_emit_(const TopArgs& a) {
-    LDS u32 c[256][2];
-    const int t = gidy(), l = tid(), n = (a.n0 + t * a.inc) / DIV, g = gid(), j0 = g * TB;
-    i32* out = a.out + (i64)t * N;
-    if (n <= N) {
-        if (g == 0) for (int i = l; i < n; i += 256) out[i] = i;
-        return;
-    }
-    if (j0 >= n) return;
-    const u32 th = a.meta[t * 4], ties = a.meta[t * 4 + 1];
-    const f32* v = a.v + (i64)t * a.stride + j0 + l * (TB / 256);   // contiguous run per thread: keeps index order
-    u32 gm = 0, em = 0;
-#pragma unroll 8
-    for (int i = 0; i < TB / 256; ++i) {
-        if (j0 + l * (TB / 256) + i >= n) break;
-        const u32 k = okey(v[i]);
-        gm |= (u32)(k > th) << i; em |= (u32)(k == th) << i;
-    }
-    c[l][0] = __builtin_popcount(gm);
-    c[l][1] = __builtin_popcount(em);
-    barrier();
-    u32 gt = 0, eq = 0;
-    if (gm | em) {
-        const u32* cnt = a.cnt + (i64)t * 256;
-        for (int i = 0; i < g; ++i) { gt += cnt[i * 2]; eq += cnt[i * 2 + 1]; }
-        for (int i = 0; i < l; ++i) { gt += c[i][0]; eq += c[i][1]; }
-    }
-    for (u32 m = gm | em; m; m &= m - 1) {
-        const int i = __builtin_ctz(m);
-        const u32 at = gt + (eq < ties ? eq : ties);
-        if (gm >> i & 1) { out[at] = j0 + l * (TB / 256) + i; ++gt; }
-        else { if (eq < ties) out[at] = j0 + l * (TB / 256) + i; ++eq; }
-    }
-}
-
-// All of the above for one row in one group of 256 threads: the same list in one launch instead of eight.
-DEV u32 before(u32& sum) {                                 // the sum over the lower lanes of the wave; `sum` becomes that of all 32
+// The sum over the lower lanes of the wave; `sum` becomes that of all 32.
+DEV u32 before(u32& sum) {
     const int lane = tid() & 31;
     u32 pre = 0, o;
     o = xmask<1>(sum); if (lane & 1) pre += o; sum += o;
@@ -138,6 +103,50 @@ DEV u32 before(u32& sum) {                                 // the sum over the l
     o = swap16(sum); if (lane & 16) pre += o; sum += o;
     return pre;
 }
+template <int N, int DIV> DEV void t_emit_(const TopArgs& a) {
+    LDS u32 gm_lds[256], em_lds[256], ws[8][2];
+    const int t = gidy(), l = tid(), n = (a.n0 + t * a.inc) / DIV, g = gid(), j0 = g * TB;
+    i32* out = a.out + (i64)t * N;
+    if (n <= N) {
+        if (g == 0) for (int i = l; i < n; i += 256) out[i] = i;
+        return;
+    }
+    if (j0 >= n) return;
+    const u32* cnt = a.cnt + (i64)t * 256;
+    if ((cnt[g * 2] | cnt[g * 2 + 1]) == 0) return;        // nothing in this block
+    const u32 th = a.meta[t * 4], ties = a.meta[t * 4 + 1];
+    const f32* v = a.v + (i64)t * a.stride + j0;
+    const int w = l >> 5, lane = l & 31;
+#pragma unroll 4
+    for (int i = 0; i < TB / 256; ++i) {                   // coalesced reads; ballot packs 32 contiguous positions per wave
+        const int off = i * 256 + l;
+        const bool ok = j0 + off < n;
+        const u32 k = ok ? okey(v[off]) : 0u;
+        const u32 bg = __builtin_amdgcn_ballot_w32(ok && k > th);
+        const u32 be = __builtin_amdgcn_ballot_w32(ok && k == th);
+        if (lane == 0) { gm_lds[i * 8 + w] = bg; em_lds[i * 8 + w] = be; }
+    }
+    barrier();
+    const u32 gm = gm_lds[l], em = em_lds[l];
+    u32 gw = __builtin_popcount(gm), ew = __builtin_popcount(em);
+    const u32 gp = before(gw), ep = before(ew);
+    if (lane == 0) { ws[w][0] = gw; ws[w][1] = ew; }
+    barrier();
+    if (gm | em) {
+        u32 gt = gp, eq = ep;
+        for (int i = 0; i < g; ++i) { gt += cnt[i * 2]; eq += cnt[i * 2 + 1]; }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) if (k < w) { gt += ws[k][0]; eq += ws[k][1]; }
+        for (u32 m = gm | em; m; m &= m - 1) {
+            const int i = __builtin_ctz(m);
+            const u32 at = gt + (eq < ties ? eq : ties);
+            if (gm >> i & 1) { out[at] = j0 + l * (TB / 256) + i; ++gt; }
+            else { if (eq < ties) out[at] = j0 + l * (TB / 256) + i; ++eq; }
+        }
+    }
+}
+
+// All of the above for one row in one group of 256 threads: the same list in one launch instead of eight.
 template <int N, int WG = 256> DEV void top_row_wg(const f32* v, i32* out, int n) {
     LDS u32 hb[2048];
     LDS u32 sel[2];

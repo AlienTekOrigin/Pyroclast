@@ -233,11 +233,11 @@ KERNEL WG(128) void f_attn(LookArgs a) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) { sc[i] = i0 + fa_row(n, i) < nk ? sc[i] * 0.08838834764831845f : -3.4e38f; mx = __builtin_fmaxf(mx, sc[i]); }
         mx = __builtin_fmaxf(mx, as_f32(swap16(as_u32(mx))));
-        const f32 mn = __builtin_fmaxf(m, mx), alpha = __ocml_exp_f32(m - mn);
+        const f32 mn = __builtin_fmaxf(m, mx), alpha = chance(m - mn);
         f32 ps = 0;
         f16x8 pv;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) { const f32 p = __ocml_exp_f32(sc[i] - mn); ps += p; pv[i] = (f16)(p * 16384.0f); }
+        for (int i = 0; i < 8; ++i) { const f32 p = chance(sc[i] - mn); ps += p; pv[i] = (f16)(p * 16384.0f); }
         sum = sum * alpha + ps + as_f32(swap16(as_u32(ps)));
         m = mn;
 #if RDNA2
@@ -246,6 +246,7 @@ KERNEL WG(128) void f_attn(LookArgs a) {
         const Operand po = turned(pv);
 #endif
         f32 al[8];
+        bool same = true;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {                      // of the query in result place i
 #if RDNA4
@@ -254,21 +255,33 @@ KERNEL WG(128) void f_attn(LookArgs a) {
             const f32 u = lane_f32(alpha, 2 * i), w = lane_f32(alpha, 2 * i + 1);
 #endif
             al[i] = half ? w : u;
+            same = same && al[i] == 1.0f;
         }
+        if (!same)
 #pragma unroll
-        for (int s = 0; s < HD / 16; ++s) {
-            f16x4 v4[FA_OP / 4];
+            for (int s = 0; s < HD / 16; ++s)
 #pragma unroll
-            for (int q4 = 0; q4 < FA_OP / 4; ++q4) {
-                const int c = fa_col(n, q4 * 4), valid = nk - (i0 + c);
-                v4[q4] = *(const f16x4*)(a.v + (((i64)((valid > 0 ? s0 + c : s0) >> 2) * DKEYS + kh) * HD + s * 16 + r) * 4);
+                for (int i = 0; i < 8; ++i) acc[s][i] *= al[i];
+        const bool tail = i0 + 16 > nk;
+        f16x4 v4[HD / 16][FA_OP / 4];
 #pragma unroll
-                for (int k = 0; k < 4; ++k) if (k >= valid) v4[q4][k] = (f16)0;
-            }
+        for (int q4 = 0; q4 < FA_OP / 4; ++q4) {
+            const int c = fa_col(n, q4 * 4);
+            const f16* vp = a.v + (((i64)(((tail && i0 + c >= nk) ? s0 : s0 + c) >> 2) * DKEYS + kh) * HD + r) * 4;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) acc[s][i] *= al[i];
-            acc[s] = mmul_led(po, __builtin_bit_cast(Operand, v4), acc[s]);
+            for (int s = 0; s < HD / 16; ++s) v4[s][q4] = *(const f16x4*)(vp + s * 16 * 4);
         }
+        if (tail)
+#pragma unroll
+            for (int s = 0; s < HD / 16; ++s)
+#pragma unroll
+                for (int q4 = 0; q4 < FA_OP / 4; ++q4) {
+                    const int valid = nk - (i0 + fa_col(n, q4 * 4));
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) if (k >= valid) v4[s][q4][k] = (f16)0;
+                }
+#pragma unroll
+        for (int s = 0; s < HD / 16; ++s) acc[s] = mmul_led(po, __builtin_bit_cast(Operand, v4[s]), acc[s]);
     }
     const i64 at = ((i64)sp * HEADS + head) * BLOCK;
     if (half == 0) { a.dots[(at + r) * 2] = m; a.dots[(at + r) * 2 + 1] = sum; }
@@ -285,7 +298,7 @@ KERNEL WG(128) void f_join(LookArgs a) {
 #pragma unroll
     for (int s = 0; s < DSPLIT; ++s) {
         const i64 at = (s * HEADS + h) * BLOCK + t;
-        const f32 w = __ocml_exp_f32(a.dots[at * 2] - mx);
+        const f32 w = chance(a.dots[at * 2] - mx);
         sum += w * a.dots[at * 2 + 1];
         o += w * a.part[at * HD + d];
     }
@@ -305,13 +318,12 @@ DEV u64 max_of(u64 a, u32 hi, u32 lo) { const u64 b = (u64)hi << 32 | lo; return
 template <int M> DEV u64 max_with(u64 k) { return max_of(k, xmask<M>((u32)(k >> 32)), xmask<M>((u32)k)); }
 // The 16 highest of what the 256 lanes hold, one after the other: store(place, key), called by all lanes.
 template <int N, class F> DEV void best16(u64 (&r)[2][8], const u64 (&k)[N], F store) {
-    u64 last = ~0ull;
+    u64 cur = 0;
+#pragma unroll
+    for (int i = 0; i < N; ++i) if (k[i] > cur) cur = k[i];
 #pragma unroll 1
     for (int j = 0; j < PICKS; ++j) {
-        u64 m = 0;
-#pragma unroll
-        for (int i = 0; i < N; ++i) if (k[i] < last && k[i] > m) m = k[i];
-        m = max_with<8>(max_with<4>(max_with<2>(max_with<1>(m))));
+        u64 m = max_with<8>(max_with<4>(max_with<2>(max_with<1>(cur))));
         m = max_of(m, swap16((u32)(m >> 32)), swap16((u32)m));
         if ((tid() & 31) == 0) r[j & 1][tid() >> 5] = m;
         barrier();
@@ -319,7 +331,11 @@ template <int N, class F> DEV void best16(u64 (&r)[2][8], const u64 (&k)[N], F s
 #pragma unroll
         for (int i = 0; i < 8; ++i) if (r[j & 1][i] > m) m = r[j & 1][i];
         store(j, m);
-        last = m;
+        if (cur == m) {                                    // keys are unique (low bits are ~id): only the winning lane re-scans
+            cur = 0;
+#pragma unroll
+            for (int i = 0; i < N; ++i) if (k[i] < m && k[i] > cur) cur = k[i];
+        }
     }
 }
 // Place t of the block is launch row t - 1. seg: [place][SEGS][16]; cand, unary: [place][16]; gate: [place][256].
@@ -329,11 +345,23 @@ template <int N, class F> DEV void best16(u64 (&r)[2][8], const u64 (&k)[N], F s
 struct PickArgs { const f32* logits; u64* seg; u32* cand; f32* unary; const f32* gate; const u8* prev; const u8* next; const u32* ids; u32* host_ids; f32* host_scores; };
 KERNEL WG(256) void f_top(PickArgs a) {
     LDS u64 r[2][8];
-    const int g = gid(), t = gidy() + 1, l = tid();
+    const int g = gid(), t = gidy() + 1, l = tid(), base = g * 8192 + l * 4;
     const f32* v = a.logits + (i64)t * VOCAB_ROW;
     u64 k[32];
+    if (g * 8192 + 8192 <= VOCAB) {
+        f32x4 vs[8];
 #pragma unroll
-    for (int i = 0; i < 32; ++i) { const int id = g * 8192 + i * 256 + l; k[i] = id < VOCAB ? key_of(v[id], id) : 0; }
+        for (int i = 0; i < 8; ++i) vs[i] = *(const f32x4*)(v + base + i * 1024);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int id = base + i * 1024;
+            k[i * 4] = key_of(vs[i].x, id); k[i * 4 + 1] = key_of(vs[i].y, id + 1);
+            k[i * 4 + 2] = key_of(vs[i].z, id + 2); k[i * 4 + 3] = key_of(vs[i].w, id + 3);
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < 32; ++i) { const int id = g * 8192 + i * 256 + l; k[i] = id < VOCAB ? key_of(v[id], id) : 0; }
+    }
     best16(r, k, [&](int j, u64 m) { if (l == 0) a.seg[(t * SEGS + g) * PICKS + j] = m; });
 }
 KERNEL WG(256) void f_pick(PickArgs a) {
@@ -345,7 +373,7 @@ KERNEL WG(256) void f_pick(PickArgs a) {
     best16(r, k, [&](int j, u64 m) { if (l == 0) { a.cand[t * PICKS + j] = ~(u32)m; a.unary[t * PICKS + j] = key_score(m); } });
 }
 KERNEL WG(256) void f_score(PickArgs a) {
-    LDS f32 m[2 * PICKS][256];
+    LDS f32 m[2 * PICKS][256 + 1];
     const int t = gid() + 1, l = tid(), row = l >> 3, b = l & 7, i = l >> 4, j = l & 15;
     // 32 tokens' rows, one block of 32 numbers per lane: the candidates here, then those one place before
     const bool before = row >= PICKS;
@@ -368,7 +396,7 @@ KERNEL WG(256) void f_score(PickArgs a) {
 }
 // f_score with tables in Q8_0: blocks of 32 as [token][8] x 32 bytes, then all their scales.
 KERNEL WG(256) void f_score_q8(PickArgs a) {
-    LDS f32 m[2 * PICKS][256];
+    LDS f32 m[2 * PICKS][256 + 1];
     const int t = gid() + 1, l = tid(), row = l >> 3, b = l & 7, i = l >> 4, j = l & 15;
     const bool before = row >= PICKS;
     const u32 id = !before ? a.cand[t * PICKS + row] : t == 1 ? a.ids[0] : a.cand[(t - 1) * PICKS + row - PICKS];
@@ -390,7 +418,7 @@ KERNEL WG(256) void f_score_q8(PickArgs a) {
 }
 // f_score with the two selector tables of the INT4 draft model: 256 BF16 numbers per token, block of 32 per lane.
 KERNEL WG(256) void f_score_bf16(PickArgs a) {
-    LDS f32 m[2 * PICKS][256];
+    LDS f32 m[2 * PICKS][256 + 1];
     const int t = gid() + 1, l = tid(), row = l >> 3, b = l & 7, i = l >> 4, j = l & 15;
     const bool before = row >= PICKS;
     const u32 id = !before ? a.cand[t * PICKS + row] : t == 1 ? a.ids[0] : a.cand[(t - 1) * PICKS + row - PICKS];
@@ -400,15 +428,15 @@ KERNEL WG(256) void f_score_bf16(PickArgs a) {
 #pragma unroll
     for (int q = 0; q < 4; ++q) raw[q] = wp[q];
     const f32x4* gp = (const f32x4*)(a.gate + (i64)t * 256 + b * 32);
-    f32x4* mp = (f32x4*)(m[row] + b * 32);
+    f32* mp = m[row] + b * 32;
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
         const u32x4 r = raw[q];
         f32x4 v0 = {as_f32(r.x << 16), as_f32(r.x & 0xFFFF0000u), as_f32(r.y << 16), as_f32(r.y & 0xFFFF0000u)};
         f32x4 v1 = {as_f32(r.z << 16), as_f32(r.z & 0xFFFF0000u), as_f32(r.w << 16), as_f32(r.w & 0xFFFF0000u)};
         if (before) { v0 *= gp[q * 2]; v1 *= gp[q * 2 + 1]; }
-        mp[q * 2] = v0;
-        mp[q * 2 + 1] = v1;
+        mp[q * 8] = v0.x; mp[q * 8 + 1] = v0.y; mp[q * 8 + 2] = v0.z; mp[q * 8 + 3] = v0.w;
+        mp[q * 8 + 4] = v1.x; mp[q * 8 + 5] = v1.y; mp[q * 8 + 6] = v1.z; mp[q * 8 + 7] = v1.w;
     }
     barrier();
     f32 s = 0;

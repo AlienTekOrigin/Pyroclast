@@ -294,6 +294,18 @@ fn ram_left(a: &Args) -> usize {
     (head + if eyes_file(a).is_some() { 0.9 * gib } else { 0.0 }) as usize
 }
 
+/// Bytes of RAM Pyroclast may use automatically when `--ram` is not given.
+/// `MemAvailable` drifts between starts with the page cache. That changes how many experts
+/// fit in RAM instead of the SSD, which changes the CPU/GPU expert split in `Engine::experts`
+/// and the order in which their contributions are summed, so the same prompt gets different
+/// logits. Cap the automatic budget against the constant total RAM (leaving room for the OS
+/// and other programs) so the RAM/SSD layout, and the answers, stay the same on every start.
+fn ram_auto(a: &Args) -> Option<usize> {
+    let reserve = 6usize << 30;
+    let cap = win::total_ram().map(|total| total.saturating_sub(reserve));
+    win::free_ram().map(|free| cap.map_or(free, |cap| free.min(cap)).saturating_sub(ram_left(a)))
+}
+
 /// Threads for the experts on the processor. By itself Pyroclast takes no more than 16, but whoever has more cores may ask for them:
 /// on one with 32, reading was 2 to 10% faster that way (issue 156). `cores`: 0 if that cannot be found out.
 fn threads_for(cores: usize, asked: Option<usize>) -> usize {
@@ -332,7 +344,7 @@ fn table_on_disk(a: &Args, g: &gguf::Gguf, draft: bool, vram: usize) -> Result<O
     let next = is_next(g);
     let (table, one, experts, weights) = if next { flash::model::Model::sizes(g, draft)? } else { qwen4::model::Model::sizes(g, draft)? };
     let (besides, context_in) = if next { (flash::engine::besides as fn(usize, usize) -> usize, flash::engine::context_in as fn(usize, run::Kv) -> Result<usize, String>) } else { (qwen4::engine::besides as _, qwen4::engine::context_in as _) };
-    let free = match a.str("ram") { Some(_) => Some((a.num("ram", 0.0)? * gib) as usize), None => win::free_ram().map(|n| n.saturating_sub(ram_left(a))) };
+    let free = match a.str("ram") { Some(_) => Some((a.num("ram", 0.0)? * gib) as usize), None => ram_auto(a) };
     let needs = table + experts + besides(a.num("chunk", 16384usize)?.clamp(256, 32768), a.num("checkpoints", 16)?);
     if want == "ram" || want == "auto" && free.is_none_or(|n| n >= needs) { return Ok(None); }
     // about what is left on the card for the context if the experts that RAM cannot hold live there: 2 GiB are buffers
@@ -519,7 +531,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     *keep::FILES.lock().unwrap() = files;
     let host = match &m { Loaded::N(m) => m.host, Loaded::Q(m) => m.host, Loaded::F(m) => m.host, Loaded::M(m, d) => m.table_bytes + d.as_ref().map_or(0, |d| d.host), Loaded::D(m) => m.host, Loaded::G(..) => 0, Loaded::X(m) => m.host, Loaded::H(m) => m.host };
     let gib = |x: f64| (x * (1u64 << 30) as f64) as usize;
-    let ram = match a.str("ram") { Some(_) => Some(gib(a.num("ram", 0.0)?).saturating_sub(host)), None => win::free_ram().map(|n| n.saturating_sub(ram_left(a))) };
+    let ram = match a.str("ram") { Some(_) => Some(gib(a.num("ram", 0.0)?).saturating_sub(host)), None => ram_auto(a) };
     // Swaps per batch. Where half of the experts are missing and cheap to fetch, more of them fill the card sooner: 8-bit Qwen4 passes are
     // 5% shorter in the first chats. Flash-Next, with a third missing, writes 5% faster. NemoChonk and 4-bit Qwen4 gained nothing from 32.
     let busy = match &m { Loaded::Q(m) if !m.four => 32, Loaded::F(_) => 32, Loaded::H(_) => 1024, _ => 16 };

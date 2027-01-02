@@ -562,8 +562,18 @@ fn line(r: &mut impl BufRead, left: &mut usize) -> std::io::Result<String> {
     if !b.ends_with(b"\n") { return Err(std::io::ErrorKind::UnexpectedEof.into()); }
     Ok(String::from_utf8_lossy(&b).trim_end().to_string())
 }
-/// Ok(Err(..)): a request that deserves an error answer.
-pub fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<Request, (u16, &'static str)>> {
+/// The body of a request, which has not been read yet.
+pub struct Body { len: usize, go_on: bool }
+impl Body {
+    pub fn read(self, r: &mut BufReader<TcpStream>, q: &mut Request) -> std::io::Result<()> {
+        if self.go_on && self.len > 0 { r.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?; }
+        r.by_ref().take(self.len as u64).read_to_end(&mut q.body)?;
+        if q.body.len() < self.len { return Err(std::io::ErrorKind::UnexpectedEof.into()); }
+        Ok(())
+    }
+}
+/// A request without its body. Ok(Err(..)): one that deserves an error answer.
+pub fn read_head(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<(Request, Body), (u16, &'static str)>> {
     let mut left = 64 << 10;
     let first = line(r, &mut left)?;
     let mut w = first.split(' ');
@@ -589,9 +599,11 @@ pub fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<Requ
         }
     }
     if len > MAX_BODY { return Ok(Err((413, "the request is too large"))); }
-    if go_on && len > 0 { r.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?; }
-    r.by_ref().take(len as u64).read_to_end(&mut q.body)?;
-    if q.body.len() < len { return Err(std::io::ErrorKind::UnexpectedEof.into()); }
+    Ok(Ok((q, Body { len, go_on })))
+}
+pub fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<Request, (u16, &'static str)>> {
+    let (mut q, body) = match read_head(r)? { Ok(x) => x, Err(e) => return Ok(Err(e)) };
+    body.read(r, &mut q)?;
     Ok(Ok(q))
 }
 /// A host without scheme and port, in small letters.

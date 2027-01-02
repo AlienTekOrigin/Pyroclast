@@ -1365,7 +1365,7 @@ template <int TW, int NW, int P, int Q, int KS, class RowAt, class XRow>
 DEV void gemm_f32_any(Tile<TW * P * 16, NW * Q * 16, KS>& m, RowAt rows, int K, int cnt, XRow xrow, Acc<P, Q>& c) {
     constexpr int TT = TW * P * 16, NN = NW * Q * 16, NT = TW * NW * 32;
     const int l = tid(), wave = l >> 5, n = l & 15;
-    const int t0 = (wave % TW) * P * 16, n0 = (wave / TW) * Q * 16;
+    const int t0 = wave_block<TW, NW>(wave) * P * 16, n0 = (wave / TW) * Q * 16;
     gemm_begin(c, t0, n0);
 #pragma unroll 1
     for (int k0 = 0; k0 < K; k0 += KS) {
@@ -1408,7 +1408,7 @@ template <int TW, class Store> DEV void pair_out_clamp(const Acc<4, 4>& c, Store
                 f32 g = c.c[j][i][q], u = c.c[j][i + 2][q];
                 g = g < CLAMP ? g : CLAMP;
                 u = u < -CLAMP ? -CLAMP : (u > CLAMP ? CLAMP : u);
-                store(mm_token((wave % TW) * 64 + j * 16, n, q), (wave / TW) * 32 + i * 16 + (n & 15), silu(g) * u);
+                store(mm_token(c.t0 + j * 16, n, q), (wave / TW) * 32 + i * 16 + (n & 15), silu(g) * u);
             }
 }
 

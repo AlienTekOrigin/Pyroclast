@@ -83,6 +83,74 @@ Prefill: --prefill-cpu-cost 1  [--prefill-cpu-cost-1k N]            CPU cost rel
         --picture-tokens 70|140|280|560|1120 (Gemma: how closely it looks at a picture, default 280)
 Sampling: --n 2048  --temp, --top-p, --min-p, --top-k (chat: values for each model, see docs/USAGE.md; bench: --temp 0)  --seed N  --repeat 1.0 --window 64  --frequency 0  --presence 0";
 
+const KNOWN_OPTIONS: &[&str] = &[
+    "api-key", "aside", "at", "bar", "belt", "bind", "browser", "card",
+    "checkpoints", "chunk", "copy", "ctx", "draft", "effort", "engine-port",
+    "eyes", "eyes-memory", "file", "frequency", "from", "gpu", "guess",
+    "hosts", "ids", "json", "keep-chats", "keep-free", "keep-idle", "kernels",
+    "kv", "kv-spill", "kv-window", "lan", "lan-bind", "lan-port", "layers",
+    "learn", "lora", "lora-scale", "memory", "min-p", "mode", "model",
+    "models", "n", "out", "park", "parts", "picture", "picture-tokens",
+    "ple", "port", "pp", "prefill-cpu-cost", "prefill-cpu-cost-1k",
+    "presence", "progress", "ram", "repeat", "reserve", "rounds", "router",
+    "save", "save-ids", "seed", "set", "shape", "simd", "slot-save-path",
+    "slots", "ssd", "swaps", "system", "table", "tailscale", "temp",
+    "text", "tg", "threads", "timeline", "to", "top-k", "top-p", "turns",
+    "ui", "verify", "vram", "window",
+];
+const UNSIGNED_INTEGER_OPTIONS: &[&str] = &[
+    "belt", "checkpoints", "copy", "ctx", "from", "gpu", "guess", "kv-window",
+    "layers", "n", "picture-tokens", "pp", "rounds", "seed", "slots", "swaps",
+    "threads", "tg", "window",
+];
+const FLOAT_OPTIONS: &[&str] = &[
+    "bar", "card", "frequency", "keep-chats", "keep-free", "keep-idle",
+    "kv-spill", "lan-port", "lora-scale", "memory", "min-p", "park",
+    "prefill-cpu-cost", "prefill-cpu-cost-1k", "presence", "progress", "ram",
+    "repeat", "reserve", "temp", "top-p",
+];
+
+fn validate_option(k: &str, v: &str) -> Result<(), String> {
+    if UNSIGNED_INTEGER_OPTIONS.contains(&k) {
+        let valid = if k == "seed" { v.parse::<u64>().is_ok() } else { v.parse::<usize>().is_ok() };
+        if !valid { return Err(format!("--{k}: '{v}' is not a valid integer")); }
+    }
+    if k == "top-k" && v.parse::<i32>().is_err() {
+        return Err(format!("--{k}: '{v}' is not a valid integer"));
+    }
+    if FLOAT_OPTIONS.contains(&k) && v.parse::<f64>().is_err() {
+        return Err(format!("--{k}: '{v}' is not a valid number"));
+    }
+    if FLOAT_OPTIONS.contains(&k) {
+        let n = v.parse::<f64>().unwrap();
+        if matches!(k, "prefill-cpu-cost" | "prefill-cpu-cost-1k") && (!n.is_finite() || n <= 0.0) {
+            return Err(format!("--{k} must be positive and finite"));
+        }
+        if matches!(k, "lora-scale" | "keep-free" | "kv-spill") && (!n.is_finite() || n < 0.0) {
+            return Err(format!("--{k} must be non-negative and finite"));
+        }
+        if k == "keep-idle" && (!n.is_finite() || n <= 0.0) {
+            return Err(format!("--{k} must be a number of seconds above 0"));
+        }
+        if k == "progress" && (!n.is_finite() || n < 0.0) {
+            return Err(format!("--{k} must be a number of seconds, or 0"));
+        }
+    }
+    match k {
+        "kv" => { run::Kv::parse(v)?; }
+        "eyes-memory" => { picture::EyesMemory::parse(v)?; }
+        "ssd" if !matches!(v, "auto" | "on" | "off") => return Err(format!("--ssd {v}: it is auto, on or off")),
+        "table" if !matches!(v, "auto" | "ram" | "disk") => return Err(format!("--table {v}: it is auto, ram or disk")),
+        "simd" if !matches!(v, "avx2" | "avx512") => return Err(format!("--simd: '{v}' is neither avx2 nor avx512")),
+        "turns" if !matches!(v, "reading" | "even" | "writing") => return Err(format!("--turns: '{v}' is none of reading, even, writing")),
+        "learn" | "lan" | "tailscale" | "browser" | "aside" if !matches!(v, "on" | "off") => return Err(format!("--{k} {v}: it is on or off")),
+        "mode" if !matches!(v, "decode" | "prefill") => return Err(format!("--mode {v}: it is decode or prefill")),
+        "set" if !matches!(v, "bar" | "memory" | "swaps" | "guess" | "copy") => return Err(format!("--set {v}: unknown setting")),
+        _ => {}
+    }
+    Ok(())
+}
+
 pub struct Args { pub pos: Vec<String>, opt: HashMap<String, String> }
 impl Args {
     fn parse(it: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -91,8 +159,20 @@ impl Args {
         while let Some(a) = it.next() {
             match a.strip_prefix("--") {
                 // the options that may stand alone
-                Some(k @ ("ui" | "router")) => { let v = it.next_if(|v| v == "on" || v == "off"); opt.insert(k.into(), v.unwrap_or("on".into())); }
-                Some(k) => { let v = it.next().ok_or_else(|| format!("--{k} needs a value"))?; opt.insert(k.to_string(), v); }
+                Some(k @ ("ui" | "router")) => {
+                    let v = it.next_if(|v| v == "on" || v == "off");
+                    if v.is_none() && it.peek().is_some_and(|v| !v.starts_with("--")) {
+                        return Err(format!("--{k} expects on or off"));
+                    }
+                    opt.insert(k.into(), v.unwrap_or("on".into()));
+                }
+                Some(k) => {
+                    if !KNOWN_OPTIONS.contains(&k) { return Err(format!("unknown option --{k}")); }
+                    let v = it.next().ok_or_else(|| format!("--{k} needs a value"))?;
+                    if v.starts_with("--") { return Err(format!("--{k} needs a value")); }
+                    validate_option(k, &v)?;
+                    opt.insert(k.to_string(), v);
+                }
                 None => pos.push(a),
             }
         }
@@ -946,6 +1026,28 @@ fn ui_may_stand_alone() {
     assert_eq!((a.str("ui"), a.str("router"), a.str("port")), (Some("on"), Some("on"), Some("1")));
     assert!(serve(&of("serve --router")).unwrap_err().contains("--ui"));
     assert!(Args::parse(["serve".to_string(), "--port".into()].into_iter()).is_err());
+}
+
+#[test]
+fn arguments_are_validated() {
+    let parse = |s: &str| Args::parse(s.split_whitespace().map(str::to_owned));
+    assert!(parse("serve --garbobingabonga 0.67").err().unwrap().contains("unknown option"));
+    assert!(parse("serve --port").err().unwrap().contains("needs a value"));
+    assert!(parse("serve --port --ui").err().unwrap().contains("needs a value"));
+    assert!(parse("serve --ctx nope").err().unwrap().contains("not a valid integer"));
+    assert!(parse("serve --ctx 1.5").err().unwrap().contains("not a valid integer"));
+    assert!(parse("serve --temp nope").err().unwrap().contains("not a valid number"));
+    assert!(parse("serve --ssd maybe").err().unwrap().contains("auto, on or off"));
+    assert!(parse("serve --ui maybe").err().unwrap().contains("expects on or off"));
+    assert!(parse("serve --prefill-cpu-cost 0").err().unwrap().contains("positive and finite"));
+    assert!(parse("serve --keep-idle 0").err().unwrap().contains("above 0"));
+    assert!(parse("serve --progress -1").err().unwrap().contains("or 0"));
+    assert!(parse("serve --port 8083 --ctx 65536 --draft off --eyes off --ui on").is_ok());
+    assert!(parse("bench --pp 4096 --tg 256 --rounds 3").is_ok());
+    assert!(parse("logits --ids x --from 0 --out y --mode decode").is_ok());
+    assert!(parse("tune --set copy --to 1").is_ok());
+    assert!(parse("ui --browser off --aside on --engine-port 8083,8082 --models .").is_ok());
+    assert!(parse("serve --kv q4 --eyes-memory disk --simd avx2").is_ok());
 }
 
 fn serve(a: &Args) -> Result<(), String> {

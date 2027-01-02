@@ -71,7 +71,9 @@ pub fn run(ui: &Ui, todo: Receiver<Do>) {
         // pyroclast.ps1 or opencode stopped it to start another one: that is no crash
         if super::pc::sent_away(&code) { ui.own.lock().unwrap().phase = Phase::None; continue; }
         let log = tail(&ui.root, "engine.log", 200);
-        let why = reason(&log).unwrap_or_else(|| format!("It ended without a word ({code})."));
+        // 0 to 3 are its own ways to end; with any other, something has ended it in the middle of its work
+        let spoke = matches!(code.code(), Some(0..=3));
+        let why = reason(&log, spoke).unwrap_or_else(|| format!("It ended without a word ({code}).{}", super::pc::who_ends_like_that(&code)));
         let own = ui.own.lock().unwrap().clone();
         // The graphics driver did not cope with so much page-locked RAM (issue 48), and the next start takes less. One more try, not several: it might be something else.
         if own.phase == Phase::Loading && !own.what.again && log.iter().any(|l| l.contains(crate::pins::AGAIN)) {
@@ -158,10 +160,11 @@ fn bare(l: &str) -> String {
     }
     out
 }
-/// The line that says why it ended: the last one with an error, or else the last one.
-fn reason(log: &[String]) -> Option<String> {
+/// The line that says why it ended: the last one with an error, or else the last one, if it `spoke` before it ended. What was ended from outside has
+/// only said what it was doing, and that looked like the reason (#259).
+fn reason(log: &[String], spoke: bool) -> Option<String> {
     let log: Vec<&String> = log.iter().filter(|l| !l.trim_start().starts_with("note:")).collect();
-    log.iter().rev().find(|l| { let l = l.to_lowercase(); l.contains("error") || l.contains("failed") || l.contains("not enough") }).or(log.last()).map(|l| l.trim().to_string())
+    log.iter().rev().find(|l| { let l = l.to_lowercase(); l.contains("error") || l.contains("failed") || l.contains("not enough") }).or(log.last().filter(|_| spoke)).map(|l| l.trim().to_string())
 }
 /// What the page shows of the log when the engine has crashed.
 pub fn last_words(root: &Path) -> Vec<String> { tail(root, "engine.log", LAST) }
@@ -185,9 +188,10 @@ mod tests {
     #[test] fn finds_the_reason() {
         let l = |s: &str| s.lines().map(bare).collect::<Vec<_>>();
         assert_eq!(bare("\x1b[1;31mred\x1b[0m and\x07 plain  "), "red and plain");
-        assert_eq!(reason(&l("Pyroclast 1\n  not enough VRAM for the model: x\n  bye")).unwrap(), "not enough VRAM for the model: x");
-        assert_eq!(reason(&l("thread 'main' panicked at src/hip.rs:85:9:\nHIP kernel launch failed: x (719)\nnote: run with `RUST_BACKTRACE=1`")).unwrap(), "HIP kernel launch failed: x (719)");
-        assert_eq!(reason(&l("port 8083: in use\nnote: x")).unwrap(), "port 8083: in use");
-        assert_eq!(reason(&[]), None);
+        assert_eq!(reason(&l("Pyroclast 1\n  not enough VRAM for the model: x\n  bye"), true).unwrap(), "not enough VRAM for the model: x");
+        assert_eq!(reason(&l("thread 'main' panicked at src/hip.rs:85:9:\nHIP kernel launch failed: x (719)\nnote: run with `RUST_BACKTRACE=1`"), false).unwrap(), "HIP kernel launch failed: x (719)");
+        assert_eq!(reason(&l("port 8083: in use\nnote: x"), true).unwrap(), "port 8083: in use");
+        assert_eq!(reason(&l("Pyroclast 1 on a card | reserving 4.75"), false), None);
+        assert_eq!(reason(&[], true), None);
     }
 }

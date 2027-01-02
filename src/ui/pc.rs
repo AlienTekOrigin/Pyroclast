@@ -125,6 +125,8 @@ mod imp {
     }
     /// Whether another program ended it on purpose: PowerShell's Stop-Process leaves this code.
     pub fn sent_away(c: &std::process::ExitStatus) -> bool { c.code() == Some(-1) }
+    /// What is known about an end without a word.
+    pub fn who_ends_like_that(_: &std::process::ExitStatus) -> &'static str { "" }
     pub fn open(url: &str) -> bool { unsafe { ShellExecuteW(std::ptr::null_mut(), wide("open").as_ptr(), wide(url).as_ptr(), std::ptr::null(), std::ptr::null(), 1) > 32 } }
     pub fn runtime() -> Option<PathBuf> { crate::hip::rocm_dir().map(|d| d.join("bin").join("amdhip64_7.dll")).filter(|p| p.exists()) }
     /// The one that comes with the graphics driver, which is taken if there is no ROCm folder.
@@ -206,6 +208,10 @@ mod imp {
         Err("The running model could not be stopped.".into())
     }
     pub fn sent_away(c: &std::process::ExitStatus) -> bool { std::os::unix::process::ExitStatusExt::signal(c) == Some(15) }
+    /// What is known about an end without a word.
+    pub fn who_ends_like_that(c: &std::process::ExitStatus) -> &'static str {
+        if std::os::unix::process::ExitStatusExt::signal(c) == Some(9) { " Linux does that to a large program when RAM runs out: less context, a smaller model or --ram may help." } else { "" }
+    }
     pub fn open(url: &str) -> bool {
         use std::process::Stdio;
         if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() { return false; }
@@ -227,7 +233,7 @@ mod imp {
         }
     }
 }
-pub use imp::{end, is_us, leash, open, prepare, room, sent_away, total_ram};
+pub use imp::{end, is_us, leash, open, prepare, room, sent_away, total_ram, who_ends_like_that};
 
 /// The IPv4 addresses of this PC in its networks. UDP connect only selects a route; it sends nothing.
 pub fn lan_ips() -> Vec<std::net::Ipv4Addr> {

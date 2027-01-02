@@ -180,7 +180,7 @@ mod tests {
 
     fn found(name: &str, ok: bool) -> Found {
         let verdict = Verdict { kind: Kind::Muse, ok, why: "no".into(), detail: String::new() };
-        Found { id: format!("id-{name}"), file: format!("{name}.gguf").into(), parts: vec![], name: name.into(), title: name.into(), quant: String::new(), bits: None, bytes: 1, known: (name == "a").then_some("short"), pictures: false, verdict }
+        Found { id: format!("id-{name}"), file: format!("{name}.gguf").into(), parts: vec![], name: name.into(), title: name.into(), quant: String::new(), bits: None, bytes: 1, known: (name == "a").then_some("short"), loras: vec![], pictures: false, verdict }
     }
     /// A router with the models a, b, one that does not start and one that cannot run, before an engine that takes 300 ms for an answer.
     struct World { ui: Arc<Ui>, port: u16, starts: Arc<Mutex<Vec<String>>> }

@@ -36,6 +36,8 @@ pub struct Found {
     /// The name after --model, if it is the file behind one of those.
     pub known: Option<&'static str>,
     pub pictures: bool, pub verdict: Verdict,
+    /// The LoRA adapters in the page's folders that it can take, by the names of their files.
+    pub loras: Vec<String>,
 }
 impl Found {
     /// What stands for this model in settings.json.
@@ -53,9 +55,9 @@ impl Found {
         let v = &self.verdict;
         let (level, say) = if v.ok { super::hub::fit(v.kind, self.bytes, 0, card, ram) } else { (super::hub::Level::Unknown, String::new()) };
         let chosen: Vec<String> = chosen.iter().map(|(k, v)| format!("{}:{}", q(k), q(v))).collect();
-        format!("{{\"id\":{},\"name\":{},\"title\":{},\"quant\":{},\"bits\":{},\"bytes\":{},\"where\":{},\"group\":{},\"who\":\"{}\",\"known\":{},\"pictures\":{},\"ok\":{},\"why\":{},\"detail\":{},\"fit\":\"{}\",\"say\":{},\"chosen\":{{{}}},\"wrote\":{}}}",
+        format!("{{\"id\":{},\"name\":{},\"title\":{},\"quant\":{},\"bits\":{},\"bytes\":{},\"where\":{},\"group\":{},\"who\":\"{}\",\"known\":{},\"pictures\":{},\"ok\":{},\"why\":{},\"detail\":{},\"fit\":\"{}\",\"say\":{},\"chosen\":{{{}}},\"loras\":[{}],\"wrote\":{}}}",
             q(&self.id), q(&self.name), q(&self.title), q(&self.quant), self.bits.map_or("null".into(), |b| b.to_string()), self.bytes, q(&self.file.parent().unwrap_or(&self.file).to_string_lossy()), q(v.kind.name()), v.kind.who(),
-            self.known.map_or("null".into(), q), self.pictures, v.ok, q(&v.why), q(&v.detail), super::hub::word(level), q(&say), chosen.join(","), wrote.map_or("null".into(), |w| format!("{w:.1}")))
+            self.known.map_or("null".into(), q), self.pictures, v.ok, q(&v.why), q(&v.detail), super::hub::word(level), q(&say), chosen.join(","), self.loras.iter().map(|l| q(l)).collect::<Vec<_>>().join(","), wrote.map_or("null".into(), |w| format!("{w:.1}")))
     }
 }
 
@@ -123,11 +125,13 @@ pub fn scan(folders: &[PathBuf]) -> Vec<Found> {
     all.sort();
     all.dedup();
     // the parts of a model together
+    let mut loras = vec![];
     let mut groups: BTreeMap<(PathBuf, String, usize), Vec<(usize, PathBuf, u64)>> = BTreeMap::new();
     for (p, bytes) in all {
         let n = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
         // helpers of a model that lie beside it: draft models, picture readers, word tables
         if gguf::is_companion(&n) || gguf::is_table_name(&n) { continue; }
+        if gguf::is_adapter(&p) { if super::settings::is_file_name(&n) && crate::muse::lora::fits(&p) { loras.push(n); } continue; }
         let (name, i, of) = part(&n);
         groups.entry((p.parent().unwrap_or(Path::new("")).into(), name.into(), of)).or_default().push((i, p.clone(), bytes));
     }
@@ -143,10 +147,11 @@ pub fn scan(folders: &[PathBuf]) -> Vec<Found> {
         let far: Vec<usize> = gguf::elsewhere(&parts.iter().map(|p| p.1.clone()).collect::<Vec<_>>()).iter().map(|p| part(&p.file_name().unwrap_or_default().to_string_lossy()).1).collect();
         let missing: Vec<usize> = (1..=of).filter(|i| !parts.iter().any(|p| p.0 == *i) && !far.contains(i)).collect();
         let verdict = with_parts(check(&file), &missing, of);
-        let mut f = Found { id: id(&file), known: None, title: base, quant, bits, bytes: parts.iter().map(|p| p.2).sum(), parts: parts.into_iter().map(|p| (p.1, p.2)).collect(), pictures: false, verdict, file, name };
+        let mut f = Found { id: id(&file), known: None, title: base, quant, bits, bytes: parts.iter().map(|p| p.2).sum(), parts: parts.into_iter().map(|p| (p.1, p.2)).collect(), pictures: false, verdict, loras: vec![], file, name };
         if f.verdict.ok {
             if let Some((k, title)) = short { f.known = Some(k); f.title = title.split(", ").next().unwrap_or(title).into(); }
             f.pictures = args(&f.model()).and_then(|a| crate::eyes_file(&a)).is_some();
+            if f.verdict.kind == Kind::Muse { f.loras = loras.clone(); }
         }
         f
     }).collect();

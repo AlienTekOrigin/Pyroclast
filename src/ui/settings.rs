@@ -11,8 +11,10 @@ const MOVER: &str = if cfg!(windows) { "Windows" } else { "the driver" };
 
 /// The one option that is typed, not chosen: names of hosts with commas between them.
 const TYPED: &str = "hosts";
+/// Its values are the files there are, which only the list of models knows (`Found::loras`).
+const FILE: &str = "lora";
 
-pub const OPTIONS: [Opt; 31] = [
+pub const OPTIONS: [Opt; 33] = [
     o("ctx", "Longest chat", "nqmfdxgh", &[("", "automatic"), ("16384", "16K tokens"), ("32768", "32K tokens"), ("65536", "64K tokens"), ("98304", "96K tokens"), ("131072", "128K tokens"), ("196608", "192K tokens"), ("262144", "256K tokens"), ("393216", "384K tokens"), ("524288", "512K tokens"), ("786432", "768K tokens"), ("1048576", "1024K tokens")],
         "How long one chat can get. Shorter leaves more room on the card for experts. Your chat program has a limit of its own: it must not be higher than this one."),
     o("kv-spill", "Old chat parts in RAM", "nqmxg", &[("", "off"), ("1", "1 GiB"), ("2", "2 GiB"), ("4", "4 GiB"), ("6", "6 GiB"), ("8", "8 GiB"), ("12", "12 GiB"), ("16", "16 GiB")],
@@ -59,6 +61,10 @@ pub const OPTIONS: [Opt; 31] = [
         "How closely the model looks at a picture. More tokens show smaller print, but take longer to read and more room in the chat."),
     o("draft", "Draft model", "nqmfdxgh", &[("", "on"), ("off", "off")],
         "The small model or head that does the guessing takes graphics memory. Without it more room is left for the model and the chat, but it writes much more slowly."),
+    o(FILE, "LoRA adapter", "m", &[("", "none")],
+        "A small extra file that changes how the model behaves, for example its style, without replacing it. Put an adapter for Muse Glimmer 1.5 30B, as a .gguf file, into your model folder, and it can be chosen here. Writing gets a little slower with one."),
+    o("lora-scale", "Strength of the adapter", "m", &[("", "as it was made"), ("0.25", "a quarter"), ("0.5", "half"), ("0.75", "three quarters"), ("1.25", "a quarter more"), ("1.5", "half more")],
+        "Only with a LoRA adapter: how strongly it changes the model. Less helps if the answers get worse with it."),
     o("guess", "Words guessed ahead", "nqmxh", &[("", "automatic"), ("0", "off"), ("1", "1"), ("2", "2"), ("3", "3")],
         "Pyroclast guesses the next words and checks them together. The text stays the same, only the speed changes. Automatic is nearly always fastest."),
     o("guess", "Words guessed ahead", "g", &[("", "automatic (up to 15)"), ("0", "off"), ("3", "up to 3"), ("7", "up to 7")],
@@ -144,8 +150,11 @@ fn pretty(j: &J, deep: usize) -> String {
 
 fn plain(k: &str, v: &str) -> bool {
     let word = |v: &str, also: &str| !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || also.contains(c));
-    if k == TYPED { v.split(',').all(|n| word(n, "_.-") && !n.starts_with(['-', '.'])) } else { word(v, "_.") }
+    let name = |v: &str| word(v, "_.-") && !v.starts_with(['-', '.']);
+    match k { TYPED => v.split(',').all(name), FILE => name(v), _ => word(v, "_.") }
 }
+/// Whether a file can be named in settings.json; the start scripts let no blanks through.
+pub fn is_file_name(n: &str) -> bool { plain(FILE, n) }
 /// Names as people write them, also copied from the address bar, as `--hosts` wants them.
 fn names(v: &str) -> Result<String, String> {
     let all: Vec<String> = v.split(|c: char| c == ',' || c.is_whitespace()).filter(|n| !n.is_empty()).map(|n| crate::server::bare(n).split('/').next().unwrap_or("").to_string()).collect();
@@ -153,8 +162,9 @@ fn names(v: &str) -> Result<String, String> {
 }
 /// As options for the start. Only known names and plain values get through, as in pyroclast.ps1.
 pub fn args(chosen: &Chosen) -> Vec<String> {
-    let spill = chosen.iter().any(|c| c.0 == "kv-spill"); // without it the window says nothing
-    chosen.iter().filter(|(k, v)| (LAN.contains(&k.as_str()) || OPTIONS.iter().any(|o| o.name == k)) && plain(k, v) && (k != "kv-window" || spill)).flat_map(|(k, v)| [format!("--{k}"), v.clone()]).collect()
+    // these say nothing without the other
+    let alone = |k: &str| [("kv-window", "kv-spill"), ("lora-scale", FILE)].iter().any(|x| x.0 == k && !chosen.iter().any(|c| c.0 == x.1 && plain(x.1, &c.1)));
+    chosen.iter().filter(|(k, v)| (LAN.contains(&k.as_str()) || OPTIONS.iter().any(|o| o.name == k)) && plain(k, v) && !alone(k)).flat_map(|(k, v)| [format!("--{k}"), v.clone()]).collect()
 }
 
 /// Settings from the page: only options for this model, with values that are offered or that were there before.
@@ -167,7 +177,7 @@ pub fn check(from: &J, who: char, old: &Chosen, l: &Limits) -> Result<Chosen, St
         let typed = if k == TYPED { names(v)? } else { v.to_string() };
         if typed.is_empty() { continue; }
         if k == TYPED { new.push((k.clone(), typed)); continue; }
-        let kept = plain(k, v) && old.iter().any(|x| x.0 == *k && x.1 == v);
+        let kept = plain(k, v) && (k == FILE || old.iter().any(|x| x.0 == *k && x.1 == v));
         if !kept && !o.values.iter().any(|x| x.0 == v && l.allow(k, v)) { return Err(format!("{}: '{v}' is not one of the choices", o.label)); }
         new.push((k.clone(), v.to_string()));
     }
@@ -190,6 +200,8 @@ mod tests {
         let c = |x: &[(&str, &str)]| -> Chosen { x.iter().map(|x| (x.0.into(), x.1.into())).collect() };
         assert_eq!(args(&c(&[("ctx", "65536"), ("bind", "0.0.0.0"), ("kv", "int8 --bind 0.0.0.0"), ("kv-window", "4")])), ["--ctx", "65536"]);
         assert_eq!(args(&c(&[("kv-window", "4"), ("kv-spill", "2")])), ["--kv-window", "4", "--kv-spill", "2"]);
+        assert_eq!(args(&c(&[("lora-scale", "0.5"), ("lora", "Muse-x_F16.gguf")])), ["--lora-scale", "0.5", "--lora", "Muse-x_F16.gguf"]);
+        for bad in ["a b.gguf", "..\\x.gguf", "-x", "a,b", "a/b.gguf"] { assert!(args(&c(&[("lora-scale", "0.5"), ("lora", bad)])).is_empty(), "{bad}"); }
     }
     #[test] fn names_are_typed() {
         let ask = |s: &str| check(&J::Obj(vec![(TYPED.into(), J::Str(s.into()))]), 'q', &vec![], &PC);
@@ -226,6 +238,7 @@ mod tests {
         assert_eq!(ask(r#"{"ctx":"70000","reserve":"","guess":"0"}"#, 'q').unwrap(), [("ctx".to_string(), "70000".to_string()), ("guess".into(), "0".into()), ("later".into(), "1".into())]);
         for bad in [r#"{"bind":"0.0.0.0"}"#, r#"{"ctx":"70001"}"#, r#"{"threads":"16"}"#, r#"{"card":"16"}"#, r#"{"ram":"64"}"#, r#"{"ctx":5}"#, r#"[1]"#] { assert!(ask(bad, 'q').is_err(), "{bad}"); }
         assert!(ask(r#"{"swaps":"4"}"#, 'm').is_err()); // not for Muse
+        assert!(ask(r#"{"lora":"a-b.gguf","lora-scale":"0.5"}"#, 'm').is_ok() && ask(r#"{"lora":"../b.gguf"}"#, 'm').is_err() && ask(r#"{"lora":"b.gguf"}"#, 'q').is_err());
         assert!(ask(r#"{"slots":"2"}"#, 'm').is_ok() && ask(r#"{"slots":"8"}"#, 'x').is_ok() && ask(r#"{"slots":"4","turns":"even"}"#, 'g').is_ok());
         assert!(ask(r#"{"guess":"7","kv":"k6v4","picture-tokens":"560"}"#, 'g').is_ok() && ask(r#"{"guess":"7"}"#, 'x').is_err() && ask(r#"{"slots":"8"}"#, 'g').is_err());
         assert!(!options(&PC).contains("[\"64\",\"64 GiB\"]") && options(&PC).contains("[\"32\",\"32 GiB\"]"));

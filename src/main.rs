@@ -391,7 +391,8 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let mut g = gguf::Gguf::open(&model_dir(a)?)?;
     let tk = tok::Tokenizer::load(&g)?;
     if a.str("lora").is_some() && tk.family != tok::Family::Muse { return Err("--lora is only for Muse Glimmer 1.5".into()); }
-    let lora_file = a.str("lora").map(str::to_string);
+    // the page and settings.json give only the name of the file
+    let lora_file = a.str("lora").map(|f| if std::path::Path::new(f).exists() || f.contains(['/', '\\']) { f.to_string() } else { gguf::adapter_near(&g.dir, f).map_or(f.to_string(), |p| p.to_string_lossy().into_owned()) });
     let lora_prepared = match (lora_file.as_deref(), lora_scale) {
         (Some(file), Some(scale)) if scale > 0.0 => Some(muse::lora::Lora::prepare(std::path::Path::new(file), scale)?),
         _ => None,

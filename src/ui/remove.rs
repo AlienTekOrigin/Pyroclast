@@ -86,7 +86,7 @@ mod tests {
     }
     fn put(p: PathBuf) -> PathBuf { std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(&p, b"1234").unwrap(); p }
     fn model(kind: Kind, parts: &[&PathBuf]) -> Found {
-        Found { id: models::id(parts[0]), file: parts[0].clone(), parts: parts.iter().map(|p| (p.to_path_buf(), 4)).collect(), name: "m".into(), title: "m".into(), quant: String::new(), bits: None, bytes: 4, known: None, pictures: false, verdict: Verdict { kind, ok: true, why: String::new(), detail: String::new() } }
+        Found { id: models::id(parts[0]), file: parts[0].clone(), parts: parts.iter().map(|p| (p.to_path_buf(), 4)).collect(), name: "m".into(), title: "m".into(), quant: String::new(), bits: None, bytes: 4, known: None, loras: vec![], pictures: false, verdict: Verdict { kind, ok: true, why: String::new(), detail: String::new() } }
     }
     fn names(l: &Look) -> Vec<String> { l.files.iter().map(|f| name(&f.0)).collect() }
 

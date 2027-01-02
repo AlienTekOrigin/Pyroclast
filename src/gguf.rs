@@ -232,7 +232,7 @@ pub fn table_near(dir: &Path, fits: impl Fn(u32) -> bool) -> Option<PathBuf> {
 pub fn is_draft(name: &str) -> bool { let n = name.to_lowercase(); n.starts_with("mtp") || n.starts_with("dspark") || n.starts_with("dflash") || n.starts_with("dfly") || n.ends_with("-dflash.gguf") || n.ends_with("-dfly.gguf") || n.split_once("-dfly").is_some_and(|x| x.1.starts_with(|c: char| c.is_ascii_digit())) }
 pub fn is_companion(name: &str) -> bool { is_draft(name) || name.to_lowercase().contains("mmproj") }
 /// A LoRA or other adapter file, not a model or a model shard.
-fn is_adapter(path: &Path) -> bool {
+pub fn is_adapter(path: &Path) -> bool {
     open_one(path).is_ok_and(|(_, meta, _)| matches!(meta.get("general.type"), Some(Value::Str(t)) if t.as_slice() == b"adapter"))
 }
 /// A draft model (or a picture reader) for the model in `dir`: a file whose name `is` one and that `fits`, in that folder or, if there is none, in the folder of
@@ -252,18 +252,27 @@ pub fn draft_near(dir: &Path, is: impl Fn(&str) -> bool, fits: impl Fn(&Gguf, bo
     found.sort_by_key(|f| std::cmp::Reverse(f.0));
     found.into_iter().map(|f| f.1).find(|p| Gguf::open(p).is_ok_and(|g| fits(&g, false)))
 }
+/// The adapter with this file name: beside the model in `dir`, in the folder of another model, or in the folders of `look_also`.
+pub fn adapter_near(dir: &Path, name: &str) -> Option<PathBuf> {
+    draft_near(dir, |n| n == name, |_, _| true).or_else(|| {
+        let mut found = None;
+        for d in PLACES.lock().unwrap().iter() { walk(d, 4, &mut |p| if found.is_none() && name_of(&p) == name { found = Some(p); }); }
+        found
+    })
+}
 fn name_of(p: &Path) -> String { p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() }
 
 /// Where parts of a split model may lie if they are not beside the others: folders with models on other drives, for example.
 static PLACES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(vec![]);
 pub fn look_also(folders: Vec<PathBuf>) { *PLACES.lock().unwrap() = folders; }
+/// The files in a folder and the folders in it, without hidden ones.
+fn walk(dir: &Path, deep: usize, take: &mut dyn FnMut(PathBuf)) {
+    let mut list: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| !name_of(p).starts_with('.')).collect();
+    list.sort();
+    for p in list { if p.is_dir() { if deep > 0 { walk(&p, deep - 1, take); } } else { take(p); } }
+}
 /// The parts that are missing among `own`, from the folders of `look_also` and those in them: files with the same name but for the number.
 pub fn elsewhere(own: &[PathBuf]) -> Vec<PathBuf> {
-    fn walk(dir: &Path, deep: usize, take: &mut dyn FnMut(PathBuf)) {
-        let mut list: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| !name_of(p).starts_with('.')).collect();
-        list.sort();
-        for p in list { if p.is_dir() { if deep > 0 { walk(&p, deep - 1, take); } } else { take(p); } }
-    }
     let part = |p: &Path| { let n = name_of(p); let stem = n.get(..n.len().saturating_sub(5)).filter(|_| n.to_lowercase().ends_with(".gguf"))?; split_part(stem).map(|(a, i, of)| (a.to_string(), i, of)) };
     let Some((name, _, of)) = own.first().and_then(|p| part(p)) else { return vec![] };
     let mut there: Vec<usize> = own.iter().filter_map(|p| part(p)).map(|p| p.1).collect();

@@ -879,6 +879,7 @@ async function drawSettings() {
   show($("save-row"), mine.length > 0);
   $("options").replaceChildren(...mine.map(o => {
     const s = el(o.typed ? "input" : "select"), label = el("label", "", o.label), list = o.values.slice();
+    if (o.name === "lora") list.push(...m.loras.map(f => [f, f.replace(/\.gguf$/i, "")]));
     // a value from the terminal or by hand that is not in the list
     if (values[o.name] && !list.some(v => v[0] === values[o.name])) list.push([values[o.name], values[o.name]]);
     s.id = "option-" + o.name; label.htmlFor = s.id;

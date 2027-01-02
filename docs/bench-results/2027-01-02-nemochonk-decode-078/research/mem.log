@@ -1,0 +1,7 @@
+memory 640 13:27:20
+memory 640 rc=0 13:29:58
+memory 2048 13:29:58
+memory 2048 rc=0 13:32:37
+memory 2048 swaps 64 13:32:37
+sw64 rc=0 13:35:16
+MEMDONE 13:35:16

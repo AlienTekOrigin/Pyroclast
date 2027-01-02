@@ -1,0 +1,17 @@
+runs: {'s1-base1': (2, 2), 's1-base2': (2, 2), 's1-cand1': (2, 2), 's1-cand2': (2, 2), 's2-base1': (2, 2), 's2-base2': (2, 2), 's2-cand1': (2, 2), 's2-cand2': (2, 2)}
+s1 prefill tok/s          base 5050.75  cand 5018.75  delta -0.63%  (base [5089.0, 5072.0, 5036.0, 5006.0] cand [5028.0, 5004.0, 5035.0, 5008.0])
+s1 decode tok/s           base 197.35  cand 202.53  delta +2.62%  (base [204.1, 190.0, 206.9, 188.4] cand [208.3, 192.8, 212.5, 196.5])
+s1 decode cold/token      base 79.17  cand 76.38  delta -3.54%  (base [74.5, 84.1, 74.1, 84.0] cand [73.4, 80.0, 72.5, 79.6])
+s1 decode CPU ms/token    base 4.388  cand 4.255  delta -3.02%  (base [4.25, 4.53, 4.19, 4.58] cand [4.16, 4.39, 4.14, 4.33])
+s1 decode VRAM %          base 71.72  cand 72.72  delta +1.39%  (base [73.4, 70.0, 73.5, 70.0] cand [73.8, 71.4, 74.1, 71.6])
+s1 decode swaps           base 248  cand 236  delta -4.94%  (base [256, 240, 256, 240] cand [256, 215, 256, 216])
+s2 prefill tok/s          base 5043.25  cand 5046.75  delta +0.07%  (base [5085.0, 5068.0, 5024.0, 4996.0] cand [5089.0, 5066.0, 5030.0, 5002.0])
+s2 decode tok/s           base 196.00  cand 200.88  delta +2.49%  (base [204.9, 187.4, 203.7, 188.0] cand [207.3, 194.5, 207.7, 194.0])
+s2 decode cold/token      base 79.10  cand 76.60  delta -3.16%  (base [74.3, 83.8, 74.4, 83.9] cand [73.3, 80.0, 73.1, 80.0])
+s2 decode CPU ms/token    base 4.420  cand 4.270  delta -3.39%  (base [4.23, 4.57, 4.28, 4.6] cand [4.17, 4.36, 4.17, 4.38])
+s2 decode VRAM %          base 71.75  cand 72.62  delta +1.22%  (base [73.5, 70.1, 73.4, 70.0] cand [73.8, 71.4, 73.9, 71.4])
+s2 decode swaps           base 252  cand 233  delta -7.44%  (base [256, 256, 256, 240] cand [256, 211, 256, 210])
+ALL prefill tok/s      base 5047.00  cand 5032.75  delta -0.28%
+ALL decode tok/s       base 196.68  cand 201.70  delta +2.55%
+ALL decode cold/token  base 79.14  cand 76.49  delta -3.35%
+ALL decode CPU ms/token base 4.404  cand 4.263  delta -3.21%

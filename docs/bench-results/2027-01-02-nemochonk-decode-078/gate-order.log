@@ -1,0 +1,16 @@
+START 14:09:23
+CARGO TEST 14:09:23
+cargo-test rc=0 14:11:03
+gpu tests done 14:11:22
+check rc=0 14:13:37
+same rc=0 14:16:06
+logits wide rc=0 14:18:28
+b93b9cd517ecd72eab058954bc5a4f61e2ee8e53a346488884a7ff7f1714684f  /home/nicky/Desktop/LocalAI/bench-work/logits/cw.prefill
+logits normal rc=0 14:20:57
+6f4abacbf4b007faa642afb9758a1d93adcffd1481cd94598c3acb423408aef2  /home/nicky/Desktop/LocalAI/bench-work/logits/cn.prefill
+total 8
+drwxrwxr-x 2 nicky nicky 4096 Jan  2 14:21 .
+drwxrwxr-x 7 nicky nicky 4096 Jan  2 13:46 ..
+server ready=1 14:23:08
+server-test rc=0 14:24:10
+GATESDONE 14:24:18

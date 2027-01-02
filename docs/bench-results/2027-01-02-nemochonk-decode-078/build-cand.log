@@ -1,0 +1,44 @@
+=== mem 14:07:39
+   Compiling pyroclast v0.7.8 (/home/nicky/Desktop/LocalAI/bench-work/bench078/src)
+warning: unused import: `tile`
+ --> src/gemma/moe/../../qwen4/tight.rs:6:39
+  |
+6 | use super::super::experts::{place_in, tile};
+  |                                       ^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `tile`
+ --> src/qwen4/tight.rs:6:39
+  |
+6 | use super::super::experts::{place_in, tile};
+  |                                       ^^^^
+
+warning: unused import: `tile`
+ --> src/flash/../qwen4/tight.rs:6:39
+  |
+6 | use super::super::experts::{place_in, tile};
+  |                                       ^^^^
+
+warning: associated function `new` is never used
+   --> src/store.rs:116:12
+    |
+110 | impl Store {
+    | ---------- associated function in this implementation
+...
+116 |     pub fn new(slot: usize, places: usize, group: usize, parts: u8, direct: Vec<Ptr>, on_ssd: bool) -> Result<Store, String> {
+    |            ^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `first` is never read
+   --> src/ui/hub.rs:199:112
+    |
+199 | pub struct Plan { pub title: String, pub kind: Kind, pub items: Vec<Item>, roles: Vec<Role>, repo: String, pub first: PathBuf, verd...
+    |            ---- field in this struct                                                                           ^^^^^
+    |
+    = note: `Plan` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
+
+warning: `pyroclast` (bin "pyroclast") generated 5 warnings (run `cargo fix --bin "pyroclast" -p pyroclast` to apply 3 suggestions)
+    Finished `release` profile [optimized + debuginfo] target(s) in 1m 26s
+build rc=0 14:09:05

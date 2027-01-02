@@ -53,6 +53,7 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B, Muse Glimmer
                   [--keep-chats GIB] [--keep-idle SEC]               long chats stay on the SSD, in the folder saved-chats, and outlast a restart (idle default 10 s)
                   [--learn on|off]                                   with experts on the SSD: note which ones the chats use, for the next start
                   [--slot-save-path DIR]                             POST /slots/0?action=save|restore with {\"filename\":\"chat1.bin\"}
+                  [--system-append FILE]                             adds the text of FILE to every request's system message
                   [--tailscale on|off]                               discover this machine's Tailscale Serve name (default off)
                   [--hosts NAME,NAME]                                names under which a proxy on this PC is reached
                   [--bind ADDR]                                      the address that answers (default 127.0.0.1, only for this PC; 0.0.0.0 for every device that reaches it)
@@ -105,7 +106,7 @@ const KNOWN_OPTIONS: &[&str] = &[
     "ple", "port", "pp", "prefill-cpu-cost", "prefill-cpu-cost-1k",
     "presence", "progress", "ram", "repeat", "reserve", "rounds", "router",
     "save", "save-ids", "seed", "set", "shape", "simd", "slot-save-path",
-    "slots", "ssd", "swaps", "system", "table", "tailscale", "temp",
+    "slots", "ssd", "swaps", "system", "system-append", "table", "tailscale", "temp",
     "text", "tg", "threads", "timeline", "to", "top-k", "top-p", "turns",
     "ui", "unload-after", "verify", "vram", "window",
 ];
@@ -1090,13 +1091,21 @@ fn serve(a: &Args) -> Result<(), String> {
     let idle = keep_idle(a)?;
     match a.str("learn").unwrap_or("on") { "on" => habit::ON.store(true, std::sync::atomic::Ordering::Relaxed), "off" => {} x => return Err(format!("--learn {x}: it is on or off")) }
     let (mut e, tk) = load(a)?;
-    let x = server::Extras { turns, progress, files: files.is_some(), keeper: keep::Keeper::open(&mut *e, keep, files, idle)? };
+    let x = server::Extras { turns, progress, files: files.is_some(), keeper: keep::Keeper::open(&mut *e, keep, files, idle)?, system_append: system_append(a)? };
     logging::info(format!("listening on http://127.0.0.1:{}/v1", ports[0]));
     let eyes = eyes_file(a).filter(|f| match picture::usable(f, picture::Kind::for_model(tk.family), e.width()) { Ok(()) => true, Err(x) => { logging::warn(format!("no pictures: {x}")); false } });
     s.run(e, tk, eyes, x);
     Ok(())
 }
 
+/// --system-append: the text of that file, if there is any.
+fn system_append(a: &Args) -> Result<Option<String>, String> {
+    let Some(f) = a.str("system-append").filter(|f| *f != "off") else { return Ok(None) };
+    let text = std::fs::read_to_string(f).map_err(|e| format!("--system-append {f}: {e}"))?;
+    let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n").trim().to_string();
+    logging::info(if text.is_empty() { format!("{f} is empty: nothing is added to the system message") } else { format!("{} bytes of {f} are added to every request's system message", text.len()) });
+    Ok(Some(text).filter(|t| !t.is_empty()))
+}
 fn keep_idle(a: &Args) -> Result<std::time::Duration, String> {
     let secs: f64 = a.num("keep-idle", keep::IDLE.as_secs_f64())?;
     std::time::Duration::try_from_secs_f64(secs).ok().filter(|d| !d.is_zero()).ok_or_else(|| "--keep-idle must be a number of seconds above 0".into())

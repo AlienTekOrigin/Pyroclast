@@ -25,7 +25,7 @@ pub enum Do { Start(Box<Start>, Sender<Result<(), String>>), Stop(Sender<Result<
 const LAST: usize = 14; // lines of the log that are shown when it has crashed
 
 /// Options after `serve --ui` that are about this PC and the server, not about one model: they hold for every model that is started on the page.
-pub const FOR_ALL: [&str; 6] = ["gpu", "hosts", "progress", "simd", "slot-save-path", "tailscale"];
+pub const FOR_ALL: [&str; 7] = ["gpu", "hosts", "progress", "simd", "slot-save-path", "system-append", "tailscale"];
 /// What the engine is started with. What was typed holds for the model it was typed for; what is chosen on the page counts more, once the page starts it.
 fn arguments(typed: &Typed, what: &Start, chosen: &settings::Chosen) -> Vec<String> {
     let named = !typed.id.is_empty() && what.id == typed.id;

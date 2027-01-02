@@ -91,10 +91,11 @@ pub struct Shared {
     open: AtomicBool,        // whether devices other than this PC may use the server
     lan: Option<Mutex<Lan>>, // the doors to the network, which the page opens and closes; None: --bind has decided
     key: Held, // --api-key, or the one saved on the page
+    system_append: OnceLock<String>, // --system-append
 }
 impl Shared {
     fn new(name: String, kind: usize, hosts: Vec<String>, https_host: Option<String>, ports: Vec<u16>, open: bool, drawn: Drawn) -> Shared {
-        Shared { drawn, ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), read_tokens: AtomicU64::new(0), read_us: AtomicU64::new(0), wrote_tokens: AtomicU64::new(0), wrote_us: AtomicU64::new(0), cached: AtomicU64::new(0), just_read: AtomicU64::new(0), just_wrote: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: Default::default(), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host, ports, open: AtomicBool::new(open), lan: (!open).then(Mutex::default), key: Held::default(), storage: Mutex::default(), time_per_token: Mutex::default(), work: Mutex::default(), paths: Mutex::default() }
+        Shared { drawn, ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), read_tokens: AtomicU64::new(0), read_us: AtomicU64::new(0), wrote_tokens: AtomicU64::new(0), wrote_us: AtomicU64::new(0), cached: AtomicU64::new(0), just_read: AtomicU64::new(0), just_wrote: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: Default::default(), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host, ports, open: AtomicBool::new(open), lan: (!open).then(Mutex::default), key: Held::default(), storage: Mutex::default(), time_per_token: Mutex::default(), work: Mutex::default(), paths: Mutex::default(), system_append: OnceLock::new() }
     }
     fn timing(&self, elapsed: f64, before: crate::run::Stats, after: crate::run::Stats, tokens: u64) {
         if tokens == 0 { return; }
@@ -176,7 +177,7 @@ impl Report {
 }
 
 /// What the server does besides answering. `turns`: how prompts and answers share the time with --slots. `keeper`: chats on the SSD. `progress`: how often it says how fast it is.
-pub struct Extras { pub turns: Turns, pub keeper: Option<Keeper>, pub files: bool, pub progress: Option<Duration> }
+pub struct Extras { pub turns: Turns, pub keeper: Option<Keeper>, pub files: bool, pub progress: Option<Duration>, pub system_append: Option<String> }
 /// While a prompt is read in portions, the others write on in between (--turns). Today's way favours the prompt.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Turns { Reading, Even, Writing }
@@ -227,6 +228,7 @@ impl Server {
 
     /// Answers requests until the program is stopped.
     pub fn run(self, mut e: Box<dyn Engine>, tk: Tokenizer, eyes: Option<std::path::PathBuf>, mut x: Extras) {
+        if let Some(s) = x.system_append.take() { let _ = self.shared.system_append.set(s); }
         self.shared.files.store(x.files, SeqCst);
         self.shared.sees.store(eyes.is_some(), SeqCst);
         self.shared.kind.store(kind(tk.family), SeqCst);
@@ -977,6 +979,23 @@ fn sampling(b: &J, family: Family, thinks: bool, drawn: Drawn) -> Result<Samplin
     })
 }
 
+/// Adds `extra` to the system message that a conversation begins with, or puts one before it. What is wrong with a request stays so: `plan` says it.
+fn append_system(b: &mut J, extra: &str) {
+    let J::Obj(fields) = b else { return };
+    let Some((_, J::Arr(all))) = fields.iter_mut().rev().find(|(k, _)| k == "messages") else { return }; // the last one counts, as in J::get
+    if all.is_empty() { return; }
+    let text = |s: String| J::Str(s);
+    if prompt::role(&all[0]) != "system" { return all.insert(0, J::Obj(vec![("role".into(), text("system".into())), ("content".into(), text(extra.into()))])); }
+    let J::Obj(m) = &mut all[0] else { return };
+    match m.iter_mut().rev().find(|(k, _)| k == "content").map(|x| &mut x.1) {
+        None => m.push(("content".into(), text(extra.into()))),
+        Some(v @ J::Null) => *v = text(extra.into()),
+        Some(J::Str(s)) => { if !s.is_empty() { s.push_str("\n\n"); } s.push_str(extra); }
+        Some(J::Arr(parts)) => { let gap = if parts.is_empty() { "" } else { "\n\n" }; parts.push(J::Obj(vec![("type".into(), text("text".into())), ("text".into(), text(format!("{gap}{extra}")))])); }
+        Some(_) => {}
+    }
+}
+
 type Plan = (prompt::Prompt, Sampling, Vec<String>, usize, Option<Rules>);
 fn plan(b: &J, tk: &Arc<Tokenizer>, ctx: usize, sh: &Shared) -> Result<Plan, (&'static str, String)> {
     let bad = |e: String| ("invalid_request_error", e);
@@ -1044,6 +1063,8 @@ fn chat(s: &mut TcpStream, rq: &Request, sh: &Shared, jobs: &Sender<Job>, respon
         if gone(s) { return Ok(false); }
         std::thread::sleep(Duration::from_millis(100));
     };
+    let mut b = b;
+    if let Some(extra) = sh.system_append.get() { append_system(&mut b, extra); }
     let (p, sp, stops, max, rules) = match plan(&b, tk, *ctx, sh) { Ok(x) => x, Err((kind, e)) => { reply(s, Some(rq), 400, &fail(kind, &e))?; return Ok(rq.keep); } };
     let id = format!("chatcmpl-pyro{:x}-{}", now() as u64, sh.serial.fetch_add(1, SeqCst));
     let made = now() as u64;
@@ -1656,5 +1677,20 @@ mod tests {
         let mut all = String::new();
         s.read_to_string(&mut all).unwrap(); // ends, because the server closes after HTTP/1.0
         assert_eq!(all.split_whitespace().nth(1), Some("503"), "{all}");
+    }
+
+    #[test]
+    fn adds_to_the_system_message() {
+        let added = |body: &str| { let mut b = super::J::parse(body).unwrap(); super::append_system(&mut b, "MORE"); b };
+        let is = |body: &str, want: &str| assert_eq!(added(body), super::J::parse(want).unwrap(), "{body}");
+        let user = r#"{"role":"user","content":"hi"}"#;
+        is(&format!(r#"{{"messages":[{user}]}}"#), &format!(r#"{{"messages":[{{"role":"system","content":"MORE"}},{user}]}}"#));
+        is(&format!(r#"{{"messages":[{{"role":"system","content":"a"}},{user}]}}"#), &format!(r#"{{"messages":[{{"role":"system","content":"a\n\nMORE"}},{user}]}}"#));
+        is(r#"{"messages":[{"role":"developer","content":[{"type":"text","text":"a"}]}]}"#, r#"{"messages":[{"role":"developer","content":[{"type":"text","text":"a"},{"type":"text","text":"\n\nMORE"}]}]}"#);
+        for empty in [r#""content":null"#, r#""content":"""#] { is(&format!(r#"{{"messages":[{{"role":"system",{empty}}}]}}"#), r#"{"messages":[{"role":"system","content":"MORE"}]}"#); }
+        is(r#"{"messages":[{"role":"system"}]}"#, r#"{"messages":[{"role":"system","content":"MORE"}]}"#);
+        // the last of two counts, as everywhere
+        is(&format!(r#"{{"messages":[],"messages":[{user}]}}"#), &format!(r#"{{"messages":[],"messages":[{{"role":"system","content":"MORE"}},{user}]}}"#));
+        for same in [r#"{"messages":[]}"#, r#"{"model":"x"}"#, r#""text""#, r#"{"messages":[{"role":"system","content":42}]}"#] { is(same, same); }
     }
 }

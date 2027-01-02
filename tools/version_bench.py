@@ -21,6 +21,7 @@ MODELS = {  # folder or first file, context, quantization
     "flash-next": ("Qwen3.8-Flash-Next-UD-Q4_K_XL-GGUF/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf", 262144, "UD-Q4_K_XL"),
     "flash-next-iq4xs": ("Qwen3.8-Flash-Next-GGUF/UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf", 262144, "UD-IQ4_XS"),
     "deepseek": ("DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00005.gguf", 1048576, "GSQ-RCO IQ2_XXS"),
+    "agnes": ("Agnes-3.1-Flash-GGUF/Agnes-3.1-Flash-IQ2_XXS.gguf", 262144, "IQ2_XXS"),
     "hy4": ("Hy4.1-flash-GGUF/Hy4.1-flash-IQ2_M-00001-of-00002.gguf", 131072, "IQ2_M"),
     "gemma-26b-qat": ("gemma-4-26B-A4B-it-qat-GGUF/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", 262144, "QAT UD-Q4_K_XL"),
     "gemma-26b": ("gemma-4-26B-A4B-it-GGUF/gemma-4-26B-A4B-it-UD-Q4_K_M.gguf", 262144, "UD-Q4_K_M"),

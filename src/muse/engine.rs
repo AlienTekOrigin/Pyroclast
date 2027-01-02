@@ -261,7 +261,7 @@ fn wait(o: &Out, seq: u32) {
 impl Engine {
     pub fn new(m: Model, draft: Option<Draft>, opt: Options, mut lora: Option<Lora>) -> Result<Engine, String> {
         let form = Form::of(opt.kv)?;
-        if opt.kv_spill > 0 && opt.slots > 1 { eprintln!("  --slots {}: not together with --kv-spill; one chat at a time", opt.slots); }
+        if opt.kv_spill > 0 && opt.slots > 1 { crate::logging::warn(format!("--slots {}: not together with --kv-spill; one chat at a time", opt.slots)); }
         let slots = if opt.kv_spill > 0 { 1 } else { opt.slots.clamp(1, WIDEST) };
         hip::bind_thread();
         if crate::hip::gpu().rdna4() || crate::hip::gpu().rdna2() { crate::probe::matrix_units()?; } // rather no answer than a wrong one
@@ -309,9 +309,9 @@ impl Engine {
             if ctx < 8192 { return Err(format!("not enough VRAM: the model takes {:.1} GiB, and with {:.1} GiB left for other programs there is room for {ctx} tokens only (8192 are needed). Close other programs or use a smaller --reserve", gib(own.get()), opt.reserve)); }
             let bytes = FULL_LAYERS * ctx * form.both();
             if ctx < opt.ctx.min(m.ctx) {
-                eprintln!("  graphics memory: {:.1} GiB, less {:.1} for other programs (--reserve) and {:.1} for the model and its working memory: {:.1} are left for the chat, {ctx} of {} tokens. Every GiB more holds {} more",
-                    gib(opt.card), opt.reserve, gib(own.get()), gib(bytes), opt.ctx.min(m.ctx), (1 << 30) / (FULL_LAYERS * form.both()) / 1000 * 1000);
-                if ctx < 65536 { eprintln!("  For a longer chat: a smaller --reserve, if other programs need less{}", if opt.kv == Kv::F16 { ", or --kv int8, which keeps the chat in half the memory and is not exact" } else { "" }); }
+                crate::logging::info_err(format!("graphics memory: {:.1} GiB, less {:.1} for other programs (--reserve) and {:.1} for the model and its working memory: {:.1} are left for the chat, {ctx} of {} tokens. Every GiB more holds {} more",
+                    gib(opt.card), opt.reserve, gib(own.get()), gib(bytes), opt.ctx.min(m.ctx), (1 << 30) / (FULL_LAYERS * form.both()) / 1000 * 1000));
+                if ctx < 65536 { crate::logging::warn(format!("For a longer chat: a smaller --reserve, if other programs need less{}", if opt.kv == Kv::F16 { ", or --kv int8, which keeps the chat in half the memory and is not exact" } else { "" })); }
             }
             // Each block its own piece: if Windows finds no room for all of them on the card, it moves whole pieces to system RAM.
             for (_, x) in kv.iter_mut().enumerate().filter(|x| full(x.0)) { *x = (get(ctx * form.k)?, get(ctx * form.v)?); }
@@ -362,7 +362,7 @@ impl Engine {
                 kv[layer] = (window_base + (fi * both) as Ptr, window_base + (fi * both + part_k) as Ptr);
             }
             stage_bufs = if stage_bytes > 0 { [get(stage_bytes)?, get(stage_bytes)?] } else { [0, 0] };
-            eprintln!("  KV streaming (--kv {}): window of {} blocks ({:.2} MiB of VRAM, {:.2} MiB blocks), spill of {} blocks ({:.2} GiB of page-locked RAM)", opt.kv.name(), win, mib(window_bytes), mib(block), spill_blocks, gib(spill_bytes));
+            crate::logging::info_err(format!("KV streaming (--kv {}): window of {} blocks ({:.2} MiB of VRAM, {:.2} MiB blocks), spill of {} blocks ({:.2} GiB of page-locked RAM)", opt.kv.name(), win, mib(window_bytes), mib(block), spill_blocks, gib(spill_bytes)));
         }
         let main = Stream::new();
         let spill_copy = if win > 0 { Stream::new() } else { Stream::nowhere() }; // one more stream would share a queue with the others

@@ -166,7 +166,7 @@ impl Keeper {
             k.look();
             k.make_room();
             let (n, all) = k.list.iter().filter(|x| x.ours).fold((0, 0), |s, x| (s.0 + 1, s.1 + x.all));
-            eprintln!("  long chats are kept on the SSD, in {}, up to {:.0} GiB: {n} of this model there now, {:.1} GiB", k.dir.display(), gib(k.most), gib(all));
+            crate::logging::info_err(format!("long chats are kept on the SSD, in {}, up to {:.0} GiB: {n} of this model there now, {:.1} GiB", k.dir.display(), gib(k.most), gib(all)));
         }
         Ok(Some(k))
     }
@@ -206,10 +206,10 @@ impl Keeper {
                 let x = &mut self.list[i];
                 x.used = SystemTime::now();
                 let _ = File::options().write(true).open(&x.file).and_then(|f| f.set_modified(x.used));
-                println!("  a chat of {n} tokens is back from the SSD: {:.1} GiB in {:.1} s", gib(all), t.elapsed().as_secs_f64());
+                crate::logging::info(format!("a chat of {n} tokens is back from the SSD: {:.1} GiB in {:.1} s", gib(all), t.elapsed().as_secs_f64()));
             }
             Err((damaged, why)) => {
-                println!("  a chat on the SSD could not be used: {why}");
+                crate::logging::request_warn(format!("a chat on the SSD could not be used: {why}"));
                 if damaged { self.drop_entry(i); } else { self.list[i].ours = false; }
             }
         }
@@ -275,14 +275,14 @@ impl Keeper {
         match self.write(e, i, &file, self.most, stop) {
             Ok(None) => true,
             Ok(Some((head, all))) => {
-                println!("  a chat of {} tokens is on the SSD now: {:.1} GiB in {:.1} s", head.tokens.len(), gib(all), t.elapsed().as_secs_f64());
+                crate::logging::info(format!("a chat of {} tokens is on the SSD now: {:.1} GiB in {:.1} s", head.tokens.len(), gib(all), t.elapsed().as_secs_f64()));
                 while let Some(i) = self.list.iter().position(|x| x.file == file || x.ours && covers(&head.tokens, &x.head.tokens)) { let x = self.list.remove(i); if x.file != file { let _ = std::fs::remove_file(x.file); } }
                 self.list.push(Entry { file, ours: true, head, all, used: SystemTime::now() });
                 self.make_room();
                 true
             }
-            Err((true, x)) => { println!("  chats are not saved to the SSD any more until the next start: {x}"); self.full = true; false }
-            Err((false, x)) => { println!("  a chat could not be saved to the SSD: {x}"); self.skip.push(id); true }
+            Err((true, x)) => { crate::logging::request_warn(format!("chats are not saved to the SSD any more until the next start: {x}")); self.full = true; false }
+            Err((false, x)) => { crate::logging::request_warn(format!("a chat could not be saved to the SSD: {x}")); self.skip.push(id); true }
         }
     }
 

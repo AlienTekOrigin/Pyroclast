@@ -552,7 +552,7 @@ impl Engine {
         let one = if ONE_STATE { v.get(STATE) } else { 0 };
         let state: [Ptr; RING] = std::array::from_fn(|i| if ONE_STATE { one } else if i < states { v.get(STATE) } else { 0 });
         for &s in &state[..states] { main.zero(s, STATE); }
-        if opt.kv_spill > 0 && opt.slots > 1 { eprintln!("  --slots {}: not together with --kv-spill; one chat at a time", opt.slots); opt.slots = 1; }
+        if opt.kv_spill > 0 && opt.slots > 1 { crate::logging::warn(format!("--slots {}: not together with --kv-spill; one chat at a time", opt.slots)); opt.slots = 1; }
         let more: Vec<(Ptr, Own)> = (1..opt.slots).map(|_| { let s = v.get(STATE); main.zero(s, STATE); (s, Own::new(&mut v)) }).collect();
         let shown: Vec<Ptr> = (0..opt.slots).map(|_| if opt.slots > 1 { v.get((VT * SHOWN).next_multiple_of(4096)) } else { 0 }).collect();
         let table = v.get(ALL * 4 + FORESEEN);
@@ -621,7 +621,7 @@ impl Engine {
                 let found = |wishes: &[(usize, usize)]| fits(wishes).map(|c| (c, alone_at(c), m.all())).or_else(|| ssd(wishes));
                 // A longer chat that someone asked for comes first, even if more experts go to the SSD for it.
                 let asked = (opt.ctx_asked && opt.ctx > WISHES[0].0).then(|| found(&[(opt.ctx, SUB)]));
-                if asked == Some(None) { eprintln!("  --ctx {}: there is no room for a chat that long beside the experts; the longest that fits is named below", opt.ctx); }
+                if asked == Some(None) { crate::logging::warn(format!("--ctx {}: there is no room for a chat that long beside the experts; the longest that fits is named below", opt.ctx)); }
                 let Some((c, n, h)) = asked.flatten().or_else(|| found(&WISHES)) else {
                     let all = alone_at(SUB).saturating_sub(slots(SUB, 8192)) * size;
                     // with the SSD only a part has to fit, beside the smallest buffers it can do with; on very small cards there is no room for those
@@ -649,7 +649,7 @@ impl Engine {
         } else { (std::ptr::null_mut(), 0) };
         if plan.win > 0 {
             let mib = kvkvb as f64 / (1u64 << 20) as f64;
-            eprintln!("  KV streaming (--kv {kv_name}): window of {} blocks ({:.2} MiB of VRAM, {mib:.2} MiB blocks), spill of {} blocks ({:.2} GiB of page-locked RAM)", plan.win, (plan.win * kvkvb) as f64 / (1u64 << 20) as f64, plan.spill_blocks, plan.spill_bytes as f64 / g);
+            crate::logging::info_err(format!("KV streaming (--kv {kv_name}): window of {} blocks ({:.2} MiB of VRAM, {mib:.2} MiB blocks), spill of {} blocks ({:.2} GiB of page-locked RAM)", plan.win, (plan.win * kvkvb) as f64 / (1u64 << 20) as f64, plan.spill_blocks, plan.spill_bytes as f64 / g));
         }
 
         let co = |n: usize| hip::host_alloc(n, true);
@@ -661,7 +661,7 @@ impl Engine {
         let mut far = prior.clone();
         if let Some(h) = habit.as_ref().map(|n| &n.before).filter(|h| h.tokens > 0.0) {
             [prior, far] = h.orders(&prior);
-            eprintln!("  the order of the experts follows what {:.0} tokens of earlier chats needed", h.tokens);
+            crate::logging::info_err(format!("the order of the experts follows what {:.0} tokens of earlier chats needed", h.tokens));
         }
         let n_slots = sizes.fit(arena_len - if plan.win > 0 { plan.win * kvkvb + kv_idxb } else { kvb });
         // the busiest live in VRAM alone, in the order `fill` has
@@ -692,8 +692,8 @@ impl Engine {
         for &(e, s) in &first { direct[e] = arena + sizes.at(s) as Ptr; }
         let taken = seats.at(places);
         load(&mut m, (seats, places), direct, &skip)?;
-        if held < m.all() { eprintln!("  the {} rarest of {} experts stay on the SSD", m.all() - held, m.all()); }
-        if alone > 0 { eprintln!("  RAM is short: {alone} experts stay in VRAM only, {} others take {:.1} GiB of RAM", held - alone, taken as f64 / g); }
+        if held < m.all() { crate::logging::info_err(format!("the {} rarest of {} experts stay on the SSD", m.all() - held, m.all())); }
+        if alone > 0 { crate::logging::warn(format!("RAM is short: {alone} experts stay in VRAM only, {} others take {:.1} GiB of RAM", held - alone, taken as f64 / g)); }
         let mut cache = Cache { table: vec![-1; ALL], slots: vec![-1; n_slots], heat: vec![0.0; ALL], prior, counted: habit.as_ref().map(|_| Habit::new(ALL)), last: vec![0; ALL], pass: 1, stage: vec![vec![]; PARTS], staged: vec![vec![-1; STAGE]; PARTS], ahead: vec![], idle: vec![], lone: lone.clone() };
         for &(e, s) in &first { cache.slots[s] = e as i32; cache.table[e] = s as i32; }
         for i in 0..PARTS * STAGE { cache.slots[i] = -2; cache.stage[i / STAGE].push(i as u32); }
@@ -718,7 +718,7 @@ impl Engine {
             e.svc.fetch.start(e.m.source.as_ref().unwrap(), e.m.store.pieces[0], Arc::new(move |g, id, part, buf| m.load_part(g, id, part, buf, &s)))?;
             let ms = e.time_ssd()?;
             if ms > 6.0 { return Err(format!("not enough RAM for all experts, and the drive with the model file is too slow to fetch them when they are needed: {ms:.1} ms each")); }
-            eprintln!("  {ms:.2} ms to fetch one of them");
+            crate::logging::info_err(format!("{ms:.2} ms to fetch one of them"));
         }
         e.fill();
         e.fill_ram(&far)?;
@@ -730,7 +730,7 @@ impl Engine {
         // only ever copied: ordinary RAM will do if Windows allows no more page-locked RAM
         e.spare = (0..e.opt.checkpoints).map(|_| hip::try_host_alloc(STATE, false).unwrap_or_else(|_| Box::leak(vec![0u8; STATE].into_boxed_slice()).as_mut_ptr())).collect();
         e.main.sync();
-        if e.sizes.classes() > 1 && !hip::card_copies() { eprintln!("  PYROCLAST_CARD_COPIES=off: reading a prompt makes no copies inside the card"); }
+        if e.sizes.classes() > 1 && !hip::card_copies() { crate::logging::info_err(format!("PYROCLAST_CARD_COPIES=off: reading a prompt makes no copies inside the card")); }
         e.pcie = e.time_pcie();
         if e.opt.cpu_pace.is_none() {
             if let (Some((one, many)), Some(usual)) = (e.time_cpu(), e.m.timed()) {
@@ -817,7 +817,7 @@ impl Engine {
         let mut best = |tokens: usize| (0..8).map(|_| run(tokens)).fold(f64::MAX, f64::min);
         let (one, many) = (best(1), best(32));
         self.pool.hot(false);
-        if std::env::var_os("PYROCLAST_PACE").is_some() { eprintln!("  timed: {one:.2} us per expert with 1 token, {many:.2} with 32"); }
+        if std::env::var_os("PYROCLAST_PACE").is_some() { crate::logging::info_err(format!("timed: {one:.2} us per expert with 1 token, {many:.2} with 32")); }
         Some((one, many))
     }
     /// Tokens over which expert use is averaged.
@@ -1381,7 +1381,7 @@ impl Engine {
     fn start_over(&mut self, why: &str) {
         let v = grab(self.main, self.state[self.ring], STATE);
         let bad: Vec<usize> = v.chunks_exact(4).enumerate().filter(|x| !sound(x.1)).map(|x| x.0).collect();
-        eprintln!("  after {} tokens: {why}.{}", self.tokens.len(), if bad.is_empty() { String::new() } else { format!(" In the state {} of {} numbers are not finite, from {} to {}", bad.len(), STATE / 4, bad[0], bad[bad.len() - 1]) });
+        crate::logging::warn(format!("after {} tokens: {why}.{}", self.tokens.len(), if bad.is_empty() { String::new() } else { format!(" In the state {} of {} numbers are not finite, from {} to {}", bad.len(), STATE / 4, bad[0], bad[bad.len() - 1]) }));
         self.reset();
         self.parked.retain(|p| sound(&p.state) && p.marks.iter().all(|m| sound(&m.2)));
     }

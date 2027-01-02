@@ -549,8 +549,8 @@ impl Model {
         self.store = Store::sized_contiguous(sizes, class, places, group, 3, direct, skip.contains(&true))?;
         crate::mem::told(self.store.sizes.at(self.store.locked), self.store.places - self.store.locked, t);
         let skipped = skip.iter().filter(|&&s| s).count();
-        eprintln!("  experts in RAM: {:.1} GiB in {:.1} s{}", self.store.sizes.at(self.store.places) as f64 / (1u64 << 30) as f64, t.elapsed().as_secs_f32(),
-            if skipped > 0 { format!("; {skipped} of {all} stay on the SSD") } else { String::new() });
+        crate::logging::info_err(format!("experts in RAM: {:.1} GiB in {:.1} s{}", self.store.sizes.at(self.store.places) as f64 / (1u64 << 30) as f64, t.elapsed().as_secs_f32(),
+            if skipped > 0 { format!("; {skipped} of {all} stay on the SSD") } else { String::new() }));
         let mut jobs = std::mem::take(&mut self.later);
         if self.store.on_ssd {
             self.source = Some(g.twin()?);

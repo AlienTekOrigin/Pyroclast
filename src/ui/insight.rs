@@ -96,6 +96,7 @@ mod tests {
     #[test] fn reads_the_log() {
         let a = |s: &str| answer(s);
         assert_eq!(a("15:20:51Z read 302 of 302 tokens in 2.68 s | wrote 55 at 27.8 tok/s, 1.83 per pass, 39% of experts in VRAM | tool_calls"), Some(Answer { wrote: 55.0, speed: 27.8, step: 1.83, hit: Some(0.39) }));
+        assert_eq!(a("2000-01-01T12:34:56Z INFO read 302 of 302 tokens in 2.68 s at 112.7 tok/s | wrote 55 at 27.8 tok/s, 1.83 per pass, 39% of experts in VRAM | tool_calls"), Some(Answer { wrote: 55.0, speed: 27.8, step: 1.83, hit: Some(0.39) }));
         assert_eq!(a("15:20:51Z [2] read 5 of 900 tokens in 0.05 s (conversation restored) | wrote 300 at 240.1 tok/s, 2.90 per pass | 1 picture(s) | stop"), Some(Answer { wrote: 300.0, speed: 240.1, step: 2.9, hit: None }));
         assert_eq!(a("listening on http://127.0.0.1:8083/v1"), None);
         let mut l = Log::default();

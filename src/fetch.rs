@@ -42,13 +42,13 @@ impl Fetch {
     fn bring(&self, what: &str, mut read: impl FnMut() -> Result<(), String>, pause: impl Fn(Duration)) {
         let mut tries = 0u32;
         while let Err(x) = read() {
-            if tries == 3 { eprintln!("  {what} from the SSD: {x}. Trying on"); }
+            if tries == 3 { crate::logging::warn(format!("{what} from the SSD: {x}. Trying on")); }
             *self.why.lock().unwrap() = x;
             pause(Duration::from_millis(20 << tries.min(5)));
             tries += 1;
         }
         if tries > 0 { self.why.lock().unwrap().clear(); }
-        if tries > 3 { eprintln!("  {what} from the SSD: there now, after {tries} tries"); }
+        if tries > 3 { crate::logging::info_err(format!("{what} from the SSD: there now, after {tries} tries")); }
         *self.landed.lock().unwrap() = Some(Instant::now());
     }
     /// `read` loads one part of one expert; `parts`: how many it has when it is needed at once.

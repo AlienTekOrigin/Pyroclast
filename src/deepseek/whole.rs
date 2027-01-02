@@ -126,7 +126,7 @@ pub fn run(g: &Gguf, ids: &[u32], layers: usize) -> Result<Vec<Vec<f32>>, String
         }
         h = each(n, |i| spread(&h[i], &m[i], &u[i]));
         for i in 0..n { pre[i] = m[i].pre; }
-        eprintln!("  layer {b:2}: {:.0} s", start.elapsed().as_secs_f32());
+        crate::logging::info_err(format!("layer {b:2}: {:.0} s", start.elapsed().as_secs_f32()));
     }
     debug_assert!(EXPERTS == 384);
     let (nw, head) = (wide(&numbers(g, "output_norm.weight")?), numbers(g, "output.weight")?);

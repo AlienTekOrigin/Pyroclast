@@ -33,6 +33,8 @@ services:
       PYROCLAST_NOTES: /notes
       # the page: its settings and chats, and the models that it downloads
       PYROCLAST_DATA: /data
+      # runtime log verbosity: error, warn, info (default), or debug
+      PYROCLAST_LOG_LEVEL: ${PYROCLAST_LOG_LEVEL:-info}
       # only who sends this key may use the API; empty: nobody is asked
       PYROCLAST_API_KEY: ${API_KEY:-}
     volumes:

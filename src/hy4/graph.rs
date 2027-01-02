@@ -800,7 +800,7 @@ impl Engine {
         self.flush();
         let (word, t0) = (|i: usize| unsafe { (*(self.near.told as *const AtomicU32).add(i)).load(Acquire) }, Instant::now());
         for i in (0..q).chain(DFLY_QMAX..DFLY_QMAX + if sure { q } else { 0 }) {
-            while word(i) == u32::MAX { if t0.elapsed() > crate::fetch::PATIENCE { eprintln!("  the guesser gave no answer"); return vec![]; } std::hint::spin_loop(); }
+            while word(i) == u32::MAX { if t0.elapsed() > crate::fetch::PATIENCE { crate::logging::warn(format!("the guesser gave no answer")); return vec![]; } std::hint::spin_loop(); }
         }
         (0..q).map(|i| (word(i), if sure { f32::from_bits(word(DFLY_QMAX + i)).max(0.0).min(1.0) } else { 1.0 })).collect()
     }

@@ -42,6 +42,7 @@ fn echo(ui: &Ui, at: &mut Option<[u64; 2]>) {
     let Some(at) = at.as_mut().filter(|_| ui.served()) else { return };
     // the engine says where it listens itself; others find it at our address
     let mut new = |i: usize, name: &str| insight::new_lines(&ui.root.join("logs").join(name), &mut at[i]).replace(&format!("127.0.0.1:{}", ui.engine[0]), &ui.api);
+    let mut new = |i, name| crate::logging::shown(&new(i, name));
     let (err, out) = (new(0, "engine.log"), new(1, "server.log"));
     let _ = std::io::stderr().write_all(err.as_bytes());
     let _ = std::io::stdout().write_all(out.as_bytes()).and_then(|_| std::io::stdout().flush());
@@ -120,6 +121,7 @@ fn start(ui: &Ui, what: Start, note: String, child: &mut Option<Child>, told: &m
     let mut c = if other.is_empty() { Command::new(std::env::current_exe().map_err(|e| e.to_string())?) } else { let mut w = other.split('|'); let mut c = Command::new(w.next().unwrap_or_default()); c.args(w); c };
     let mut chosen = settings::load(&ui.root, &what.key);
     if ui.served() { chosen.retain(|c| !settings::LAN.contains(&c.0.as_str())); c.env(crate::server::BEHIND, "1"); } // the network is our business then
+    if !crate::logging::enabled(crate::logging::Level::Info) { c.env(crate::logging::LEVEL, "info"); } // the page reads how far it is and how fast it was
     if let Some(k) = ui.key.get() { c.env("PYROCLAST_API_KEY", k.text()); } // not among the options, which every user of this PC can see
     let args = arguments(&ui.typed, &what, &chosen);
     // the other parts of a split model may lie in any folder of the page, unless it was said where
@@ -165,7 +167,7 @@ fn bare(l: &str) -> String {
 /// The line that says why it ended: the last one with an error, or else the last one, if it `spoke` before it ended. What was ended from outside has
 /// only said what it was doing, and that looked like the reason (#259).
 fn reason(log: &[String], spoke: bool) -> Option<String> {
-    let log: Vec<&String> = log.iter().filter(|l| !l.trim_start().starts_with("note:")).collect();
+    let log: Vec<&str> = log.iter().map(|l| crate::logging::message(l)).filter(|l| !l.trim_start().starts_with("note:")).collect();
     log.iter().rev().find(|l| { let l = l.to_lowercase(); l.contains("error") || l.contains("failed") || l.contains("not enough") }).or(log.last().filter(|_| spoke)).map(|l| l.trim().to_string())
 }
 /// What the page shows of the log when the engine has crashed.

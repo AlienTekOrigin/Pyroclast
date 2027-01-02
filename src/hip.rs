@@ -256,7 +256,7 @@ fn settle_queues() {
     if std::env::var_os("GPU_MAX_HW_QUEUES").is_some() { return; }
     let Ok(nodes) = std::fs::read_dir("/sys/class/kfd/kfd/topology/nodes") else { return };
     let v: Vec<u32> = nodes.flatten().filter_map(|n| std::fs::read_to_string(n.path().join("properties")).ok()?.lines().find_map(|l| l.strip_prefix("gfx_target_version ")?.trim().parse().ok())).collect();
-    if only_rdna2(&v) { std::env::set_var("GPU_MAX_HW_QUEUES", "1"); eprintln!("  RDNA 2 on Linux: one hardware queue, because prompts can hang with more (GPU_MAX_HW_QUEUES changes it)"); }
+    if only_rdna2(&v) { std::env::set_var("GPU_MAX_HW_QUEUES", "1"); crate::logging::info_err(format!("RDNA 2 on Linux: one hardware queue, because prompts can hang with more (GPU_MAX_HW_QUEUES changes it)")); }
 }
 /// Whether all streams share one hardware queue (Linux; on Windows a record is what sends off the work before it): then an event recorded after a copy holds up the kernels of every stream until the copy is done.
 pub fn one_queue() -> bool { static ONE: OnceLock<bool> = OnceLock::new(); *ONE.get_or_init(|| cfg!(target_os = "linux") && std::env::var("GPU_MAX_HW_QUEUES").is_ok_and(|v| v.trim() == "1")) }
@@ -301,7 +301,7 @@ pub fn init(want: Option<usize>) -> Result<(), String> {
         try_ck((api().hipInit)(0), "hipInit").map_err(|e| e + &no_card())?;
         let _ = GPU.set(choose(want, Gpu::all(), |chip| CODES.iter().any(|c| c.0 == chip))?);
         #[cfg(not(windows))]
-        if gpu().chip.starts_with("gfx103") && std::env::var_os("GPU_MAX_HW_QUEUES").is_none() { eprintln!("  RDNA 2 on Linux: if a prompt hangs, set the environment variable GPU_MAX_HW_QUEUES to 1 and start again"); }
+        if gpu().chip.starts_with("gfx103") && std::env::var_os("GPU_MAX_HW_QUEUES").is_none() { crate::logging::info_err(format!("RDNA 2 on Linux: if a prompt hangs, set the environment variable GPU_MAX_HW_QUEUES to 1 and start again")); }
         try_ck((api().hipSetDevice)(gpu().index), "hipSetDevice")?;
         (api().hipFree)(null_mut()); // warms up the context: the first hipMemGetInfo can fail without it
     }
@@ -349,7 +349,7 @@ fn keep_in_ram(p: *mut u8, n: usize) {
     static TOLD: std::sync::Once = std::sync::Once::new();
     if unsafe { mlock(p as _, n) } != 0 {
         let why = std::io::Error::last_os_error();
-        TOLD.call_once(|| eprintln!("  Linux may still swap out RAM that the graphics card reads, which makes answers slow when RAM is short: {why}. Allow it to be locked with \"ulimit -l unlimited\", or LimitMEMLOCK=infinity in a systemd unit"));
+        TOLD.call_once(|| crate::logging::warn(format!("Linux may still swap out RAM that the graphics card reads, which makes answers slow when RAM is short: {why}. Allow it to be locked with \"ulimit -l unlimited\", or LimitMEMLOCK=infinity in a systemd unit")));
     }
 }
 #[cfg(not(target_os = "linux"))]

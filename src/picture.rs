@@ -48,9 +48,9 @@ impl EyesMemory {
     }
     pub fn say(self, need: usize, ram: bool) {
         let gib = need as f64 / (1u64 << 30) as f64;
-        if ram { eprintln!("  picture reader in RAM ({gib:.1} GiB)"); }
-        else if self == EyesMemory::Auto { eprintln!("  RAM is short: picture reader ({gib:.1} GiB) is read from the file on demand"); }
-        else { eprintln!("  picture reader ({gib:.1} GiB) is read from the file on demand"); }
+        if ram { crate::logging::info_err(format!("picture reader in RAM ({gib:.1} GiB)")); }
+        else if self == EyesMemory::Auto { crate::logging::warn(format!("RAM is short: picture reader ({gib:.1} GiB) is read from the file on demand")); }
+        else { crate::logging::info_err(format!("picture reader ({gib:.1} GiB) is read from the file on demand")); }
     }
 }
 const RAM_SPARE: usize = 512 << 20;

@@ -57,7 +57,7 @@ The longest chat is what fitted on a card with 24 GB, with the smallest file of 
 </picture>
 
 Reading speed depends on the length of the prompt. With Qwen4, long ones are no slower: [130,000 tokens are read as fast as 32,000](docs/bench-results/2026-12-22-long-prompts/README.md).
-Measured with [version 0.7.6](docs/bench-results/v0.7.6/README.md), Hy4.1 Flash with [0.7.7](docs/bench-results/v0.7.7/README.md), one quick run each, so small differences mean nothing.
+Measured with [version 0.7.6](docs/bench-results/v0.7.6/README.md), Hy4.1 Flash and the writing of DeepSeek with [0.7.9](docs/bench-results/v0.7.9/README.md), one quick run each, so small differences mean nothing.
 
 **Writing code** goes faster still where a coding tool shows files and the model repeats parts of them: Pyroclast [recognizes the copies](docs/HOW-IT-WORKS.md).
 

@@ -1,5 +1,6 @@
 // The key of --api-key, or the one saved on the Setup page. With it the API answers only requests that carry it, and the page of `serve --ui` asks for it first (ui/login.rs).
 // Without it nobody is asked for anything.
+use crate::logging;
 use crate::server::Request;
 use std::sync::{Arc, RwLock};
 
@@ -17,7 +18,7 @@ impl Key {
     }
     /// What the page sends: an empty one means none.
     pub fn or_none(k: String) -> Result<Option<Key>, String> { if k.is_empty() { Ok(None) } else { Key::new(k).map(Some) } }
-    pub fn warn(&self) { if self.0.len() < 12 { eprintln!("  warning: this key is short, so it can be guessed; 20 characters or more are better"); } }
+    pub fn warn(&self) { if self.0.len() < 12 { logging::warn("this key is short, so it can be guessed; 20 characters or more are better"); } }
     pub fn is(&self, said: &str) -> bool { same(&self.0, said) }
     /// Whether a request carries it as OpenAI's programs send it: Authorization: Bearer KEY.
     pub fn sent(&self, q: &Request) -> bool { q.bearer.as_deref().is_some_and(|k| self.is(k)) }

@@ -473,7 +473,7 @@ impl Model {
         Model::check(g)?;
         let table = Table::load(g)?;
         let rows = Model::table(g, &table)?;
-        eprintln!("  the word table ({:.0} GiB) stays on the drive: {:.0} thousand reads per second", (table.rows * rows.row()) as f64 / (1u64 << 30) as f64, rows.speed / 1000.0);
+        crate::logging::info_err(format!("the word table ({:.0} GiB) stays on the drive: {:.0} thousand reads per second", (table.rows * rows.row()) as f64 / (1u64 << 30) as f64, rows.speed / 1000.0));
         let mut l = Loader::new(g, Some(Stream::new()));
         let blocks = (0..BLOCKS).map(|b| l.block(b)).collect::<Result<Vec<_>, _>>()?;
         let head = l.k5(&[("output.weight".into(), VOCAB)], H)?;

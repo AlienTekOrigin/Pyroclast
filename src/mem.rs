@@ -48,8 +48,8 @@ pub static MUCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// Says how it went: `n` bytes are page-locked, `left` experts are not.
 pub fn told(n: usize, left: usize, t: std::time::Instant) {
     if n >= 4 << 30 { MUCH.store(true, std::sync::atomic::Ordering::Relaxed); }
-    eprintln!("  page-locked {:.1} GiB of RAM in {:.1} s{}", n as f64 / (1u64 << 30) as f64, t.elapsed().as_secs_f32(),
-        if left > 0 { format!("; {}, {left} experts take a detour", if std::env::var_os("PYROCLAST_LOCK").is_some() { "PYROCLAST_LOCK allows no more" } else if pins::LESS.load(Relaxed) { "this PC gets no more" } else { "Windows allows no more" }) } else { String::new() });
+    crate::logging::info_err(format!("page-locked {:.1} GiB of RAM in {:.1} s{}", n as f64 / (1u64 << 30) as f64, t.elapsed().as_secs_f32(),
+        if left > 0 { format!("; {}, {left} experts take a detour", if std::env::var_os("PYROCLAST_LOCK").is_some() { "PYROCLAST_LOCK allows no more" } else if pins::LESS.load(Relaxed) { "this PC gets no more" } else { "Windows allows no more" }) } else { String::new() }));
 }
 /// RAM in whole pages, to be page-locked.
 pub fn big_host(n: usize) -> Result<*mut u8, String> {
@@ -64,7 +64,7 @@ pub fn big_host(n: usize) -> Result<*mut u8, String> {
         extern "C" { fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32; }
         const MADV_HUGEPAGE: i32 = 14;
         if unsafe { madvise(p, n, MADV_HUGEPAGE) } != 0 {
-            eprintln!("  huge page request failed, continuing with normal pages: {}", std::io::Error::last_os_error());
+            crate::logging::warn(format!("huge page request failed, continuing with normal pages: {}", std::io::Error::last_os_error()));
         }
     }
     Ok(p)
@@ -111,7 +111,7 @@ fn settled(mut n: usize, each: usize, release: impl Fn(usize), left: impl Fn() -
         for _ in 0..((1 << 30) / each).clamp(1, n) { n -= 1; release(n); }
         until = std::time::Instant::now() + patience / 20;
     }
-    if n < before { eprintln!("  Windows is short of memory for all programs together: {:.1} GiB less is page-locked. A larger page file or more room on its drive helps", ((before - n) * each) as f64 / (1u64 << 30) as f64); }
+    if n < before { crate::logging::warn(format!("Windows is short of memory for all programs together: {:.1} GiB less is page-locked. A larger page file or more room on its drive helps", ((before - n) * each) as f64 / (1u64 << 30) as f64)); }
     n
 }
 

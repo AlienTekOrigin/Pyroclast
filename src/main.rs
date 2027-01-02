@@ -13,6 +13,7 @@ mod takes;
 mod json;
 mod keep;
 mod key;
+mod logging;
 mod mem;
 mod muse;
 mod nemochonk;
@@ -344,13 +345,13 @@ fn table_on_disk(a: &Args, g: &gguf::Gguf, draft: bool, vram: usize) -> Result<O
     // about what is left on the card for the context if the experts that RAM cannot hold live there: 2 GiB are buffers
     let left = vram.saturating_sub(weights + (2 << 30) + (needs - free.unwrap_or(needs).min(needs)).next_multiple_of(one));
     if want == "auto" && context_in(left, a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?)? >= DECENT.min(a.num("ctx", LONGEST)?) {
-        eprintln!("  RAM is short: with --table disk the word table for the layers ({:.1} GiB) would stay on the SSD, for a longer context", table as f64 / gib);
+        logging::warn(format!("RAM is short: with --table disk the word table for the layers ({:.1} GiB) would stay on the SSD, for a longer context", table as f64 / gib));
         return Ok(None);
     }
     let r = sized!(g, q, q::model::Model::table(g)?);
     let told = format!("{:.0} thousand reads per second", r.speed / 1000.0);
-    if want == "auto" && !r.fast() { eprintln!("  RAM is short, but the drive with the model is too slow to help ({told}): an SSD would"); return Ok(None); }
-    eprintln!("  {}the word table for the layers ({:.1} GiB) stays on the drive: {told}", if want == "auto" { "RAM is short: " } else { "" }, table as f64 / gib);
+    if want == "auto" && !r.fast() { logging::warn(format!("RAM is short, but the drive with the model is too slow to help ({told}): an SSD would")); return Ok(None); }
+    logging::info_err(format!("{}the word table for the layers ({:.1} GiB) stays on the drive: {told}", if want == "auto" { "RAM is short: " } else { "" }, table as f64 / gib));
     Ok(Some(r))
 }
 
@@ -364,11 +365,11 @@ fn gemma_draft(a: &Args, g: &gguf::Gguf, wide: usize) -> Option<PathBuf> {
 /// Whether a file can be Muse's draft model. Says so if one that lies beside the model cannot: it is there to be used.
 fn muse_draft(d: &gguf::Gguf, beside: bool) -> bool {
     let r = muse::draft::Draft::usable(d);
-    if let (Err(e), true) = (&r, beside) { eprintln!("  the draft model {} is left out: {e}", d.paths[0].display()); }
+    if let (Err(e), true) = (&r, beside) { logging::warn(format!("the draft model {} is left out: {e}", d.paths[0].display())); }
     r.is_ok()
 }
 /// Says so if a draft model lies in another folder than the model's, `dir`.
-fn borrowed(dir: &std::path::Path, file: Option<PathBuf>) -> Option<PathBuf> { if let Some(f) = file.as_ref().filter(|f| f.parent() != Some(dir)) { eprintln!("  this model came without a draft model: guessing ahead with {}", f.display()); } file }
+fn borrowed(dir: &std::path::Path, file: Option<PathBuf>) -> Option<PathBuf> { if let Some(f) = file.as_ref().filter(|f| f.parent() != Some(dir)) { logging::info_err(format!("this model came without a draft model: guessing ahead with {}", f.display())); } file }
 
 /// The formats that a model's kernels take its word table for the layers in.
 fn table_kinds(g: &gguf::Gguf) -> impl Fn(u32) -> bool + use<> {
@@ -422,7 +423,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         if !qwen && !deepseek && !hy4 { return Err("--ple is only for Qwen4, DeepSeek and Hy4 models".into()); }
         other_table(&mut g, file)?;
     } else if (qwen || deepseek || hy4) && !table_fits(&g) {
-        if let Some(p) = gguf::table_near(&g.dir, table_kinds(&g)) { eprintln!("  the word table for the layers comes from {}", p.display()); other_table(&mut g, &p.to_string_lossy())?; }
+        if let Some(p) = gguf::table_near(&g.dir, table_kinds(&g)) { logging::info_err(format!("the word table for the layers comes from {}", p.display())); other_table(&mut g, &p.to_string_lossy())?; }
     }
     // Windows moves VRAM to system RAM when programs together ask for too much, and everything crawls from then on.
     // The driver takes another 1 GiB for itself (see --vram 1); 1 GiB more stays free.
@@ -440,7 +441,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     if keep.is_some() && a.str("reserve").is_some() { return Err("--keep-free and --reserve do not go together: please give only one of them".into()); }
     // With --keep-free only a guess until the weights are loaded: then the driver's share can be measured.
     let mut reserve = match keep { Some(k) => k + others + 1.0 + if dense { LATE.0 } else { LATE.1 }, None => a.num("reserve", f64::max(least, ((others + more) * 4.0).ceil() / 4.0))? };
-    eprintln!("Pyroclast {VERSION} on {} ({}, {}, {card:.0} GiB), processor with {} cores, {} | other programs hold {others:.1} GiB of VRAM, reserving {reserve:.2}", gpu.name, gpu.chip, gpu.family(), cpu::cores().len(), cpu::kind());
+    logging::info_err(format!("Pyroclast {VERSION} on {} ({}, {}, {card:.0} GiB), processor with {} cores, {} | other programs hold {others:.1} GiB of VRAM, reserving {reserve:.2} GiB", gpu.name, gpu.chip, gpu.family(), cpu::cores().len(), cpu::kind()));
     let mut drafts: Vec<PathBuf> = vec![]; // Muse keeps what its draft model has seen of a chat
     let mut paced = "Ryzen 9 9950X3D"; // whose times the processor's are compared with
     enum Loaded { N(nemochonk::model::Model), Q(qwen4::model::Model), F(flash::model::Model), A(agnes::model::Model), M(muse::model::Model, Option<muse::draft::Draft>), D(deepseek::model::Model), G(gemma::dense::model::Model, Option<gemma::draft::Draft>), X(gemma::moe::model::Model), H(hy4::model::Model) }
@@ -504,16 +505,16 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         let v = m.vram;
         (Loaded::N(m), v, dg)
     };
-    let show = |what: &str, ours: usize| if a.str("vram").is_some() { hip::bind_thread(); let g = (1u64 << 30) as f64; let now = win::of_card(&win::vram_in_use(), gpu.luid, &gpu.pci).unwrap_or(0.0); eprintln!("  VRAM {what}: Windows counts {now:.2} GiB; others {others:.2} + ours {:.2}; unexplained {:.2}", ours as f64 / g, now - others - ours as f64 / g); };
+    let show = |what: &str, ours: usize| if a.str("vram").is_some() { hip::bind_thread(); let g = (1u64 << 30) as f64; let now = win::of_card(&win::vram_in_use(), gpu.luid, &gpu.pci).unwrap_or(0.0); logging::info_err(format!("VRAM {what}: Windows counts {now:.2} GiB; others {others:.2} + ours {:.2}; unexplained {:.2}", ours as f64 / g, now - others - ours as f64 / g)); };
     show("with the weights", vram);
     if let Some(k) = keep {
         let ours = vram as f64 / (1u64 << 30) as f64;
         match win::of_card(&win::vram_in_use(), gpu.luid, &gpu.pci) {
-            Some(now) => { reserve = reserve_for(k, now, ours, others, dense); eprintln!("  --keep-free: {:.0} MiB stay free, {:.2} GiB are for the driver and other programs", k * 1024.0, reserve - k); }
-            None => eprintln!("  --keep-free: how much of the card is in use cannot be read here, so {:.2} GiB are left for the driver and other programs, a guess", reserve - k),
+            Some(now) => { reserve = reserve_for(k, now, ours, others, dense); logging::info_err(format!("--keep-free: {:.0} MiB stay free, {:.2} GiB are for the driver and other programs", k * 1024.0, reserve - k)); }
+            None => logging::info_err(format!("--keep-free: how much of the card is in use cannot be read here, so {:.2} GiB are left for the driver and other programs, a guess", reserve - k)),
         }
     }
-    eprintln!("  weights loaded after {:.1} s ({:.2} GiB in VRAM)", t0.elapsed().as_secs_f32(), vram as f64 / (1u64 << 30) as f64);
+    logging::info_err(format!("weights loaded after {:.1} s ({:.2} GiB in VRAM)", t0.elapsed().as_secs_f32(), vram as f64 / (1u64 << 30) as f64));
     // What the experts may take: without --ram all that is free now, less what Windows and the picture reader need.
     let mut files: Vec<PathBuf> = g.paths.iter().chain(&drafts).cloned().collect();
     if lora_prepared.is_some() {
@@ -536,7 +537,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let alone = matches!(m, Loaded::G(..) | Loaded::X(_));
     let asked = a.str("threads").map(|_| a.num("threads", 16usize)).transpose()?;
     let threads = threads_for(cpu::cores().len(), asked);
-    if let Some(n) = asked.filter(|&n| n > threads) { eprintln!("  --threads {n} is more than this processor can use: it gets {threads}"); }
+    if let Some(n) = asked.filter(|&n| n > threads) { logging::warn(format!("--threads {n} is more than this processor can use: it gets {threads}")); }
     let mut opt = Options { ssd, ram, eyes_memory, cpu_pace, cpu_times: None, prefill_cpu_cost, prefill_cpu_cost_1k,
         chunk: a.num("chunk", 16384usize)?.clamp(256, if alone { 16384 } else { 32768 }).next_multiple_of(128), chunk_asked: a.str("chunk").is_some(), reserve, card: (card * (1u64 << 30) as f64) as usize, threads, ctx: a.num("ctx", LONGEST)?, ctx_asked: a.str("ctx").is_some() || deepseek /* its context is small: a million tokens cost 0.5% of the places for experts */,
         swaps: a.num("swaps", busy)?, belt: a.str("belt").map(|_| a.num("belt", 1)).transpose()?, guess: a.num("guess", if deepseek { deepseek::args::GT } else if matches!(m, Loaded::Q(_) | Loaded::F(_) | Loaded::A(_)) { 5 } else if matches!(m, Loaded::G(..)) { gemma::draft::MOST } else { 3 })?, copy: a.num("copy", if dense { 15 } else if matches!(m, Loaded::H(_)) { 3 /* what its merged launch takes: more is slower and rounds differently */ } else { 7 })?, bar: a.num("bar", if deepseek || matches!(m, Loaded::F(_) | Loaded::H(_)) { 0.45 } else { 0.35 })?, memory: a.num("memory", 160.0)?, checkpoints: a.num("checkpoints", 16)?, park: (a.num("park", 8.0f64)? * (1u64 << 30) as f64) as usize, kv: a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?, profile: Some(g.dir.join(if tk.family == tok::Family::Hy4 { "hy4.eprof" } else if qwen { "qwen4.eprof" } else if deepseek { "deepseek.eprof" } else { "nemochonk.eprof" })),
@@ -552,11 +553,11 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         let lora = match (&lora_file, lora_prepared) {
             (Some(file), Some(p)) => {
                 let l = muse::lora::Lora::upload(p)?;
-                eprintln!("  LoRA adapter: {file} (rank {}, scale {:.2}, for {})", l.rank, l.scale, l.names());
+                logging::info_err(format!("LoRA adapter: {file} (rank {}, scale {:.2}, for {})", l.rank, l.scale, l.names()));
                 Some(l)
             }
             (Some(file), None) => {
-                eprintln!("  LoRA adapter: {file} (off: --lora-scale 0)");
+                logging::info_err(format!("LoRA adapter: {file} (off: --lora-scale 0)"));
                 None
             }
             _ => None,
@@ -571,13 +572,13 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     e.set_usual(tk.usual());
     show("with the engine", e.vram_bytes());
     // what became of the wishes
-    if a.str("chunk").is_some() && e.opt().chunk < chunk { eprintln!("  --chunk {chunk}: {} is used, the most this model and the free graphics memory allow", e.opt().chunk); }
+    if a.str("chunk").is_some() && e.opt().chunk < chunk { logging::info_err(format!("--chunk {chunk}: {} is used, the most this model and the free graphics memory allow", e.opt().chunk)); }
     let (wish, most) = (e.opt().ctx, e.max_ctx());
-    if a.str("ctx").is_some() && e.all_experts() > 0 && most < wish { eprintln!("  --ctx {wish}: {most} is the longest chat possible here; a smaller --reserve leaves more room"); }
-    if e.opt().kv != run::Kv::F16 { eprintln!("  --kv {}: keys and values of the context in {} bits, which is not exact: answers can differ from those with f16", e.opt().kv.name(), e.opt().kv.bits()); }
-    if e.all_experts() == 0 { let chunk = e.opt().chunk; eprintln!("  ready after {:.1} s: context up to {}, prompts in chunks of {chunk}, {:.2} GiB of VRAM in all", t0.elapsed().as_secs_f32(), e.max_ctx(), e.vram_bytes() as f64 / (1u64 << 30) as f64); return Ok((e, tk)); }
-    eprintln!("  ready after {:.1} s: {} of {} experts in VRAM, context up to {}, prompts in chunks of {}, {:.0} us per expert over PCIe", t0.elapsed().as_secs_f32(), e.vram_experts(), e.all_experts(), e.max_ctx(), e.opt().chunk.min(chunk), e.pcie());
-    if let Some((read, count)) = e.opt().cpu_pace.filter(|&p| p != (1.0, 1.0)) { eprintln!("  reading prompts: this processor takes {read:.1} times as long as a {paced} to fetch an expert from RAM, {count:.1} times to calculate, and gets less to do"); }
+    if a.str("ctx").is_some() && e.all_experts() > 0 && most < wish { logging::info_err(format!("--ctx {wish}: {most} is the longest chat possible here; a smaller --reserve leaves more room")); }
+    if e.opt().kv != run::Kv::F16 { logging::info_err(format!("--kv {}: keys and values of the context in {} bits, which is not exact: answers can differ from those with f16", e.opt().kv.name(), e.opt().kv.bits())); }
+    if e.all_experts() == 0 { let chunk = e.opt().chunk; logging::info_err(format!("ready after {:.1} s: context up to {}, prompts in chunks of {chunk}, {:.2} GiB of VRAM in all", t0.elapsed().as_secs_f32(), e.max_ctx(), e.vram_bytes() as f64 / (1u64 << 30) as f64)); return Ok((e, tk)); }
+    logging::info_err(format!("ready after {:.1} s: {} of {} experts in VRAM, context up to {}, prompts in chunks of {}, {:.0} us per expert over PCIe", t0.elapsed().as_secs_f32(), e.vram_experts(), e.all_experts(), e.max_ctx(), e.opt().chunk.min(chunk), e.pcie()));
+    if let Some((read, count)) = e.opt().cpu_pace.filter(|&p| p != (1.0, 1.0)) { logging::info_err(format!("reading prompts: compared with a {paced}, this processor takes {read:.1}× as long to fetch an expert from RAM and {count:.1}× as long to calculate")); }
     Ok((e, tk))
 }
 
@@ -1078,8 +1079,8 @@ fn serve(a: &Args) -> Result<(), String> {
     match a.str("learn").unwrap_or("on") { "on" => habit::ON.store(true, std::sync::atomic::Ordering::Relaxed), "off" => {} x => return Err(format!("--learn {x}: it is on or off")) }
     let (mut e, tk) = load(a)?;
     let x = server::Extras { turns, progress, files: files.is_some(), keeper: keep::Keeper::open(&mut *e, keep, files, idle)? };
-    println!("listening on http://127.0.0.1:{}/v1", ports[0]);
-    let eyes = eyes_file(a).filter(|f| match picture::usable(f, picture::Kind::for_model(tk.family), e.width()) { Ok(()) => true, Err(x) => { eprintln!("  no pictures: {x}"); false } });
+    logging::info(format!("listening on http://127.0.0.1:{}/v1", ports[0]));
+    let eyes = eyes_file(a).filter(|f| match picture::usable(f, picture::Kind::for_model(tk.family), e.width()) { Ok(()) => true, Err(x) => { logging::warn(format!("no pictures: {x}")); false } });
     s.run(e, tk, eyes, x);
     Ok(())
 }
@@ -1117,6 +1118,8 @@ fn validate_progress_interval() {
 fn main() {
     if std::env::args().nth(1).is_some_and(|a| matches!(a.as_str(), "--version" | "-V" | "version")) { return println!("pyroclast {VERSION}"); }
     if std::env::args().nth(1).is_some_and(|a| matches!(a.as_str(), "--help" | "-h" | "help")) { return println!("{USAGE}"); }
+    let serves = std::env::args().nth(1).is_some_and(|a| a == "serve");
+    if serves { logging::serving(); }
     let r = Args::parse(std::env::args().skip(1)).inspect(|a| { NEXT_TESTS.store(a.str("model") == Some("flash-next"), std::sync::atomic::Ordering::Relaxed); AGNES_TESTS.store(a.str("model") == Some("agnes"), std::sync::atomic::Ordering::Relaxed); }).and_then(|a| { picture_tokens(&a)?; if let Some(p) = a.str("parts") { gguf::look_also(std::env::split_paths(p).collect()); } Ok(a) }).and_then(|a| match a.pos.first().map(|s| s.as_str()) {
         Some("probe") => gpu_wanted(&a).and_then(probe::run),
         Some("chat") => chat(&a),
@@ -1176,7 +1179,7 @@ fn main() {
         None => ui::run(&a),
         _ => Err(USAGE.into()),
     });
-    if let Err(e) = r { eprintln!("{e}"); std::process::exit(1); }
+    if let Err(e) = r { if serves { logging::error(&e) } else { eprintln!("{e}") } std::process::exit(1); }
     // The driver needs seconds to unmap 45 GiB politely; Windows does it at once when the process ends.
     std::io::stdout().flush().ok();
     std::process::exit(0);

@@ -5,6 +5,7 @@ use crate::grammar::{Rules, Words};
 use crate::json::{q, J};
 use crate::keep::{Ask, Keeper};
 use crate::key::{Held, Key};
+use crate::logging;
 use crate::picture::{Album, Kind, Picture};
 use crate::prompt::{self, Answer, Piece};
 use crate::tok::{Family, Tokenizer};
@@ -193,7 +194,7 @@ impl Drop for Count<'_> { fn drop(&mut self) { self.0.fetch_sub(1, SeqCst); } }
 /// The address of --bind. By default this PC only: nothing is reachable from the network. --bind and --lan lift that. `can`: what others can do there then.
 pub fn address(bind: &str, can: &str, key: bool) -> Result<std::net::IpAddr, String> {
     let ip = bind.parse::<std::net::IpAddr>().map_err(|_| format!("--bind {bind}: this is not an IP address"))?;
-    if !ip.is_loopback() { eprintln!("  warning: --bind {ip}: every device that reaches this address{}", others(can, key)); }
+    if !ip.is_loopback() { logging::warn(format!("--bind {ip}: every device that reaches this address{}", others(can, key))); }
     Ok(ip)
 }
 /// What those in the network can do, and what stands in their way.
@@ -220,7 +221,7 @@ impl Server {
         let mut open = vec![]; // all of them, before the first one answers
         for &p in ports { open.push(TcpListener::bind((ip, p)).map_err(|e| format!("port {p}: {e}"))?); }
         for l in open { listen(l, shared.clone(), tx.clone(), None)?; }
-        if lan { if let Err(why) = switch_lan(&shared, &tx, Some(way)) { eprintln!("  no LAN access: {why}"); } } // the model starts all the same
+        if lan { if let Err(why) = switch_lan(&shared, &tx, Some(way)) { logging::warn(format!("no LAN access: {why}")); } } // the model starts all the same
         Ok(Server { shared, jobs })
     }
 
@@ -243,7 +244,7 @@ impl Server {
             if job.cancel.load(SeqCst) { continue; }
             e.set_cancel(job.cancel.clone());
             let t = Instant::now();
-            if !job.pictures.is_empty() { if let Err(x) = e.open_eyes(eyes.as_deref(), &job.pictures) { println!("{} {x}", clock()); let _ = job.to.send(Event::Failed(x)); continue; } }
+            if !job.pictures.is_empty() { if let Err(x) = e.open_eyes(eyes.as_deref(), &job.pictures) { logging::request_warn(&x); let _ = job.to.send(Event::Failed(x)); continue; } }
             e.set_pictures(std::mem::take(&mut job.pictures));
             e.split_at(job.base);
             e.passing(job.passing(&tk));
@@ -259,7 +260,7 @@ impl Server {
                     let (over, end) = sync_channel::<()>(0);
                     let (n, pictures) = (job.ids.len(), job.seen);
                     s.spawn(move || while end.recv_timeout(every) == Err(RecvTimeoutError::Timeout) {
-                        println!("{}   reading {n} tokens{}: {:.1} s", clock(), if pictures > 0 { format!(", {pictures} picture(s)") } else { String::new() }, t.elapsed().as_secs_f64());
+                        logging::info(format!("  reading {n} tokens{}: {:.1} s", if pictures > 0 { format!(", {pictures} picture(s)") } else { String::new() }, t.elapsed().as_secs_f64()));
                     });
                     over
                 });
@@ -267,12 +268,12 @@ impl Server {
             });
             e.set_progress(None);
             self.shared.lanes[0].doing.store(IDLE, SeqCst); // with one slot this only says whether a prompt is being read
-            let (cached, _) = match prepared { Ok(x) => x, Err(x) => { println!("{} {x}", clock()); let _ = job.to.send(Event::Failed(x)); continue; } };
+            let (cached, _) = match prepared { Ok(x) => x, Err(x) => { logging::request_warn(&x); let _ = job.to.send(Event::Failed(x)); continue; } };
             e.sources(texts);
             let read_ms = t.elapsed().as_secs_f64() * 1000.0;
             // The engine leaves the last token for generation; close the bar at the full prompt length.
             if job.return_progress { send_progress(&job.to, job.ids.len(), read_ms, cached, job.ids.len()); }
-            if job.cancel.load(SeqCst) { println!("{} request cancelled while reading ({} tokens)", clock(), job.ids.len()); continue; }
+            if job.cancel.load(SeqCst) { logging::info(format!("request cancelled while reading ({} tokens)", job.ids.len())); continue; }
             self.shared.did_read(job.ids.len().saturating_sub(cached), read_ms);
             let before = e.stats();
             let (first, max, sp) = (*job.ids.last().unwrap(), job.max, job.sp);
@@ -310,7 +311,7 @@ impl Server {
         loop {
             let a = { let mut all = self.shared.asks.lock().unwrap(); let Some(i) = all.iter().position(|a| !busy.contains(&a.slot)) else { return }; all.remove(i) };
             let r = k.answer(e, &a);
-            println!("{} {} {}: {}", clock(), if a.save { "save" } else { "restore" }, a.name, match &r { Ok(_) => "done", Err(x) => &x.1 });
+            logging::info(format!("{} {}: {}", if a.save { "save" } else { "restore" }, a.name, match &r { Ok(_) => "done", Err(x) => &x.1 }));
             let _ = a.to.send(r);
         }
     }
@@ -338,7 +339,7 @@ impl Server {
             while let Ok(j) = self.jobs.try_recv() { waiting.push_back(j); }
             waiting.retain(|w| !w.cancel.load(SeqCst));
             let stopped = |p: &Prompt| p.job.cancel.load(SeqCst);
-            for p in reading.iter().filter(|p| stopped(p)) { println!("{} [{}] request cancelled while reading ({} tokens)", clock(), p.slot, p.job.ids.len()); e.finish(p.slot); sh.lanes[p.slot].doing.store(IDLE, SeqCst); }
+            for p in reading.iter().filter(|p| stopped(p)) { logging::info(format!("[{}] request cancelled while reading ({} tokens)", p.slot, p.job.ids.len())); e.finish(p.slot); sh.lanes[p.slot].doing.store(IDLE, SeqCst); }
             reading.retain(|p| !stopped(p));
 
             // One prompt at a time, so that the next one finds what they have in common; a much shorter one may overtake.
@@ -351,7 +352,7 @@ impl Server {
                 let mut busy: Vec<(u64, usize)> = reading.iter().map(|p| (p.serial, p.slot)).chain(talks.iter().map(|t| (t.serial, t.slot))).collect();
                 busy.sort();
                 let busy: Vec<usize> = busy.into_iter().map(|b| b.1).collect();
-                if !job.pictures.is_empty() { if let Err(x) = e.open_eyes(eyes.as_deref(), &job.pictures) { println!("{} {x}", clock()); let _ = job.to.send(Event::Failed(x)); waiting.pop_front(); continue; } }
+                if !job.pictures.is_empty() { if let Err(x) = e.open_eyes(eyes.as_deref(), &job.pictures) { logging::request_warn(&x); let _ = job.to.send(Event::Failed(x)); waiting.pop_front(); continue; } }
                 if let Some(k) = &mut x.keeper { k.before(&mut *e, &job.ids); }
                 let Some((slot, swapped)) = e.seat(&job.ids, &job.pictures, &busy) else { break };
                 let mut job = waiting.pop_front().unwrap();
@@ -410,7 +411,7 @@ impl Server {
                 }
             }
             if let Some((x, slot)) = failure {
-                println!("{} {x}", clock());
+                logging::request_warn(&x);
                 let p = reading.pop().unwrap();
                 let _ = e.finish(slot);
                 sh.lanes[slot].doing.store(IDLE, SeqCst);
@@ -513,7 +514,7 @@ impl Talk {
         self.over = !self.a.token(id, tk.bytes(id), tk.is_special(id), &mut self.out);
         if id != tk.c.eos { self.wrote.push(id); }
         if self.muse { match self.out.last() { Some(Piece::Think(_)) => self.thinking = true, Some(_) => self.thinking = false, None => {} } if self.thinking { self.thought += 1; } } // it has no marks around its thoughts
-        if self.pace.every.is_some() { if let Some(line) = self.pace.tick(Instant::now(), self.n, self.thinking) { println!("{}   {}{line}", clock(), self.slot.map_or(String::new(), |s| format!("[{s}] "))); } }
+        if self.pace.every.is_some() { if let Some(line) = self.pace.tick(Instant::now(), self.n, self.thinking) { logging::info(format!("  {}{line}", self.slot.map_or(String::new(), |s| format!("[{s}] ")))); } }
         for p in &self.out { match p { Piece::Think(t) => self.said.0 += t, Piece::Text(t) => self.said.1 += t, Piece::Call { name, args } => self.said.2.push((name.clone(), args.clone())), Piece::CallDelta { name, args, .. } => match name { Some(n) => self.said.2.push((n.clone(), args.clone())), None => if let Some(last) = self.said.2.last_mut() { last.1 += args; } } } }
         for p in self.out.drain(..) { if self.job.to.send(Event::Piece(p)).is_err() { self.job.cancel.store(true, SeqCst); } }
         !self.over && !self.job.cancel.load(Relaxed)
@@ -533,11 +534,12 @@ impl Talk {
         sh.cached.fetch_add(r.cached as u64, Relaxed);
         sh.just_read.store((r.prompt - r.cached) as u64, Relaxed);
         sh.just_wrote.store(r.written as u64, Relaxed);
-        println!("{} {}read {} of {} tokens in {:.2} s{}{} | wrote {n} at {:.1} tok/s, {:.2} per pass{}{}{} | {}", clock(), self.slot.map_or(String::new(), |s| format!("[{s}] ")), r.prompt - r.cached, r.prompt, r.read_ms / 1000.0,
-            if self.pace.every.is_some() && r.prompt > r.cached { format!(" ({:.0} tok/s)", (r.prompt - r.cached) as f64 / (r.read_ms / 1000.0).max(1e-9)) } else { String::new() },
+        logging::info(format!("{}read {} of {} tokens in {:.2} s{}{} | wrote {n} at {:.1} tok/s, {:.2} per pass{}{}{} | {}", self.slot.map_or(String::new(), |s| format!("[{s}] ")), r.prompt - r.cached, r.prompt, r.read_ms / 1000.0,
+            if r.prompt > r.cached && r.read_ms > 0.0 { format!(" at {:.1} tok/s", (r.prompt - r.cached) as f64 / (r.read_ms / 1000.0)) } else { String::new() },
             if self.swapped { " (conversation restored)" } else { "" }, n.saturating_sub(1) as f64 / (r.write_ms / 1000.0).max(1e-9), n as f64 / told.passes.max(1) as f64,
             if experts { format!(", {:.0}% of experts in VRAM", 100.0 * (1.0 - told.cold as f64 / told.lookups.max(1) as f64)) } else { String::new() },
-            if self.pictures > 0 { format!(" | {} picture(s)", self.pictures) } else { String::new() }, rules.map_or(String::new(), |r| r.told()), if job.cancel.load(SeqCst) { "cancelled" } else { finish });
+            if self.pictures > 0 { format!(" | {} picture(s)", self.pictures) } else { String::new() }, rules.map_or(String::new(), |r| r.told()), if job.cancel.load(SeqCst) { "cancelled" } else { finish }));
+        logging::debug(format!("request metrics: prompt={} cached={} read_ms={:.1} write_ms={:.1}", r.prompt, r.cached, r.read_ms, r.write_ms));
         let _ = job.to.send(match told.fault { Some(why) => Event::Failed(why.into()), None => Event::Done(r) });
     }
 }
@@ -548,7 +550,6 @@ fn within_thought(ids: &[u32], begun: &[u32], tk: &Tokenizer) -> bool {
 }
 
 fn now() -> f64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()) }
-fn clock() -> String { let s = now() as u64; format!("{:02}:{:02}:{:02}Z", s / 3600 % 24, s / 60 % 60, s % 60) }
 
 // ---------------------------------------------------------------- HTTP
 pub struct Request { pub method: String, pub path: String, /// what follows the question mark
@@ -770,7 +771,7 @@ pub fn switch_ports(lan: &Option<Mutex<Lan>>, open: &AtomicBool, ports: &[u16], 
         if lan.doors.is_empty() { return Ok(()); }
         open.store(false, SeqCst); // connections that are still there get no more answers either
         lan.doors.drain(..).for_each(close);
-        eprintln!("  LAN access off");
+        logging::info_err("LAN access off");
         return Ok(());
     };
     if !lan.doors.is_empty() && lan.way == way { return Ok(()); }
@@ -784,7 +785,7 @@ pub fn switch_ports(lan: &Option<Mutex<Lan>>, open: &AtomicBool, ports: &[u16], 
     open.store(true, SeqCst);
     for (at, l) in new { let shut = Arc::new(AtomicBool::new(false)); lan.doors.push(Door { at, thread: attend(l, Some(shut.clone()), to.clone())?, shut }); }
     lan.way = way;
-    eprintln!("  LAN access on: every device in this network{told}");
+    logging::info_err(format!("LAN access on: every device in this network{told}"));
     Ok(())
 }
 fn close(d: Door) {

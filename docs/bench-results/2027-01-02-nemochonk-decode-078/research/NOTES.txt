@@ -1,0 +1,14 @@
+Decode bound research (stamps, 0.7.7+C binary, fixed bench flags with pp 131072 tg 256 rounds 1 unless noted):
+- A-timeline: decode 204.4 tok/s; 73.4% in VRAM; 74.5 cold expert-token pairs/token; CPU answer 4.24 ms/token; 256 swaps; 7.29 tok/pass; timeline: CPU answer sums ~29 ms/pass, inter-layer gap ~32 ms/pass, GPU reads 0.00 experts/layer from RAM, CPU computes 19.92 cold pairs/layer. So decode per-pass time is bounded by the CPU service of cold experts (missing VRAM) and the cache miss rate; GPU compute waits for CPU replies.
+- B --prefill-cpu-cost 1000: routed stamps identical; waiting-for-experts rises only 60->328 ms (2.3%); CPU/GPU split in prefill is not the cause of the routed gap.
+- C --reserve 2: +4.3% VRAM slots -> cold 61.7 (-17%), CPU 3.52 ms (-17%), decode 236.9 (+15.9%); prefill 5098; routed GPU total 1623 vs 1620 ms (invariant; streamed+VRAM split only).
+- D --chunk 2048 --pp 32768 (normal kernels): 2838 tok/s; routed 37.1 TFLOP/s (74.1 ms per 2048-chunk? no: 194.6 ms per 2048 tokens) vs wide path 101 ms/2048-equivalent; confirms wide path is right for metric.
+- E --memory 640 (0.7.7+C): decode 206.2 (+0.9% vs A), cold 73.3, CPU 4.19 ms; prefill 5090.
+- E --memory 2048: decode 199.1, cold 75.3, swaps down to 76.
+- E --memory 2048 --swaps 64: decode 193.2, swaps 81 (confounded).
+- F --threads 16: decode 71.2, CPU 13.15 ms, prefill CPU 4.79 s (extra unpinned threads break the two-cache-side task ordering and pinning).
+- G DRAFT_LEAVES=true on 0.7.8+C (rounds 2): decode 205.1/189.3, cold 74.0/84.0, prefill 5112/5088; base ~205-209/186-187, cold 73.7-74.3/83.8-84.3; neutral.
+- H --memory 80 on 0.7.8 base (rounds 2): decode 203.2/174.7, cold 75.0/86.0, prefill 5030/4999; worse.
+- I swap threshold 1.10+0.004 on 0.7.8+C (rounds 2): decode 199.6/186.1, cold 74.4/84.2, swaps still 256/240; neutral (swap count bound elsewhere).
+- AVX2 gemv two-block decode variant: CPU `speed` test NemoChonk decode 188.7-250.7 us/expert (noisy) vs 177.1 baseline; prompts 1-token 448.0-520.8 vs 399.2; slower (register pressure), reverted.
+- cpu::tests::speed baseline (ONLY=NemoChonk, 8 threads): NemoChonk AVX2 decode 177.1 us/expert; prompts tokens/expert 1: 399.2, 4: 606.4, 8: 812.9, 16: 1159.9, 32: 1972.6.

@@ -1,0 +1,9 @@
+Date: 2027-01-02
+GPU: AMD Radeon RX 7900 XTX (gfx1100, RDNA 3, 24 GiB); other programs hold 1.2 GiB of VRAM, reserving 4.00
+CPU: Ryzen 7 3700X (8 cores, AVX2); 62 GiB RAM
+Engine: 0.7.8 ef1012b with PR #263 patch C (kernels/nemochonk.cpp) = bench078 base; candidate adds one Rust default change in src/main.rs
+Build: PYROCLAST_ROCM=/tmp/rocm-compat PYROCLAST_CHIPS=gfx1100 PYROCLAST_KERNELS=nemochonk,nemochonka,nemochonki,nemochonkm,qwen4,qwen4k,qwen4k3,qwen4km,qwen4n,qwen4i,qwen4f,qwen4a,qwen4g,deepseek,deepseekm,muse,gemma,gemmax,gemmad,gemmadx,probe CARGO_TARGET_DIR=bench078/target CARGO_BUILD_JOBS=4 cargo build --release --offline
+Binaries:
+  base 363c100ec2ac5f4aa69cbae14a10db4f3fd825e63a0fce8bc474a04e98e9d719
+  cand 98cc9f9b4485b0db45867904c2190c23fe1c732ad1ee1ed5de623c3b79dd76be
+Logits goes to /home/nicky/Desktop/LocalAI/bench-work/logits, one file at a time, deleted after hashing.

@@ -1,0 +1,12 @@
+Gate chain (gates.sh):
+  cargo test --release --offline
+  pyroclast-{base,cand} {tiles,spill,kv,search,any}-test
+  pyroclast-cand check --model ... --draft ... --ctx 524288 --reserve 4 --chunk 32768 --text fixed-text.txt --at 5000 --n 12 --park 0
+  pyroclast-cand same --model ... --draft ... --ctx 524288 --reserve 4 --chunk 32768 --text fixed-text.txt --at 900 --n 200
+  pyroclast-cand logits --model ... --draft ... --ctx 524288 --reserve 4 --chunk 32768 --prefill-cpu-cost 1000 --mode prefill --ids fixed-5000.ids --from 0 --out bench-work/logits/cw
+  pyroclast-cand logits ... --chunk 2048 ... --out bench-work/logits/cn
+  sha256sum, delete dumps
+  pyroclast-cand serve --model ... --ctx 131072 --reserve 3 --port 8083,8082 ; curl -fsS health wait; tools/server_test.py
+Measured metric (ABBA, 2 sequences, 8 runs):
+  PYROCLAST_STAMPS=1 pyroclast-{base,cand} bench --model ... --draft ... --ctx 524288 --reserve 4 --chunk 32768 --text fixed-text.txt --pp 131072 --tg 256 --rounds 2 --temp 0 --seed 1
+Research screens (0.7.7+C or 0.7.8+C): --memory 640, 2048, 80; --memory 2048 --swaps 64; --threads 16; --reserve 2; DRAFT_LEAVES=true; swap threshold 1.10+0.004; AVX2 gemv two-block decode; CPU speed test.

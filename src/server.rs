@@ -697,7 +697,7 @@ impl Seats {
     /// If no place is free, the connection that has waited longest for its request is closed: a client may send that as slowly as it likes, but not keep
     /// others out with it. None: all of them are being answered.
     pub fn take(self: &Arc<Seats>, s: &TcpStream) -> Option<Seat> {
-        let s = s.try_clone().ok()?;
+        let s = crate::ui::pc::twin(s).ok()?;
         let mut t = self.0.lock().unwrap();
         if t.list.len() >= MAX_CONNECTIONS {
             let (_, i) = t.list.iter().enumerate().filter_map(|(i, x)| Some((x.waits?, i))).min()?;
@@ -813,7 +813,7 @@ fn serve(mut s: TcpStream, seat: &Seat, sh: &Arc<Shared>, jobs: &Sender<Job>) ->
     s.set_read_timeout(Some(Duration::from_secs(120)))?;
     s.set_write_timeout(Some(Duration::from_secs(60)))?;
     let local = local_peer(&s);
-    let mut r = BufReader::new(s.try_clone()?);
+    let mut r = BufReader::new(crate::ui::pc::twin(&s)?);
     loop {
         seat.waits();
         let (mut rq, body) = match read_head(&mut r)? { Ok(x) => x, Err((code, why)) => return reply(&mut s, None, code, &fail("invalid_request_error", why)) };

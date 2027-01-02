@@ -132,7 +132,7 @@ fn start(ui: &Ui, what: Start, note: String, child: &mut Option<Child>, told: &m
     if !ui.served() { c.current_dir(&ui.root); } // else paths that were typed mean the folder we were started in
     c.stdin(Stdio::null()).stdout(out).stderr(err);
     super::pc::prepare(&mut c);
-    let new = c.spawn().map_err(|e| format!("the engine could not be started: {e}"))?;
+    let new = super::pc::spawn(&mut c).map_err(|e| format!("the engine could not be started: {e}"))?;
     super::pc::leash(&new);
     let pid = new.id();
     *child = Some(new);

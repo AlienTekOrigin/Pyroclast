@@ -333,7 +333,7 @@ fn windows_processes() -> Vec<Srv> {
     let script = r#"Get-CimInstance Win32_Process -Filter "Name='pyroclast.exe'" | ForEach-Object { $_.ProcessId.ToString() + "`t" + $_.ExecutablePath + "`t" + $_.CommandLine }"#;
     let mut c = Command::new("powershell");
     pc::prepare(&mut c);
-    if let Ok(o) = c.args(["-NoProfile", "-NonInteractive", "-Command", script]).stdin(Stdio::null()).output() {
+    if let Ok(o) = pc::output(c.args(["-NoProfile", "-NonInteractive", "-Command", script])) {
         for line in String::from_utf8_lossy(&o.stdout).lines() {
             let mut p = line.splitn(3, '\t');
             let (Some(pid), Some(_path), Some(cmd)) = (p.next(), p.next(), p.next()) else { continue };
@@ -882,7 +882,7 @@ fn safe_archive_path(p: &str) -> bool {
 
 /// Lists a tar.gz archive and rejects absolute paths and traversal before extracting it into `dest`.
 fn safe_extract_tar_gz(archive: &Path, dest: &Path) -> Result<(), String> {
-    let list = Command::new("tar").arg("-tzf").arg(archive).output().map_err(|e| format!("tar could not be started: {e}"))?;
+    let list = pc::output(Command::new("tar").arg("-tzf").arg(archive)).map_err(|e| format!("tar could not be started: {e}"))?;
     if !list.status.success() {
         return Err(format!("tar could not read {}: {}", archive.display(), String::from_utf8_lossy(&list.stderr).trim()));
     }
@@ -895,7 +895,7 @@ fn safe_extract_tar_gz(archive: &Path, dest: &Path) -> Result<(), String> {
     }
     if entries == 0 { return Err(format!("archive {} is empty", archive.display())); }
     fs::create_dir_all(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-    let ex = Command::new("tar").arg("-xzf").arg(archive).arg("-C").arg(dest).output().map_err(|e| format!("tar could not be started: {e}"))?;
+    let ex = pc::output(Command::new("tar").arg("-xzf").arg(archive).arg("-C").arg(dest)).map_err(|e| format!("tar could not be started: {e}"))?;
     if !ex.status.success() {
         return Err(format!("tar could not extract {}: {}", archive.display(), String::from_utf8_lossy(&ex.stderr).trim()));
     }
@@ -907,7 +907,7 @@ fn safe_extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
     let ps = |script: &str| {
         let mut c = Command::new("powershell");
         pc::prepare(&mut c);
-        c.args(["-NoProfile", "-NonInteractive", "-Command", script]).env("PYROCLAST_ZIP", archive).env("PYROCLAST_DEST", dest).stdin(Stdio::null()).output().map_err(|e| format!("powershell could not be started: {e}"))
+        pc::output(c.args(["-NoProfile", "-NonInteractive", "-Command", script]).env("PYROCLAST_ZIP", archive).env("PYROCLAST_DEST", dest)).map_err(|e| format!("powershell could not be started: {e}"))
     };
     let list = ps("Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[IO.Compression.ZipFile]::OpenRead($env:PYROCLAST_ZIP); try { $z.Entries | ForEach-Object { $_.FullName } } finally { $z.Dispose() }")?;
     if !list.status.success() { return Err(format!("the zip archive could not be read: {}", String::from_utf8_lossy(&list.stderr).trim())); }
@@ -1157,7 +1157,7 @@ pub(crate) fn install_previous(version: &str) -> Result<(), String> {
 fn version_in(program: &Path) -> Result<Option<String>, String> {
     let mut c = Command::new(program);
     pc::prepare(&mut c);
-    let said = c.arg("--version").stdin(Stdio::null()).output().map_err(|e| format!("the new {} could not be run: {e}", program.display()))?;
+    let said = pc::output(c.arg("--version")).map_err(|e| format!("the new {} could not be run: {e}", program.display()))?;
     if !said.status.success() { return Err(format!("the new program failed its --version check: {}", String::from_utf8_lossy(&said.stderr).trim())); }
     Ok(parse_version_output(&String::from_utf8_lossy(&said.stdout)))
 }

@@ -250,6 +250,23 @@ pub use imp::{end, is_us, leash, open, other_runtime, over, prepare, room, sent_
 #[cfg(windows)]
 pub use imp::has_window;
 
+/// Windows makes a second handle of a connection in two steps, and a program that is started between them inherits it: when that one ends, so does
+/// the connection, in the middle of an answer. So whoever needs either asks here, and both never happen at once.
+static ONE_AT_A_TIME: std::sync::RwLock<()> = std::sync::RwLock::new(());
+pub fn twin(s: &std::net::TcpStream) -> std::io::Result<std::net::TcpStream> {
+    let _others_wait = ONE_AT_A_TIME.read().unwrap_or_else(|e| e.into_inner());
+    s.try_clone()
+}
+pub fn spawn(c: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    let _others_wait = ONE_AT_A_TIME.write().unwrap_or_else(|e| e.into_inner());
+    c.spawn()
+}
+/// What a program says, as `Command::output`, which would hold the others up until it ends.
+pub fn output(c: &mut std::process::Command) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+    spawn(c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()))?.wait_with_output()
+}
+
 /// The IPv4 addresses of this PC in its networks. UDP connect only selects a route; it sends nothing.
 pub fn lan_ips() -> Vec<std::net::Ipv4Addr> {
     let mut out = Vec::new();

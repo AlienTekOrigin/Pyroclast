@@ -47,10 +47,10 @@ fn curl_mode(url: &str, progress: bool) -> Command {
 }
 pub(crate) fn curl_for(url: &str) -> Command { curl_mode(url, false) }
 fn curl() -> Command { curl_for("") }
-pub fn there() -> bool { curl().arg("--version").output().is_ok_and(|o| o.status.success()) }
+pub fn there() -> bool { pc::output(curl().arg("--version")).is_ok_and(|o| o.status.success()) }
 
 fn spawn(mut c: Command) -> Result<Child, String> {
-    let k = c.spawn().map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "Downloads need the program curl, which is not installed.".to_string() } else { format!("curl could not be started: {e}") })?;
+    let k = pc::spawn(&mut c).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "Downloads need the program curl, which is not installed.".to_string() } else { format!("curl could not be started: {e}") })?;
     pc::leash(&k);
     Ok(k)
 }

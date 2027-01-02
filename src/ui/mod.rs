@@ -466,7 +466,7 @@ fn reply_with(s: &mut TcpStream, code: u16, kind: &str, body: &str, keep: bool, 
 /// The engine inherits the connections that are open when it starts (on Windows), so closing ours would not end them: the page would wait
 /// for the end of an answer for ever. Hence the shutdown.
 fn serve(s: TcpStream, seat: &server::Seat, ui: &Arc<Ui>) -> std::io::Result<()> {
-    let end = s.try_clone()?;
+    let end = pc::twin(&s)?;
     let r = requests(s, seat, ui);
     let _ = end.shutdown(std::net::Shutdown::Write);
     r
@@ -476,7 +476,7 @@ fn requests(mut s: TcpStream, seat: &server::Seat, ui: &Arc<Ui>) -> std::io::Res
     s.set_read_timeout(Some(Duration::from_secs(60)))?;
     s.set_write_timeout(Some(Duration::from_secs(60)))?;
     let local = server::local_peer(&s);
-    let mut r = BufReader::new(s.try_clone()?);
+    let mut r = BufReader::new(pc::twin(&s)?);
     loop {
         seat.waits();
         let (mut rq, body) = match read_head(&mut r)? { Ok(x) => x, Err((code, why)) => return reply(&mut s, code, "text/plain", why, false) };
@@ -757,7 +757,7 @@ mod tests {
         let (listen, inner) = (TcpListener::bind("127.0.0.1:0").unwrap(), engine.local_addr().unwrap().port());
         std::thread::spawn(move || for s in engine.incoming() {
             let mut s = s.unwrap();
-            let q = server::read_request(&mut BufReader::new(s.try_clone().unwrap())).unwrap().unwrap();
+            let q = server::read_request(&mut BufReader::new(pc::twin(&s).unwrap())).unwrap().unwrap();
             let b = format!("ENGINE {} {} key={}", q.method, q.path, q.bearer.unwrap_or_default());
             write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{b}", b.len()).unwrap();
         });

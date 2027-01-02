@@ -213,7 +213,7 @@ mod tests {
             spawn(move || for s in engine.incoming() {
                 let (mut s, u) = (s.unwrap(), u.clone());
                 spawn(move || {
-                    server::read_request(&mut BufReader::new(s.try_clone().unwrap())).unwrap().unwrap();
+                    server::read_request(&mut BufReader::new(crate::ui::pc::twin(&s).unwrap())).unwrap().unwrap();
                     let now = || { let o = u.own.lock().unwrap(); (o.what.name.clone(), o.serial) };
                     let before = now();
                     sleep(Duration::from_millis(300));

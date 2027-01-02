@@ -66,7 +66,7 @@ pub struct Shared {
     just_wrote: AtomicU64,
     last: Mutex<String>,
     read: Mutex<(u64, f64)>, // tokens read and the milliseconds that took, counted after every portion of a prompt
-    connections: AtomicUsize,
+    connections: Arc<Seats>,
     serial: AtomicU64,
     memory: Mutex<prompt::Memory>,
     storage: Mutex<[usize; 3]>,
@@ -93,7 +93,7 @@ pub struct Shared {
 }
 impl Shared {
     fn new(name: String, kind: usize, hosts: Vec<String>, https_host: Option<String>, ports: Vec<u16>, open: bool, drawn: Drawn) -> Shared {
-        Shared { drawn, ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), read_tokens: AtomicU64::new(0), read_us: AtomicU64::new(0), wrote_tokens: AtomicU64::new(0), wrote_us: AtomicU64::new(0), cached: AtomicU64::new(0), just_read: AtomicU64::new(0), just_wrote: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host, ports, open: AtomicBool::new(open), lan: (!open).then(Mutex::default), key: None, storage: Mutex::default(), time_per_token: Mutex::default(), work: Mutex::default(), paths: Mutex::default() }
+        Shared { drawn, ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), read_tokens: AtomicU64::new(0), read_us: AtomicU64::new(0), wrote_tokens: AtomicU64::new(0), wrote_us: AtomicU64::new(0), cached: AtomicU64::new(0), just_read: AtomicU64::new(0), just_wrote: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: Default::default(), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host, ports, open: AtomicBool::new(open), lan: (!open).then(Mutex::default), key: None, storage: Mutex::default(), time_per_token: Mutex::default(), work: Mutex::default(), paths: Mutex::default() }
     }
     fn timing(&self, elapsed: f64, before: crate::run::Stats, after: crate::run::Stats, tokens: u64) {
         if tokens == 0 { return; }
@@ -660,11 +660,48 @@ pub fn attend(l: TcpListener, shut: Option<Arc<AtomicBool>>, to: impl Fn(TcpStre
     }).map_err(|e| e.to_string())
 }
 fn listen(l: TcpListener, shared: Arc<Shared>, tx: Sender<Job>, shut: Option<Arc<AtomicBool>>) -> Result<std::thread::JoinHandle<()>, String> { attend(l, shut, move |s| meet(s, &shared, &tx)) }
+/// The places for connections, MAX_CONNECTIONS of them.
+#[derive(Default)]
+pub struct Seats(Mutex<Seated>);
+#[derive(Default)]
+struct Seated { serial: u64, list: Vec<Sitter> }
+/// `waits`: since when it has been waiting for a request to come in, as a serial number. None: it is being answered.
+struct Sitter { id: u64, waits: Option<u64>, s: TcpStream }
+/// Gives the place back when it is dropped.
+pub struct Seat { of: Arc<Seats>, id: u64 }
+impl Seats {
+    /// If no place is free, the connection that has waited longest for its request is closed: a client may send that as slowly as it likes, but not keep
+    /// others out with it. None: all of them are being answered.
+    pub fn take(self: &Arc<Seats>, s: &TcpStream) -> Option<Seat> {
+        let s = s.try_clone().ok()?;
+        let mut t = self.0.lock().unwrap();
+        if t.list.len() >= MAX_CONNECTIONS {
+            let (_, i) = t.list.iter().enumerate().filter_map(|(i, x)| Some((x.waits?, i))).min()?;
+            let _ = t.list.swap_remove(i).s.shutdown(std::net::Shutdown::Both); // ends the read in its thread
+        }
+        t.serial += 1;
+        let id = t.serial;
+        t.list.push(Sitter { id, waits: Some(id), s });
+        Some(Seat { of: self.clone(), id })
+    }
+}
+impl Seat {
+    /// From here on it waits for the next request.
+    pub fn waits(&self) {
+        let mut t = self.of.0.lock().unwrap();
+        t.serial += 1;
+        let now = t.serial;
+        if let Some(x) = t.list.iter_mut().find(|x| x.id == self.id) { x.waits = Some(now); }
+    }
+    /// The request is there, and the place is kept until it has been answered. False: the place is gone.
+    pub fn served(&self) -> bool { self.of.0.lock().unwrap().list.iter_mut().find(|x| x.id == self.id).map(|x| x.waits = None).is_some() }
+}
+impl Drop for Seat { fn drop(&mut self) { self.of.0.lock().unwrap().list.retain(|x| x.id != self.id); } }
 /// Every connection has its own thread.
 fn meet(s: TcpStream, shared: &Arc<Shared>, tx: &Sender<Job>) {
     let (shared, tx) = (shared.clone(), tx.clone());
-    if shared.connections.load(SeqCst) >= MAX_CONNECTIONS { return; } // dropping it closes it
-    let _ = std::thread::Builder::new().name("http".into()).spawn(move || { let _n = Count::new(&shared.connections); let _ = serve(s, &shared, &tx); });
+    let Some(seat) = shared.connections.take(&s) else { return }; // dropping it closes it
+    let _ = std::thread::Builder::new().name("http".into()).spawn(move || { let _ = serve(s, &seat, &shared, &tx); });
 }
 /// Where other devices reach this PC: --lan-bind and --lan-port, or what the page sends.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -745,14 +782,16 @@ pub fn local_peer(s: &TcpStream) -> bool {
 pub fn at_home(local: bool, q: &Request) -> bool { local && matches!(bare(&q.host).as_str(), "127.0.0.1" | "localhost" | "[::1]") }
 pub const CLOSED: &str = "LAN access is off. Turn it on in Pyroclast on this PC.";
 
-fn serve(mut s: TcpStream, sh: &Arc<Shared>, jobs: &Sender<Job>) -> std::io::Result<()> {
+fn serve(mut s: TcpStream, seat: &Seat, sh: &Arc<Shared>, jobs: &Sender<Job>) -> std::io::Result<()> {
     s.set_nodelay(true)?;
     s.set_read_timeout(Some(Duration::from_secs(120)))?;
     s.set_write_timeout(Some(Duration::from_secs(60)))?;
     let local = local_peer(&s);
     let mut r = BufReader::new(s.try_clone()?);
     loop {
+        seat.waits();
         let rq = match read_request(&mut r)? { Ok(q) => q, Err((code, why)) => return reply(&mut s, None, code, &fail("invalid_request_error", why)) };
+        if !seat.served() { return Ok(()); }
         if !local && !sh.open.load(SeqCst) { return reply(&mut s, None, 403, &fail("forbidden", CLOSED)); }
         if let Err(why) = welcome(&rq.host, rq.origin.as_deref(), &sh.hosts, sh.https_host.as_deref()) { return reply(&mut s, None, 403, &fail("forbidden", &why)); }
         if !knows(&mut s, &rq, sh.key.as_ref())? { if rq.keep { continue; } return Ok(()); }
@@ -1431,6 +1470,47 @@ mod tests {
         }
         for x in ["Authorization: Bearer the-wrong-key\r\n", "Authorization: Basic the-right-key\r\n", "Cookie: key=the-right-key\r\n"] { assert_eq!(ask("POST", "/v1/chat/completions", x), 401, "{x}"); }
         assert_eq!((ask("GET", "/health", ""), ask("OPTIONS", "/v1/chat/completions", "Origin: http://localhost:3000\r\n")), (503, 204)); // it is still loading
+    }
+    #[test]
+    fn slow_clients_keep_nobody_out() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let (tx, _rx) = channel();
+        super::listen(l, Arc::new(Shared::new("x".into(), 0, vec![], None, vec![at.port()], false, Default::default())), tx, None).unwrap();
+        // one never ends its head, the next never ends its body
+        let _slow: Vec<_> = (0..super::MAX_CONNECTIONS).map(|i| {
+            let mut s = std::net::TcpStream::connect(at).unwrap();
+            s.write_all(if i % 2 == 0 { b"GET /health HTTP/1.1\r\nX: " } else { b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 9\r\n\r\n{" }).unwrap();
+            s
+        }).collect();
+        for _ in 0..3 {
+            let mut s = std::net::TcpStream::connect(at).unwrap();
+            let mut t = String::new();
+            let _ = s.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").and_then(|_| s.read_to_string(&mut t));
+            assert!(t.starts_with("HTTP/1.1 503"), "{t:?}"); // it is still loading
+        }
+    }
+    #[test]
+    fn only_who_still_waits_gives_way() {
+        use super::{Seats, MAX_CONNECTIONS};
+        use std::io::Read;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let pair = || { let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap(); (c, l.accept().unwrap().0) };
+        let seats = Arc::new(Seats::default());
+        let mut all: Vec<_> = (0..MAX_CONNECTIONS).map(|_| { let (c, s) = pair(); let seat = seats.take(&s).unwrap(); (c, s, seat) }).collect();
+        assert!(all.iter().all(|x| x.2.served()));
+        let (_c, new) = pair();
+        assert!(seats.take(&new).is_none()); // all of them are being answered
+        all[7].2.waits();
+        all[3].2.waits();
+        let seat = seats.take(&new).unwrap();
+        assert_eq!(all[7].0.read(&mut [0]).unwrap(), 0); // the one that has waited longer
+        assert!(!all[7].2.served() && all[3].2.served() && seat.served());
+        drop(all.remove(7)); // it has no place any more that it could give back
+        assert!(seats.take(&new).is_none());
+        drop(seat);
+        assert!(seats.take(&new).is_some());
     }
     #[test]
     fn the_network_port_exists_only_while_it_is_on() {

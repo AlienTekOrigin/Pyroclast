@@ -73,8 +73,28 @@ DEV f32 as_f32(u32 x) { return __builtin_bit_cast(f32, x); }
 template <int MASK> DEV u32 xmask(u32 v) {                                  // lane ^ MASK, MASK in 1..15
     return __builtin_amdgcn_update_dpp(v, v, 0x160 + MASK, 0xF, 0xF, true);
 }
+// Before llvm/llvm-project#142962 (ROCm 7.1 / clang 21.0 and earlier), V_PERMLANE16_B32 and
+// V_PERMLANEX16_B32 lacked isConvergent = 1 in AMDGPU TableGen, so MachineSink sank them into
+// divergent branches. Empty volatile asm pins them to the wave without affecting clang >= 22.
+#if defined(__clang_major__) && __clang_major__ <= 21
+DEV u32 permlane16(u32 old, u32 v, u32 lo, u32 hi) {
+    __asm__ __volatile__("" : "+v"(v));
+    u32 r = __builtin_amdgcn_permlane16(old, v, lo, hi, true, false);
+    __asm__ __volatile__("" : "+v"(r));
+    return r;
+}
+DEV u32 permlanex16(u32 old, u32 v, u32 lo, u32 hi) {
+    __asm__ __volatile__("" : "+v"(v));
+    u32 r = __builtin_amdgcn_permlanex16(old, v, lo, hi, true, false);
+    __asm__ __volatile__("" : "+v"(r));
+    return r;
+}
+#else
+DEV u32 permlane16(u32 old, u32 v, u32 lo, u32 hi) { return __builtin_amdgcn_permlane16(old, v, lo, hi, true, false); }
+DEV u32 permlanex16(u32 old, u32 v, u32 lo, u32 hi) { return __builtin_amdgcn_permlanex16(old, v, lo, hi, true, false); }
+#endif
 DEV u32 swap16(u32 v) {                                                     // lane ^ 16
-    return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xFEDCBA98u, true, false);
+    return permlanex16(v, v, 0x76543210u, 0xFEDCBA98u);
 }
 // Sum over each group of N consecutive lanes (N = 1, 2, 4, 8, 16, 32); every lane gets the result.
 template <int N> DEV f32 lane_sum(f32 v) {
@@ -195,7 +215,7 @@ DEV Row16 lead(Row16 t) {
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
         const u32 o = xmask<1>(t.w[k]), v = up ? o : t.w[k];
-        t.w[k] = __builtin_amdgcn_permlane16(v, v, 0xECA86420u, 0xECA86420u, true, false);
+        t.w[k] = permlane16(v, v, 0xECA86420u, 0xECA86420u);
     }
     return t;
 }
@@ -239,7 +259,7 @@ template <bool BF, int Q> DEV void mmuls(Row16 t, const Row16 (&w)[Q], f32x8 (&c
         const u32 from = 0x11111111u * (u32)(2 * i);
         u32 row[8];
 #pragma unroll
-        for (int k = 0; k < 8; ++k) row[k] = __builtin_amdgcn_permlane16(t.w[k], t.w[k], from, from, true, false);
+        for (int k = 0; k < 8; ++k) row[k] = permlane16(t.w[k], t.w[k], from, from);
 #pragma unroll
         for (int q = 0; q < Q; ++q)
 #pragma unroll

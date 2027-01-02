@@ -115,9 +115,16 @@ jobs:
           pattern: code-*
           path: code
           merge-multiple: true
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+        with:
+          driver: docker-container
       - name: Build and try
         run: |
-          docker build --target runtime --build-arg CHIPS=all --label org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY --label org.opencontainers.image.licenses=MIT -t "$IMAGE:new" .
+          docker buildx build --target runtime --build-arg CHIPS=all \
+            --label org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY \
+            --label org.opencontainers.image.licenses=MIT \
+            --load --tag "$IMAGE:new" .
           docker run --rm --user 1000:1000 "$IMAGE:new" --version
           docker run --rm --user 1000:1000 --entrypoint sh "$IMAGE:new" -c 'command -v curl && test -w /data && test -w /notes'
           docker run --rm --entrypoint tar "$IMAGE:new" -C /opt/rocm/core-10.2 -czf - . > hip-runtime-linux-x64.tar.gz
@@ -127,13 +134,18 @@ jobs:
           path: hip-runtime-linux-x64.tar.gz
           if-no-files-found: error
           retention-days: 3
-      - name: Publish
+      # Registry output is required for SBOM and provenance attestations.
+      - name: Publish with SBOM and provenance
         if: github.ref_type == 'tag'
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          for name in "$GITHUB_REF_NAME" latest; do docker tag "$IMAGE:new" "$IMAGE:$name"; docker push "$IMAGE:$name"; done
+          docker buildx build --target runtime --build-arg CHIPS=all \
+            --label org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY \
+            --label org.opencontainers.image.licenses=MIT \
+            --sbom=true --provenance=mode=max \
+            --tag "$IMAGE:$GITHUB_REF_NAME" --tag "$IMAGE:latest" --push .
 
   release:
     needs: [program, image]

@@ -563,7 +563,7 @@ fn line(r: &mut impl BufRead, left: &mut usize) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&b).trim_end().to_string())
 }
 /// The body of a request, which has not been read yet.
-pub struct Body { len: usize, go_on: bool }
+pub struct Body { pub len: usize, go_on: bool }
 impl Body {
     /// Without `keep` it is thrown away as it comes: whoever is refused must not fill the RAM. It is read all the same, or closing would cut off the answer.
     pub fn read(self, r: &mut BufReader<TcpStream>, q: &mut Request, keep: bool) -> std::io::Result<()> {
@@ -603,6 +603,7 @@ pub fn read_head(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<(Reques
     if len > MAX_BODY { return Ok(Err((413, "the request is too large"))); }
     Ok(Ok((q, Body { len, go_on })))
 }
+#[cfg(test)]
 pub fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<Request, (u16, &'static str)>> {
     let (mut q, body) = match read_head(r)? { Ok(x) => x, Err(e) => return Ok(Err(e)) };
     body.read(r, &mut q, true)?;

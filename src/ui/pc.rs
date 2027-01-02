@@ -119,6 +119,16 @@ mod imp {
         }
     }
     pub fn is_us(pid: u32) -> bool { with_us(pid, 0, |_| ()).is_some() }
+    /// Whether no thread of a process is left: the process handle can be waited for and is not running any more.
+    pub fn over(pid: u32) -> bool {
+        unsafe {
+            let p = OpenProcess(0x0010_0000, 0, pid); // SYNCHRONIZE
+            if p.is_null() { return true; }
+            let ended = WaitForSingleObject(p, 0) == 0; // WAIT_OBJECT_0
+            CloseHandle(p);
+            ended
+        }
+    }
     pub fn end(pid: u32) -> Result<(), String> {
         // PROCESS_TERMINATE and SYNCHRONIZE; Windows needs a moment to take back the RAM of a large model
         match with_us(pid, 0x10_0001, |p| unsafe { TerminateProcess(p, u32::MAX) != 0 && WaitForSingleObject(p, 30_000) == 0 }) { Some(true) => Ok(()), _ => Err("The running model could not be stopped.".into()) }
@@ -233,7 +243,7 @@ mod imp {
         }
     }
 }
-pub use imp::{end, is_us, leash, open, prepare, room, sent_away, total_ram, who_ends_like_that};
+pub use imp::{end, is_us, leash, open, other_runtime, over, prepare, room, sent_away, total_ram, who_ends_like_that};
 
 /// The IPv4 addresses of this PC in its networks. UDP connect only selects a route; it sends nothing.
 pub fn lan_ips() -> Vec<std::net::Ipv4Addr> {

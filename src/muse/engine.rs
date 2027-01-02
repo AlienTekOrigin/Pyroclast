@@ -32,8 +32,10 @@ const TALL: usize = 768; // tokens in a chunk from which groups of 256 rows are 
 const SHORT: usize = 48; // tokens of a prompt up to which its short kernels do
 const BATCH: usize = 128; // of them per attention launch
 const PARTS: usize = 8; // FA_SPLIT in kernels/muse.cpp
-const PROMPT_BATCH: usize = 512; // the same two for prompts: PA_SPLIT, and tokens
+const PROMPT_BATCH: usize = 512; // the same two for prompts: PA_SPLIT, and tokens (`prompt_batch`)
 const PROMPT_PARTS: usize = 2;
+/// RDNA 2 takes twice as many a launch: fewer launches end with half of the card idle.
+fn prompt_batch() -> usize { if hip::gpu().rdna2() { 2 * PROMPT_BATCH } else { PROMPT_BATCH } }
 const LOGITS: usize = 262144; // floats per row of logits; those past the vocabulary are never drawn
 const DRAWN: usize = 16; // rows per launch of the drawing kernels
 const PENALIZED: usize = 1 << 16; // ENTRIES in kernels/sample.h
@@ -275,9 +277,10 @@ impl Engine {
         if let Some(l) = &mut lora { l.z = get(chunk * super::lora::RANK * 2)?; }
         // queries and the attention's result are done with when the middle of the feed-forward is written: they share its memory
         let mid = get(chunk * MIDDLE * 2)?;
+        let shares = (BATCH * PARTS).max(prompt_batch() * PROMPT_PARTS);
         let sc = Scratch {
             h: get(chunk * H * 4)?, x: get(chunk * H * 2)?, y: get(chunk * QKGV * 4)?, mid, q: mid, att: mid + (chunk * ATT * 4) as Ptr,
-            part: get(BATCH * PARTS * ATT * 4)?, dots: get(BATCH * PARTS * HEADS * 8)?, sx: get(TAPS.len() * H / 32 * 16 * 4)?, sums: get(MIDDLE / 32 * 16 * 4)?,
+            part: get(shares * ATT * 4)?, dots: get(shares * HEADS * 8)?, sx: get(TAPS.len() * H / 32 * 16 * 4)?, sums: get(MIDDLE / 32 * 16 * 4)?,
             logits: get(WIDEST * LOGITS * 4)?, hist: get(WIDEST * 2048 * 4)?, meta: get(WIDEST * 16)?, cnt: get(WIDEST * 1024)?, list: get(WIDEST * 2048 * 4)?, red: get(WIDEST * 2048)?, token: get(256)?, turns: get(HD / 2 * 8)?,
         };
         let ring = (WINDOW + chunk + 32).next_multiple_of(16);
@@ -590,7 +593,7 @@ impl Engine {
     fn prep(&self, layer: usize) -> Kernel { match &self.less { Some(l) if full(layer) => l.prep, _ => self.k.a_prep } }
     /// Attention of `n` tokens whose queries, keys and values are ready.
     fn look(&self, a: &Attn, layer: usize, n: usize, prompt: bool, old: Ptr) {
-        let (batch, parts) = if prompt { (PROMPT_BATCH, PROMPT_PARTS) } else { (BATCH, PARTS) };
+        let (batch, parts) = if prompt { (prompt_batch(), PROMPT_PARTS) } else { (BATCH, PARTS) };
         let k = &self.k;
         let [long, long_sum, whole_prompt, prompt_sum, flash_s, sum, prompt_s] = match &self.less {
             Some(l) if full(layer) => [l.long, l.long_sum, l.prompt, l.prompt_sum, l.flash_s, l.sum, l.prompt_s],

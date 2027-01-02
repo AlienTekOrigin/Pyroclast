@@ -50,6 +50,7 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B, Muse Glimmer
                   [--keep-chats GIB] [--keep-idle SEC]               long chats stay on the SSD, in the folder saved-chats, and outlast a restart (idle default 10 s)
                   [--learn on|off]                                   with experts on the SSD: note which ones the chats use, for the next start
                   [--slot-save-path DIR]                             POST /slots/0?action=save|restore with {\"filename\":\"chat1.bin\"}
+                  [--system-append FILE]                             append FILE contents to every request's system prompt
                   [--tailscale on|off]                               discover this machine's Tailscale Serve name (default off)
                   [--hosts NAME,NAME]                                names under which a proxy on this PC is reached
                   [--bind ADDR]                                      the address that answers (default 127.0.0.1, only for this PC; 0.0.0.0 for every device that reaches it)
@@ -1067,11 +1068,20 @@ fn serve(a: &Args) -> Result<(), String> {
     let old = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |i| { old(i); if !std::thread::current().name().is_some_and(|n| n.starts_with("http")) { std::process::exit(3); } }));
     let turns = server::Turns::parse(a.str("turns").unwrap_or("reading"))?;
+    let system_append = match a.str("system-append") {
+        None | Some("off") => None,
+        Some(f) => {
+            let s = std::fs::read_to_string(f).map_err(|e| format!("--system-append {f}: {e}"))?;
+            let s = s.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+            let t = s.trim();
+            if t.is_empty() { eprintln!("  system prompt append: {f} is empty, ignored"); None } else { eprintln!("  system prompt append: {f} ({} bytes)", t.len()); Some(t.to_string()) }
+        }
+    };
     let (keep, files) = (a.num("keep-chats", 0.0f64)?, a.str("slot-save-path").map(PathBuf::from));
     let idle = keep_idle(a)?;
     match a.str("learn").unwrap_or("on") { "on" => habit::ON.store(true, std::sync::atomic::Ordering::Relaxed), "off" => {} x => return Err(format!("--learn {x}: it is on or off")) }
     let (mut e, tk) = load(a)?;
-    let x = server::Extras { turns, progress, files: files.is_some(), keeper: keep::Keeper::open(&mut *e, keep, files, idle)? };
+    let x = server::Extras { turns, progress, files: files.is_some(), keeper: keep::Keeper::open(&mut *e, keep, files, idle)?, system_append };
     println!("listening on http://127.0.0.1:{}/v1", ports[0]);
     let eyes = eyes_file(a).filter(|f| match picture::usable(f, picture::Kind::for_model(tk.family), e.width()) { Ok(()) => true, Err(x) => { eprintln!("  no pictures: {x}"); false } });
     s.run(e, tk, eyes, x);

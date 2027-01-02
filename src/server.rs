@@ -90,10 +90,11 @@ pub struct Shared {
     open: AtomicBool,        // whether devices other than this PC may use the server
     lan: Option<Mutex<Lan>>, // the doors to the network, which the page opens and closes; None: --bind has decided
     key: Held, // --api-key, or the one saved on the page
+    system_append: OnceLock<String>, // optional text appended to the leading system prompt (--system-append)
 }
 impl Shared {
     fn new(name: String, kind: usize, hosts: Vec<String>, https_host: Option<String>, ports: Vec<u16>, open: bool, drawn: Drawn) -> Shared {
-        Shared { drawn, ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), read_tokens: AtomicU64::new(0), read_us: AtomicU64::new(0), wrote_tokens: AtomicU64::new(0), wrote_us: AtomicU64::new(0), cached: AtomicU64::new(0), just_read: AtomicU64::new(0), just_wrote: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: Default::default(), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host, ports, open: AtomicBool::new(open), lan: (!open).then(Mutex::default), key: Held::default(), storage: Mutex::default(), time_per_token: Mutex::default(), work: Mutex::default(), paths: Mutex::default() }
+        Shared { drawn, ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), read_tokens: AtomicU64::new(0), read_us: AtomicU64::new(0), wrote_tokens: AtomicU64::new(0), wrote_us: AtomicU64::new(0), cached: AtomicU64::new(0), just_read: AtomicU64::new(0), just_wrote: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: Default::default(), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host, ports, open: AtomicBool::new(open), lan: (!open).then(Mutex::default), key: Held::default(), storage: Mutex::default(), time_per_token: Mutex::default(), work: Mutex::default(), paths: Mutex::default(), system_append: OnceLock::new() }
     }
     fn timing(&self, elapsed: f64, before: crate::run::Stats, after: crate::run::Stats, tokens: u64) {
         if tokens == 0 { return; }
@@ -175,7 +176,7 @@ impl Report {
 }
 
 /// What the server does besides answering. `turns`: how prompts and answers share the time with --slots. `keeper`: chats on the SSD. `progress`: how often it says how fast it is.
-pub struct Extras { pub turns: Turns, pub keeper: Option<Keeper>, pub files: bool, pub progress: Option<Duration> }
+pub struct Extras { pub turns: Turns, pub keeper: Option<Keeper>, pub files: bool, pub progress: Option<Duration>, pub system_append: Option<String> }
 /// While a prompt is read in portions, the others write on in between (--turns). Today's way favours the prompt.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Turns { Reading, Even, Writing }
@@ -226,6 +227,7 @@ impl Server {
 
     /// Answers requests until the program is stopped.
     pub fn run(self, mut e: Box<dyn Engine>, tk: Tokenizer, eyes: Option<std::path::PathBuf>, mut x: Extras) {
+        if let Some(s) = x.system_append.take() { let _ = self.shared.system_append.set(s); }
         self.shared.files.store(x.files, SeqCst);
         self.shared.sees.store(eyes.is_some(), SeqCst);
         self.shared.kind.store(kind(tk.family), SeqCst);
@@ -970,6 +972,74 @@ fn sampling(b: &J, family: Family, thinks: bool, drawn: Drawn) -> Result<Samplin
     })
 }
 
+/// Appends `extra` to the leading system/developer message, or prepends a system message when none exists.
+/// Mutates the request body in place. Uses last-key-wins lookup matching `J::get`.
+/// Returns Err for content types that cannot be appended to.
+fn append_system(b: &mut J, extra: &str) -> Result<(), String> {
+    let J::Obj(fields) = b else { return Ok(()); };
+    // Last-key-wins: match J::get which uses .rev().find()
+    let Some((_, J::Arr(msgs))) = fields.iter_mut().rev().find(|(k, _)| k == "messages") else { return Ok(()); };
+    if msgs.is_empty() {
+        // Leave the body unchanged; prompt::build() rejects empty messages with the standard 400.
+        return Ok(());
+    }
+    let leading_sys = msgs.first().is_some_and(|m| matches!(crate::prompt::role(m), "system"));
+    if !leading_sys {
+        msgs.insert(0, J::Obj(vec![("role".into(), J::Str("system".into())), ("content".into(), J::Str(extra.into()))]));
+        return Ok(());
+    }
+    let Some(J::Obj(m)) = msgs.first_mut() else { return Ok(()); };
+    // Last-key-wins for content too, matching J::get
+    let content = m.iter_mut().rev().find(|(k, _)| k == "content");
+    match content {
+        Some((_, J::Str(s))) => {
+            if !s.is_empty() { s.push_str("\n\n"); }
+            s.push_str(extra);
+        }
+        Some((_, v @ J::Null)) => {
+            // Explicit null: replace with the text (J::get filters null, so this matches "missing")
+            *v = J::Str(extra.into());
+        }
+        Some((_, J::Arr(parts))) => {
+            // Ensure a whitespace boundary: some families concatenate adjacent parts directly.
+            // Scan backward for the last part that renders non-empty text, matching how
+            // qwen4::chat::part() renders: bare strings as-is, text parts as their text,
+            // thinking/reasoning as empty (skipped), images as a placeholder.
+            let needs_sep = parts.iter().rev().find_map(|p| {
+                let rendered: Option<&str> = match p {
+                    J::Str(s) => Some(s.as_str()),
+                    J::Obj(_) => {
+                        let kind = p.get("type").and_then(|t| t.str()).unwrap_or("text");
+                        match kind {
+                            "text" | "input_text" | "output_text" => Some(p.get("text").and_then(|t| t.str()).unwrap_or("")), // missing/null text renders as "", keep scanning
+                            "thinking" | "reasoning" => Some(""), // renders empty, keep scanning
+                            "image" | "image_url" | "input_image" => Some("\u{1}"), // placeholder: non-empty
+                            _ => None, // unknown type: stop scanning
+                        }
+                    }
+                    // Non-object, non-string (Null, Num, Bool, Arr): qwen4::chat::part()
+                    // renders all of these as "" (get("type") → None → "text" → get("text") → None → "").
+                    _ => Some(""),
+                };
+                match rendered {
+                    Some(r) if r.is_empty() => None,        // empty: keep scanning backward
+                    Some(r) => Some(!r.ends_with('\n')),    // non-empty: stop, check newline
+                    None => Some(false),                     // unknown type: stop, no separator
+                }
+            }).unwrap_or(false);
+            let text = if needs_sep { format!("\n\n{extra}") } else { extra.to_string() };
+            parts.push(J::Obj(vec![("type".into(), J::Str("text".into())), ("text".into(), J::Str(text))]));
+        }
+        None => m.push(("content".into(), J::Str(extra.into()))),
+        Some((_, other)) => {
+            return Err(format!("cannot append system prompt to content of type {}", match other {
+                J::Bool(_) => "boolean", J::Num(_) => "number", J::Obj(_) => "object", _ => "unknown",
+            }));
+        }
+    }
+    Ok(())
+}
+
 type Plan = (prompt::Prompt, Sampling, Vec<String>, usize, Option<Rules>);
 fn plan(b: &J, tk: &Arc<Tokenizer>, ctx: usize, sh: &Shared) -> Result<Plan, (&'static str, String)> {
     let bad = |e: String| ("invalid_request_error", e);
@@ -1037,6 +1107,13 @@ fn chat(s: &mut TcpStream, rq: &Request, sh: &Shared, jobs: &Sender<Job>, respon
         if gone(s) { return Ok(false); }
         std::thread::sleep(Duration::from_millis(100));
     };
+    let mut b = b;
+    if let Some(extra) = sh.system_append.get() {
+        if let Err(e) = append_system(&mut b, extra) {
+            reply(s, Some(rq), 400, &fail("invalid_request_error", &e))?;
+            return Ok(rq.keep);
+        }
+    }
     let (p, sp, stops, max, rules) = match plan(&b, tk, *ctx, sh) { Ok(x) => x, Err((kind, e)) => { reply(s, Some(rq), 400, &fail(kind, &e))?; return Ok(rq.keep); } };
     let id = format!("chatcmpl-pyro{:x}-{}", now() as u64, sh.serial.fetch_add(1, SeqCst));
     let made = now() as u64;
@@ -1631,5 +1708,109 @@ mod tests {
         let mut all = String::new();
         s.read_to_string(&mut all).unwrap(); // ends, because the server closes after HTTP/1.0
         assert_eq!(all.split_whitespace().nth(1), Some("503"), "{all}");
+    }
+
+    /// Parse a JSON body, apply append_system, return the result. Reduces test boilerplate.
+    fn parse_and_append(body: &str, extra: &str) -> Result<super::J, String> {
+        let mut b = super::J::parse(body).map_err(|e| e.to_string())?;
+        super::append_system(&mut b, extra)?;
+        Ok(b)
+    }
+
+    #[test]
+    fn system_append_insertion_and_noop() {
+        use super::J;
+        let extra = "VIBE CONTRACT";
+
+        // No system message → prepend one
+        let r = parse_and_append(r#"{"messages":[{"role":"user","content":"hi"}]}"#, extra).unwrap();
+        let m = r.get("messages").unwrap().arr();
+        assert_eq!(m.len(), 2, "no-system: prepends");
+        assert_eq!(m[0].get("role").and_then(J::str), Some("system"));
+        assert_eq!(m[0].get("content").and_then(J::str), Some("VIBE CONTRACT"));
+
+        // Empty messages, non-object body, and missing messages key → no-op (body unchanged).
+        // Empty messages are rejected later by prompt::build() with the standard 400.
+        for (label, body) in [
+            ("empty-messages", r#"{"messages":[]}"#),
+            ("non-object", r#""just a string""#),
+            ("no-messages-key", r#"{"model":"test"}"#),
+        ] {
+            let before = J::parse(body).unwrap();
+            let after = parse_and_append(body, extra).unwrap();
+            assert_eq!(before.sorted(), after.sorted(), "{label}: body unchanged");
+        }
+    }
+
+    #[test]
+    fn system_append_content_and_keys() {
+        use super::J;
+        let extra = "VIBE CONTRACT";
+
+        // Existing string system message → append with \n\n separator
+        let r = parse_and_append(r#"{"messages":[{"role":"system","content":"base"},{"role":"user","content":"hi"}]}"#, extra).unwrap();
+        let m = r.get("messages").unwrap().arr();
+        assert_eq!(m.len(), 2, "string-system: appends");
+        assert_eq!(m[0].get("content").and_then(J::str), Some("base\n\nVIBE CONTRACT"));
+
+        // Explicit null content → replaced with the text (J::get filters null)
+        let r = parse_and_append(r#"{"messages":[{"role":"system","content":null},{"role":"user","content":"hi"}]}"#, extra).unwrap();
+        let m = r.get("messages").unwrap().arr();
+        assert_eq!(m[0].get("content").and_then(J::str), Some("VIBE CONTRACT"), "null-content: replaced");
+
+        // Duplicate messages keys → last-key-wins (matching J::get)
+        let r = parse_and_append(r#"{"messages":[],"messages":[{"role":"user","content":"hi"}]}"#, extra).unwrap();
+        let m = r.get("messages").unwrap().arr();
+        assert_eq!(m.len(), 2, "dup-messages: last key wins");
+        assert_eq!(m[0].get("role").and_then(J::str), Some("system"));
+
+        // Duplicate content keys → last-key-wins
+        let r = parse_and_append(r#"{"messages":[{"role":"developer","content":"a","content":"b"},{"role":"user","content":"hi"}]}"#, extra).unwrap();
+        let m = r.get("messages").unwrap().arr();
+        assert_eq!(m[0].get("content").and_then(J::str), Some("b\n\nVIBE CONTRACT"), "dup-content: last key wins");
+
+        // Unsupported content type (number) → returns error
+        let mut bad = J::parse(r#"{"messages":[{"role":"system","content":42},{"role":"user","content":"hi"}]}"#).unwrap();
+        assert!(super::append_system(&mut bad, extra).is_err(), "unsupported-type: errors");
+    }
+
+    #[test]
+    fn system_append_array_separators() {
+        use super::J;
+        let extra = "VIBE CONTRACT";
+
+        // Table-driven: (label, content JSON, expected last part text, expected part count)
+        // All use a developer/system message with array content.
+        let cases: &[(&str, &str, &str, usize)] = &[
+            // Developer role, array with text part → separator added
+            ("developer-array", r#"[{"type":"text","text":"base"}]"#, "\n\nVIBE CONTRACT", 2),
+            // Last part ends with newline → no extra separator
+            ("newline-present", r#"[{"type":"text","text":"base\n"}]"#, "VIBE CONTRACT", 2),
+            // Bare string in array → renders as-is, needs separator
+            ("bare-string", r#"["base"]"#, "\n\nVIBE CONTRACT", 2),
+            // Empty text part after non-empty → scan backward, needs separator
+            ("empty-after", r#"[{"type":"text","text":"base"},{"type":"text","text":""}]"#, "\n\nVIBE CONTRACT", 3),
+            // Missing "text" field renders as empty → scan continues to "base", needs separator
+            ("missing-text", r#"[{"type":"text","text":"base"},{"type":"text"}]"#, "\n\nVIBE CONTRACT", 3),
+            // Null "text" field renders as empty → scan continues to "base", needs separator
+            ("null-text", r#"[{"type":"text","text":"base"},{"type":"text","text":null}]"#, "\n\nVIBE CONTRACT", 3),
+            // Null part (non-object) renders as empty → scan continues, needs separator
+            ("null-part", r#"["base",null]"#, "\n\nVIBE CONTRACT", 3),
+            // Number part (non-object) renders as empty → scan continues, needs separator
+            ("number-part", r#"["base",42]"#, "\n\nVIBE CONTRACT", 3),
+            // Trailing reasoning part → scan backward past it, needs separator
+            ("reasoning-after", r#"[{"type":"text","text":"base"},{"type":"reasoning","text":"..."}]"#, "\n\nVIBE CONTRACT", 3),
+            // Only empty/reasoning parts → no separator needed
+            ("only-empty", r#"[{"type":"text","text":""},{"type":"reasoning","text":"..."}]"#, "VIBE CONTRACT", 3),
+        ];
+
+        for (label, content_json, expected_text, expected_count) in cases {
+            let body = format!(r#"{{"messages":[{{"role":"developer","content":{content_json}}},{{"role":"user","content":"hi"}}]}}"#);
+            let r = parse_and_append(&body, extra).unwrap();
+            let parts = r.get("messages").unwrap().arr()[0].get("content").unwrap().arr();
+            assert_eq!(parts.len(), *expected_count, "{label}: part count");
+            let last_text = parts.last().unwrap().get("text").and_then(J::str);
+            assert_eq!(last_text, Some(*expected_text), "{label}: last part text");
+        }
     }
 }
